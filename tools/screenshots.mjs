@@ -62,7 +62,15 @@ function treeFor(size) {
 
 // Flags that choose WHAT is shot. --baseline replays them from the before run,
 // so passing them as well would make the two runs disagree.
-const SELECTION_FLAGS = ['--sizes', '--only', '--workspace', '--channel', '--thread', '--focus'];
+const SELECTION_FLAGS = [
+  '--sizes',
+  '--only',
+  '--workspace',
+  '--channel',
+  '--thread',
+  '--focus',
+  '--theme',
+];
 
 function parseArgs(argv) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -75,6 +83,7 @@ function parseArgs(argv) {
     channel: null,
     thread: null,
     focus: null,
+    theme: 'dark',
     open: false,
     baseline: null,
     compare: null,
@@ -94,6 +103,7 @@ function parseArgs(argv) {
     else if (flag === '--channel') args.channel = argv[++i];
     else if (flag === '--thread') args.thread = argv[++i];
     else if (flag === '--focus') args.focus = argv[++i];
+    else if (flag === '--theme') args.theme = argv[++i];
     else if (flag === '--open') args.open = true;
     else if (flag === '--baseline') args.baseline = path.resolve(argv[++i]);
     else if (flag === '--compare')
@@ -101,6 +111,7 @@ function parseArgs(argv) {
     else if (flag === '--threshold') args.threshold = Number(argv[++i]);
     else throw new Error(`Unknown flag ${flag}`);
   }
+  if (args.theme !== 'light' && args.theme !== 'dark') throw new Error('--theme is light or dark');
   if (!Number.isFinite(args.threshold) || args.threshold < 0)
     throw new Error('--threshold is a percentage of changed pixels, e.g. 0.5');
   if (args.baseline) {
@@ -956,6 +967,23 @@ function printCompare(report) {
   return report.failed ? 1 : 0;
 }
 
+// Every built-in palette is dark and applyPalette() sets inline --theme-* on <html>, so the
+// light shots (Solarized Light) override those tokens with !important and keep the accents.
+const LIGHT_THEME = `(async () => {
+  const root = document.documentElement;
+  root.dataset.themeMode = 'light';
+  if (!document.getElementById('shot-light-theme')) {
+    const style = document.createElement('style');
+    style.id = 'shot-light-theme';
+    style.textContent = ':root { --theme-bg-canvas:#fdf6e3 !important; --theme-bg-surface:#eee8d5 !important; --theme-text-muted:#93a1a1 !important; --theme-text-subtle:#839496 !important; --theme-text-body:#657b83 !important; --theme-text-bright:#586e75 !important; --pole-bg-deep:white !important; --pole-fg-pop:black !important; }';
+    document.head.appendChild(style);
+    new MutationObserver(() => {
+      if (root.dataset.themeMode !== 'light') root.dataset.themeMode = 'light';
+    }).observe(root, { attributes: true, attributeFilter: ['data-theme-mode'] });
+  }
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+})()`;
+
 async function capture(args) {
   const token = resolveAuthToken();
   const api = apiClient(args.url, token);
@@ -966,6 +994,7 @@ async function capture(args) {
   // same things at the same instant; otherwise discover fresh.
   const found = baseline?.found ?? (await discover(api, args, token));
   const clockMs = baseline?.clockMs ?? Date.now();
+  const theme = baseline?.theme ?? args.theme;
   const selection = baseline?.selection ?? {
     sizes: args.sizes,
     only: args.only,
@@ -1010,6 +1039,7 @@ async function capture(args) {
         // move on. The compare then flags the screen as missing from this run.
         try {
           await session.goto(`${args.url}${view.path}`, screen.settleMs ?? 1000);
+          if (theme === 'light') await session.evaluate(LIGHT_THEME);
           // Requests still open at capture time (empty when the page went quiet).
           let pending = await session.waitForNetworkIdle(QUIET_MS, IDLE_TIMEOUT_MS, prefetch);
           // Close (✕) is a device-local dismissal, unlike "Check again", which invokes CLIs.
@@ -1071,6 +1101,7 @@ async function capture(args) {
     createdAt: new Date().toISOString(),
     baseUrl: args.url,
     clockMs,
+    theme,
     found,
     selection,
     sizes: selection.sizes,
