@@ -1,3 +1,6 @@
+import type { ConversationDetail } from '@unleashd/shared';
+import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { ActionTooltip } from './ActionTooltip';
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AuthorAvatar } from './BuddySigil';
@@ -54,19 +57,50 @@ function InstanceTag({
   conversationId: string;
   available: boolean;
 }) {
+  const [inspect, setInspect] = useState(false);
+  const detail = usePolledFetch<ConversationDetail>(
+    `/api/conversations/${encodeURIComponent(conversationId)}`,
+    0,
+    available && inspect
+  );
+  const settings = detail.data?.config;
+  let text =
+    available && detail.kind !== 'failed'
+      ? 'Loading conversation settings…'
+      : 'Conversation settings unavailable';
+  if (settings) {
+    const resolved = settings.resolution.status === 'resolved' ? settings.resolution.value : null;
+    const { provider, model, reasoning } = settings.config;
+    const modelName = model.mode === 'explicit' ? model.modelId : resolved?.modelId;
+    const effort = reasoning.mode === 'explicit' ? reasoning.effort : resolved?.reasoningEffort;
+    const observed = detail.data?.latestTurn.observedModel;
+    const facts = [
+      'Conversation settings',
+      `Harness · ${provider}`,
+      `Model · ${modelName ?? 'Provider default'}${model.mode === 'default' && modelName ? ' (default)' : ''}`,
+      `Effort · ${reasoning.mode === 'disabled' ? 'Disabled' : (effort ?? 'Provider default')}${reasoning.mode === 'default' && effort ? ' (default)' : ''}`,
+    ];
+    if (observed && observed !== modelName) facts.push(`Latest reported model · ${observed}`);
+    text = facts.join('\n');
+  }
+  const trigger = {
+    className: 'channel-browser-instance ui-muted',
+    onPointerEnter: () => setInspect(true),
+    onFocus: () => setInspect(true),
+  };
   const label = `conv ${conversationId.slice(0, 8)}`;
-  return available ? (
-    <Link
-      className="channel-browser-instance ui-muted"
-      to={`/chat/${encodeURIComponent(conversationId)}`}
-      title={`Open conversation ${conversationId}`}
-    >
-      {label}
-    </Link>
-  ) : (
-    <span className="channel-browser-instance ui-muted" title={conversationId}>
-      {label}
-    </span>
+  return (
+    <ActionTooltip text={text}>
+      {available ? (
+        <Link {...trigger} to={`/chat/${encodeURIComponent(conversationId)}`}>
+          {label}
+        </Link>
+      ) : (
+        <span {...trigger} tabIndex={0}>
+          {label}
+        </span>
+      )}
+    </ActionTooltip>
   );
 }
 
@@ -130,12 +164,6 @@ function PostMeta({ post, context }: { post: Post; context: RowContext }) {
       <BroadcastOrigin post={post} context={context} />
       <PostChannel post={post} context={context} />
       <PostPurpose post={post} />
-      {post.conversationId && (
-        <InstanceTag
-          conversationId={post.conversationId}
-          available={context.availableConversationIds.has(post.conversationId)}
-        />
-      )}
     </>
   );
 }
@@ -316,6 +344,12 @@ export function LeadRow({
             buddyNames={context.directory.buddyNames}
             openDm={context.openDm}
           />
+          {post.conversationId && (
+            <InstanceTag
+              conversationId={post.conversationId}
+              available={context.availableConversationIds.has(post.conversationId)}
+            />
+          )}
           <time dateTime={post.createdAt} title={new Date(post.createdAt).toLocaleString()}>
             {clockTime(post.createdAt)}
           </time>

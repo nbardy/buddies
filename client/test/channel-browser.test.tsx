@@ -59,6 +59,13 @@ async function seedSlack() {
           createdAt: '2026-09-21T03:00:00.000Z',
         }),
         postFixture({
+          id: 'post_followup',
+          author: { kind: 'buddy', id: 'lead' },
+          body: 'Follow-up from the same conversation.',
+          conversationId: 'conv-aaaa111122223333',
+          createdAt: '2026-09-21T01:01:00.000Z',
+        }),
+        postFixture({
           id: 'post_old',
           author: { kind: 'buddy', id: 'lead' },
           purpose: 'standup',

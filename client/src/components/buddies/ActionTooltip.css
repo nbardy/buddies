@@ -1,4 +1,6 @@
 .action-tooltip {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   position: fixed;
   z-index: 10000;
   max-width: 280px;
