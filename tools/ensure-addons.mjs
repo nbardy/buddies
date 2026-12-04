@@ -215,19 +215,22 @@ function publish(entry, { dir, outputs }) {
   }
 }
 
-function throttledBuild(spawn, { dir }, output) {
-  const pnpmScript = process.env.npm_execpath;
+function throttledBuild(spawn, { dir }, output, envIn) {
+  const pnpmScript = envIn.npm_execpath;
   const pnpm = pnpmScript?.includes('pnpm') ? [process.execPath, pnpmScript] : ['pnpm'];
+  // Ask for the enclosing build class. The scheduler itself verifies the holder before reuse.
+  const claims = [envIn.AGENT_BUILD_HELD, envIn[envIn.AGENT_BUILD_ENV]].filter(Boolean).join(';');
+  const heavy = claims.split(';').some(entry => /^\d+:/.test(entry) && entry.split(':')[1].split(',').includes('0'));
+  const jobs = envIn.CARGO_BUILD_JOBS === '1' ? '1' : '2';
   const env = {
-    ...process.env,
-    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR ?? path.join(BUILD_ROOT, '.cargo-target'),
-    CARGO_BUILD_JOBS: '2',
+    ...envIn,
+    CARGO_TARGET_DIR: envIn.CARGO_TARGET_DIR ?? path.join(BUILD_ROOT, '.cargo-target'),
+    CARGO_BUILD_JOBS: jobs,
   };
+  const scheduler = ensureAgentBuild({ home: env.HOME, searchPath: env.PATH });
+  const args = [heavy ? '--heavy' : '--light', '--cpu-cores', jobs, '--', ...pnpm, '--dir', dir, 'run', 'build'];
   return new Promise((resolve) => {
-    const child = spawn(ensureAgentBuild(), ['--light', '--cpu-cores', '2', '--', ...pnpm, '--dir', dir, 'run', 'build'], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const child = spawn(scheduler, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let tail = '';
     const collect = (chunk) => {
       output(chunk);
@@ -237,7 +240,7 @@ function throttledBuild(spawn, { dir }, output) {
     child.stderr.setEncoding('utf8').on('data', collect);
     child.once('error', (error) => resolve({ ok: false, message: String(error) }));
     child.once('exit', (code, signal) =>
-      resolve(code === 0 ? { ok: true } : { ok: false, message: `exit ${code ?? signal}\n${tail}` })
+      resolve(code === 0 ? { ok: true } : { ok: false, code, message: `exit ${code ?? signal}\n${tail}` })
     );
   });
 }
@@ -253,6 +256,7 @@ export async function ensureAddon(
     cacheRoot = DEFAULT_CACHE_ROOT,
     toolchain = readToolchain(),
     spawn = nodeSpawn,
+    env = process.env,
     output = () => {},
   } = {}
 ) {
@@ -269,12 +273,16 @@ export async function ensureAddon(
     }
     try {
       if (fs.existsSync(entry)) break;
-      const result = await throttledBuild(spawn, addon, output);
+      const result = await throttledBuild(spawn, addon, output, env);
+      if (result.code === 69 || result.code === 75)
+        return done('deferred', key, { code: result.code, message: result.message });
       if (!result.ok) return done('failed', key, { message: result.message });
       // A save during the build: the output belongs to neither key, so cache nothing.
       if (addonKey(root, addon, toolchain) !== key) return done('built', key);
       publish(entry, addon);
       return done('built', key);
+    } catch (error) {
+      return done('failed', key, { message: String(error) });
     } finally {
       fs.rmSync(lockDir, { recursive: true, force: true });
     }
@@ -286,7 +294,7 @@ export async function ensureAddon(
 export function describe(addon, outcome) {
   const seconds = `${(outcome.ms / 1000).toFixed(2)}s`;
   return `[addons] ${addon.crate} ${outcome.kind === 'hit' ? 'hit ' : 'miss'} ${outcome.key.slice(0, 12)} ${
-    outcome.kind === 'failed' ? `build FAILED after ${seconds}` : seconds
+    outcome.kind === 'deferred' ? `scheduler stopped (exit ${outcome.code}) after ${seconds}` : outcome.kind === 'failed' ? `build FAILED after ${seconds}` : seconds
   }`;
 }
 
@@ -296,6 +304,7 @@ export function ensureAddonBuild(root = repositoryRoot, log = (line) => console.
     const target = addon(root, crate);
     const outcome = await ensureAddon(target, { root });
     log(describe(target, outcome));
+    if (outcome.kind === 'deferred') return { ok: false, code: outcome.code, message: outcome.message };
     return outcome.kind === 'failed' ? { ok: false, message: outcome.message } : { ok: true };
   };
 }
@@ -307,17 +316,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (unknown.length > 0) throw new Error(`not an addon crate: ${unknown.join(', ')}`);
   const addons = wanted.length === 0 ? all : all.filter((a) => wanted.includes(a.crate));
   const toolchain = readToolchain();
-  let failed = false;
+  let exitCode = 0;
   for (const target of addons) {
     const outcome = await ensureAddon(target, {
       toolchain,
       output: (chunk) => process.stderr.write(chunk),
     });
     console.log(describe(target, outcome));
+    if (outcome.kind === 'deferred') {
+      console.error(outcome.message);
+      exitCode = outcome.code;
+      break;
+    }
     if (outcome.kind === 'failed') {
       console.error(outcome.message);
-      failed = true;
+      exitCode = 1;
     }
   }
-  process.exitCode = failed ? 1 : 0;
+  process.exitCode = exitCode;
 }

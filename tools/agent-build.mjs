@@ -12,9 +12,14 @@ export function ensureAgentBuild({ home = os.homedir(), searchPath = process.env
   for (const dir of [bin, ...searchPath.split(path.delimiter).filter(path.isAbsolute)]) {
     const candidate = path.join(dir, 'agent-build');
     if (!fs.lstatSync(candidate, { throwIfNoEntry: false })) continue;
-    if (!fs.statSync(candidate).isFile()) throw new Error(`Expected executable file at ${candidate}`);
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return candidate;
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (!fs.statSync(candidate).isFile()) throw new Error('expected an executable file');
+      return candidate;
+    } catch (error) {
+      if (candidate === target) throw new Error(`Repair host scheduler at ${target}: ${error.message}`);
+      if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code) && error.code) throw error;
+    }
   }
   fs.mkdirSync(bin, { recursive: true });
   const temporary = fs.mkdtempSync(path.join(bin, '.agent-build-'));

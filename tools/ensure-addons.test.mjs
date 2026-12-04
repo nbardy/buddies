@@ -2,7 +2,7 @@
 // never touched Rust. These guard the two properties that removed that: the key moves
 // with the crate's build inputs and nothing else, and a cache hit never reaches cargo.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -119,8 +119,8 @@ test('a cache hit installs the cached addon without spawning cargo', async (t) =
 test('a cache miss submits a bounded native build to the scheduler', async (t) => {
   const { root, demo } = fixture(t);
   let submitted = false;
-  await assert.rejects(ensureAddon(demo, {
-    root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN,
+  const outcome = await ensureAddon(demo, {
+    root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN, env: { HOME: root, PATH: '' },
     spawn(command, args, { env }) {
       assert.equal(path.basename(command), 'agent-build');
       assert.deepEqual(args.slice(0, 4), ['--light', '--cpu-cores', '2', '--']);
@@ -129,6 +129,23 @@ test('a cache miss submits a bounded native build to the scheduler', async (t) =
       submitted = true;
       throw new Error('fixture stopped before spawn');
     },
-  }), /fixture stopped before spawn/);
+  });
+  assert.equal(outcome.kind, 'failed');
+  assert.match(outcome.message, /fixture stopped before spawn/);
   assert.ok(submitted);
 });
+
+for (const code of [69, 75]) {
+  test(`enclosed build requests its existing heavy slot and preserves scheduler exit ${code}`, async (t) => {
+    const { root, demo, write } = fixture(t);
+    const scheduler = '.local/bin/agent-build';
+    write(scheduler, `#!/bin/sh\n[ "$1" = --heavy ] && [ "$CARGO_BUILD_JOBS" = 1 ] || exit 2\nexit ${code}\n`);
+    chmodSync(path.join(root, scheduler), 0o755);
+    const outcome = await ensureAddon(demo, {
+      root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN,
+      env: { HOME: root, PATH: '', AGENT_BUILD_HELD: '123:0,sim', CARGO_BUILD_JOBS: '1' },
+    });
+    assert.equal(outcome.kind, 'deferred');
+    assert.equal(outcome.code, code);
+  });
+}

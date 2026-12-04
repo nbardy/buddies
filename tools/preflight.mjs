@@ -135,13 +135,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.error(`\nunleashd can't install yet:\n${problems.map((p) => `  - ${p}`).join('\n')}\n`);
     process.exit(1);
   }
-  ensureAgentBuild();
-  if (fs.existsSync(path.join(root, '.gitmodules'))) {
-    try {
-      checkDependencies();
-    } catch (error) {
-      console.error(`\nunleashd can't install yet: ${error.message}\n`);
-      process.exit(1);
-    }
+  try {
+    const python = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+    if (python.status !== 0) throw new Error('Install Python 3 for agent-build and run install again.');
+    ensureAgentBuild();
+    if (fs.existsSync(path.join(root, '.gitmodules'))) checkDependencies();
+  } catch (error) {
+    console.error(`\nunleashd can't install yet: ${error.message}\n`);
+    process.exit(1);
   }
 }

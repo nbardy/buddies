@@ -102,9 +102,13 @@ const environment = serverEnv({
 // Packaged installations do not run pnpm preinstall on the user's machine.
 const scheduler = Bun.spawnSync([join(nodeBin, 'node'), join(payload, 'tools', 'agent-build.mjs')], {
   env: environment,
-  stderr: 'inherit',
+  stderr: 'pipe',
 });
-if (scheduler.exitCode !== 0) throw new Error('Could not install agent-build for Buddy workers');
+if (scheduler.exitCode !== 0) {
+  const message = `Could not install agent-build for Buddy workers: ${scheduler.stderr.toString().trim()}`;
+  log(message);
+  throw new Error(message);
+}
 const server = Bun.spawn([join(nodeBin, 'node'), join(runtime, 'server', 'dist', 'server.js')], {
   cwd: runtime,
   env: environment,

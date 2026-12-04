@@ -100,7 +100,6 @@ async function main() {
     recursive: true,
   });
   for (const file of [
-    'agent-build.mjs',
     'desktop-source.mjs',
     'desktop-source-git.mjs',
     'desktop-runtime.mjs',
@@ -110,7 +109,6 @@ async function main() {
     fs.mkdirSync(path.join(STAGE, 'tools'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'tools', file), path.join(STAGE, 'tools', file));
   }
-  fs.cpSync(path.join(ROOT, 'vendor/agent-build'), path.join(STAGE, 'vendor/agent-build'), { recursive: true });
   fs.writeFileSync(
     path.join(STAGE, 'source.json'),
     JSON.stringify({

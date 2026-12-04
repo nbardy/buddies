@@ -201,6 +201,11 @@ export function createBackendRunner({
       staleCrates.delete(crate);
       log(`crates/${crate} changed; building its addon`);
       const result = await buildCrate(crate);
+      if (result.code === 69 || result.code === 75) {
+        staleCrates.add(crate);
+        logError(`Scheduler stopped addon work (exit ${result.code}). Keeping current addons; next crate edit retries.\n${result.message}`);
+        break;
+      }
       if (!result.ok) {
         logError(`crates/${crate} does not build; keeping the current addon.\n${result.message}`);
       }

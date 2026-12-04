@@ -1,6 +1,6 @@
 // One payload layout and smoke boundary for DMGs and managed source updates.
 // Pattern: one-definition (docs/patterns.md#one-definition)
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -72,6 +72,8 @@ export async function stageRuntime(ROOT, STAGE, node, run) {
     "// One ingest addon per process: config-records.ts loads payload/crates/unleashd-ingest by path.\nmodule.exports = require('../../../../crates/unleashd-ingest/index.js');\n"
   );
 
+  copy(path.join(ROOT, 'tools/agent-build.mjs'), path.join(STAGE, 'tools/agent-build.mjs'));
+  copy(path.join(ROOT, 'vendor/agent-build'), path.join(STAGE, 'vendor/agent-build'));
   copy(node, path.join(STAGE, 'node', 'bin', 'node'));
   fs.chmodSync(path.join(STAGE, 'node', 'bin', 'node'), 0o755);
 }
@@ -93,6 +95,15 @@ export async function smokeRuntime(STAGE) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'buddies-desktop-smoke-'));
   const port = await sparePort();
   const nodeBin = path.join(STAGE, 'node', 'bin');
+  try {
+    execFileSync(path.join(nodeBin, 'node'), [path.join(STAGE, 'tools/agent-build.mjs')], {
+      env: { HOME: temp, PATH: nodeBin },
+    });
+    fs.accessSync(path.join(temp, '.local/bin/agent-build'), fs.constants.X_OK);
+  } catch (error) {
+    fs.rmSync(temp, { recursive: true, force: true });
+    throw error;
+  }
   const child = spawn(
     path.join(nodeBin, 'node'),
     [path.join(STAGE, 'server', 'dist', 'server.js')],
