@@ -477,6 +477,9 @@ a.mobile-channels-wake-done {
   margin: 0;
   border: 0;
   border-radius: 0;
+  /* Full-screen body is the pane, not the raised input: the @ menu needs contrast against it. */
+  background: var(--pane-center);
+  box-shadow: none;
 }
 .mobile-channel-compose--editing .mobile-channel-compose__head {
   display: flex;

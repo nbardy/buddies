@@ -4,12 +4,15 @@
 .channel-composer {
   position: relative;
   flex: none;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-subtle); /* hairline: the fill alone is too close to the pane in light */
   border-radius: 10px;
-  background: var(--bg-base);
+  background: var(--elev-surface-2);
+  box-shadow: var(--elev-2);
+  transition: var(--elev-transition);
 }
 .channel-composer:focus-within {
   border-color: var(--border-emphasis);
+  box-shadow: var(--elev-3);
 }
 .channel-composer[data-dragging] {
   border-style: dashed;
@@ -51,7 +54,6 @@
   pointer-events: none;
   min-height: 0;
 }
-
 .channel-composer-highlight mark {
   border-radius: 3px;
   /* Stronger than the sent pill: the composer cannot use bold without
@@ -59,30 +61,24 @@
   background: color-mix(in srgb, var(--theme-user) 42%, transparent);
   color: var(--text-bright);
 }
-
 .channel-composer-highlight mark:is([data-kind="task"], [data-kind="foreign"]) {
   background: color-mix(in srgb, var(--text-muted) 22%, transparent);
 }
-
 .channel-composer textarea.channel-composer-mirrored {
   color: transparent;
   caret-color: var(--text-primary);
 }
-
 .channel-composer textarea.channel-composer-mirrored::selection {
   color: transparent;
   background: color-mix(in srgb, var(--theme-user) 35%, transparent);
 }
-
 .channel-composer textarea:focus {
   outline: none;
 }
-
 .channel-composer-bar {
   gap: var(--sp-5);
   padding: var(--sp-2) var(--sp-4) var(--sp-4);
 }
-
 .channel-composer-attach {
   padding: 0; /* the global button padding would crush this icon square */
   display: grid;
@@ -97,59 +93,61 @@
   line-height: 1;
   cursor: pointer;
 }
-
 .channel-composer-attach:hover {
   color: var(--text-bright);
 }
-
+/* Quiet text must clear 4.5:1 on the lifted fill (--elev-surface-2/3), which --text-muted
+   (blue-grey in dark) did not: ~2:1 for picker details. A neutral mix of the primary ink does,
+   in both polarities. Beats .ui-muted by load order (view sheet after primitives). */
+.channel-composer .channel-composer-hint,
+.channel-composer-picker .channel-composer-picker-detail {
+  color: color-mix(in srgb, var(--text-primary) 72%, transparent);
+}
+.channel-composer textarea::placeholder {
+  color: color-mix(in srgb, var(--text-primary) 62%, transparent);
+  opacity: 1;
+}
 .channel-composer-hint {
   flex: 1;
   min-width: 0;
   font-size: var(--fs-3);
 }
-
 .channel-composer-hint kbd {
   padding: 0 var(--sp-2);
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   font: 500 10.5px / 1.5 var(--font-mono);
 }
-
 /* Long composer hints and validation messages wrap on a phone. */
 [data-device="mobile"] .channel-composer .channel-composer-hint {
   line-height: 1.35;
   white-space: normal;
 }
-
 /* Touch keyboards have no Shift-Enter: the phone hint is just the @ mention, and fits one line. */
 @media (pointer: coarse) {
   .channel-composer-keys {
     display: none;
   }
 }
-
 .channel-composer-problem {
   color: var(--theme-warning);
 }
-
 .channel-composer-send {
   padding: var(--sp-3) var(--sp-7);
   border: 0;
   border-radius: 7px;
-  background: var(--bg-hover);
-  color: var(--text-bright);
+  background: var(--accent); /* enabled Send must not equal the composer fill */
+  color: var(--text-on-accent);
   font: inherit;
   font-size: var(--fs-4);
   font-weight: 600;
   cursor: pointer;
 }
-
 .channel-composer-send:disabled {
   background: color-mix(in srgb, var(--text-emphasis) 8%, transparent);
   color: var(--text-muted);
   cursor: default;
 }
-
 .channel-composer-picker {
   position: absolute;
   inset: auto 0 calc(100% + 6px);
@@ -160,18 +158,16 @@
   margin: 0;
   padding: var(--sp-3);
   overflow-y: auto;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-default);
   border-radius: 10px;
-  background: var(--bg-panel);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+  background: var(--elev-surface-3);
+  box-shadow: var(--elev-3);
   list-style: none;
 }
-
 /* Home clipped upward suggestions; check-mention-placement.mjs guards below vs channel above. */
 .channel-composer[data-mention-placement="below"] .channel-composer-picker {
   inset: calc(100% + 6px) 0 auto;
 }
-
 .channel-composer-picker button {
   display: grid;
   grid-template-columns: 22px minmax(0, max-content) minmax(0, 1fr);
@@ -189,12 +185,10 @@
   text-align: left;
   cursor: pointer;
 }
-
 .channel-composer-picker button[data-selected] {
   background: color-mix(in srgb, var(--theme-user) 24%, transparent);
   color: var(--text-bright);
 }
-
 .channel-composer-picker-icon {
   display: grid;
   place-items: center;
@@ -202,15 +196,12 @@
   height: 22px;
   border-radius: 6px;
 }
-
 .channel-composer-picker-label {
   font-weight: 600;
 }
-
 .channel-composer-picker-detail {
   font-size: var(--fs-3);
 }
-
 /* Mention chips: one per Buddy the text mentions. Clicking opens the harness /
    model picker for that Buddy's reply. */
 .channel-composer-mentions {
@@ -221,11 +212,9 @@
   overflow-x: auto;
   scrollbar-width: none;
 }
-
 .channel-composer-mentions + .channel-composer-hint {
   flex: none;
 }
-
 .channel-composer-mention {
   flex: 0 1 auto;
   min-width: 0;
@@ -241,39 +230,32 @@
   font-size: var(--fs-3);
   cursor: pointer;
 }
-
 .channel-composer-mention:hover:not(:disabled),
 .channel-composer-mention[aria-expanded="true"] {
   border-color: var(--border-emphasis);
   color: var(--text-bright);
 }
-
 .channel-composer-mention[data-chosen] {
   border-color: color-mix(in srgb, var(--theme-user) 60%, transparent);
 }
-
 .channel-composer-mention:disabled {
   cursor: default;
 }
-
 .channel-composer-mention-sigil {
   flex: none;
   width: 18px;
   height: 18px;
   border-radius: 5px;
 }
-
 .channel-composer-mention-name {
   min-width: 2em;
   font-weight: 600;
 }
-
 /* On a narrow bar the name gives way first: the model is the point. */
 .channel-composer-mention-model {
   flex: none;
   white-space: nowrap;
 }
-
 .channel-composer-model-backdrop {
   position: fixed;
   inset: 0;
@@ -283,9 +265,8 @@
   background: transparent;
   cursor: default;
 }
-
 .channel-composer-model {
-  --channel-picker-surface: oklch(from var(--bg-panel) l calc(c * 0.15) h);
+  --channel-picker-surface: oklch(from var(--elev-surface-3) l calc(c * 0.15) h);
   --channel-picker-ink: color-mix(in srgb, var(--text-bright) 60%, var(--pole-fg-pop));
   --channel-picker-selection: color-mix(in srgb, var(--text-primary) 16%, transparent);
   position: absolute;
@@ -302,20 +283,17 @@
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   background: var(--channel-picker-surface);
-  box-shadow: 0 12px 40px rgb(0 0 0 / 35%);
+  box-shadow: var(--elev-3);
 }
-
 .channel-composer-model-options {
   min-height: 0;
   overflow-y: auto;
 }
-
 .channel-composer-model-head {
   flex-shrink: 0;
   gap: var(--sp-5);
   padding-bottom: var(--sp-4);
 }
-
 .channel-composer-model-title {
   min-width: 0;
   gap: var(--sp-1);
@@ -323,13 +301,11 @@
   font-size: var(--fs-2);
   line-height: 1.4;
 }
-
 .channel-composer-model-title strong {
   color: var(--channel-picker-ink);
   font-size: var(--fs-5);
   font-weight: 600;
 }
-
 .channel-composer-model .config-picker__label {
   margin: 10px 0 2px;
   color: var(--text-secondary);
@@ -338,14 +314,12 @@
   letter-spacing: normal;
   text-transform: none;
 }
-
 .channel-composer-model .config-picker__group--provider,
 .channel-composer-model .config-picker__group--model {
   display: grid;
   gap: var(--sp-1);
   margin: 0;
 }
-
 .channel-composer-model .config-picker__group--provider {
   /* A fifth harness wrapped under the default hint. Guard: inspectChannelModelPicker. */
   grid-auto-flow: column;
@@ -354,7 +328,6 @@
   background: color-mix(in srgb, var(--text-primary) 5%, transparent);
   border-radius: var(--ui-radius);
 }
-
 .channel-composer-model .ui-choice.ui-choice {
   box-sizing: border-box;
   width: 100%;
@@ -373,13 +346,11 @@
   text-align: center;
   box-shadow: none;
 }
-
 .channel-composer-model .config-picker__default-hint {
   color: var(--text-secondary);
   font-size: var(--fs-1);
   line-height: 1;
 }
-
 /* Owner 2026-09-29: "default" sits under its button; groups holding one keep room. */
 .channel-composer-model .config-picker__option--default .config-picker__default-hint {
   position: absolute;
@@ -388,29 +359,24 @@
 .channel-composer-model .config-picker__group:has(.config-picker__option--default) {
   margin-bottom: 14px;
 }
-
 .channel-composer-model .ui-choice.ui-choice:hover {
   background: var(--channel-picker-selection);
   color: var(--text-bright);
 }
-
 .channel-composer-model .ui-choice.ui-choice:is([aria-pressed="true"], .selected) {
   background: var(--channel-picker-selection);
   color: var(--channel-picker-ink);
   box-shadow: none;
 }
-
 .channel-composer-model .config-picker__group--model {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-8) var(--sp-2);
 }
-
 .channel-composer-model .config-picker__group--model .ui-choice {
   min-height: 44px;
   padding: var(--sp-3) var(--sp-2);
   font-size: var(--fs-2);
 }
-
 .channel-composer-model input[type="radio"] {
   position: absolute;
   width: 1px;
@@ -419,7 +385,6 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
-
 .channel-composer-model .config-picker__custom {
   grid-column: 1 / -1;
   display: flex;
@@ -427,14 +392,12 @@
   gap: var(--sp-4);
   font-size: var(--fs-3);
 }
-
 .channel-composer-model-note {
   margin: 10px 0 0;
   color: var(--text-secondary);
   font-size: var(--fs-2);
   line-height: 1.5;
 }
-
 .channel-composer-model-actions {
   flex-shrink: 0;
   display: flex;
@@ -444,7 +407,6 @@
   padding-top: var(--sp-5);
   border-top: 1px solid var(--border-subtle);
 }
-
 .channel-composer-model-actions button {
   min-height: 32px;
   padding: var(--sp-3) var(--sp-6);
@@ -456,18 +418,15 @@
   font-size: var(--fs-4);
   cursor: pointer;
 }
-
 .channel-composer-model-actions .channel-composer-model-done {
   border-color: transparent;
   background: var(--text-bright);
   color: var(--bg-base);
   font-weight: 600;
 }
-
 [data-device="mobile"] .channel-composer-model .ui-choice.ui-choice {
   min-height: 44px;
 }
-
 .channel-inline-action {
   padding: var(--sp-2) var(--sp-6);
   border: 1px solid var(--border-subtle);
@@ -478,17 +437,14 @@
   font-size: var(--fs-4);
   cursor: pointer;
 }
-
 .channel-composer-model-actions button:disabled,
 .channel-inline-action:disabled {
   opacity: 0.45;
   cursor: default;
 }
-
 .channel-harness-picker--above {
   margin-top: var(--sp-3);
 }
-
 /* Inline retry controls can sit anywhere in a scrolling thread: keep the picker in view. */
 .channel-harness-picker > .channel-composer-model {
   position: fixed;
@@ -505,7 +461,6 @@
   width: auto;
   max-height: calc(var(--picker-visible-height, 100dvh) - 2 * var(--sp-4));
 }
-
 .dm-channels-notice {
   gap: var(--sp-3);
 }

@@ -47,3 +47,49 @@
   /* Command palettes (search, prompts) hang this far below the viewport top. */
   --overlay-top: 80px;
 }
+
+/* Elevation: depth by ROLE, never by file. Material 3's two-layer shadow (tight key +
+ * soft ambient) on a restrained geometry: the owner prefers quiet UI. A raised surface is
+ * always LIGHTER than what it sits on, in both polarities: --elev-surface-N lifts
+ * --elev-base by N lightness steps (dark keeps the hue; a white mix greyed it). Dark steps
+ * flatten above 3: a +0.15 dialog washed out its own text (critic pass 3). Light
+ * themes' --bg-raised-N go DARKER, so using them for "raised" read as sunken wells
+ * (critic pass 1, 2026-12-04).
+ *   0 flat/pressed · 1 resting cards, pills, controls (.ui-raised) · 2 hover, composers,
+ *   floating toolbars · 3 menus, tooltips · 4 popovers (.ui-popover) · 5 dialogs (.ui-dialog)
+ * Panes: --pane-base (rail, lowest) < --pane-center < --pane-raised (thread/detail pane).
+ * Focus rings, status glows and accent halos are not elevation and stay literal. */
+:root {
+  --elev-key: rgb(0 0 0 / 42%);
+  --elev-ambient: rgb(0 0 0 / 24%);
+  --elev-base: var(--bg-content);
+  --elev-0: none;
+  --elev-1: 0 1px 2px var(--elev-key), 0 1px 3px 1px var(--elev-ambient);
+  --elev-2: 0 1px 2px var(--elev-key), 0 2px 6px 2px var(--elev-ambient);
+  --elev-3: 0 1px 3px var(--elev-key), 0 4px 8px 3px var(--elev-ambient);
+  --elev-4: 0 2px 3px var(--elev-key), 0 6px 10px 4px var(--elev-ambient);
+  --elev-5: 0 4px 4px var(--elev-key), 0 8px 12px 6px var(--elev-ambient);
+  --elev-surface-1: oklch(from var(--elev-base) calc(l + 0.03) c h);
+  --elev-surface-2: oklch(from var(--elev-base) calc(l + 0.055) c h);
+  --elev-surface-3: oklch(from var(--elev-base) calc(l + 0.085) c h);
+  --elev-surface-4: oklch(from var(--elev-base) calc(l + 0.09) c h);
+  --elev-surface-5: oklch(from var(--elev-base) calc(l + 0.095) c h);
+  --elev-transition: box-shadow 180ms cubic-bezier(0.2, 0, 0, 1);
+  --pane-base: var(--bg-base);
+  --pane-center: var(--bg-content);
+  --pane-raised: oklch(from var(--bg-content) calc(l + 0.04) c h);
+}
+
+/* Light: a bright canvas shows shadow, so shadows are lighter; surfaces lift from the canvas. */
+:root[data-theme-mode="light"] {
+  --elev-key: rgb(0 0 0 / 14%);
+  --elev-ambient: rgb(0 0 0 / 7%);
+  --elev-surface-1: color-mix(in oklch, var(--elev-base), white 18%);
+  --elev-surface-2: color-mix(in oklch, var(--elev-base), white 36%);
+  --elev-surface-3: color-mix(in oklch, var(--elev-base), white 54%);
+  --elev-surface-4: color-mix(in oklch, var(--elev-base), white 72%);
+  --elev-surface-5: color-mix(in oklch, var(--elev-base), white 90%);
+  --pane-base: color-mix(in oklch, var(--bg-raised-1), var(--bg-raised-3) 55%);
+  --pane-center: var(--bg-raised-1);
+  --pane-raised: color-mix(in oklch, var(--bg-raised-1), white 50%);
+}

@@ -137,17 +137,6 @@
 
 /* ---- palette: desktop ⌘P overlay ---- */
 
-.search-view-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 1000;
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: var(--overlay-top);
-  background: color-mix(in srgb, var(--bg-darkest) 50%, transparent);
-}
-
 .search-view--palette {
   width: 100%;
   max-width: 640px;
@@ -155,8 +144,8 @@
   overflow: hidden;
   border: 1px solid var(--bg-hover);
   border-radius: var(--ui-radius);
-  background: var(--bg-panel);
-  box-shadow: 0 20px 40px color-mix(in srgb, var(--bg-darkest) 40%, transparent);
+  background: var(--elev-surface-5);
+  box-shadow: var(--elev-5);
 }
 
 .search-view--palette .search-view__input-row {

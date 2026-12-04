@@ -99,10 +99,12 @@
   line-height: 1;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
-  transition: transform 100ms ease, opacity 120ms ease;
+  box-shadow: var(--elev-1);
+  transition: transform 100ms ease, opacity 120ms ease, var(--elev-transition);
 }
 
 .mobile-ui-header-action:active {
+  box-shadow: var(--elev-0);
   transform: scale(0.96);
 }
 
@@ -127,12 +129,6 @@
   text-align: center;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .mobile-ui-header-action {
-    transition: none;
-  }
-}
-
 /* ---- Conversation pane (ConversationView) ---- */
 /* Fills its parent, never the viewport — see the layout contract comment in
    ConversationView.tsx and the .mobile-content rules in mobile.css. */
@@ -142,7 +138,7 @@
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  background: var(--bg-page);
+  background: var(--pane-center);
 }
 
 .mobile-chat__header {
@@ -151,6 +147,10 @@
   padding: var(--sp-4) var(--sp-6);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-raised-1);
+  /* Top bar sits above the transcript: level 2 on its lower edge. */
+  position: relative;
+  z-index: 1;
+  box-shadow: var(--elev-2);
 }
 
 .mobile-chat__titlebar {
@@ -274,21 +274,24 @@
   background: var(--bg-raised-1);
 }
 
+/* Full-width editor with one action row; tools appear only on request. Raised input:
+   level 2 at rest, 3 while focused (elevation, tokens.css). */
 .mobile-composer__box {
   display: flex;
-  align-items: flex-end;
-  gap: var(--sp-2);
+  flex-direction: column;
+  gap: var(--sp-3);
   min-width: 0;
-  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
+  padding: var(--sp-4);
   border: 1px solid var(--border-subtle);
-  /* Same restrained geometry as desktop fields. */
   border-radius: var(--ui-radius);
-  background: var(--bg-page);
-  transition: border-color 120ms ease;
+  background: var(--elev-surface-2);
+  box-shadow: var(--elev-2);
+  transition: border-color 120ms ease, var(--elev-transition);
 }
 
 .mobile-composer__box:focus-within {
   border-color: var(--accent);
+  box-shadow: var(--elev-3);
 }
 
 .mobile-composer__box--disabled {
@@ -298,8 +301,9 @@
 .mobile-composer__input {
   flex: 1;
   min-width: 0;
-  /* One 16px line + 4px padding. Was 36px. */
-  min-height: 30px;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 52px;
   max-height: 112px;
   padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
   border: none;
@@ -323,7 +327,9 @@
   display: flex;
   align-items: center;
   flex: none;
-  gap: var(--sp-2);
+  width: 100%;
+  justify-content: flex-end;
+  gap: var(--sp-4);
 }
 
 .mobile-composer__btn {
@@ -331,8 +337,8 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 30px;
-  height: 30px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border: none;
   border-radius: var(--ui-radius);
@@ -346,6 +352,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .mobile-ui-header-action,
   .mobile-composer__btn {
     transition: none;
   }
@@ -462,13 +469,14 @@
   padding: var(--sp-5) var(--sp-6) 0;
 }
 
-/* Composer prompt buttons — same 30px circle as attach/send */
+/* Composer prompt buttons: raised controls, level 1, flat while pressed. */
 .mobile-composer__btn--attach,
 .mobile-composer__btn--save,
 .mobile-composer__btn--palette {
   background: var(--bg-raised-2);
   color: var(--text-secondary);
   border: 1px solid var(--border-subtle);
+  box-shadow: var(--elev-1);
 }
 
 .mobile-composer__btn--attach:disabled,
@@ -482,29 +490,9 @@
 .mobile-composer__btn--save:active:not(:disabled),
 .mobile-composer__btn--palette:active {
   background: var(--bg-raised-1);
+  box-shadow: var(--elev-0);
 }
 
-/* Full-width editor with one action row; tools appear only on request. */
-.mobile-composer__box {
-  flex-direction: column;
-  align-items: stretch;
-  padding: var(--sp-4);
-  gap: var(--sp-3);
-}
-.mobile-composer__input {
-  width: 100%;
-  min-height: 52px;
-  box-sizing: border-box;
-}
-.mobile-composer__actions {
-  width: 100%;
-  justify-content: flex-end;
-  gap: var(--sp-4);
-}
-.mobile-composer__btn {
-  width: 44px;
-  height: 44px;
-}
 .mobile-composer__tools {
   position: relative;
   margin-right: auto;
@@ -531,7 +519,8 @@
   padding: var(--sp-4);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
-  background: var(--bg-panel);
+  background: var(--elev-surface-3);
+  box-shadow: var(--elev-3);
   z-index: 5;
 }
 .mobile-composer__done {

@@ -9,7 +9,7 @@
   box-sizing: border-box;
   overflow: hidden;
   overscroll-behavior: none;
-  background: var(--bg-page);
+  background: var(--pane-center);
   padding: max(0px, calc(env(safe-area-inset-top) - var(--composer-viewport-top, 0px)))
     env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
@@ -31,7 +31,8 @@
   flex: 1 1 0;
   min-height: 0;
   border: 0;
-  background: var(--bg-page);
+  box-shadow: none;
+  background: var(--pane-center);
 }
 .fullscreen-composer--expanded .mobile-composer__input {
   flex: 1 1 0;

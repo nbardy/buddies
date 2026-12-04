@@ -53,7 +53,7 @@
   border: 1px solid var(--border-default);
   border-radius: 8px;
   background: var(--bg-panel);
-  box-shadow: 0 1px 3px color-mix(in srgb, black 25%, transparent);
+  box-shadow: var(--elev-2);
   opacity: 0;
   pointer-events: none;
 }
@@ -90,4 +90,15 @@
   fill: color-mix(in oklab, var(--tone, var(--accent-primary)) 72%, white);
   font-family: inherit;
   font-weight: 700;
+}
+/* Pattern: .ui-raised for the workers badge, which another session owns (its sheet is not here). */
+.channel-post-content .worker-launch-toggle {
+  box-shadow: var(--elev-1);
+  transition: var(--elev-transition);
+}
+.channel-post-content .worker-launch-toggle:is(:hover, :focus-visible) {
+  box-shadow: var(--elev-2);
+}
+.channel-post-content .worker-launch-toggle:active {
+  box-shadow: var(--elev-0);
 }

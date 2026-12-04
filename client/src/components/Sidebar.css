@@ -8,7 +8,7 @@
   --sidebar-selection: #f4d76b;
   --sidebar-selection-text: #25220f;
   width: 280px;
-  background: var(--bg-base);
+  background: var(--pane-base);
   border-right: 1px solid var(--border-strong);
   display: flex;
   flex-direction: column;
@@ -124,11 +124,11 @@
   max-width: 90vw;
   max-height: 80vh;
   overflow-y: auto;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--ui-radius);
+  background: var(--elev-surface-5);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
   padding: var(--sp-9) var(--sp-10);
-  box-shadow: 0 16px 48px color-mix(in srgb, var(--bg-darkest) 40%, transparent);
+  box-shadow: var(--elev-5);
   gap: var(--sp-4);
 }
 

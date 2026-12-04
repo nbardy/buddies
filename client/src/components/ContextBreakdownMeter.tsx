@@ -155,7 +155,7 @@ export function ContextBreakdownView({ data }: { data: ContextBreakdownData }) {
       {/* Always in the DOM; CSS reveals it on hover and focus-within. Holding
           "open" in React state would race the pointer crossing the gap to the
           card, and keyboard users would need a second code path. */}
-      <div className="ctx-breakdown__details">
+      <div className="ui-popover ctx-breakdown__details">
         <p className="ctx-breakdown__headline">{headline}</p>
         <p className="ctx-breakdown__note">
           {measured

@@ -4,40 +4,15 @@
    semantic roles, message tints) so you see exactly what a palette produces.
    ============================================================================= */
 
-.palette-picker-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: color-mix(in srgb, black 60%, transparent);
-  justify-content: center;
-  z-index: 2000;
-  padding: var(--sp-8);
-}
-
 .palette-picker {
-  background: var(--bg-panel);
+  background: var(--elev-surface-5);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   width: 100%;
   max-width: 920px;
   max-height: 90vh;
   overflow: hidden;
-  box-shadow: 0 20px 50px color-mix(in srgb, black 40%, transparent);
-}
-
-.palette-picker-header {
-  justify-content: space-between;
-  padding: var(--sp-7) var(--sp-8);
-  border-bottom: 1px solid var(--border-default);
-}
-
-.palette-picker-header h2 {
-  margin: 0;
-  font-size: var(--fs-7);
-  font-weight: 600;
-  color: var(--text-primary);
+  box-shadow: var(--elev-5);
 }
 
 .close-btn {

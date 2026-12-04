@@ -1,6 +1,6 @@
 /* Pattern: tokens-and-shells (docs/patterns.md#tokens-and-shells)
    Task layout only: sections, controls, badges and posts use the shared UI classes. */
-.task-page { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.task-page { background: var(--pane-center); flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .task-page-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .task-page-column { width: 100%; max-width: 800px; margin: 0 auto; padding: var(--sp-8) var(--sp-9); gap: var(--sp-9); }
 .task-page-section { gap: var(--sp-5); }

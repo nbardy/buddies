@@ -33,9 +33,9 @@
   bottom: 100%;
   left: 8px;
   right: 8px;
-  background: var(--bg-panel);
+  background: var(--elev-surface-4);
   border: 1px solid var(--border-default);
-  box-shadow: 0 8px 24px #0004;
+  box-shadow: var(--elev-4);
 }
 .composer-attachments__gallery header,
 .composer-attachments__page footer {

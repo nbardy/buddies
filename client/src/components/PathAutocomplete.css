@@ -65,11 +65,11 @@
    (e.g. the New Conversation modal) expand to fit, keeping buttons visible. */
 .path-suggestions {
   margin-top: 4px;
-  background: var(--bg-secondary);
+  background: var(--elev-surface-3);
   max-height: 200px;
   overflow-y: auto;
   z-index: 100;
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--bg-darkest) 30%, transparent);
+  box-shadow: var(--elev-3);
 }
 
 .path-suggestion-item {

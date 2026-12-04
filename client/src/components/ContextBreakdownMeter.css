@@ -52,22 +52,12 @@
    folder name and model chip under it. */
 .ctx-breakdown__details {
   display: none;
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
   z-index: 1000;
-  padding: var(--sp-5) var(--sp-6);
-  border: 1px solid var(--border-default);
-  border-radius: 8px;
   /* 340px keeps each legend row ("history  3872 chars · ~968 tok est.") on one
      line in the header's mono font; 280px wrapped every one of them. */
   min-width: 340px;
   max-width: 420px;
-  background: var(--bg-panel);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-darkest) 30%, transparent);
-  /* The card is a panel, not header chrome: it must not inherit .chat-title's
-     --text-secondary. Ranks below use real tokens — opacity fades stacked on
-     top of an already-dim inherited colour are what washed this out. */
+  /* Not header chrome: must not inherit .chat-title's --text-secondary (2.5:1 here). */
   color: var(--text-primary);
 }
 

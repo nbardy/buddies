@@ -275,7 +275,7 @@ video.channel-media {
   position: fixed;
   z-index: 1000;
   width: min(280px, calc(100vw - 16px));
-  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+  box-shadow: var(--elev-4);
   pointer-events: none;
 }
 
@@ -295,17 +295,9 @@ video.channel-media {
 
 /* A Task click: the Task over the channel, not a trip to the Work tab (493c1c7). */
 .channel-task-overlay {
-  margin: auto;
   gap: var(--sp-5);
   width: min(560px, 100%);
   max-height: 80vh;
-  padding: var(--sp-6);
-  background: var(--bg-panel);
-  color: var(--text-primary);
-}
-
-.channel-task-overlay::backdrop {
-  background: rgb(0 0 0 / 45%);
 }
 
 /* File viewer: the same full-screen dim layer and centred media; documents scroll
@@ -320,6 +312,7 @@ video.channel-media {
   max-height: none;
   padding: 0;
   border: 0;
+  border-radius: 0;
   outline: none;
   background: rgb(0 0 0 / 88%);
 }

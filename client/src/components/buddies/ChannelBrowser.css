@@ -11,7 +11,7 @@
 /* ── Rail ─────────────────────────────────────────────────────────────── */
 .channel-browser-rail {
   min-height: 0;
-  background: var(--bg-sidebar);
+  background: var(--pane-base);
   border-right: 1px solid var(--border-subtle);
 }
 .channel-browser-rail-header {
@@ -87,7 +87,7 @@
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   background: var(--bg-panel);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+  box-shadow: var(--elev-3);
 }
 .channel-browser-switcher-menu a {
   display: flex;
@@ -230,20 +230,21 @@
   font-weight: 700;
 }
 /* ── Channel pane ─────────────────────────────────────────────────────── */
-
 .channel-browser-main {
   display: flex;
   min-width: 0;
   min-height: 0;
 }
-
 /* A DM open inside the channels view: the ordinary chat view fills the pane. */
+/* Depth by pane: rail (--pane-base) < channel (--pane-center) < thread (--pane-raised). --pane-bg is
+   what sticky bands inside paint to hide scrolled text. */
 .channel-browser-pane {
+  --pane-bg: var(--pane-center);
   flex: 1;
   min-width: 0;
   min-height: 0;
+  background: var(--pane-bg);
 }
-
 .channel-browser-pane-header {
   flex: none;
   gap: var(--sp-7);
@@ -251,31 +252,29 @@
   padding: var(--sp-5) var(--sp-9);
   border-bottom: 1px solid var(--border-subtle);
 }
-
 /* Search sits centred in the channel header (the DM header has no data-channel-header). */
 .channel-browser-pane-header[data-channel-header] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
 }
-
 .channel-browser-pane-actions {
   justify-self: end;
   gap: var(--sp-7);
 }
-
-/* An icon-only pill until clicked: accent glyph, raised with a top highlight + drop shadow. */
+/* An icon-only pill until clicked: accent glyph, raised (1, hover 2). */
 .channel-search-trigger {
   padding: var(--sp-3) var(--sp-8);
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: linear-gradient(180deg, var(--bg-hover), var(--bg-tertiary));
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%), 0 2px 6px rgb(0 0 0 / 35%);
+  background: var(--elev-surface-1);
+  box-shadow: var(--elev-1);
+  transition: var(--elev-transition);
   color: var(--accent);
 }
 .channel-search-trigger:hover {
   border-color: var(--accent);
+  box-shadow: var(--elev-2);
 }
-
 /* Open, the pill grows in place into the field (same top edge, centred on it)
    and results drop beneath; it overlays the pane instead of opening a modal. */
 .channel-search {
@@ -292,7 +291,7 @@
   border: 1px solid var(--border-subtle);
   border-radius: 18px;
   background: var(--bg-panel);
-  box-shadow: 0 16px 40px rgb(0 0 0 / 45%);
+  box-shadow: var(--elev-4);
   transform: translateX(-50%);
   animation: channel-search-expand 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
@@ -363,7 +362,6 @@
     animation: none;
   }
 }
-
 .channel-browser-pane-title h2 {
   display: flex;
   gap: var(--sp-2);
@@ -373,12 +371,10 @@
   font-weight: 700;
   line-height: 1.3;
 }
-
 .channel-browser-pane-title h2 span {
   color: var(--text-muted);
   font-weight: 500;
 }
-
 .channel-browser-scroll {
   flex: 1;
   min-width: 0;
@@ -386,13 +382,11 @@
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-
 .channel-browser-error {
   margin: 12px 24px 0;
   color: var(--theme-danger);
   font-size: var(--fs-4);
 }
-
 .channel-browser-empty {
   flex: 1;
   flex-direction: column;
@@ -401,14 +395,11 @@
   height: 100%;
   font-size: var(--fs-4);
 }
-
 .channel-browser-empty strong {
   color: var(--text-emphasis);
   font-size: var(--fs-post);
 }
-
 /* ── Messages ─────────────────────────────────────────────────────────── */
-
 /* Fix guard: an owner DM body wrapped at ~5 characters while its composer stayed full width;
    keep a one-row message list pinned to the pane instead of its min-content width. */
 .channel-browser-messages {
@@ -420,7 +411,6 @@
 }
 /* The thread pane starts at the top; only a channel anchors to the bottom. */
 .channel-thread-root, .channel-thread-root ~ .channel-browser-messages { margin-top: 0; }
-
 .channel-browser-day {
   position: sticky;
   top: 0;
@@ -428,38 +418,34 @@
   margin: 10px 0 2px;
   padding: var(--sp-2) var(--sp-9);
   /* Solid band: when stuck, the rule must not draw across scrolled text. */
-  background: var(--bg-base);
+  background: var(--pane-bg, var(--pane-center));
 }
-
 .channel-browser-day::before {
   content: "";
   position: absolute;
   inset: 50% 24px auto;
   border-top: 1px solid var(--border-subtle);
 }
-
 .channel-browser-day span {
   position: relative;
   margin: 0 auto;
   padding: var(--sp-2) var(--sp-6);
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: var(--bg-base);
+  background: var(--elev-surface-1);
+  box-shadow: var(--elev-1);
   color: var(--text-secondary);
   font-size: var(--fs-3);
   font-weight: 600;
 }
-
 .channel-browser-new-messages {
   position: relative;
 }
-
 .channel-browser-new-messages::before,
 .channel-browser-new-messages span {
   border-color: var(--danger-bright);
   color: var(--danger-bright);
 }
-
 .channel-browser-message {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr);
@@ -467,17 +453,14 @@
   width: 100%;
   padding: var(--sp-1) var(--sp-9);
 }
-
 .channel-browser-message:hover {
   background: color-mix(in srgb, var(--text-emphasis) 4%, transparent);
 }
-
 .channel-browser-message--lead {
   margin-top: 10px;
   padding-top: var(--sp-3);
   padding-bottom: var(--sp-2);
 }
-
 .channel-browser-avatar {
   /* Generated per-Buddy sigil (BuddySigil.tsx), seeded by the Buddy name. */
   display: block;
@@ -486,7 +469,6 @@
   margin-top: 2px;
   border-radius: 8px;
 }
-
 .channel-browser-gutter-time {
   align-self: start;
   padding-top: var(--sp-2);
@@ -495,11 +477,9 @@
   white-space: nowrap;
   visibility: hidden;
 }
-
 .channel-browser-message--continuation:hover .channel-browser-gutter-time {
   visibility: visible;
 }
-
 .channel-browser-message-content {
   /* Fix guard: DM continuations omitted the gutter and collapsed into its 36px column.
      screenshots DM layout check keeps lead and continuation bodies aligned. */
@@ -529,7 +509,6 @@
   margin-right: 8px;
   vertical-align: 1px;
 }
-
 .channel-browser-author {
   color: var(--text-bright);
   font-size: var(--fs-post);
@@ -542,51 +521,41 @@
   font-family: inherit;
   cursor: pointer;
 }
-
 .channel-browser-author:hover {
   text-decoration: underline;
 }
-
 .channel-browser-message-heading time {
   color: var(--text-muted);
   font-size: var(--fs-3);
 }
-
 .channel-browser-purpose,
 .channel-browser-instance {
   padding: var(--sp-1) var(--sp-3);
   border-radius: 4px;
   font: 500 10.5px / 1.5 var(--font-mono);
 }
-
 .channel-browser-purpose {
   background: color-mix(in srgb, var(--theme-ai) 14%, transparent);
   color: var(--ai-bright);
 }
-
 .channel-browser-instance {
   border: 1px solid var(--border-subtle);
   text-decoration: none;
 }
-
 a.channel-browser-instance:hover {
   border-color: var(--border-emphasis);
   color: var(--text-bright);
 }
-
 /* ── Rail: section header with add, Buddies, new-channel form ──────── */
 /* Wake, worker count and star share the row's right-side action group. */
-
 .channel-browser-pane-title,
 .channel-browser-buddy-link {
   flex: 1;
   min-width: 0;
 }
-
 .channel-browser-buddy[data-failed] .channel-browser-channel-name {
   color: var(--theme-warning);
 }
-
 /* A DM that cannot open (e.g. no agent installed) says why under the row, not only in a tooltip. */
 .channel-browser-buddy-error {
   padding: 0 var(--sp-6) var(--sp-2) var(--sp-9);
@@ -605,8 +574,9 @@ a.channel-browser-instance:hover {
 .channel-browser-buddy:focus-within .channel-browser-buddy-actions > button {
   opacity: 1;
 }
-
-.channel-browser-buddy-actions button {
+.channel-browser-buddy-actions button,
+.channel-browser-rail-add,
+.channel-thread-header button {
   padding: 0; /* the global button padding would crush this icon square */
   display: grid;
   place-items: center;
@@ -618,17 +588,14 @@ a.channel-browser-instance:hover {
   color: var(--text-muted);
   cursor: pointer;
 }
-
 .channel-browser-buddy-actions button:hover {
   background: color-mix(in srgb, var(--text-emphasis) 10%, var(--bg-sidebar));
   color: var(--text-bright);
 }
-
 .channel-browser-buddy-actions button:disabled {
   opacity: 0.5;
   cursor: progress;
 }
-
 .channel-browser-buddy-status {
   position: absolute;
   inset: 0;
@@ -636,48 +603,35 @@ a.channel-browser-instance:hover {
   place-items: center;
   pointer-events: none;
 }
-
 .channel-browser-buddy:hover .channel-browser-buddy-status {
   visibility: hidden;
 }
-
 a.channel-browser-buddy-done {
   color: var(--theme-success);
   font-size: var(--fs-3);
   text-decoration: none;
   pointer-events: auto;
 }
-
 .channel-browser-rail-section-row {
   justify-content: space-between;
   margin-bottom: var(--sp-3);
 }
-
 .channel-browser-rail-section-row:not(:first-child),
 .channel-browser-rail-scroll > .expedition-rail {
   margin-top: var(--sp-8);
 }
-
 .channel-browser-rail-add {
-  padding: 0; /* the global button padding would crush this icon square */
-  display: grid;
-  place-items: center;
   width: 22px;
   height: 22px;
   margin-right: 4px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
+  color: inherit;
   font-size: var(--fs-6);
   line-height: 1;
-  cursor: pointer;
 }
-
 .channel-browser-rail-add:hover {
   background: color-mix(in srgb, var(--text-emphasis) 8%, transparent);
   color: var(--text-emphasis);
 }
-
 .channel-browser-buddy-sigil {
   display: block;
   flex: none;
@@ -685,7 +639,6 @@ a.channel-browser-buddy-done {
   height: 18px;
   border-radius: 5px;
 }
-
 .channel-browser-new-channel {
   display: grid;
   gap: var(--sp-3);
@@ -695,13 +648,11 @@ a.channel-browser-buddy-done {
   border-radius: 8px;
   background: var(--bg-base);
 }
-
 .channel-browser-new-channel label {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
 }
-
 .channel-browser-new-channel input {
   width: 100%;
   min-width: 0;
@@ -713,24 +664,20 @@ a.channel-browser-buddy-done {
   font: inherit;
   font-size: var(--fs-4);
 }
-
 .channel-browser-new-channel input:focus {
   border-color: var(--border-emphasis);
   outline: none;
 }
-
 .channel-browser-new-channel-problem {
   margin: 0;
   color: var(--theme-warning);
   font-size: var(--fs-3);
 }
-
 .channel-browser-new-channel-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--sp-3);
 }
-
 .channel-browser-new-channel-actions button,
 .channel-browser-empty-action {
   padding: var(--sp-2) var(--sp-5);
@@ -742,7 +689,6 @@ a.channel-browser-buddy-done {
   font-size: var(--fs-4);
   cursor: pointer;
 }
-
 .channel-browser-new-channel-actions button[type="submit"] {
   border-color: transparent;
   background: color-mix(in srgb, var(--theme-user) 32%, transparent);
@@ -775,7 +721,7 @@ a.channel-browser-buddy-done {
   border: 1px solid var(--border-default);
   border-radius: 8px;
   background: var(--bg-panel);
-  box-shadow: 0 1px 3px color-mix(in srgb, black 25%, transparent);
+  box-shadow: var(--elev-2);
   visibility: hidden;
 }
 .channel-browser-message:hover .channel-browser-message-actions,
@@ -875,11 +821,15 @@ a.channel-browser-buddy-done {
   font-style: italic;
 }
 .channel-thread {
+  --pane-bg: var(--pane-raised);
   position: relative;
+  z-index: 1;
   flex: none;
   min-width: 0;
   min-height: 0;
   border-left: 1px solid var(--border-subtle);
+  background: var(--pane-bg);
+  box-shadow: -2px 0 8px -2px var(--elev-key), -6px 0 16px -4px var(--elev-ambient); /* soft left edge, lighter than elev-1 */
 }
 .channel-thread-resize {
   position: absolute;
@@ -919,14 +869,8 @@ a.channel-browser-buddy-done {
   font-size: var(--fs-3);
 }
 .channel-thread-header button {
-  padding: 0; /* the global button padding would crush this icon square */
   width: 28px;
   height: 28px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
 }
 .channel-thread .channel-browser-message {
   padding-right: var(--sp-7);

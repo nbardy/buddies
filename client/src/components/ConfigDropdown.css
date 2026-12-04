@@ -25,11 +25,11 @@
   top: calc(100% + 8px);
   right: 0;
   min-width: 220px;
-  background: var(--bg-panel);
+  background: var(--elev-surface-3);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   padding: var(--sp-2);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-darkest) 30%, transparent);
+  box-shadow: var(--elev-3);
   z-index: 1000;
 }
 

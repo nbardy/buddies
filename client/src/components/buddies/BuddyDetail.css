@@ -36,8 +36,8 @@
   z-index: 10;
   width: min(360px, 80vw);
   padding: var(--sp-3);
-  background: var(--bg-raised-1);
-  box-shadow: 0 8px 24px #0003;
+  background: var(--elev-surface-3);
+  box-shadow: var(--elev-3);
 }
 .buddy-detail-nav__menu a {
   display: flex;

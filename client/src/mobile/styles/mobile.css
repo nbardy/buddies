@@ -24,19 +24,8 @@
   padding-left: env(safe-area-inset-left);
   padding-right: env(safe-area-inset-right);
 
-  background: var(--bg-page);
+  background: var(--pane-center);
   color: var(--text-primary);
-}
-
-@supports not (height: 100dvh) {
-  .mobile-shell {
-    height: 100svh;
-  }
-}
-@supports not (height: 100svh) {
-  .mobile-shell {
-    height: 100vh;
-  }
 }
 
 /* ---- Scrollable content area (between header and tab bar) ---- */
@@ -105,8 +94,11 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   height: var(--mobile-tab-bar-height);
   padding-bottom: env(safe-area-inset-bottom);
   box-sizing: content-box;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-raised-2);
+  background: var(--elev-surface-1);
+  /* Bottom bar sits above the content: level 2 cast upward (--elev-2, mirrored). */
+  position: relative;
+  z-index: 1;
+  box-shadow: 0 -1px 2px var(--elev-key), 0 -2px 6px 2px var(--elev-ambient);
 }
 
 /* ---- Tab items (NavLink) ---- */
@@ -127,12 +119,9 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 }
 
 .mobile-tab__icon {
+  position: relative;
   font-size: var(--fs-7);
   line-height: 1;
-}
-
-.mobile-tab__icon {
-  position: relative;
 }
 
 /* Something new in a channel: Slack's dot on the Channels tab. */
@@ -202,9 +191,11 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   font-size: var(--fs-5);
   font-weight: 600;
   cursor: pointer;
+  box-shadow: var(--elev-1);
 }
 
 .mobile-empty__cta:active {
+  box-shadow: var(--elev-0);
   transform: scale(0.98);
 }
 

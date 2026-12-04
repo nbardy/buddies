@@ -95,9 +95,8 @@
 .landing-composer .channel-composer {
   padding: var(--sp-3);
   border-radius: var(--landing-radius);
-  box-shadow:
-    0 0 0 1px var(--landing-line),
-    0 18px 50px -18px color-mix(in srgb, var(--accent) 35%, transparent);
+  /* Lift = level-2 shadow + inset top highlight; the fill stays the composer's (never bright). */
+  box-shadow: var(--elev-2), inset 0 1px 0 color-mix(in srgb, white 8%, transparent);
 }
 
 .landing-note {

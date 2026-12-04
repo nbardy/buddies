@@ -105,10 +105,46 @@ body {
   background: color-mix(in srgb, var(--primary) 20%, transparent);
   color: var(--primary);
 }
+/* Full-screen modal overlays (UsagePanel, ColorPalettePicker): dim layer, panel header. */
+.usage-overlay,
+.palette-picker-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  justify-content: center;
+  padding: var(--sp-8);
+  background: color-mix(in srgb, black 60%, transparent);
+}
+.usage-panel-header,
+.palette-picker-header {
+  justify-content: space-between;
+  padding: var(--sp-7) var(--sp-8);
+  border-bottom: 1px solid var(--border-default);
+}
+.usage-panel-header h2,
+.palette-picker-header h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--fs-7);
+  font-weight: 600;
+}
+/* Top-aligned dim layer for the command-palette overlays (prompts, search). */
+.prompt-palette-overlay,
+.search-view-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: var(--overlay-top);
+  background: color-mix(in srgb, var(--bg-darkest) 50%, transparent);
+}
 .app-update-banner {
   position: fixed;
   inset: var(--sp-3) var(--sp-3) auto;
   z-index: 1000;
+  box-shadow: var(--elev-3);
 }
 /* Optional recovery for client-mirrored work interrupted by a server restart. */
 .restart-recovery {

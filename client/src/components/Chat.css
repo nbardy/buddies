@@ -8,6 +8,7 @@
   min-width: 0;
   min-height: 0; /* Critical for flex child scrolling */
   overflow: hidden; /* Contain the scrollable child */
+  background: var(--pane-center);
 }
 
 .chat-header {
@@ -110,14 +111,14 @@
   position: relative;
   min-height: 0; /* Critical for flex child to allow shrinking */
   overflow: hidden;
-  background: var(--bg-content);
+  background: var(--pane-center);
 }
 
 .messages-container {
   flex: 1;
   overflow-y: auto;
   padding: var(--sp-9) var(--sp-10);
-  background: var(--bg-content); /* Tier 1 - original base03 */
+  background: var(--pane-center);
   position: relative; /* anchor for sticky scroll-to-bottom button */
 }
 
@@ -132,8 +133,7 @@
       color-mix(in srgb, var(--ai) 20%, transparent),
       transparent 28%
     ), linear-gradient(145deg, color-mix(in srgb, var(--ai) 12%, var(--bg-card)), var(--bg-card));
-  box-shadow: 0 18px 50px color-mix(in srgb, var(--pole-bg-deep) 28%, transparent), inset 0 1px 0
-    color-mix(in srgb, var(--text-bright) 9%, transparent);
+  box-shadow: var(--elev-4), inset 0 1px 0 color-mix(in srgb, var(--text-bright) 9%, transparent);
 }
 
 .buddy-helper-kicker {
@@ -228,9 +228,8 @@
   color: var(--accent-primary);
   font-size: var(--fs-5);
   cursor: pointer;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--bg-darkest) 30%, transparent), 0 0 12px
-    color-mix(in oklch, var(--accent-primary) 30%, transparent);
-  transition: background 0.2s, color 0.2s, box-shadow 0.2s, border-color 0.2s;
+  box-shadow: var(--elev-2);
+  transition: var(--elev-transition), background 0.2s, color 0.2s, border-color 0.2s;
   z-index: 10;
   line-height: 1;
 }
@@ -239,8 +238,7 @@
   background: var(--accent-primary);
   color: var(--text-on-accent);
   border-color: var(--accent-primary);
-  box-shadow: 0 4px 16px color-mix(in srgb, var(--bg-darkest) 40%, transparent), 0 0 20px
-    color-mix(in oklch, var(--accent-primary) 45%, transparent);
+  box-shadow: var(--elev-3);
 }
 
 .chat-reading-column {
@@ -323,15 +321,32 @@
   /* Left padding matches .messages-container (16px) so the input box left edge
      aligns with the message border-left lines above it. */
   padding: var(--sp-8) var(--sp-10) var(--sp-8) var(--sp-7);
-  background: var(--bg-selected);
-  border-top: 1px solid var(--border-emphasis);
+  background: var(--pane-center);
+  border-top: 1px solid var(--border-subtle);
 }
 
+/* The composer box (same look as .channel-composer): the wrapper carries the raised surface,
+   the textarea and the quiet in-box buttons sit on it. */
 .input-wrapper {
-  gap: var(--sp-6);
-  max-width: 100%; /* Fill available space */
+  align-items: flex-end;
+  gap: var(--sp-3);
+  max-width: 100%;
   margin: 0;
-  position: relative; /* Center buttons vertically */
+  padding: var(--sp-2) var(--sp-4) var(--sp-2) 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--elev-surface-2);
+  box-shadow: var(--elev-2);
+  transition: var(--elev-transition);
+  position: relative;
+}
+.input-wrapper:focus-within {
+  border-color: var(--border-emphasis);
+  box-shadow: var(--elev-3);
+}
+.input-wrapper:has(.message-input.interrupt-mode) {
+  border-color: var(--danger);
+  box-shadow: var(--elev-2), 0 0 0 2px var(--danger-glow);
 }
 
 .submission-error {
@@ -357,10 +372,10 @@
 .message-input {
   flex: 1;
   /* Left padding (20px) matches .message-content padding-left so typed text
-     aligns with conversation message text above. The 2px border-left on
-     messages is absorbed by the input's own 1px border + 1px visual gap. */
+     aligns with conversation message text above. */
   padding: var(--sp-6) var(--sp-7) var(--sp-6) var(--sp-8);
-  background: var(--bg-primary);
+  border: 0;
+  background: transparent;
   color: var(--text-emphasis);
   font-size: var(--fs-5);
   font-family: inherit;
@@ -370,38 +385,40 @@
   overflow-y: auto;
   line-height: 1.5;
 }
+.message-input::placeholder {
+  color: var(--text-muted);
+}
 
 .message-input:focus {
   outline: none;
-  border-color: var(--user);
-  box-shadow: 0 0 0 2px var(--user-glow);
 }
 
 /* Visual indicator when running — Enter interrupts, Tab queues.
    Red border + red glow makes the "danger zone" state unmistakable. */
 .message-input.interrupt-mode {
-  border-color: var(--danger);
   background: var(--bg-error-message);
-  box-shadow: 0 0 0 2px var(--danger-glow);
 }
 
 /* Save prompt button */
-.save-prompt-btn {
-  padding: var(--sp-2);
-  background: var(--bg-tertiary);
-  border: none;
-  border-radius: var(--ui-radius);
-  cursor: pointer;
-  transition: all 0.2s;
+.save-prompt-btn,
+.upload-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-emphasis) 8%, transparent);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.2s, background 0.2s;
 }
 
 .save-icon {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   color: var(--text-secondary);
 }
 
@@ -521,20 +538,9 @@
    FILE UPLOAD — Button, drag-active indicator, and pending file previews
    ============================================================================= */
 
-/* Upload/attach button — matches save-prompt-btn / loop-btn pattern */
-.upload-btn {
-  padding: var(--sp-2);
-  background: var(--bg-tertiary);
-  border: none;
-  transition: all 0.2s;
-  justify-content: center;
-  overflow: hidden;
-}
-
 .save-prompt-btn:hover:not(:disabled),
 .upload-btn:hover:not(:disabled) {
-  background: var(--border-color);
-  transform: scale(1.05);
+  color: var(--text-bright);
 }
 
 .save-prompt-btn:disabled,
@@ -544,10 +550,7 @@
 }
 
 .upload-icon {
-  width: 28px;
-  height: 28px;
-  justify-content: center;
-  font-size: var(--fs-7);
+  font-size: var(--fs-5);
 }
 
 /* Drag-and-drop active state — full chat-view overlay */

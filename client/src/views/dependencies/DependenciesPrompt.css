@@ -19,8 +19,7 @@
   border-radius: 16px;
   background: radial-gradient(120% 60% at 0% 0%, rgb(124 140 255 / 16%), transparent 60%),
     radial-gradient(90% 50% at 100% 100%, rgb(42 161 152 / 12%), transparent 60%), #121821;
-  box-shadow: 0 0 0 1px rgb(0 0 0 / 40%), 0 30px 90px rgb(0 0 0 / 55%), 0 0 70px
-    rgb(124 140 255 / 22%);
+  box-shadow: var(--elev-5), 0 0 70px rgb(124 140 255 / 22%);
   font-family: "Inter Variable", system-ui, sans-serif;
   line-height: 1.55;
 }

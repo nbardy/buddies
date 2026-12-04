@@ -38,8 +38,8 @@
   padding: var(--sp-5) var(--sp-6);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
-  background: var(--bg-card);
-  box-shadow: 0 4px 12px rgb(0 0 0 / 18%);
+  background: var(--elev-surface-3);
+  box-shadow: var(--elev-3);
   color: var(--text-secondary);
   font-size: var(--fs-2);
   font-weight: 400;

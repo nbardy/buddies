@@ -41,7 +41,7 @@ export function ModalDialog({
   return (
     <dialog
       ref={dialogRef}
-      className={className}
+      className={`ui-dialog ${className}`}
       tabIndex={-1}
       aria-label={label}
       onClick={(event) => {

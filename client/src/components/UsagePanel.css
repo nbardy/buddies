@@ -1,37 +1,12 @@
-.usage-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: color-mix(in srgb, black 60%, transparent);
-  justify-content: center;
-  z-index: 2000;
-  padding: var(--sp-8);
-}
-
 .usage-panel {
-  background: var(--bg-panel);
+  background: var(--elev-surface-5);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   width: 100%;
   max-width: 520px;
   max-height: 80vh;
   overflow: hidden;
-  box-shadow: 0 20px 50px color-mix(in srgb, black 40%, transparent);
-}
-
-.usage-panel-header {
-  justify-content: space-between;
-  padding: var(--sp-7) var(--sp-8);
-  border-bottom: 1px solid var(--border-default);
-}
-
-.usage-panel-header h2 {
-  margin: 0;
-  font-size: var(--fs-7);
-  font-weight: 600;
-  color: var(--text-primary);
+  box-shadow: var(--elev-5);
 }
 
 .usage-panel-body {
@@ -251,7 +226,7 @@
 .usage-tab.active {
   background: var(--bg-panel);
   color: var(--text-primary);
-  box-shadow: 0 1px 3px color-mix(in srgb, black 15%, transparent);
+  box-shadow: var(--elev-1);
 }
 
 /* =============================================================================

@@ -5,9 +5,9 @@
   padding: var(--sp-3) var(--sp-5);
   border: 1px solid var(--border-subtle);
   border-radius: var(--ui-radius);
-  background: var(--bg-panel);
+  background: var(--elev-surface-3);
   color: var(--text-bright);
   font-size: var(--fs-3);
   line-height: 1.4;
-  box-shadow: 0 4px 16px rgb(0 0 0 / 30%);
+  box-shadow: var(--elev-3);
 }

@@ -1,27 +1,13 @@
 /* The saved-prompt palette (views/composer/PromptPalette.tsx), both frames. */
-.prompt-palette-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: color-mix(in srgb, var(--bg-darkest) 50%, transparent);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: var(--overlay-top);
-  z-index: 1000;
-}
-
 .prompt-palette--popover {
-  background: var(--bg-panel);
+  background: var(--elev-surface-5);
   border: 1px solid var(--bg-hover);
   border-radius: var(--ui-radius);
   width: 100%;
   max-width: 600px;
   max-height: 400px;
   overflow: hidden;
-  box-shadow: 0 20px 40px color-mix(in srgb, var(--bg-darkest) 40%, transparent);
+  box-shadow: var(--elev-5);
 }
 
 .prompt-palette-input {

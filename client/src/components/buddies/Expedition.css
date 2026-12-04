@@ -130,6 +130,9 @@
   min-width: 0;
 }
 
+.expedition-discussion > .channel-composer {
+  margin: 0 var(--sp-9) var(--sp-7); /* inset like the channel and thread composers; none touches the rail */
+}
 .expedition-discussion-empty {
   margin: var(--sp-6);
 }

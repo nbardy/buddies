@@ -7,8 +7,8 @@
   z-index: 900;
   max-width: 320px;
   padding: var(--sp-6) var(--sp-7);
-  background: var(--bg-popup);
-  box-shadow: 0 6px 24px color-mix(in srgb, var(--pole-bg-deep) 35%, transparent);
+  background: var(--elev-surface-3);
+  box-shadow: var(--elev-3);
   font-size: var(--fs-4);
 }
 .upstream-update-prompt[data-device="mobile"] {

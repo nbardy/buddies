@@ -33,11 +33,11 @@
   transform: translateX(-50%);
   align-items: center;
   gap: var(--sp-4);
-  background: var(--bg-panel);
+  background: var(--elev-surface-3);
   border: 1px solid var(--border-emphasis);
   border-radius: var(--ui-radius);
   padding: var(--sp-4);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-darkest) 50%, transparent);
+  box-shadow: var(--elev-3);
   z-index: 2100;
   pointer-events: none;
 }

@@ -116,7 +116,8 @@
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   border-bottom: none;
-  background: var(--bg-raised-1);
+  background: var(--elev-surface-5);
+  box-shadow: var(--elev-5);
   color: var(--text-primary);
 }
 
@@ -222,8 +223,8 @@
   padding: var(--sp-6);
   border: 1px solid var(--border-default);
   border-radius: 8px;
-  background: var(--bg-panel);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
+  background: var(--elev-surface-4);
+  box-shadow: var(--elev-4);
   color: var(--text-secondary);
   font-size: var(--fs-4);
   font-weight: 400;
@@ -293,4 +294,55 @@
   .ui-copy-overlay {
     transition: none;
   }
+}
+
+/* A raised control (tokens.css elevation): rests at 1, lifts to 2 under the pointer or focus,
+ * presses flat. Owner, 2026-12-04: the workers badge was "flat and ugly". */
+.ui-raised {
+  box-shadow: var(--elev-1);
+  transition: var(--elev-transition);
+}
+.ui-raised:is(:hover, :focus-visible) {
+  box-shadow: var(--elev-2);
+}
+.ui-raised:active {
+  box-shadow: var(--elev-0);
+}
+
+/* The modal dialog surface (ModalDialog adds it): level 5 on the dim layer. Defaults inside
+ * use :where() so any view rule wins: the header's last control sits at the end, item cards
+ * are quiet wells, stacks get rhythm. */
+.ui-dialog {
+  margin: auto;
+  padding: var(--sp-7);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--elev-surface-5);
+  box-shadow: var(--elev-5);
+  color: var(--text-primary);
+}
+.ui-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+:where(.ui-dialog) header {
+  gap: var(--sp-4);
+  padding-bottom: var(--sp-5);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--fs-5);
+}
+:where(.ui-dialog header) > :last-child {
+  margin-inline-start: auto;
+}
+:where(.ui-dialog) > .ui-stack,
+:where(.ui-dialog) article.ui-stack {
+  gap: var(--sp-4);
+}
+:where(.ui-dialog) article.ui-card {
+  gap: var(--sp-2);
+  padding: var(--sp-5) var(--sp-6);
+  background: var(--bg-card);
+  font-size: var(--fs-3);
+}
+:where(.ui-dialog article) > span {
+  color: var(--text-secondary);
 }
