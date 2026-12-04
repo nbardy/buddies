@@ -62,6 +62,8 @@
   "files": [
     "bin",
     "tools/preflight.mjs",
+    "tools/agent-build.mjs",
+    "vendor/agent-build",
     "server/dist",
     "server/relay",
     "client/dist"

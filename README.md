@@ -22,7 +22,7 @@
 git clone --recursive https://github.com/nbardy/buddies && cd buddies && pnpm install && pnpm dev
 ```
 
-Needs Node 22.13+ and pnpm. Opens at http://localhost:7489.
+Needs Node 22.13+, pnpm and Python 3. Buddies uses the host’s agent-build scheduler or installs its bundled copy in ~/.local/bin. Opens at http://localhost:7489.
 
 ## The core objects
 

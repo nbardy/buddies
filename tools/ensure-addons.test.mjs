@@ -115,3 +115,20 @@ test('a cache hit installs the cached addon without spawning cargo', async (t) =
     'cached addon bytes'
   );
 });
+
+test('a cache miss submits a bounded native build to the scheduler', async (t) => {
+  const { root, demo } = fixture(t);
+  let submitted = false;
+  await assert.rejects(ensureAddon(demo, {
+    root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN,
+    spawn(command, args, { env }) {
+      assert.equal(path.basename(command), 'agent-build');
+      assert.deepEqual(args.slice(0, 4), ['--light', '--cpu-cores', '2', '--']);
+      assert.deepEqual(args.slice(-4), ['--dir', demo.dir, 'run', 'build']);
+      assert.equal(env.CARGO_BUILD_JOBS, '2');
+      submitted = true;
+      throw new Error('fixture stopped before spawn');
+    },
+  }), /fixture stopped before spawn/);
+  assert.ok(submitted);
+});

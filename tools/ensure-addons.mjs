@@ -23,6 +23,7 @@
 // process is gone is reclaimed. A plain `pnpm --dir crates/<c> run build` still
 // forces a build and bypasses the cache.
 import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
+import { ensureAgentBuild } from './agent-build.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -220,10 +221,10 @@ function throttledBuild(spawn, { dir }, output) {
   const env = {
     ...process.env,
     CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR ?? path.join(BUILD_ROOT, '.cargo-target'),
-    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? '3',
+    CARGO_BUILD_JOBS: '2',
   };
   return new Promise((resolve) => {
-    const child = spawn('nice', ['-n', '15', ...pnpm, '--dir', dir, 'run', 'build'], {
+    const child = spawn(ensureAgentBuild(), ['--light', '--cpu-cores', '2', '--', ...pnpm, '--dir', dir, 'run', 'build'], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

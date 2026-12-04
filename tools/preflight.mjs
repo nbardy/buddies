@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 // module error ("No such built-in module: node:sqlite") on Node 22.5-22.12, because
 // package.json promised >=22.5 while node:sqlite is unflagged only from 22.13, and with a
 // pnpm workspace error when the clone skipped --recursive. Each problem here names its fix.
+import { ensureAgentBuild } from './agent-build.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -134,6 +135,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.error(`\nunleashd can't install yet:\n${problems.map((p) => `  - ${p}`).join('\n')}\n`);
     process.exit(1);
   }
+  ensureAgentBuild();
   if (fs.existsSync(path.join(root, '.gitmodules'))) {
     try {
       checkDependencies();
