@@ -26,6 +26,13 @@ import type { RunTurnAdoption } from './run-turn';
 export interface MemorySnapshot {
   readonly generation: string;
   readonly briefing: string;
+  /** The working-memory doc inside `briefing`, so a later edit can be sent as a small note. */
+  readonly working?: WorkingMemory;
+}
+
+export interface WorkingMemory {
+  readonly revision: number;
+  readonly content: string;
 }
 
 /**

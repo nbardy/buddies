@@ -10,6 +10,8 @@ export interface ResolvedBuddyConversation {
   briefing: string;
   /** Opaque token the runtime compares to decide whether to re-brief (runtime.ts). */
   memoryGeneration: string;
+  /** The working-memory doc the briefing carries (a resumed session is told only its changes). */
+  working?: { revision: number; content: string };
   workingDirectory: string;
   /** The profile's harness/model, or `no-agent` (config-mapping.ts buddyExecutionPreferences). */
   execution: BuddyExecution;
@@ -125,13 +127,12 @@ export async function composeBriefing(
   return {
     context,
     briefing,
-    // Steady-state turns re-brief only when this changes, so it covers what the Buddy must see
-    // promptly (identity, soul, long-term memory) and leaves out what changes every turn (tasks)
-    // and working memory. Fix-guard (2026-12-07): working memory was in the generation, so every
-    // memory-reviewer write made each live session re-send the whole ~5k-token briefing (15 of 16
-    // re-briefs in 3 days). Working memory is a scratch the Buddy reads with doc_read when it needs
-    // the latest; a new session still gets it in the briefing. Guard: token-saving.test.ts "working memory
-    // edits do not change the briefing generation".
+    working: { revision: working?.revision ?? 0, content: working?.content ?? '' },
+    // Steady-state turns re-brief only when this changes: identity, soul, long-term memory. It
+    // leaves out tasks (they change every turn) and working memory: fix-guard 2026-12-07, a
+    // reviewer write to working memory re-briefed every live session (15 of 16 re-briefs in 3
+    // days); its edits now reach a resumed session as a short diff note (turn-policy.ts
+    // `workingMemoryNote`). Guard: token-saving.test.ts "working memory edits do not change ...".
     // The `0` slot is the working-memory revision's old place, kept so the generation's shape (and
     // buddies-v2's pinned `memory:0:0:identity:` expectation) is unchanged.
     memoryGeneration: `memory:0:${longTerm?.revision ?? 0}:identity:${identity}`,

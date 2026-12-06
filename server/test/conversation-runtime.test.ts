@@ -55,6 +55,7 @@ function runtimeFixture(
     readCurrentBuddyContext?: () => {
       briefing: string;
       memoryGeneration: string;
+      working?: { revision: number; content: string };
       workingDirectory?: string;
     };
     buddyContext?: CompletedBuddyTurn['context'];
@@ -316,9 +317,9 @@ test('session audience key: an owner turn resumes a session saved under the old 
   );
   // The briefed generation rides after the audience, so a restart knows what the session holds.
   assert.deepEqual(persisted, [
-    `${ownerKey}\n1`,
-    `${ownerKey}\n1`,
-    '{"kind":"workspace","workspaceId":"workspace"}\n1',
+    `${ownerKey}\n1\n-1`,
+    `${ownerKey}\n1\n-1`,
+    '{"kind":"workspace","workspaceId":"workspace"}\n1\n-1',
   ]);
 });
 
@@ -615,6 +616,59 @@ test('only a successfully exited Buddy turn schedules memory review', async () =
   }
 });
 
+test('a working-memory write between resumed turns sends a diff note, not the briefing', async () => {
+  // Regression 2026-12-07: working memory was in the generation, so each reviewer write made the
+  // next turn of every live session re-send the whole briefing (15 of 16 re-briefs in 3 days).
+  type Request = Parameters<NonNullable<ConversationRuntimeDependencies['executeTurn']>>[0];
+  const requests: Request[] = [];
+  const stable =
+    'stable line 0 of the working memory\nstable line 1 of the working memory\nstable line 2 of the working memory\nstable line 3 of the working memory\nstable line 4 of the working memory\nstable line 5 of the working memory\nstable line 6 of the working memory\nstable line 7 of the working memory\nstable line 8 of the working memory\nstable line 9 of the working memory\nstable line 10 of the working memory\nstable line 11 of the working memory\nstable line 12 of the working memory\nstable line 13 of the working memory\nstable line 14 of the working memory\nstable line 15 of the working memory\nstable line 16 of the working memory\nstable line 17 of the working memory\nstable line 18 of the working memory\nstable line 19 of the working memory';
+  let working = { revision: 1, content: `alpha\nbeta\n${stable}` };
+  const fixture = runtimeFixture({
+    readCurrentBuddyContext: () => ({ briefing: 'BRIEFING_X', memoryGeneration: 'g', working }),
+    executeTurn: fakeExecuteTurn((request) => {
+      requests.push(request);
+      return {
+        events: (async function* () {
+          yield { type: 'session.started' as const, sessionId: 'native-session' };
+          yield { type: 'turn.complete' as const, reason: 'success' as const };
+        })(),
+        completed: Promise.resolve({
+          exitCode: 0,
+          signal: null,
+          sessionId: 'native-session',
+          reason: 'success',
+        }),
+        stop: () => undefined,
+      };
+    }),
+  });
+  const conversation = new fixture.Conversation({
+    done: false,
+    id: 'working-buddy',
+    workingDirectory: '/tmp',
+    configState: fixture.configState,
+    kind: buddyKind({ buddyId: 'buddy', workspaceId: 'workspace' }),
+  });
+  const turn = async (content: string) => {
+    conversation.sendMessage(content, { origin: 'owner_input', inputId: content });
+    await eventually(() => assert.equal(conversation.hasActiveProcess(), false));
+  };
+  await turn('one');
+  await turn('two');
+  working = { revision: 2, content: `alpha\ngamma\n${stable}` };
+  await turn('three');
+  await turn('four');
+
+  const [one, two, three, four] = requests.map((request) => request.prompt);
+  assert.match(one, /BRIEFING_X/);
+  assert.doesNotMatch(two, /BRIEFING_X|Working memory updated/);
+  assert.doesNotMatch(three, /BRIEFING_X/);
+  assert.match(three, /Working memory updated \(rev 2\):\n- beta\n\+ gamma/);
+  assert.doesNotMatch(three, /alpha|stable line/, 'only the changed lines are sent');
+  assert.doesNotMatch(four, /Working memory updated/, 'the note is sent once');
+});
+
 test('memory review follows owner chats and posting turns only', async () => {
   // Regression 2026-12-07: a review ran after every Buddy turn, scheduled runs and turns that
   // wrote nothing included; the reviewer's own run is the cost, and most found nothing to save.
@@ -652,7 +706,15 @@ test('memory review follows owner chats and posting turns only', async () => {
         stop: () => undefined,
       })),
     });
-    fixture.conversation.sendMessage('go', { origin: c.origin, inputId: 'x' });
+    // Only owner input has a public entry; schedules and Buddy messages arrive by the internal one.
+    (
+      fixture.conversation as unknown as {
+        sendMessageInternal(
+          prompt: { resumed: string; fresh: string },
+          input: { origin: typeof c.origin; inputId: string }
+        ): void;
+      }
+    ).sendMessageInternal({ resumed: 'go', fresh: 'go' }, { origin: c.origin, inputId: 'x' });
     await eventually(() => assert.equal(fixture.conversation.hasActiveProcess(), false));
     assert.equal(reviews.length, c.reviewed, JSON.stringify(c));
   }

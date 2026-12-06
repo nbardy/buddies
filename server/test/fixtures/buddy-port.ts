@@ -39,6 +39,7 @@ export function fakeBuddyPort(
     briefing?: (context: BuddyContext) => {
       briefing: string;
       memoryGeneration: string;
+      working?: { revision: number; content: string };
       /** The workspace root (default /tmp). */
       workingDirectory?: string;
     };

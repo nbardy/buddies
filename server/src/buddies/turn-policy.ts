@@ -21,6 +21,7 @@ import {
   type PolicyAdoption,
   type TurnGate,
   type TurnPolicy,
+  type WorkingMemory,
   commonToolResultParts,
 } from '../turns/policy';
 import { BUDDY_BUILDER_BRIEFING } from './builder';
@@ -71,13 +72,18 @@ export type MemoryGenerationInput = string | number;
 /** A briefing with no generation is identified by its own hash. */
 export function createMemorySnapshot(
   briefing: string | null | undefined,
-  generation?: MemoryGenerationInput | null
+  generation?: MemoryGenerationInput | null,
+  working?: WorkingMemory
 ): MemorySnapshot | null {
   if (briefing === null || briefing === undefined) return null;
   const given = generation === null || generation === undefined ? '' : String(generation).trim();
   const hashed = () =>
     `briefing-sha256:${crypto.createHash('sha256').update(briefing, 'utf8').digest('hex')}`;
-  return Object.freeze({ briefing, generation: given || hashed() });
+  return Object.freeze({
+    briefing,
+    generation: given || hashed(),
+    ...(working ? { working } : {}),
+  });
 }
 
 // --- First-turn provider prompts ---------------------------------------------
@@ -268,22 +274,57 @@ type Pending =
   | { t: 'claimed'; entryId: string; run: OwnedChatRun }
   | { t: 'admitted'; run: OwnedChatRun };
 
-// Fix-guard (2026-12-07): `briefedMemoryGeneration` was memory-only, so the first turn after every
-// backend restart re-sent the full ~5k-token briefing to every resumed session. The generation now
-// rides in the saved session key (`<audience>\n<generation>`), re-saved whenever it changes.
+// Fix-guard (2026-12-07): `briefedMemoryGeneration` was memory-only, so the first turn after
+// every backend restart re-sent the full ~5k-token briefing to every resumed session. The
+// generation, and the working-memory revision the session last saw, now ride in the saved session
+// key (`<audience>\n<generation>\n<working revision>`), re-saved whenever they change.
 // Guard: conversation-runtime.test.ts "a restart does not re-brief a session whose memory is unchanged".
 const SAVED_SEPARATOR = '\n';
-export const joinSavedAudience = (audienceKey: string, briefed: string | null): string =>
-  briefed === null ? audienceKey : `${audienceKey}${SAVED_SEPARATOR}${briefed}`;
+const joinSavedAudience = (audienceKey: string, briefed: string | null, working: number): string =>
+  briefed === null ? audienceKey : [audienceKey, briefed, String(working)].join(SAVED_SEPARATOR);
 function splitSavedAudience(saved: string | null): {
   audienceKey: string | null;
   briefed: string | null;
+  seen: SeenWorking | null;
 } {
-  if (saved === null) return { audienceKey: null, briefed: null };
-  const at = saved.indexOf(SAVED_SEPARATOR);
-  return at < 0
-    ? { audienceKey: saved, briefed: null }
-    : { audienceKey: saved.slice(0, at), briefed: saved.slice(at + 1) };
+  if (saved === null) return { audienceKey: null, briefed: null, seen: null };
+  const [audienceKey, briefed, revision] = saved.split(SAVED_SEPARATOR);
+  if (briefed === undefined) return { audienceKey, briefed: null, seen: null };
+  // Content did not survive the restart: a later edit is sent as the whole (bounded) doc.
+  return { audienceKey, briefed, seen: { revision: Number(revision ?? -1), content: null } };
+}
+
+/** What the provider session last saw of the working-memory doc (content null: after a restart). */
+type SeenWorking = { revision: number; content: string | null };
+
+const WORKING_NOTE_MAX = 1_500;
+const WORKING_DOC_MAX = 6_000;
+const clip = (text: string, max: number) =>
+  text.length <= max ? text : `${text.slice(0, max)}\n… [truncated; doc_read for the rest]`;
+
+// Fix-guard (2026-12-07): working memory was part of the memory generation, so every
+// memory-reviewer write made each live session re-send the whole ~5k-token briefing (15 of 16
+// re-briefs in 3 days). A resumed session now gets only this note appended to its next prompt
+// (earlier context is never rewritten, so the prompt cache survives). The diff is the changed
+// lines; the whole doc only when the diff is larger than it or the old text is unknown.
+// Guard: conversation-runtime.test.ts "a working-memory write between resumed turns sends a diff note".
+export function workingMemoryNote(
+  seen: SeenWorking | null,
+  now: WorkingMemory | undefined
+): string | null {
+  if (!seen || !now || seen.revision === now.revision) return null;
+  const head = `Working memory updated (rev ${now.revision}):`;
+  const whole = `${head}\n${clip(now.content, WORKING_DOC_MAX)}`;
+  if (seen.content === null) return whole;
+  const before = seen.content.split('\n');
+  const after = now.content.split('\n');
+  const old = new Set(before);
+  const kept = new Set(after);
+  const diff = [
+    ...before.filter((line) => !kept.has(line)).map((line) => `- ${line}`),
+    ...after.filter((line) => !old.has(line)).map((line) => `+ ${line}`),
+  ].join('\n');
+  return diff.length > now.content.length ? whole : `${head}\n${clip(diff, WORKING_NOTE_MAX)}`;
 }
 
 /** Whether a tool call in a finished turn wrote a post (claude/cursor name it, codex wraps it). */
@@ -323,6 +364,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
   // Memory generation the current provider session was last briefed with; null means
   // "unknown" (new, reset, restored, or failed spawn) and forces one re-brief.
   private briefedMemoryGeneration: string | null = null;
+  private seenWorking: SeenWorking | null = null;
   // The chat run the runner claimed for a queued message: held here, by that message's id, until
   // the runtime starts it (`gate` admits it, `startTurn` takes it).
   private pending: Pending | null = null;
@@ -344,6 +386,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
     const saved = splitSavedAudience(seed.audienceKey);
     this.providerAudienceKey = saved.audienceKey;
     this.briefedMemoryGeneration = saved.briefed;
+    this.seenWorking = saved.seen;
   }
 
   private get buddies(): BuddyPolicyPort {
@@ -450,7 +493,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
     const context = this.turnContext();
     this.admitAudience(input, context);
     const current = this.buddies.currentBriefing(context);
-    this.memory = createMemorySnapshot(current.briefing, current.memoryGeneration);
+    this.memory = createMemorySnapshot(current.briefing, current.memoryGeneration, current.working);
     this.workspaceRoot = current.workingDirectory;
     // Re-brief only when this provider session has not yet seen the current memory generation.
     // From 5c0cec4 (2026-09-20) until 2026-09-24 every turn re-sent a ~20k-char briefing (one
@@ -474,13 +517,24 @@ export class BuddyTurnPolicy implements TurnPolicy {
     refreshBriefing: boolean;
   }): string {
     const first = turn.messageCount === 0 && !turn.hasStartedSession;
-    if ((!first && !turn.refreshBriefing) || !this.memory) return turn.content;
-    return buddyBriefedPrompt(this.kind.context, this.memory, turn.content);
+    if (!this.memory) return turn.content;
+    if (first || turn.refreshBriefing)
+      return buddyBriefedPrompt(this.kind.context, this.memory, turn.content);
+    const note = workingMemoryNote(this.seenWorking, this.memory.working);
+    // The note rides in the briefing envelope, so history and ingest strip it like a briefing.
+    return note
+      ? buddyBriefedPrompt(
+          this.kind.context,
+          { generation: this.memory.generation, briefing: note },
+          turn.content
+        )
+      : turn.content;
   }
 
   admitted(): void {
     // Every path leaves the provider session holding this generation.
     this.briefedMemoryGeneration = this.memory?.generation ?? null;
+    this.seenWorking = this.memory?.working ? { ...this.memory.working } : null;
   }
 
   preflight(provider: ProviderName): void {
@@ -492,12 +546,17 @@ export class BuddyTurnPolicy implements TurnPolicy {
   audienceKey(): string | undefined {
     return this.providerAudienceKey === null
       ? undefined
-      : joinSavedAudience(this.providerAudienceKey, this.briefedMemoryGeneration);
+      : joinSavedAudience(
+          this.providerAudienceKey,
+          this.briefedMemoryGeneration,
+          this.seenWorking?.revision ?? -1
+        );
   }
 
   sessionReset(): void {
     this.providerAudienceKey = null;
     this.briefedMemoryGeneration = null;
+    this.seenWorking = null;
   }
 
   // --- the turn ----------------------------------------------------------------
@@ -635,6 +694,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
     this.revoke();
     // The briefing in this prompt never reached the provider transcript.
     this.briefedMemoryGeneration = null;
+    this.seenWorking = null;
   }
 
   toolResultParts(output: unknown): ContentPart[] {
