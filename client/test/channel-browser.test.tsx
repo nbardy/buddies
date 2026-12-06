@@ -368,12 +368,15 @@ test('the rail starts and lists a Buddy setup chat; a held post offers its conve
       'one setup row: the newest open'
     );
     assert.match(html, /<button[^>]*aria-label="Continue Creating buddy"/);
-    // Only the post whose conversation the client holds gets the eye.
+    // Only posts whose conversation the client holds get the eye: one per message, so the
+    // follow-up (9d70095's fixture) has its own.
     assert.equal(
       html.match(/aria-label="Open the conversation" href="\/chat\/conv-aaaa111122223333"/g)
         ?.length,
-      1
+      2
     );
+    // The conversation tag is grouped: once on the lead row, not repeated on the follow-up.
+    assert.equal(html.match(/>conv conv-aaa</g)?.length, 1);
   } finally {
     jotaiStore.set(rowsAtom, new Map());
   }
