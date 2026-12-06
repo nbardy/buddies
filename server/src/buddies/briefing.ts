@@ -126,8 +126,15 @@ export async function composeBriefing(
     context,
     briefing,
     // Steady-state turns re-brief only when this changes, so it covers what the Buddy must see
-    // promptly (identity, soul, memory) and leaves out what changes every turn (tasks).
-    memoryGeneration: `memory:${working?.revision ?? 0}:${longTerm?.revision ?? 0}:identity:${identity}`,
+    // promptly (identity, soul, long-term memory) and leaves out what changes every turn (tasks)
+    // and working memory. Fix-guard (2026-12-07): working memory was in the generation, so every
+    // memory-reviewer write made each live session re-send the whole ~5k-token briefing (15 of 16
+    // re-briefs in 3 days). Working memory is a scratch the Buddy reads with doc_read when it needs
+    // the latest; a new session still gets it in the briefing. Guard: token-saving.test.ts "working memory
+    // edits do not change the briefing generation".
+    // The `0` slot is the working-memory revision's old place, kept so the generation's shape (and
+    // buddies-v2's pinned `memory:0:0:identity:` expectation) is unchanged.
+    memoryGeneration: `memory:0:${longTerm?.revision ?? 0}:identity:${identity}`,
     workingDirectory: workspace.rootPath,
     execution: profileExecution(buddy, installed),
   };

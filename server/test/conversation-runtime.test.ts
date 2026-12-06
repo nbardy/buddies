@@ -314,11 +314,62 @@ test('session audience key: an owner turn resumes a session saved under the old 
     ['saved-session', 'saved-session', undefined],
     'two owner turns share the saved session; the non-owner turn starts fresh'
   );
+  // The briefed generation rides after the audience, so a restart knows what the session holds.
   assert.deepEqual(persisted, [
-    ownerKey,
-    ownerKey,
-    '{"kind":"workspace","workspaceId":"workspace"}',
+    `${ownerKey}\n1`,
+    `${ownerKey}\n1`,
+    '{"kind":"workspace","workspaceId":"workspace"}\n1',
   ]);
+});
+
+test('a restart does not re-brief a session whose memory is unchanged', async () => {
+  // Regression 2026-12-07: the briefed generation lived in memory only, so the first turn after
+  // every backend restart re-sent the whole ~5k-token briefing into a resumed session.
+  type Request = Parameters<NonNullable<ConversationRuntimeDependencies['executeTurn']>>[0];
+  let saved: string | undefined;
+  const run = async (generation: string, existingKey: string | undefined) => {
+    const requests: Request[] = [];
+    const fixture = runtimeFixture({
+      readCurrentBuddyContext: () => ({ briefing: 'BRIEFING_X', memoryGeneration: generation }),
+      persistCurrentSession: async (_c, _s, key) => {
+        saved = key;
+      },
+      executeTurn: fakeExecuteTurn((request) => {
+        requests.push(request);
+        return {
+          events: (async function* () {
+            yield { type: 'session.started' as const, sessionId: 'saved-session' };
+            yield { type: 'turn.complete' as const, reason: 'success' as const };
+          })(),
+          completed: Promise.resolve({
+            exitCode: 0,
+            signal: null,
+            sessionId: 'saved-session',
+            reason: 'success',
+          }),
+          stop: () => undefined,
+        };
+      }),
+    });
+    const conversation = new fixture.Conversation({
+      done: false,
+      id: 'restart-buddy',
+      workingDirectory: '/tmp',
+      configState: fixture.configState,
+      kind: buddyKind({ buddyId: 'buddy', workspaceId: 'workspace' }),
+      existingSessionId: 'saved-session',
+      ...(existingKey ? { existingSessionAudienceKey: existingKey } : {}),
+    });
+    conversation.sendMessage('hi', { origin: 'owner_input', inputId: 'hi' });
+    await eventually(() => assert.equal(conversation.hasActiveProcess(), false));
+    return requests[0].prompt.includes('BRIEFING_X');
+  };
+
+  assert.equal(await run('g1', undefined), true, 'a legacy session key re-briefs once');
+  const key = saved;
+  assert.ok(key);
+  assert.equal(await run('g1', key), false, 'same generation after restart: no briefing');
+  assert.equal(await run('g2', key), true, 'changed generation after restart: briefed');
 });
 
 test('provider completion waits for the normalized event stream and session persistence', async () => {
@@ -561,6 +612,49 @@ test('only a successfully exited Buddy turn schedules memory review', async () =
     });
     await eventually(() => assert.equal(fixture.conversation.hasActiveProcess(), false));
     assert.equal(reviews.length, outcome === 'success' ? 1 : 0, outcome);
+  }
+});
+
+test('memory review follows owner chats and posting turns only', async () => {
+  // Regression 2026-12-07: a review ran after every Buddy turn, scheduled runs and turns that
+  // wrote nothing included; the reviewer's own run is the cost, and most found nothing to save.
+  const cases = [
+    { origin: 'owner_input', posts: false, reviewed: 1 },
+    { origin: 'schedule', posts: true, reviewed: 0 },
+    { origin: 'buddy_message', posts: false, reviewed: 0 },
+    { origin: 'buddy_message', posts: true, reviewed: 1 },
+  ] as const;
+  for (const c of cases) {
+    const reviews: CompletedBuddyTurn[] = [];
+    const fixture = runtimeFixture({
+      buddyContext: { buddyId: 'buddy-1', workspaceId: 'workspace-1' },
+      reviewCompletedBuddyTurn: (turn) => reviews.push(turn),
+      executeTurn: fakeExecuteTurn(() => ({
+        events: (async function* () {
+          yield { type: 'turn.started' as const };
+          if (c.posts) {
+            yield {
+              type: 'tool.use' as const,
+              name: 'mcp__unleashd_buddy__post',
+              input: { text: 'done' },
+            };
+            yield { type: 'tool.result' as const, output: 'ok' };
+          }
+          yield { type: 'text.delta' as const, text: 'Completed answer' };
+          yield { type: 'turn.complete' as const, reason: 'success' as const };
+        })(),
+        completed: Promise.resolve({
+          exitCode: 0,
+          signal: null,
+          sessionId: 's',
+          reason: 'success',
+        }),
+        stop: () => undefined,
+      })),
+    });
+    fixture.conversation.sendMessage('go', { origin: c.origin, inputId: 'x' });
+    await eventually(() => assert.equal(fixture.conversation.hasActiveProcess(), false));
+    assert.equal(reviews.length, c.reviewed, JSON.stringify(c));
   }
 });
 

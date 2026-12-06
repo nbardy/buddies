@@ -268,6 +268,45 @@ type Pending =
   | { t: 'claimed'; entryId: string; run: OwnedChatRun }
   | { t: 'admitted'; run: OwnedChatRun };
 
+// Fix-guard (2026-12-07): `briefedMemoryGeneration` was memory-only, so the first turn after every
+// backend restart re-sent the full ~5k-token briefing to every resumed session. The generation now
+// rides in the saved session key (`<audience>\n<generation>`), re-saved whenever it changes.
+// Guard: conversation-runtime.test.ts "a restart does not re-brief a session whose memory is unchanged".
+const SAVED_SEPARATOR = '\n';
+export const joinSavedAudience = (audienceKey: string, briefed: string | null): string =>
+  briefed === null ? audienceKey : `${audienceKey}${SAVED_SEPARATOR}${briefed}`;
+function splitSavedAudience(saved: string | null): {
+  audienceKey: string | null;
+  briefed: string | null;
+} {
+  if (saved === null) return { audienceKey: null, briefed: null };
+  const at = saved.indexOf(SAVED_SEPARATOR);
+  return at < 0
+    ? { audienceKey: saved, briefed: null }
+    : { audienceKey: saved.slice(0, at), briefed: saved.slice(at + 1) };
+}
+
+/** Whether a tool call in a finished turn wrote a post (claude/cursor name it, codex wraps it). */
+const isPostCall = (part: ContentPart): boolean =>
+  part.t === 'tool' &&
+  (/(^|__|:)post$/.test(part.name) ||
+    (part.name === 'mcp_tool' && /"(tool|name)":\s*"post"/.test(JSON.stringify(part.input ?? ''))));
+
+// Fix-guard (2026-12-07): a review followed every Buddy turn, scheduled runs and turns that wrote
+// nothing included; the reviewer's own run is ~all cost, 15 turns in 3 days produced no write.
+// Owner chats always review; a schedule never; any other turn only if it posted.
+// Guard: conversation-runtime.test.ts "memory review follows owner chats and posting turns only".
+export function reviewsTurn(
+  origin: TurnInput['origin'] | null,
+  messages: readonly Pick<Message, 'role' | 'body'>[]
+): boolean {
+  if (origin === 'owner_input' || origin === 'unknown' || origin === null) return true;
+  if (origin === 'schedule') return false;
+  return messages.some(
+    (message) => message.body.t === 'parts' && message.body.parts.some(isPostCall)
+  );
+}
+
 export interface BuddyTurnPolicySeed {
   readonly memorySnapshot: MemorySnapshot | null;
   /** The session audience key the restored provider session was saved under. */
@@ -290,6 +329,8 @@ export class BuddyTurnPolicy implements TurnPolicy {
   private execution: RunExecution | null = null;
   // This turn's grant, held as data so the turn can be adopted.
   private grant: GrantRecord | null = null;
+  // The origin of the turn in flight; null for an adopted turn (always reviewed, as before).
+  private turnOrigin: TurnInput['origin'] | null = null;
   private reviewTicket: { attemptId: string; messageStart: number; context: BuddyContext } | null =
     null;
 
@@ -300,7 +341,9 @@ export class BuddyTurnPolicy implements TurnPolicy {
     seed: BuddyTurnPolicySeed
   ) {
     this.memory = seed.memorySnapshot;
-    this.providerAudienceKey = seed.audienceKey;
+    const saved = splitSavedAudience(seed.audienceKey);
+    this.providerAudienceKey = saved.audienceKey;
+    this.briefedMemoryGeneration = saved.briefed;
   }
 
   private get buddies(): BuddyPolicyPort {
@@ -444,8 +487,12 @@ export class BuddyTurnPolicy implements TurnPolicy {
     assertBuddyProviderSupportsMcp(provider);
   }
 
+  // What the session is saved under: the audience fence plus the generation it was briefed with,
+  // so a restart resumes knowing what the provider transcript already holds.
   audienceKey(): string | undefined {
-    return this.providerAudienceKey ?? undefined;
+    return this.providerAudienceKey === null
+      ? undefined
+      : joinSavedAudience(this.providerAudienceKey, this.briefedMemoryGeneration);
   }
 
   sessionReset(): void {
@@ -458,6 +505,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
   // One MCP server with one fresh grant. `owner` only for an owner-authored input (B1): a seat
   // answering another Buddy's post never holds owner authority.
   startTurn(input: TurnInput, config: ResolvedExecutionConfig) {
+    this.turnOrigin = input.origin;
     const owned = this.pending?.t === 'admitted' ? this.pending.run : null;
     if (owned) {
       this.pending = null;
@@ -599,6 +647,7 @@ export class BuddyTurnPolicy implements TurnPolicy {
   reviewCompleted(messages: readonly Message[]): void {
     const ticket = this.reviewTicket;
     if (!ticket) return;
+    if (!reviewsTurn(this.turnOrigin, messages.slice(ticket.messageStart))) return;
     try {
       this.buddies.afterTurn({
         attemptId: ticket.attemptId,
