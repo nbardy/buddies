@@ -23,12 +23,12 @@
 // process is gone is reclaimed. A plain `pnpm --dir crates/<c> run build` still
 // forces a build and bypasses the cache.
 import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
-import { ensureAgentBuild } from './agent-build.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureAgentBuild } from './agent-build.mjs';
 
 // rustup installs here even when the calling shell predates its PATH update.
 process.env.PATH = `${process.env.PATH ?? ''}${path.delimiter}${path.join(os.homedir(), '.cargo', 'bin')}`;
@@ -220,7 +220,9 @@ function throttledBuild(spawn, { dir }, output, envIn) {
   const pnpm = pnpmScript?.includes('pnpm') ? [process.execPath, pnpmScript] : ['pnpm'];
   // Ask for the enclosing build class. The scheduler itself verifies the holder before reuse.
   const claims = [envIn.AGENT_BUILD_HELD, envIn[envIn.AGENT_BUILD_ENV]].filter(Boolean).join(';');
-  const heavy = claims.split(';').some(entry => /^\d+:/.test(entry) && entry.split(':')[1].split(',').includes('0'));
+  const heavy = claims
+    .split(';')
+    .some((entry) => /^\d+:/.test(entry) && entry.split(':')[1].split(',').includes('0'));
   const jobs = envIn.CARGO_BUILD_JOBS === '1' ? '1' : '2';
   const env = {
     ...envIn,
@@ -228,7 +230,17 @@ function throttledBuild(spawn, { dir }, output, envIn) {
     CARGO_BUILD_JOBS: jobs,
   };
   const scheduler = ensureAgentBuild({ home: env.HOME, searchPath: env.PATH });
-  const args = [heavy ? '--heavy' : '--light', '--cpu-cores', jobs, '--', ...pnpm, '--dir', dir, 'run', 'build'];
+  const args = [
+    heavy ? '--heavy' : '--light',
+    '--cpu-cores',
+    jobs,
+    '--',
+    ...pnpm,
+    '--dir',
+    dir,
+    'run',
+    'build',
+  ];
   return new Promise((resolve) => {
     const child = spawn(scheduler, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let tail = '';
@@ -240,7 +252,9 @@ function throttledBuild(spawn, { dir }, output, envIn) {
     child.stderr.setEncoding('utf8').on('data', collect);
     child.once('error', (error) => resolve({ ok: false, message: String(error) }));
     child.once('exit', (code, signal) =>
-      resolve(code === 0 ? { ok: true } : { ok: false, code, message: `exit ${code ?? signal}\n${tail}` })
+      resolve(
+        code === 0 ? { ok: true } : { ok: false, code, message: `exit ${code ?? signal}\n${tail}` }
+      )
     );
   });
 }
@@ -294,7 +308,11 @@ export async function ensureAddon(
 export function describe(addon, outcome) {
   const seconds = `${(outcome.ms / 1000).toFixed(2)}s`;
   return `[addons] ${addon.crate} ${outcome.kind === 'hit' ? 'hit ' : 'miss'} ${outcome.key.slice(0, 12)} ${
-    outcome.kind === 'deferred' ? `scheduler stopped (exit ${outcome.code}) after ${seconds}` : outcome.kind === 'failed' ? `build FAILED after ${seconds}` : seconds
+    outcome.kind === 'deferred'
+      ? `scheduler stopped (exit ${outcome.code}) after ${seconds}`
+      : outcome.kind === 'failed'
+        ? `build FAILED after ${seconds}`
+        : seconds
   }`;
 }
 
@@ -304,7 +322,8 @@ export function ensureAddonBuild(root = repositoryRoot, log = (line) => console.
     const target = addon(root, crate);
     const outcome = await ensureAddon(target, { root });
     log(describe(target, outcome));
-    if (outcome.kind === 'deferred') return { ok: false, code: outcome.code, message: outcome.message };
+    if (outcome.kind === 'deferred')
+      return { ok: false, code: outcome.code, message: outcome.message };
     return outcome.kind === 'failed' ? { ok: false, message: outcome.message } : { ok: true };
   };
 }

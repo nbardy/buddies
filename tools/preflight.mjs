@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 // Install preflight (runs as `preinstall`). The one-command install used to die with a raw
 // module error ("No such built-in module: node:sqlite") on Node 22.5-22.12, because
 // package.json promised >=22.5 while node:sqlite is unflagged only from 22.13, and with a
 // pnpm workspace error when the clone skipped --recursive. Each problem here names its fix.
 import { ensureAgentBuild } from './agent-build.mjs';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export const MIN_NODE = [22, 13, 0];
 
@@ -137,7 +137,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   try {
     const python = spawnSync('python3', ['--version'], { encoding: 'utf8' });
-    if (python.status !== 0) throw new Error('Install Python 3 for agent-build and run install again.');
+    if (python.status !== 0)
+      throw new Error('Install Python 3 for agent-build and run install again.');
     ensureAgentBuild();
     if (fs.existsSync(path.join(root, '.gitmodules'))) checkDependencies();
   } catch (error) {

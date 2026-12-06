@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BuddiesCore } from '../src/buddies/core';
 import { composeBriefing } from '../src/buddies/briefing';
+import type { BuddiesCore } from '../src/buddies/core';
 
 // Regression 2026-12-07: the memory generation included the working-memory revision, so every
 // memory-reviewer write made each live session re-send the whole ~5k-token briefing (15 of 16

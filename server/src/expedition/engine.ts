@@ -517,7 +517,7 @@ export function createExpeditions(
         return install(
           r,
           q.revision,
-          fs.readFileSync(path.join(r.folder, 'plans', q.revision.hash + '.ts'), 'utf8'),
+          fs.readFileSync(path.join(r.folder, 'plans', `${q.revision.hash}.ts`), 'utf8'),
           key
         );
       append(r, { t: 'answer', key, value });
@@ -604,7 +604,7 @@ export function createExpeditions(
               `Next steps: ${checked.calls.map((c) => c.key).join(', ') || 'none'}. Up to $${extra} within the existing $${v.budget.usd} ceiling ($${v.spend} booked, $${v.reserved} reserved).`,
               ...differences,
             ].join('\n');
-            fs.writeFileSync(path.join(r.folder, 'plans', revision.hash + '.ts'), source);
+            fs.writeFileSync(path.join(r.folder, 'plans', `${revision.hash}.ts`), source);
             append(r, { t: 'question', key, kind: 'confirm', question: prompt, revision });
           }
           return view(id);

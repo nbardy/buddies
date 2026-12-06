@@ -318,7 +318,10 @@ const GAPS = (
   ] as const
 ).flatMap(([gap, n]) => Array<number>(n).fill(gap));
 const ARRIVALS = GAPS.reduce<number[]>(
-  (acc, gap, i) => [...acc, acc[i] + gap],
+  (acc, gap, i) => {
+    acc.push(acc[i] + gap);
+    return acc;
+  },
   [T.rampStart]
 ).slice(0, -1);
 

@@ -120,7 +120,10 @@ test('a cache miss submits a bounded native build to the scheduler', async (t) =
   const { root, demo } = fixture(t);
   let submitted = false;
   const outcome = await ensureAddon(demo, {
-    root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN, env: { HOME: root, PATH: '' },
+    root,
+    cacheRoot: path.join(root, 'cache'),
+    toolchain: TOOLCHAIN,
+    env: { HOME: root, PATH: '' },
     spawn(command, args, { env }) {
       assert.equal(path.basename(command), 'agent-build');
       assert.deepEqual(args.slice(0, 4), ['--light', '--cpu-cores', '2', '--']);
@@ -139,10 +142,15 @@ for (const code of [69, 75]) {
   test(`enclosed build requests its existing heavy slot and preserves scheduler exit ${code}`, async (t) => {
     const { root, demo, write } = fixture(t);
     const scheduler = '.local/bin/agent-build';
-    write(scheduler, `#!/bin/sh\n[ "$1" = --heavy ] && [ "$CARGO_BUILD_JOBS" = 1 ] || exit 2\nexit ${code}\n`);
+    write(
+      scheduler,
+      `#!/bin/sh\n[ "$1" = --heavy ] && [ "$CARGO_BUILD_JOBS" = 1 ] || exit 2\nexit ${code}\n`
+    );
     chmodSync(path.join(root, scheduler), 0o755);
     const outcome = await ensureAddon(demo, {
-      root, cacheRoot: path.join(root, 'cache'), toolchain: TOOLCHAIN,
+      root,
+      cacheRoot: path.join(root, 'cache'),
+      toolchain: TOOLCHAIN,
       env: { HOME: root, PATH: '', AGENT_BUILD_HELD: '123:0,sim', CARGO_BUILD_JOBS: '1' },
     });
     assert.equal(outcome.kind, 'deferred');

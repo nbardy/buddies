@@ -41,6 +41,9 @@ export function useConversationBodies(conversationId: string | null): {
     setTranscriptViewed(conversationId, true);
     return () => setTranscriptViewed(conversationId, false);
   }, [conversationId]);
+  // messageCount is deliberately a dependency: `step` stays 'refresh' while the count grows, and
+  // each growth must refetch the transcript.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: messageCount re-triggers the refresh
   useEffect(() => {
     if (!conversationId) return;
     switch (step) {

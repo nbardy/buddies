@@ -36,7 +36,13 @@ const cutFrames = (c: Cut) =>
 
 // Frame offsets of each cut, the total length, and `at(i)`: cut i's start in output seconds.
 export const timeline = (cuts: Cut[]) => {
-  const starts = cuts.reduce<number[]>((acc, c, i) => [...acc, acc[i] + cutFrames(c)], [0]);
+  const starts = cuts.reduce<number[]>(
+    (acc, c, i) => {
+      acc.push(acc[i] + cutFrames(c));
+      return acc;
+    },
+    [0]
+  );
   return { starts, duration: starts[cuts.length], at: (i: number) => starts[i] / FPS };
 };
 

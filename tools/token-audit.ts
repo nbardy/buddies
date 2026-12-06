@@ -43,8 +43,12 @@ type Session = {
 
 // ---------- readers (one per provider) ----------
 
+// Provider transcript rows are untyped JSON, read defensively field by field.
+// biome-ignore lint/suspicious/noExplicitAny: untyped provider JSON
+type Row = Record<string, any>;
+
 /** Line by line in chunks: some Codex rollouts exceed V8's 512MB string limit. */
-function* jsonLines(file: string): Generator<Record<string, any>> {
+function* jsonLines(file: string): Generator<Row> {
   const fd = fs.openSync(file, 'r');
   const chunk = Buffer.alloc(16 * 1024 * 1024);
   let pending = Buffer.alloc(0);
@@ -73,7 +77,7 @@ function* jsonLines(file: string): Generator<Record<string, any>> {
   }
 }
 
-const at = (row: Record<string, any>) => Date.parse(row.timestamp ?? '') || 0;
+const at = (row: Row) => Date.parse(row.timestamp ?? '') || 0;
 
 function blockTexts(content: unknown): string[] {
   if (typeof content === 'string') return [content];

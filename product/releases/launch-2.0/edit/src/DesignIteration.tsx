@@ -7,7 +7,6 @@ import {
   Easing,
   OffthreadVideo,
   Series,
-  interpolate,
   staticFile,
   useCurrentFrame,
 } from 'remotion';
@@ -35,7 +34,13 @@ const CUTS: Cut[] = [
 ];
 
 const cutFrames = (c: Cut) => Math.round(((c.to - c.from) / c.rate) * FPS);
-const cutStarts = CUTS.reduce<number[]>((acc, c, i) => [...acc, acc[i] + cutFrames(c)], [0]);
+const cutStarts = CUTS.reduce<number[]>(
+  (acc, c, i) => {
+    acc.push(acc[i] + cutFrames(c));
+    return acc;
+  },
+  [0]
+);
 export const DURATION = cutStarts[CUTS.length];
 
 // Camera state. focus 0 = the plain full frame; focus 1 = the pane lifted out as a card over a

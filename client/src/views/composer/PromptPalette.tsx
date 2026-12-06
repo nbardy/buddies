@@ -181,7 +181,6 @@ export function PromptPalette({
       />
       <div
         className="prompt-palette-results"
-        // biome-ignore lint/a11y/useSemanticElements: a native <select> cannot render two-line rows
         role="listbox"
         id={listId}
         aria-label="Saved prompts"
@@ -196,7 +195,6 @@ export function PromptPalette({
             >
               <button
                 type="button"
-                // biome-ignore lint/a11y/useSemanticElements: <option> only renders inside a native <select>
                 role="option"
                 id={`${listId}-${i}`}
                 aria-selected={i === selectedIndex}

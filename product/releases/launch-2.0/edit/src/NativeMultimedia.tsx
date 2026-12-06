@@ -265,7 +265,8 @@ export const NativeMultimediaPicture: React.FC = () => (
     <Series>
       {CUTS.reduce<{ cut: Cut; start: number }[]>((acc, cut) => {
         const prev = acc.at(-1);
-        return [...acc, { cut, start: prev ? prev.start + prev.cut.frames : 0 }];
+        acc.push({ cut, start: prev ? prev.start + prev.cut.frames : 0 });
+        return acc;
       }, []).map(({ cut, start }) => (
         <Series.Sequence key={cut.src} durationInFrames={cut.frames}>
           <Frame cut={cut} startFrame={start} />

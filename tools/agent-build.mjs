@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url';
 // Vendored from nbardy/agent-build at 11eb91315c44aaf34add309943b4f176e266f4b8.
 const bundled = fileURLToPath(new URL('../vendor/agent-build/agent-build', import.meta.url));
 
-export function ensureAgentBuild({ home = os.homedir(), searchPath = process.env.PATH ?? '' } = {}) {
+export function ensureAgentBuild({
+  home = os.homedir(),
+  searchPath = process.env.PATH ?? '',
+} = {}) {
   const bin = path.join(home, '.local', 'bin');
   const target = path.join(bin, 'agent-build');
   for (const dir of [bin, ...searchPath.split(path.delimiter).filter(path.isAbsolute)]) {
@@ -17,7 +20,8 @@ export function ensureAgentBuild({ home = os.homedir(), searchPath = process.env
       if (!fs.statSync(candidate).isFile()) throw new Error('expected an executable file');
       return candidate;
     } catch (error) {
-      if (candidate === target) throw new Error(`Repair host scheduler at ${target}: ${error.message}`);
+      if (candidate === target)
+        throw new Error(`Repair host scheduler at ${target}: ${error.message}`);
       if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code) && error.code) throw error;
     }
   }

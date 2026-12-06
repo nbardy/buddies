@@ -16,7 +16,7 @@ import {
   useCurrentFrame,
 } from 'remotion';
 import { Block, INK, clamp01, lerp } from './blocks';
-import { CardEdit, type Key, STILL, type Shot, play, push } from './card';
+import { CardEdit, type Key, type Shot, play, push } from './card';
 
 export { FPS, HEIGHT, WIDTH } from './card';
 
@@ -26,18 +26,6 @@ const FLASH_BEATS = 8;
 const boundary = (i: number) => Math.round(i * FLASH_BEATS * BEAT * 60);
 
 const clip = (name: string) => staticFile(`2026-09-26_feature_${name}.mp4`);
-
-// The main column of a 2974×1882 desktop capture (the sidebar ends at x ≈ 560).
-const column = (top: number, ox: number, oy: number): Shot => ({
-  focus: 1,
-  x: 560,
-  w: 2414,
-  top,
-  scale: 0.74,
-  ...STILL,
-  ox,
-  oy,
-});
 
 type Desktop = { kind: 'desktop'; name: string; from: number; shot: Shot };
 type Phone = { kind: 'phone'; src: string; from: number; rate: number }; // from: source seconds

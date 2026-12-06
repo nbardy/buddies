@@ -12,7 +12,10 @@ test('install on a fresh home and preserve local policy on reinstall', (t) => {
   const target = ensureAgentBuild(options);
   assert.equal(target, path.join(home, '.local/bin/agent-build'));
   fs.accessSync(target, fs.constants.X_OK);
-  assert.deepEqual(fs.readFileSync(target), fs.readFileSync(new URL('../vendor/agent-build/agent-build', import.meta.url)));
+  assert.deepEqual(
+    fs.readFileSync(target),
+    fs.readFileSync(new URL('../vendor/agent-build/agent-build', import.meta.url))
+  );
   fs.writeFileSync(target, '# host policy');
   assert.equal(ensureAgentBuild(options), target);
   assert.equal(fs.readFileSync(target, 'utf8'), '# host policy');

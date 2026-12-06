@@ -1,8 +1,8 @@
 import type { ConversationDetail } from '@unleashd/shared';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
-import { ActionTooltip } from './ActionTooltip';
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { ActionTooltip } from './ActionTooltip';
 import { AuthorAvatar } from './BuddySigil';
 import { ChannelAuthor, type OpenDm } from './ChannelAuthor';
 import { TypingDots } from './ChannelMarkdown';
@@ -96,6 +96,7 @@ function InstanceTag({
           {label}
         </Link>
       ) : (
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: the tooltip trigger must take keyboard focus
         <span {...trigger} tabIndex={0}>
           {label}
         </span>

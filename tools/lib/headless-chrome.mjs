@@ -80,7 +80,6 @@ class Cdp {
   // 2026-09-06, which changed this method's contract (a two-arg call would send
   // `params: undefined` to CDP instead of `{}`). Reordering is not an option
   // either: `sessionId` is optional and must stay last.
-  // biome-ignore lint/style/useDefaultParameterLast: sessionId must remain the trailing optional
   send(method, params = {}, sessionId) {
     const id = this.nextId++;
     const payload = { id, method, params };
