@@ -328,10 +328,10 @@ export function workingMemoryNote(
 }
 
 /** Whether a tool call in a finished turn wrote a post (claude/cursor name it, codex wraps it). */
+// Claude and (since agent-cli names codex MCP calls by server + tool) Codex both report
+// `mcp__unleashd_buddy__post`; codex's old anonymous `mcp_tool` frame could never match.
 const isPostCall = (part: ContentPart): boolean =>
-  part.t === 'tool' &&
-  (/(^|__|:)post$/.test(part.name) ||
-    (part.name === 'mcp_tool' && /"(tool|name)":\s*"post"/.test(JSON.stringify(part.input ?? ''))));
+  part.t === 'tool' && /(^|__|:)post$/.test(part.name);
 
 // Fix-guard (2026-12-07): a review followed every Buddy turn, scheduled runs and turns that wrote
 // nothing included; the reviewer's own run is ~all cost, 15 turns in 3 days produced no write.
