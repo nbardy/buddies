@@ -30,6 +30,7 @@ export type ExpeditionStep = {
   who: string;
   state: string;
   cost: number;
+  attempt?: number;
   why?: string;
   conversationId?: string;
   commit?: string;
