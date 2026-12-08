@@ -68,7 +68,7 @@ jsonSources();
 function jsonSources() {
   const files = [
     'server/src/expedition/call.ts',
-    'server/src/expedition/answer.ts',
+    'server/src/expedition/exec.ts',
     'vendor/agent-cli-tool/src/execute.ts',
     'vendor/agent-cli-tool/src/types.ts',
     'vendor/agent-cli-tool/src/capabilities.ts',

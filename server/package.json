@@ -5,7 +5,7 @@
   "scripts": {
     "start": "node dist/server.js",
     "dev": "node ../tools/dev-supervisor.mjs --task dev-server",
-    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node -e \"for(const f of ['child.mjs','author.ts'])require('node:fs').copyFileSync('src/expedition/'+f,'dist/expedition/'+f)\"",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc -p tsconfig.test.json"
   },
   "dependencies": {

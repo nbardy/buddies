@@ -17,8 +17,8 @@ import type {
 import type { Resolution } from '@unleashd/shared';
 import { z } from 'zod';
 import type { MessageSource } from '../conversations/messages';
+import { EXPEDITION_TOOL } from '../expedition/buddies';
 import type { Expeditions } from '../expedition/engine';
-import { EXPEDITION_TOOL } from '../expedition/tool';
 import type { BackgroundWork } from '../turns/background-work';
 import { requireCanonicalPostMedia } from './channel-media';
 import {

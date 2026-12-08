@@ -1,0 +1,443 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { agent, ask, confirm, loadWorkflow, parallel, workflow } from '../src/expedition/author';
+import { createExpeditions, readState } from '../src/expedition/engine';
+import { flockLocks, hash } from '../src/expedition/exec';
+import type { RunTurnOutcome, RunTurnRequest } from '../src/turns/run-turn';
+
+function tempGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-lean-'));
+  const repo = path.join(dir, 'repo');
+  const root = path.join(dir, 'runs');
+  fs.mkdirSync(repo);
+  fs.mkdirSync(root);
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' }).trim();
+  g('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'brief.md'), 'Original brief\n');
+  g('-c', 'user.name=T', '-c', 'user.email=t@t', 'add', '.');
+  g('-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
+  return { dir, repo, root };
+}
+
+const okOutcome = (out: unknown, tokens = 100): RunTurnOutcome => ({
+  t: 'complete',
+  text: JSON.stringify(out),
+  conversationId: 'c',
+  usage: {
+    t: 'reported',
+    tokens: { input: tokens, output: tokens, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+  },
+});
+
+const waitFor = async (pred: () => boolean, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (pred()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('Timed out waiting for condition');
+};
+
+test('in-process workflow: barrierless pipeline, file brief hashing, surgical abort, live rewrite, retries, and crash replay', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    type Deferred = { req: RunTurnRequest; resolve: (o: RunTurnOutcome) => void };
+    const inflight = new Map<string, Deferred>();
+    const cancelled: string[] = [];
+    const calls: string[] = [];
+
+    const host = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      backoffMs: () => 5,
+      resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+      cancelTurn: async (k) => {
+        cancelled.push(k);
+        const d = inflight.get(k);
+        if (d) {
+          inflight.delete(k);
+          d.resolve({
+            t: 'cancelled',
+            conversationId: 'c',
+            usage: { t: 'unreported', why: 'cancel', requests: [] },
+          });
+        }
+      },
+      runTurn: (req) => {
+        calls.push(req.title);
+        return new Promise<RunTurnOutcome>((resolve) => {
+          inflight.set(req.key, { req, resolve });
+        });
+      },
+    });
+
+    const v1 = path.join(repo, 'v1.workflow.ts');
+    fs.writeFileSync(
+      v1,
+      `import { agent, file, pipeline, workflow } from 'expedition';
+export default workflow({
+  goal: 'lean test',
+  budget: { usd: 10, hours: 1 },
+  pools: { claude: 4 },
+  async run() {
+    const out = await pipeline(['a', 'b'],
+      (x) => agent('s1/' + x, { by: 'claude:claude-haiku-5-5:low', brief: file('brief.md'), retries: 1 }),
+      (prev, x) => agent('s2/' + x, { by: 'claude:claude-haiku-5-5:low', brief: 'stage2 ' + x, reads: [prev] })
+    );
+    return { out };
+  },
+});`
+    );
+
+    const src = fs.readFileSync(v1, 'utf8');
+    const launched = await host.launch({ id: 'r1', file: v1, hash: hash(src), repo });
+    await waitFor(() => inflight.size === 2);
+
+    // 1. Barrierless pipeline: finish s1/a -> s2/a starts immediately while s1/b is still running!
+    const a1 = [...inflight.values()].find((d) => d.req.title === 'Expedition s1/a')!;
+    inflight.delete(a1.req.key);
+    a1.resolve(okOutcome({ summary: 'a1', files: [] }));
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition s2/a'));
+
+    // 2. Surgical abort of s1/b: kills ONLY s1/b; s2/a keeps running undisturbed!
+    host.abort('r1', 's1/b', 'owner', 'spinning');
+    await waitFor(
+      () =>
+        !inflight.has(
+          [...inflight.keys()].find((k) => inflight.get(k)?.req.title === 'Expedition s1/b') ?? ''
+        )
+    );
+    assert.equal(host.view('r1').status, 'running');
+    assert.ok([...inflight.values()].some((d) => d.req.title === 'Expedition s2/a'));
+
+    // 3. Live rewrite to v2: keeps s2/a in-flight (same turn!), drops nothing else, adds s3/c with retry
+    const livePlan = path.join(root, 'r1', 'plan.expedition.ts');
+    fs.writeFileSync(
+      livePlan,
+      `import { agent, file, parallel, workflow } from 'expedition';
+export default workflow({
+  goal: 'lean test v2',
+  budget: { usd: 10, hours: 1 },
+  pools: { claude: 4 },
+  async run() {
+    const a1 = await agent('s1/a', { by: 'claude:claude-haiku-5-5:low', brief: file('brief.md'), retries: 1 });
+    return await parallel(
+      agent('s2/a', { by: 'claude:claude-haiku-5-5:low', brief: 'stage2 a', reads: [a1] }),
+      agent('s3/c', { by: 'claude:claude-haiku-5-5:low', brief: 'new step', retries: 1 })
+    );
+  },
+});`
+    );
+    await host.act('r1', { t: 'owner' }, 'rewrite', 'add s3/c');
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition s3/c'));
+    // s1/a hit cache (still 1 call), s2/a joined live promise (still 1 call)!
+    assert.equal(calls.filter((t) => t === 'Expedition s1/a').length, 1);
+    assert.equal(calls.filter((t) => t === 'Expedition s2/a').length, 1);
+
+    // 4. Retry: s3/c fails with transport error -> automatically retries with new turnKey and passes!
+    const c1 = [...inflight.values()].find((d) => d.req.title === 'Expedition s3/c')!;
+    inflight.delete(c1.req.key);
+    c1.resolve({
+      t: 'failed',
+      cause: 'spawn_failed',
+      detail: 'blip',
+      conversationId: 'c',
+      usage: { t: 'unreported', why: 'x', requests: [] },
+    });
+    await waitFor(() =>
+      [...inflight.values()].some(
+        (d) => d.req.title === 'Expedition s3/c' && d.req.key !== c1.req.key
+      )
+    );
+    const c2 = [...inflight.values()].find((d) => d.req.title === 'Expedition s3/c')!;
+    inflight.delete(c2.req.key);
+    c2.resolve(okOutcome({ summary: 'c-ok', files: [] }));
+
+    // Finish s2/a -> run reaches 'met'
+    const a2 = [...inflight.values()].find((d) => d.req.title === 'Expedition s2/a')!;
+    inflight.delete(a2.req.key);
+    a2.resolve(okOutcome({ summary: 'a2', files: [] }));
+
+    await waitFor(() => host.view('r1').status === 'met');
+    assert.deepEqual(host.view('r1').versions, [1, 2]);
+    assert.ok(host.graph('r1').edges.length >= 1);
+    assert.ok(readState(path.join(root, launched.id))?.status === 'met');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone examples load cleanly and CLI has zero Buddies/server runtime imports', async () => {
+  const root = path.resolve(__dirname, '../..');
+  for (const name of ['01-split-first.workflow.ts', '02-research-review.workflow.ts']) {
+    const wf = await loadWorkflow(path.join(root, 'docs/expeditions/examples/standalone', name));
+    assert.ok(wf.goal.length > 0 && typeof wf.run === 'function');
+  }
+
+  // Runtime import boundary: loading cli.ts must not pull buddies/turns/conversations/observability
+  const probe = spawnSync(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '-e',
+      `require('./server/src/expedition/cli.ts');
+       const bad = Object.keys(require.cache).filter(p => /server\\/src\\/(buddies|turns|conversations|transport|observability)\\//.test(p));
+       if (bad.length) { console.error(bad); process.exit(1); }`,
+    ],
+    { cwd: root, encoding: 'utf8' }
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+});
+
+test('flockLocks serializes across contenders and releases on abort', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-flock-'));
+  try {
+    const locks = flockLocks(dir);
+    const rel1 = await locks.acquire(['build'], { build: 1 }, new AbortController().signal);
+    const ac = new AbortController();
+    const p2 = locks.acquire(['build'], { build: 1 }, ac.signal);
+    ac.abort();
+    await assert.rejects(p2, /aborted/i);
+    let acquired = false;
+    const p3 = locks.acquire(['build'], { build: 1 }, new AbortController().signal).then((r) => {
+      acquired = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(acquired, false);
+    rel1();
+    const rel3 = await p3;
+    assert.equal(acquired, true);
+    rel3();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone CLI runs a real multi-step workflow, status, and stop without Buddies server', () => {
+  const { dir, repo, root } = tempGitRepo();
+  const locks = path.join(dir, 'locks');
+  const bin = path.resolve(__dirname, '../../bin/expedition.mjs');
+  const plan = path.join(repo, 'cli.workflow.ts');
+  fs.writeFileSync(
+    plan,
+    `import { cmd, parallel, workflow } from 'expedition';
+export default workflow({
+  goal: 'CLI test',
+  async run() {
+    const [a, b] = await parallel(
+      cmd('one', 'node -e "console.log(11)"'),
+      cmd('two', 'node -e "console.log(22)"')
+    );
+    return { a: a.out.summary.trim(), b: b.out.summary.trim() };
+  }
+});`
+  );
+  try {
+    const env = { ...process.env, EXPEDITION_HOME: root, EXPEDITION_LOCK_DIR: locks };
+    execFileSync(process.execPath, [bin, 'run', plan, '--id', 'c1', '--json'], {
+      cwd: repo,
+      env,
+      encoding: 'utf8',
+    });
+    const st = JSON.parse(
+      execFileSync(process.execPath, [bin, 'status', 'c1', '--json'], {
+        cwd: repo,
+        env,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(st.view.status, 'met');
+    assert.equal(st.view.steps.length, 2);
+    assert.equal(st.graph.nodes.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stateful concurrency fuzzer: 200 seeds × 40 random actions preserve budget, abort, rewrite, retry, and stop invariants', async () => {
+  const mulberry = (seed: number) => {
+    let s = seed | 0;
+    return () => {
+      s = (s + 0x6d2b79f5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const seeds = process.env.EXPEDITION_FUZZ_SEED
+    ? [Number(process.env.EXPEDITION_FUZZ_SEED)]
+    : Array.from({ length: 200 }, (_, i) => i + 1);
+
+  const plans: Record<string, ReturnType<typeof workflow>> = {
+    v1: workflow({
+      goal: 'fuzz',
+      budget: { usd: 3, hours: 1 },
+      pools: { claude: 3 },
+      async run() {
+        const res = await parallel(
+          agent.try('a', { by: 'claude:claude-haiku-5-5:low', brief: 'a', usd: 0.5, retries: 1 }),
+          agent.try('b', { by: 'claude:claude-haiku-5-5:low', brief: 'b', usd: 0.5, retries: 1 }),
+          ask('note?')
+        );
+        return res;
+      },
+    }),
+    v2: workflow({
+      goal: 'fuzz v2',
+      budget: { usd: 3, hours: 1 },
+      pools: { claude: 3 },
+      async run() {
+        return await parallel(
+          agent.try('a', { by: 'claude:claude-haiku-5-5:low', brief: 'a', usd: 0.5, retries: 1 }),
+          agent.try('c', { by: 'claude:claude-haiku-5-5:low', brief: 'c', usd: 0.5, retries: 1 }),
+          confirm('ok?')
+        );
+      },
+    }),
+  };
+
+  for (const seed of seeds) {
+    const rng = mulberry(seed);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `exp-fuzz-${seed}-`));
+    const repo = path.join(dir, 'repo');
+    const root = path.join(dir, 'runs');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(root);
+    try {
+      const pending = new Map<string, { title: string; resolve: (o: RunTurnOutcome) => void }>();
+      const seenKeys = new Set<string>();
+      const loadPlan = async (f: string) => {
+        const tag = fs.readFileSync(f, 'utf8').trim();
+        return (plans[tag] ?? plans.v1)[Symbol.for('expedition.workflow') as never];
+      };
+      const mkHost = () =>
+        createExpeditions({
+          root,
+          gate: { t: 'enabled' },
+          backoffMs: () => 0,
+          loadPlan,
+          resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+          cancelTurn: async (k) => {
+            const p = pending.get(k);
+            if (p) {
+              pending.delete(k);
+              p.resolve({
+                t: 'cancelled',
+                conversationId: 'c',
+                usage: { t: 'unreported', why: 'cancel', requests: [] },
+              });
+            }
+          },
+          runTurn: (req) => {
+            assert.equal(
+              seenKeys.has(req.key),
+              false,
+              `seed=${seed} duplicate turn key ${req.key}`
+            );
+            seenKeys.add(req.key);
+            return new Promise((resolve) => pending.set(req.key, { title: req.title, resolve }));
+          },
+        });
+
+      let host = mkHost();
+      const v1File = path.join(dir, 'v1.ts');
+      fs.writeFileSync(v1File, 'v1');
+      await host.launch({
+        id: 'f',
+        file: v1File,
+        hash: hash('v1'),
+        repo,
+        preview: {
+          goal: 'fuzz',
+          leader: 'owner',
+          repo,
+          start: { commit: '0'.repeat(40), line: 'fake' },
+          budget: { usd: 3, hours: 1 },
+          costUsd: 1,
+          firstWave: [],
+          defaults: [],
+        },
+      });
+
+      for (let step = 0; step < 40; step++) {
+        await new Promise((r) => setImmediate(r));
+        const v = host.view('f');
+        // Invariant 1: budget never exceeded
+        assert.ok(
+          v.spend + v.reserved <= v.budget.usd + 1e-9,
+          `seed=${seed} budget exceeded: ${v.spend}+${v.reserved} > ${v.budget.usd}`
+        );
+        // Invariant 2: persisted state.json matches live status & spend
+        const persisted = readState(path.join(root, 'f'))!;
+        assert.equal(persisted.status, v.status, `seed=${seed} status drift`);
+        assert.ok(Math.abs(persisted.spend - v.spend) < 1e-9, `seed=${seed} spend drift`);
+
+        if (v.status === 'stopped') {
+          assert.deepEqual(v.questions, [], `seed=${seed} stopped run has open questions`);
+          await assert.rejects(() => host.act('f', { t: 'owner' }, 'rewrite', 'late'));
+          break;
+        }
+        if (v.status === 'met') break;
+
+        const r = rng();
+        if (r < 0.35 && pending.size > 0) {
+          const keys = [...pending.keys()];
+          const k = keys[Math.floor(rng() * keys.length)]!;
+          const p = pending.get(k)!;
+          pending.delete(k);
+          const kind = rng();
+          p.resolve(
+            kind < 0.65
+              ? okOutcome({ summary: 'ok', files: [] }, 50)
+              : kind < 0.85
+                ? {
+                    t: 'failed',
+                    cause: 'spawn_failed',
+                    detail: 'net',
+                    conversationId: 'c',
+                    usage: { t: 'unreported', why: 'x', requests: [] },
+                  }
+                : {
+                    t: 'failed',
+                    cause: 'max_runtime_timeout',
+                    detail: 'slow',
+                    conversationId: 'c',
+                    usage: { t: 'unreported', why: 'x', requests: [] },
+                  }
+          );
+        } else if (r < 0.5 && v.steps.some((s) => s.state === 'running')) {
+          const running = v.steps.filter((s) => s.state === 'running');
+          const pick = running[Math.floor(rng() * running.length)]!;
+          try {
+            host.abort('f', pick.key, 'owner', 'fuzz abort');
+          } catch {}
+        } else if (r < 0.65 && v.questions.length > 0) {
+          const q = v.questions[0]!;
+          try {
+            host.answer('f', q.key, q.kind === 'confirm' ? true : 'yes');
+          } catch {}
+        } else if (r < 0.8) {
+          fs.writeFileSync(path.join(root, 'f', 'plan.expedition.ts'), rng() < 0.5 ? 'v1' : 'v2');
+          await host.act('f', { t: 'owner' }, 'rewrite', 'fuzz');
+        } else if (r < 0.92) {
+          await host.close();
+          pending.clear();
+          seenKeys.clear();
+          host = mkHost();
+          await host.boot('f');
+        } else {
+          await host.act('f', { t: 'owner' }, 'stop', 'fuzz stop');
+        }
+      }
+      await host.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

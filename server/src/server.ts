@@ -72,12 +72,10 @@ import {
 } from './conversations/runtime';
 import { replaceRuntimeConfig } from './conversations/runtime-config';
 import { devPorts } from './dev-ports';
+import { manager, managerDiscussion, registerExpeditionRoutes } from './expedition/buddies';
 import { modelOf } from './expedition/call';
 import { createExpeditions } from './expedition/engine';
-import { flockLocks } from './expedition/locks';
-import { manager, managerDiscussion } from './expedition/manager';
-import { type Labelled, setLabelled } from './expedition/ports';
-import { registerExpeditionRoutes } from './expedition/routes';
+import { flockLocks } from './expedition/exec';
 import { registerConversationRoutes } from './http/conversation-routes';
 import { registerCoreRoutes } from './http/core-routes';
 import { registerDebugProfileRoutes } from './http/debug-profile-routes';
@@ -356,9 +354,6 @@ const backgroundWork = new BackgroundWork();
 const buddyGrants = createGrants({ ttlMs: TURN_MAX_RUNTIME_MS });
 const buddyBriefings = createBriefings(buddiesCore, () => installedAgent());
 let buddyMcp: McpEndpoint | null = null;
-// The expedition core imports no observability; its timers get the stall labeller from here.
-// (The observability signature is narrower than Labelled, so the widening needs a cast.)
-setLabelled(labelled as Labelled);
 // Machine-wide flock pools only on the owner's default stores: a copied or test store must not
 // queue behind (or block) the live runtime's build/gpu slots. Otherwise in-process memory locks.
 const defaultStores =

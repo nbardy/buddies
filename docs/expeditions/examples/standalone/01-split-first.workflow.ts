@@ -15,7 +15,6 @@ export default workflow({
   pools: { codex: 6, claude: 2, build: 1, gpu: 1 },
   contextFiles: ['AGENTS.md', 'docs/spec/core.md'],
   unkeyedContext: ['notes/style.md'],
-  reflect: { by: 'claude:claude-haiku-5-5:low', every: 10 },
   async run() {
     const seams = await agent('survey', {
       by: lead,
