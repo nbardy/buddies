@@ -200,10 +200,11 @@ requirements to rebuild omitted machinery.
 
 ## Expedition examples
 
-Runnable one-file cases live in `docs/expeditions/examples/`
-(start with `01-gtm.expedition.ts`; index: `README.md`). The real launch gates for every
-example run free with `pnpm test:server expedition-small`; this starts no agents
-or server. Read each header’s prerequisites and v1 limitations before proposing it.
+Runnable flat workflow cases live in `docs/expeditions/examples/`
+(start with `01-gtm.workflow.ts` or `standalone/01-split-first.workflow.ts`; index: `README.md`),
+with long briefs and rubrics in `docs/expeditions/examples/briefs/<case>/`. Every example and its
+brief paths are verified free with `pnpm test:server expedition`; this starts no agents or server.
+Read each case's `NOTES.md` prerequisites before running it live.
 
 ## Expedition real-agent conformance
 

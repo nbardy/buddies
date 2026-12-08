@@ -171,11 +171,32 @@ export default workflow({
   }
 });
 
-test('standalone examples load cleanly and CLI has zero Buddies/server runtime imports', async () => {
+test('all workflow examples load cleanly, brief paths exist, and CLI has zero Buddies/server runtime imports', async () => {
   const root = path.resolve(__dirname, '../..');
-  for (const name of ['01-split-first.workflow.ts', '02-research-review.workflow.ts']) {
-    const wf = await loadWorkflow(path.join(root, 'docs/expeditions/examples/standalone', name));
-    assert.ok(wf.goal.length > 0 && typeof wf.run === 'function');
+  const examplesDir = path.join(root, 'docs/expeditions/examples');
+  const files = [
+    ...fs
+      .readdirSync(examplesDir)
+      .filter((f) => f.endsWith('.workflow.ts'))
+      .map((f) => path.join(examplesDir, f)),
+    ...fs
+      .readdirSync(path.join(examplesDir, 'standalone'))
+      .filter((f) => f.endsWith('.workflow.ts'))
+      .map((f) => path.join(examplesDir, 'standalone', f)),
+  ];
+  assert.ok(files.length >= 12, `expected at least 12 workflow examples, got ${files.length}`);
+  for (const full of files) {
+    const wf = await loadWorkflow(full);
+    assert.ok(wf.goal.length > 0 && typeof wf.run === 'function', full);
+    const src = fs.readFileSync(full, 'utf8');
+    const dirMatch = /docs\/expeditions\/examples\/briefs\/([\w-]+)\//.exec(src);
+    if (dirMatch) {
+      for (const m of src.matchAll(/\bB(?:PATH)?\(['"]([^'"]+)['"]\)/g)) {
+        const briefPath = path.join(root, 'docs/expeditions/examples/briefs', dirMatch[1]!, m[1]!);
+        assert.ok(fs.existsSync(briefPath), `missing brief ${briefPath} referenced by ${full}`);
+        assert.ok(fs.statSync(briefPath).size <= 256 * 1024, `brief exceeds 256 KiB: ${briefPath}`);
+      }
+    }
   }
 
   // Runtime import boundary: loading cli.ts must not pull buddies/turns/conversations/observability

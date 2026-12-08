@@ -11,7 +11,7 @@ const defaultReport = z.object({ summary: z.string(), files: z.array(z.string())
 
 export type FileRef = { readonly file: string };
 export const file = (p: string): FileRef => ({ file: p });
-export type Mode = 'read' | 'code-only' | 'verify';
+export type Mode = 'read' | 'write' | 'code-only' | 'verify';
 export type Held<T = unknown> = { out: T; ref: ExpeditionRef };
 export type Passed<T = unknown> = Held<T> & { t: 'passed' };
 export type Readable = Held<unknown> | ExpeditionRef | string;
@@ -20,7 +20,10 @@ export type Result<T = unknown> =
   | { t: 'passed'; out: T; ref: ExpeditionRef }
   | { t: 'failed'; out: T; ref: ExpeditionRef; why?: string };
 
-export type DoneCriterion = { check: string } | { review: string; by: string } | { owner: string };
+export type DoneCriterion =
+  | { check: string }
+  | { review: string | FileRef; by: string }
+  | { owner: string };
 
 export type Contract = {
   goal: string;
@@ -72,7 +75,7 @@ export type Call = {
       checkout: boolean;
       context?: string[];
       unkeyed?: string[];
-      judge?: { check: string } | { review: string; by: string };
+      judge?: { check: string } | { review: string | FileRef; by: string };
     }
   | { t: 'command'; command: string }
   | { t: 'question'; question: string; kind: 'text' | 'confirm' }
@@ -102,7 +105,7 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
   usd?: number;
   minutes?: number;
   retries?: number;
-  judge?: { check: string } | { review: string; by: string };
+  judge?: { check: string } | { review: string | FileRef; by: string };
 };
 
 export type CmdOpts<O extends z.ZodTypeAny = typeof defaultReport> = {
@@ -129,6 +132,7 @@ export const runInContext = <T>(host: RunContext, fn: () => Promise<T>): Promise
 
 const MODE_DIRECTIVE: Record<Mode, { checkout: boolean; locks: string[]; suffix?: string }> = {
   read: { checkout: false, locks: [] },
+  write: { checkout: true, locks: [] },
   'code-only': {
     checkout: true,
     locks: [],

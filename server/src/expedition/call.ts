@@ -341,7 +341,7 @@ export async function execute(
     let writer: Seat,
       judge:
         | { t: 'check'; check: string }
-        | { t: 'review'; review: string; by: string; seat: Seat }
+        | { t: 'review'; review: string | { readonly file: string }; by: string; seat: Seat }
         | undefined;
     try {
       writer = await d.resolve(c.by);
@@ -484,10 +484,14 @@ export async function execute(
           const diff = path.join(own, 'changes.diff');
           fs.writeFileSync(diff, await git(at.repo, ['diff', base, ref.commit!]));
           const max = at.contract.doneReview ?? defaultCap(at.contract);
+          const rubric =
+            typeof judge.review === 'string'
+              ? judge.review
+              : readContainedFile([at.repo, at.folder], judge.review.file).content;
           const rev = await run(
             `${tk}/review`,
             judge.seat,
-            `THE CODE: exact commit ${ref.commit} at ${judged}; diff ${diff}. Open both and quote code.\n${judge.review}`,
+            `THE CODE: exact commit ${ref.commit} at ${judged}; diff ${diff}. Open both and quote code.\n${rubric}`,
             verdict,
             capabilitiesOf({ t: 'read', reads: [judged, own], web: false }),
             own,

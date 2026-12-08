@@ -236,7 +236,17 @@ export function createExpeditions(d: Ports) {
         ? call.brief
         : { file: call.brief.file, sha: readContainedFile(roots, call.brief.file).sha };
     const context = call.context?.map((p) => `${p}@${readContainedFile(roots, p).sha}`);
-    return hash({ ...call, brief, ...(context ? { context } : {}) });
+    const judge =
+      call.judge && 'review' in call.judge && typeof call.judge.review !== 'string'
+        ? {
+            ...call.judge,
+            review: {
+              file: call.judge.review.file,
+              sha: readContainedFile(roots, call.judge.review.file).sha,
+            },
+          }
+        : call.judge;
+    return hash({ ...call, brief, ...(context ? { context } : {}), ...(judge ? { judge } : {}) });
   };
 
   async function askOwner(
@@ -545,7 +555,13 @@ export function createExpeditions(d: Ports) {
                     t: 'agent',
                     key: `done/${i}`,
                     by: done.by,
-                    brief: `Review and quote the supplied work. ${done.review}`,
+                    brief:
+                      typeof done.review === 'string'
+                        ? `Review and quote the supplied work. ${done.review}`
+                        : done.review,
+                    ...(typeof done.review !== 'string'
+                      ? { modeSuffix: 'Review and quote the supplied work.' }
+                      : {}),
                     reads: [],
                     web: false,
                     checkout: false,
