@@ -19,6 +19,7 @@ export function registerExpeditionRoutes(app: Express, host: Expeditions) {
     host.rows().filter((r) => !req.query.workspaceId || r.workspaceId === req.query.workspaceId)
   );
   route('get', '/:id', (req) => host.view(String(req.params.id)));
+  route('get', '/:id/graph', (req) => host.graph(String(req.params.id)));
   route('post', '/launch', (req) => {
     return host.launch(buddyMutations['expedition.launch'].body.parse(req.body));
   });
@@ -29,5 +30,13 @@ export function registerExpeditionRoutes(app: Express, host: Expeditions) {
       .strict()
       .parse(req.body);
     return host.answer(String(req.params.id), p.key, p.value);
+  });
+  // Surgical: cancels that one running step; its siblings and the plan run on.
+  route('post', '/:id/abort', (req) => {
+    const p = z
+      .object({ key: z.string().min(1), why: z.string().min(1) })
+      .strict()
+      .parse(req.body);
+    return host.abort(String(req.params.id), p.key, 'owner', p.why);
   });
 }

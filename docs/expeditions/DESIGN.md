@@ -56,14 +56,15 @@ is over the server budget and must not be represented as meeting it. No minifica
 | client | **700 max** | 298 |
 | expedition tests | **1,000 max** | 489 |
 
-Deliberately absent: a kernel with ports; a separate run record store; versioned wire entry
-schemas; per-call enforced/advisory grant reports (the card states Codex's advisory limits once);
-a non-Buddy manager; extra proposal digests; draining or pending-approval states; a separate
-read-only shelf; a standalone CLI. Phase grouping and rewrite `keep` are cut. Owner Stop cancels a step conversation through the ordinary turn stop path, holds a required call and wakes its manager with the cancelled result.
+Deliberately absent: a separate run record store; versioned wire entry schemas; per-call
+enforced/advisory grant reports (the card states Codex's advisory limits once); extra proposal
+digests; draining or pending-approval states; a separate read-only shelf. Phase grouping is cut.
+(v2 below added the ports seam, the owner-led standalone run and rewrite `keep`; the measured
+table above predates v2.) Owner Stop cancels a step conversation through the ordinary turn stop path, holds a required call and wakes its manager with the cancelled result.
 `x.phase` executes its body so the unchanged examples remain valid. Named `needs` resources share the same slot admission as harnesses; a waiting owner holds no slot.
 
 The [lessons](LESSONS.md) preserve the five real runs' evidence. Proof commands:
-`pnpm test:server expedition-small expedition-backend`, then `pnpm probe:expeditions --harness all`.
+`pnpm test:server expedition-small expedition-backend expedition-golden expedition-v2-fuzz`, then `pnpm probe:expeditions --harness all`.
 The real manager is exercised through its Buddy tool in the integrated test; there is no separate
 manager prompt/CLI probe. Runtime and budget limitations must be reported with the final checks.
 
@@ -97,3 +98,72 @@ Git's bounded output (16 MiB, error on overflow) and a host check's retained std
 (1 MiB, successful exit preserved) are distinct policies. They retain their native process
 implementations; merging them required more code than it removed. The real-process guard in
 `expedition-gates.test.ts` keeps both behaviors.
+
+## v2: standalone runs, flat workflows, surgical control
+
+One engine, two front ends over the same `log.jsonl`. The port set decides who leads: the app
+wakes a Buddy (`leader: 'buddy:<id>'`, required there), the standalone runner has the owner
+(`leader: 'owner'`, the `workflow()` default, required there). The engine's core modules load no
+Buddies, turns, conversations, transport or observability code; the app injects its stall
+labeller with `setLabelled`.
+
+**CLI** (`bin/expedition.mjs`; run home `$EXPEDITION_HOME ?? ~/.expedition/runs/<id>/`):
+`run <plan.ts> [--id X] [--detach]` gates, launches and stays in the foreground as the runner;
+`run --id X` resumes, adopting journaled turns; SIGINT/SIGTERM detaches and leaves turns running.
+`status [id] [--json]` folds the log and beat files, takes no lock and scans no process table.
+`abort <id> <stepKey> [--why]`, `rewrite <id> <plan.ts> [--why]` (the command is the owner's
+consent; every contract field but `repo`, `base` and `leader` may change), `answer <id> <key>
+<value>` (`true`/`false` answer a confirm) and `stop <id> [--keep-worktrees]`. Only the process
+holding `<id>/runner.lock` (flock) appends; every other command drops a file in the run's
+`inbox/` and waits for its reply in `outbox/`.
+
+**Flat API.** `import { agent, cmd, ask, confirm, parallel, pipeline, file, workflow } from
+'expedition'`, examples in [examples/standalone/](examples/standalone/). `agent(key, {by, brief,
+mode, reads, on, locks, retries, judge, returns, …})` throws `StepError` unless it passes;
+`.try` returns the result. `mode` is `read` (default), `code-only` (checkout, "commit code only,
+do not build") or `verify` (checkout, "build and run the checks", locks `build`). `parallel` and
+`pipeline` settle every branch before returning; `pipeline` moves each item to its next stage
+as soon as its own stage passes and drops an item whose step fails. Legacy `expedition()` plans
+are unchanged: both compile to the same call wire, new fields are omitted when unused, and a
+legacy step keeps its exact hash (guard: `expedition-golden`).
+
+**Files are pinned per plan version.** `brief: file('briefs/x.md')` and `contextFiles` are read
+from the live tree the first time a plan version references them, stored in `<run>/blobs/` and
+recorded as a `pin`; their content is part of the step key. `unkeyedContext` keys by path only.
+An edited brief takes effect on the next `rewrite`, never on a restart.
+
+**Surgical control.** `abort` cancels exactly one running step: it logs the intent, aborts that
+step and cancels its turn, and never holds the run, kills the plan or touches a sibling. The
+owner aborts from the CLI or `POST /api/buddies/expeditions/:id/abort {key, why}`; the manager
+Buddy through the tool's `abort`. Each step attempt is numbered in the log with its own run-turn
+key, work folder and branch. A failure to start or reach the turn (`transport`) or an unusable
+answer (`answer`) retries up to `retries` (0–5) with backoff min(30 s·2^(n−1), 5 min) inside the
+budget and deadline; a transport failure past that is re-run by the next evaluation, every other
+failure is final. Work a rewrite or stop drops is booked but never memoized, so restoring the
+step re-runs it. Live telemetry is `work/<sid>/beat.json`, never the log; `GET …/:id/graph`
+returns steps and their data edges. `reflect: {by, every}` runs an engine-owned step every
+`every` minutes that may abort stuck steps or escalate to the owner.
+
+**Locks and politeness.** `locks` name machine resources shared by every runner on the host:
+flock pools under `$EXPEDITION_LOCK_DIR ?? ~/.expedition/locks`, freed by the kernel when a
+runner dies. The app uses them only on its default stores, so a copied or test store never queues
+behind the live runtime. A `cmd` holding `build`/`gpu` runs through `agent-build` when it is on
+PATH (agent-build is then the queue; its exit 69 is a retryable queue timeout). New work starts
+only at normal memory pressure with no recorded stall.
+
+**Reads resolve at base.** A string read (`reads`, a legacy step's `reads`) resolves inside one
+detached checkout of the run's base commit (`<run>/base`); a step passed in `reads` gets its exact
+commit and diff. Behavior change: a read of a file that is uncommitted or absent at base used to
+see the live checkout (possibly another session's branch); it is now a cost-free final error.
+Commit the file or pass the step that wrote it. Legacy plans whose reads name uncommitted files
+(example 02's `reports/…`) must change; re-run the read probes after changing what a turn reads.
+
+**`continues` is a deprecated alias of `on`**: the same tree, not a resumed session (sessions key
+by cwd, attempts change cwd, and a resumed session reports usage that would bill earlier turns
+again). The flat API omits it; pass the earlier step in `reads` for continuity.
+
+Guards: `expedition-v2-fuzz` checks the ten engine invariants (budget, replay, one turn per
+attempt, log grammar, abort vs settle, surgical abort, rewrite vs start, retry bound, no leaks,
+stop is total) after every one of 60 random actions for each of 500 seeds, including mid-flight
+crashes; `EXPEDITION_FUZZ_SEED=<n>` replays a failure. `expedition-golden` pins legacy and example
+hashes, gates the standalone examples, and loads the standalone core to prove the boundary.

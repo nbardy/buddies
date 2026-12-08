@@ -1,3 +1,4 @@
+import type { UnifiedAgentEvent } from '@nbardy/agent-cli';
 import type { UsageGroup } from '@unleashd/ingest';
 import type { Provider as ProviderName } from '@unleashd/shared';
 
@@ -166,4 +167,31 @@ export function priceUsd(
   return rates
     ? { t: 'priced', usd: usdOf(g, rates) }
     : { t: 'unpriced', why: `no list price for ${provider} model ${model}` };
+}
+
+// ---- what one turn reported ----
+
+// Lives here, beside the prices, so an expedition runner with no server (expedition/cli.ts) can
+// price a turn: this module's imports are type-only. turns/run-turn.ts re-exports both.
+type TurnUsage = Extract<UnifiedAgentEvent, { type: 'usage' }>['usage'];
+export type Usage =
+  | { t: 'reported'; tokens: Tokens }
+  | { t: 'unreported'; why: string; requests: readonly TurnUsage[] };
+// Pattern: parse-dont-validate (docs/patterns.md#parse-dont-validate)
+// Aggregate billing replaces request measurements; it must never become the live context size.
+// Guard: run-turn usage classes and agent-cli's parser mapping table.
+export function turnUsage(requests: readonly TurnUsage[]): Usage {
+  const total = [...requests].reverse().find((u) => u.t === 'total');
+  const counted = total ? [total] : requests;
+  if (!counted.length) return { t: 'unreported', why: 'Harness reported no usage', requests };
+  const tokens: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 };
+  for (const u of counted) {
+    if (u.tokens.t === 'unreported') return { ...u.tokens, requests };
+    tokens.input += u.tokens.input;
+    tokens.output += u.tokens.output;
+    tokens.cacheRead += u.tokens.cacheRead;
+    tokens.cacheWrite += u.tokens.cacheWrite5m + u.tokens.cacheWrite1h;
+    tokens.cacheWrite1H += u.tokens.cacheWrite1h;
+  }
+  return { t: 'reported', tokens };
 }

@@ -33,10 +33,7 @@ export type ReflectConfig = {
   usd?: number;
 };
 
-export type DoneCriterion =
-  | { check: string }
-  | { review: string; by: string }
-  | { owner: string };
+export type DoneCriterion = { check: string } | { review: string; by: string } | { owner: string };
 
 export type Contract = {
   goal: string;
@@ -238,7 +235,9 @@ export type InboxCommand =
   | { id: string; do: 'continue'; why: string }
   | { id: string; do: 'stop'; why: string; keepWorktrees?: boolean };
 
-export type InboxReply = { id: string; ok: true; view?: unknown } | { id: string; ok: false; error: string };
+export type InboxReply =
+  | { id: string; ok: true; view?: unknown }
+  | { id: string; ok: false; error: string };
 
 export type GraphNode = {
   sid: string;
@@ -260,13 +259,7 @@ export type Ports = CallDeps & {
   root: string;
   gate: ExecutionGate;
   locks?: Locks;
-  wake?(
-    id: string,
-    buddyId: string,
-    question: string,
-    folder: string,
-    key: string
-  ): Promise<void>;
+  wake?(id: string, buddyId: string, question: string, folder: string, key: string): Promise<void>;
   openDiscussion?(
     id: string,
     workspaceId: string,

@@ -32,7 +32,7 @@ import {
   openBuddiesCore,
 } from './buddies/core';
 import { createBuddyEvents } from './buddies/events';
-import { admitExecution, decideExecutionGate } from './buddies/execution-gate';
+import { BUDDY_EXECUTION_ENV, admitExecution, decideExecutionGate } from './buddies/execution-gate';
 import { createGrants } from './buddies/grants';
 import { type McpEndpoint, startMcpEndpoint } from './buddies/mcp';
 import { createMemoryReviewer } from './buddies/memory-review';
@@ -74,7 +74,9 @@ import { replaceRuntimeConfig } from './conversations/runtime-config';
 import { devPorts } from './dev-ports';
 import { modelOf } from './expedition/call';
 import { createExpeditions } from './expedition/engine';
+import { flockLocks } from './expedition/locks';
 import { manager, managerDiscussion } from './expedition/manager';
+import { type Labelled, setLabelled } from './expedition/ports';
 import { registerExpeditionRoutes } from './expedition/routes';
 import { registerConversationRoutes } from './http/conversation-routes';
 import { registerCoreRoutes } from './http/core-routes';
@@ -354,9 +356,17 @@ const backgroundWork = new BackgroundWork();
 const buddyGrants = createGrants({ ttlMs: TURN_MAX_RUNTIME_MS });
 const buddyBriefings = createBriefings(buddiesCore, () => installedAgent());
 let buddyMcp: McpEndpoint | null = null;
+// The expedition core imports no observability; its timers get the stall labeller from here.
+// (The observability signature is narrower than Labelled, so the widening needs a cast.)
+setLabelled(labelled as Labelled);
+// Machine-wide flock pools only on the owner's default stores: a copied or test store must not
+// queue behind (or block) the live runtime's build/gpu slots. Otherwise in-process memory locks.
+const defaultStores =
+  decideExecutionGate({ ...process.env, [BUDDY_EXECUTION_ENV]: undefined }).t === 'enabled';
 const expeditions = createExpeditions({
   root: path.join(APP_DATA_DIR, 'expedition-runs'),
   gate: EXECUTION_GATE,
+  locks: defaultStores ? flockLocks() : undefined,
   runTurn: (r) => runTurn(r),
   cancelTurn: (key) => cancelTurn(key),
   resolve: async (who) => {

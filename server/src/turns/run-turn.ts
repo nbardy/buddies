@@ -2,17 +2,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { TurnCapabilities, UnifiedAgentEvent } from '@nbardy/agent-cli';
+import type { TurnCapabilities } from '@nbardy/agent-cli';
 import { ProviderSchema, type ResolvedExecutionConfig } from '@unleashd/shared';
 import type { ConversationRegistry } from '../application/context';
 import type { ConversationRecordStore } from '../conversations/config-records';
 import type { ConversationConstructor, ConversationRuntime } from '../conversations/runtime';
-import type { Tokens } from '../providers/pricing';
+import { type Usage, turnUsage } from '../providers/pricing';
 import type { ExecutionOutcome } from './execution-state';
 import { volatileCarrier } from './intake';
 import { ChatTurnPolicy, type PolicyAdoption, type TurnPolicy } from './policy';
 
-type TurnUsage = Extract<UnifiedAgentEvent, { type: 'usage' }>['usage'];
+// turnUsage moved beside the prices so the standalone expedition runner needs no server import.
+export { type Usage, turnUsage } from '../providers/pricing';
 export type RunTurnRequest = {
   key: string;
   provider: string;
@@ -24,9 +25,6 @@ export type RunTurnRequest = {
   maxRuntimeMs: number;
   title: string;
 };
-export type Usage =
-  | { t: 'reported'; tokens: Tokens }
-  | { t: 'unreported'; why: string; requests: readonly TurnUsage[] };
 export type RunTurnOutcome = (
   | { t: 'complete'; text: string }
   | { t: 'failed'; cause: string; detail: string }
@@ -40,24 +38,6 @@ type Call = { request: RunTurnRequest; conversationId: string } & (
   | { t: 'settled'; outcome: RunTurnOutcome }
 );
 export class TurnKeyConflictError extends Error {}
-// Pattern: parse-dont-validate (docs/patterns.md#parse-dont-validate)
-// Aggregate billing replaces request measurements; it must never become the live context size.
-// Guard: run-turn usage classes and agent-cli's parser mapping table.
-export function turnUsage(requests: readonly TurnUsage[]): Usage {
-  const total = [...requests].reverse().find((u) => u.t === 'total');
-  const counted = total ? [total] : requests;
-  if (!counted.length) return { t: 'unreported', why: 'Harness reported no usage', requests };
-  const tokens: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 };
-  for (const u of counted) {
-    if (u.tokens.t === 'unreported') return { ...u.tokens, requests };
-    tokens.input += u.tokens.input;
-    tokens.output += u.tokens.output;
-    tokens.cacheRead += u.tokens.cacheRead;
-    tokens.cacheWrite += u.tokens.cacheWrite5m + u.tokens.cacheWrite1h;
-    tokens.cacheWrite1H += u.tokens.cacheWrite1h;
-  }
-  return { t: 'reported', tokens };
-}
 // Pattern: sum-types (docs/patterns.md#sum-types)
 class RunTurnPolicy extends ChatTurnPolicy {
   override readonly acceptsUserInput = false;

@@ -22,18 +22,46 @@ registerHooks({
     return next(specifier, context);
   },
 });
+// A plan is replayed from its log, so anything that differs between two runs of the same source
+// would fork the replay. Installed after the library import (author.ts and zod call none of these)
+// and in the gates dry run too. Guard: expedition-author "determinism guard".
+function guardDeterminism() {
+  const refuse = (name) => () => {
+    throw new Error(`${name} is nondeterministic: a replay would diverge. Get it from a step.`);
+  };
+  const lock = (target, key, value) =>
+    Object.defineProperty(target, key, { value, writable: false, configurable: false });
+  lock(Math, 'random', refuse('Math.random'));
+  const RealDate = Date;
+  lock(RealDate, 'now', refuse('Date.now'));
+  // new Date(ms), new Date('2026-01-01'), Date.parse and Date.UTC stay; only the clock reads go.
+  const GuardedDate = new Proxy(RealDate, {
+    apply: refuse('Date()'),
+    construct(target, args, newTarget) {
+      if (args.length === 0) refuse('new Date()')();
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  lock(RealDate.prototype, 'constructor', GuardedDate);
+  lock(globalThis, 'Date', GuardedDate);
+  const { crypto } = globalThis;
+  lock(crypto, 'randomUUID', refuse('crypto.randomUUID'));
+  lock(crypto, 'getRandomValues', refuse('crypto.getRandomValues'));
+  lock(globalThis, 'crypto', crypto);
+}
 const threw = (message) => host.send({ t: 'error', why: message }, () => host.exit(0));
 const START = Symbol.for('expedition.start');
 try {
   await import(library);
   // The library owns IPC. Plan code gets ordinary JS, without a way to forge host messages.
   Object.defineProperty(globalThis, 'process', { value: undefined, configurable: false });
+  guardDeterminism();
   const mod = await import(pathToFileURL(file).href);
   const plan = [mod.default, mod.default?.default].find((c) => typeof c?.[START] === 'function');
   if (plan) await plan[START]();
   else
     threw(
-      'The file must `export default expedition({ contract, agents, steps, plan: async (steps, x) => ... })` from "expedition".'
+      'The file must `export default workflow({ goal, run })` or `export default expedition({ contract, agents, steps, plan })` from "expedition".'
     );
 } catch (error) {
   threw(error instanceof Error ? (error.stack ?? error.message) : String(error));

@@ -2,10 +2,14 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { labelled } from '../observability/event-loop-stall';
-import type { Message } from './author';
+import { labelled } from './ports';
+import type { Message } from './types';
 
-export const AUTHOR = path.join(__dirname, 'author.ts');
+// dist has author.js (emitted) and a copied author.ts; Node refuses to strip types under
+// node_modules, so a packaged child must load the JS (T21). src has only author.ts, run through tsx.
+export const AUTHOR = fs.existsSync(path.join(__dirname, 'author.js'))
+  ? path.join(__dirname, 'author.js')
+  : path.join(__dirname, 'author.ts');
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 // Copy only the plan source; its neighboring files are outside the child's read permission.
 export function runPlan(

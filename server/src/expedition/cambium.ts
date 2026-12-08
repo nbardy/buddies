@@ -65,3 +65,14 @@ export async function resolveBase(repo: string, override?: string) {
     line: `starts from ${name} at ${commit.slice(0, 7)}${fallback ? ': the repository has no origin default branch' : ''}, fetch ${fetched.code === 0 ? 'succeeded' : 'failed'}`,
   };
 }
+/** `git worktree list`, parsed: each checkout's path and whether it is detached. */
+export async function worktrees(repo: string) {
+  const out = await git(repo, ['worktree', 'list', '--porcelain']);
+  return out
+    .split('\n\n')
+    .map((block) => block.split('\n'))
+    .flatMap((lines) => {
+      const at = lines.find((l) => l.startsWith('worktree '));
+      return at ? [{ path: at.slice(9), detached: lines.includes('detached') }] : [];
+    });
+}

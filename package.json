@@ -57,7 +57,8 @@
   },
   "bin": {
     "unleashd": "./bin/unleashd.js",
-    "buddies": "./bin/unleashd.js"
+    "buddies": "./bin/unleashd.js",
+    "expedition": "./bin/expedition.mjs"
   },
   "files": [
     "bin",

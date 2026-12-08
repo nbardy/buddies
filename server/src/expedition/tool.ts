@@ -22,6 +22,14 @@ const Action = z.union([
   act('continue'),
   act('stop'),
   act('rewrite'),
+  z
+    .object({
+      do: z.literal('abort'),
+      id: z.string(),
+      key: z.string().min(1),
+      why: z.string().min(1),
+    })
+    .strict(),
 ]);
 type Action = z.infer<typeof Action>;
 async function handle(deps: ToolDeps, grant: BuddyGrant, action: Action): Promise<unknown> {
@@ -39,10 +47,18 @@ async function handle(deps: ToolDeps, grant: BuddyGrant, action: Action): Promis
     case 'stop':
     case 'rewrite':
       try {
-        return await host.act(action.id, grant.buddyId, action.do, action.why);
+        return await host.act(action.id, { t: 'buddy', id: grant.buddyId }, action.do, action.why);
       } catch (error) {
         return { issues: [String(error)] };
       }
+    case 'abort':
+      // The engine's abort names no Buddy, so the manager check lives here, like act's.
+      if (host.view(action.id).managerId !== grant.buddyId)
+        throw new Error('Only the manager may act');
+      // Sync or async, a typed error (no such running step, stopped run) returns as issues.
+      return Promise.resolve()
+        .then(() => host.abort(action.id, action.key, 'reflect', action.why))
+        .catch((error: unknown) => ({ issues: [String(error)] }));
     case 'propose': {
       host.allowed();
       const workspace = (await deps.core.listWorkspaces()).find((w) => w.id === grant.workspaceId);
@@ -119,7 +135,7 @@ async function handle(deps: ToolDeps, grant: BuddyGrant, action: Action): Promis
 }
 export const EXPEDITION_TOOL = {
   writes: true,
-  description: `Expeditions: propose {file} checks an absolute workspace plan (repo-relative with at:'base', from origin/HEAD) and posts an owner Launch card; list, status {id} read. Only the owner launches. The contract's manager Buddy may continue|stop|rewrite {id,why}; edit the run's plan.expedition.ts before rewrite, then fix gate issues in this turn. Revising the goal, rules, completion criteria or autoApply requests one owner decision on this run. A follow-up on a completed run always requires owner approval before its original deadline. Stopped runs stay closed. The budget, deadline, repository and manager stay fixed.
+  description: `Expeditions: propose {file} checks an absolute workspace plan (repo-relative with at:'base', from origin/HEAD) and posts an owner Launch card; list, status {id} read. Only the owner launches. The contract's manager Buddy may continue|stop|rewrite {id,why}, or abort {id,key,why} one running step while the rest run on; edit the run's plan.expedition.ts before rewrite, then fix gate issues in this turn. Revising goal, rules, done or autoApply asks the owner once. Reopening a met run needs owner approval before its deadline. Stopped runs stay closed. The budget, deadline, repository and manager stay fixed.
 Import {expedition,step} from 'expedition', zod for schemas. export default expedition({contract,agents,steps,plan:async(steps,x)=>held}).
 contract:{goal,leader:'buddy:<id>',repo,budget:{usd,hours},rules,done:[{check}|{review,by}|{owner}]}; optional base (ref/commit),pools,autoApply,call,leaderWake,doneReview. agents:{name:spec|{use:spec,usd?,minutes?}}; spec=harness:model[:effort] or buddy:<id>.
 steps:{by,brief,returns?,item?,reads?,web?,checkout?,needs?,judge?,usd?,minutes?} or {run,returns?,item?,minutes?,needs?}. judge:{check}|{review,by}. brief/check/run: text or item=>text. step({...}) infers item callbacks; item needs string id. await name(item?,{id?,reads?,on?,continues?}) requires pass; .try returns passed|failed|errored|cancelled|refused. Use promises and loops. x.ask(q),x.confirm(q),x.checkin(q). Return a passed result. Examples: docs/expeditions/examples/.`,
