@@ -5,7 +5,6 @@ import type { ExpeditionRef, ExpeditionResult } from '@unleashd/shared';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
-// Conversion is a runtime walk; avoid instantiating Zod's type graph twice.
 const toJsonSchema = zodToJsonSchema as unknown as (schema: unknown) => object;
 const defaultReport = z.object({ summary: z.string(), files: z.array(z.string()) }).strict();
 
@@ -19,26 +18,8 @@ export type Result<T = unknown> =
   | Exclude<ExpeditionResult, { out: unknown }>
   | { t: 'passed'; out: T; ref: ExpeditionRef }
   | { t: 'failed'; out: T; ref: ExpeditionRef; why?: string };
-
-export type DoneCriterion =
-  | { check: string }
-  | { review: string | FileRef; by: string }
-  | { owner: string };
-
-export type Contract = {
-  goal: string;
-  leader: string;
-  repo: string;
-  base?: string;
-  budget: { usd: number; hours: number };
-  rules: string[];
-  done: DoneCriterion[];
-  pools: Record<string, number>;
-  call: { usd: number; minutes: number };
-  doneReview?: { usd: number; minutes: number };
-  contextFiles: string[];
-  unkeyedContext: string[];
-};
+export type Judge = { check: string } | { review: string | FileRef; by: string };
+export type DoneCriterion = Judge | { owner: string };
 
 export type WorkflowConfig = {
   goal: string;
@@ -54,6 +35,25 @@ export type WorkflowConfig = {
   contextFiles?: string[];
   unkeyedContext?: string[];
   run(): Promise<unknown>;
+};
+
+export type Contract = Required<
+  Pick<
+    WorkflowConfig,
+    | 'goal'
+    | 'leader'
+    | 'repo'
+    | 'budget'
+    | 'rules'
+    | 'done'
+    | 'pools'
+    | 'contextFiles'
+    | 'unkeyedContext'
+  >
+> & {
+  base?: string;
+  call: { usd: number; minutes: number };
+  doneReview?: { usd: number; minutes: number };
 };
 
 export type Call = {
@@ -75,7 +75,7 @@ export type Call = {
       checkout: boolean;
       context?: string[];
       unkeyed?: string[];
-      judge?: { check: string } | { review: string | FileRef; by: string };
+      judge?: Judge;
     }
   | { t: 'command'; command: string }
   | { t: 'question'; question: string; kind: 'text' | 'confirm' }
@@ -105,9 +105,8 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
   usd?: number;
   minutes?: number;
   retries?: number;
-  judge?: { check: string } | { review: string | FileRef; by: string };
+  judge?: Judge;
 };
-
 export type CmdOpts<O extends z.ZodTypeAny = typeof defaultReport> = {
   on?: Held<unknown>;
   locks?: readonly string[];
@@ -116,21 +115,16 @@ export type CmdOpts<O extends z.ZodTypeAny = typeof defaultReport> = {
   returns?: O;
 };
 
-export type RunContext = {
-  contract: Contract;
-  dispatch(call: Call): Promise<ExpeditionResult>;
-};
-
+export type RunContext = { contract: Contract; dispatch(call: Call): Promise<ExpeditionResult> };
 const ctx = new AsyncLocalStorage<RunContext>();
-const current = (): RunContext => {
+const host = () => {
   const c = ctx.getStore();
   if (!c) throw new Error('Expedition step called outside workflow run()');
   return c;
 };
-export const runInContext = <T>(host: RunContext, fn: () => Promise<T>): Promise<T> =>
-  ctx.run(host, fn);
+export const runInContext = <T>(h: RunContext, fn: () => Promise<T>) => ctx.run(h, fn);
 
-const MODE_DIRECTIVE: Record<Mode, { checkout: boolean; locks: string[]; suffix?: string }> = {
+const MODES: Record<Mode, { checkout: boolean; locks: string[]; suffix?: string }> = {
   read: { checkout: false, locks: [] },
   write: { checkout: true, locks: [] },
   'code-only': {
@@ -146,134 +140,120 @@ const MODE_DIRECTIVE: Record<Mode, { checkout: boolean; locks: string[]; suffix?
   },
 };
 
-async function runAgent<O extends z.ZodTypeAny = typeof defaultReport>(
-  key: string,
-  spec: AgentSpec<O>
+async function callTyped<O extends z.ZodTypeAny>(
+  call: Call,
+  schema: O
 ): Promise<Result<z.output<O>>> {
-  const host = current();
-  const mode = MODE_DIRECTIVE[spec.mode ?? 'read'];
-  const schema = (spec.returns ?? defaultReport) as O;
-  const staticReads = (spec.reads ?? []).filter((r): r is string => typeof r === 'string');
-  const heldReads = (spec.reads ?? []).filter((r) => typeof r !== 'string');
-  const context = [...host.contract.contextFiles, ...(spec.contextFiles ?? [])];
-  const unkeyed = [...host.contract.unkeyedContext, ...(spec.unkeyedContext ?? [])];
-  const call: Call = {
-    t: 'agent',
-    key,
-    by: spec.by,
-    brief: spec.brief,
-    ...(mode.suffix ? { modeSuffix: mode.suffix } : {}),
-    reads: staticReads,
-    web: spec.web ?? false,
-    checkout: mode.checkout,
-    usd: spec.usd ?? host.contract.call.usd,
-    minutes: spec.minutes ?? host.contract.call.minutes,
-    needs: [...(spec.locks ?? mode.locks)],
-    inputs: {
-      ...(spec.on ? { on: spec.on } : {}),
-      ...(heldReads.length ? { reads: heldReads } : {}),
-    },
-    output: toJsonSchema(schema),
-    ...(spec.judge ? { judge: spec.judge } : {}),
-    ...(context.length ? { context } : {}),
-    ...(unkeyed.length ? { unkeyed } : {}),
-    ...(spec.retries ? { retries: spec.retries } : {}),
-  };
-  const r = await host.dispatch(call);
+  const r = await host().dispatch(call);
   if (r.t === 'passed' || r.t === 'failed') {
-    const parsed = schema.safeParse(r.out);
-    if (!parsed.success) throw new Error(`Step ${key}: ${parsed.error.message}`);
-    return { ...r, out: parsed.data } as Result<z.output<O>>;
+    const p = schema.safeParse(r.out);
+    if (!p.success) throw new Error(`Step ${call.key}: ${p.error.message}`);
+    return { ...r, out: p.data } as Result<z.output<O>>;
   }
   return r;
 }
+const requirePass = async <T>(key: string, p: Promise<Result<T>>): Promise<Passed<T>> => {
+  const r = await p;
+  if (r.t !== 'passed') throw new StepError(key, r);
+  return r;
+};
 
+const tryAgent = <O extends z.ZodTypeAny = typeof defaultReport>(key: string, s: AgentSpec<O>) => {
+  const c = host().contract,
+    m = MODES[s.mode ?? 'read'],
+    schema = (s.returns ?? defaultReport) as O;
+  const staticReads = (s.reads ?? []).filter((r): r is string => typeof r === 'string');
+  const heldReads = (s.reads ?? []).filter((r) => typeof r !== 'string');
+  const context = [...c.contextFiles, ...(s.contextFiles ?? [])];
+  const unkeyed = [...c.unkeyedContext, ...(s.unkeyedContext ?? [])];
+  return callTyped(
+    {
+      t: 'agent',
+      key,
+      by: s.by,
+      brief: s.brief,
+      ...(m.suffix ? { modeSuffix: m.suffix } : {}),
+      reads: staticReads,
+      web: s.web ?? false,
+      checkout: m.checkout,
+      usd: s.usd ?? c.call.usd,
+      minutes: s.minutes ?? c.call.minutes,
+      needs: [...(s.locks ?? m.locks)],
+      inputs: { ...(s.on ? { on: s.on } : {}), ...(heldReads.length ? { reads: heldReads } : {}) },
+      output: toJsonSchema(schema),
+      ...(s.judge ? { judge: s.judge } : {}),
+      ...(context.length ? { context } : {}),
+      ...(unkeyed.length ? { unkeyed } : {}),
+      ...(s.retries ? { retries: s.retries } : {}),
+    },
+    schema
+  );
+};
 export const agent = Object.assign(
-  async <O extends z.ZodTypeAny = typeof defaultReport>(
-    key: string,
-    spec: AgentSpec<O>
-  ): Promise<Passed<z.output<O>>> => {
-    const r = await runAgent(key, spec);
-    if (r.t !== 'passed') throw new StepError(key, r);
-    return r;
-  },
-  { try: runAgent }
+  <O extends z.ZodTypeAny = typeof defaultReport>(key: string, s: AgentSpec<O>) =>
+    requirePass(key, tryAgent(key, s)),
+  { try: tryAgent }
 );
 
-async function runCmd<O extends z.ZodTypeAny = typeof defaultReport>(
+const tryCmd = <O extends z.ZodTypeAny = typeof defaultReport>(
   key: string,
   commandText: string,
-  opts: CmdOpts<O> = {}
-): Promise<Result<z.output<O>>> {
-  const host = current();
-  const call: Call = {
-    t: 'command',
-    key,
-    command: commandText,
-    usd: 0,
-    minutes: opts.minutes ?? host.contract.call.minutes,
-    needs: [...(opts.locks ?? [])],
-    inputs: opts.on ? { on: opts.on } : {},
-    output: opts.returns ? toJsonSchema(opts.returns) : null,
-    ...(opts.retries ? { retries: opts.retries } : {}),
-  };
-  const r = await host.dispatch(call);
-  if (r.t === 'passed' || r.t === 'failed') {
-    const schema = (opts.returns ?? defaultReport) as O;
-    const parsed = schema.safeParse(r.out);
-    if (!parsed.success) throw new Error(`Step ${key}: ${parsed.error.message}`);
-    return { ...r, out: parsed.data } as Result<z.output<O>>;
-  }
-  return r;
-}
-
+  o: CmdOpts<O> = {}
+) =>
+  callTyped(
+    {
+      t: 'command',
+      key,
+      command: commandText,
+      usd: 0,
+      minutes: o.minutes ?? host().contract.call.minutes,
+      needs: [...(o.locks ?? [])],
+      inputs: o.on ? { on: o.on } : {},
+      output: o.returns ? toJsonSchema(o.returns) : null,
+      ...(o.retries ? { retries: o.retries } : {}),
+    },
+    (o.returns ?? defaultReport) as O
+  );
 export const cmd = Object.assign(
-  async <O extends z.ZodTypeAny = typeof defaultReport>(
+  <O extends z.ZodTypeAny = typeof defaultReport>(
     key: string,
     commandText: string,
-    opts?: CmdOpts<O>
-  ): Promise<Passed<z.output<O>>> => {
-    const r = await runCmd(key, commandText, opts);
-    if (r.t !== 'passed') throw new StepError(key, r);
-    return r;
-  },
-  { try: runCmd }
+    o?: CmdOpts<O>
+  ) => requirePass(key, tryCmd(key, commandText, o)),
+  { try: tryCmd }
 );
 
-async function question(q: string, kind: 'text' | 'confirm'): Promise<unknown> {
-  const r = await current().dispatch({
-    t: 'question',
-    key: `${kind}/${q}`,
-    question: q,
-    kind,
-    usd: 0,
-    minutes: 0,
-    needs: [],
-    inputs: {},
-    output: null,
-  });
-  if (r.t !== 'passed') throw new StepError(`${kind}/${q}`, r);
-  return r.out;
-}
-export const ask = async (q: string): Promise<string> =>
-  z.string().parse(await question(q, 'text'));
-export const confirm = async (q: string): Promise<boolean> =>
-  z.boolean().parse(await question(q, 'confirm'));
+const askQ = async (q: string, kind: 'text' | 'confirm') =>
+  (
+    await requirePass(
+      `${kind}/${q}`,
+      host().dispatch({
+        t: 'question',
+        key: `${kind}/${q}`,
+        question: q,
+        kind,
+        usd: 0,
+        minutes: 0,
+        needs: [],
+        inputs: {},
+        output: null,
+      }) as Promise<Result<unknown>>
+    )
+  ).out;
+export const ask = async (q: string) => z.string().parse(await askQ(q, 'text'));
+export const confirm = async (q: string) => z.boolean().parse(await askQ(q, 'confirm'));
 
-// Settles every branch before returning or throwing, so no sibling is left unawaited.
 export async function parallel<T extends readonly unknown[]>(
   ...branches: { [K in keyof T]: Promise<T[K]> | (() => Promise<T[K]>) }
 ): Promise<T> {
   const settled = await Promise.allSettled(
     branches.map((b) => (typeof b === 'function' ? (b as () => Promise<unknown>)() : b))
   );
-  const failed = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
-  if (failed) throw failed.reason;
+  const bad = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+  if (bad) throw bad.reason;
   return settled.map((s) => (s as PromiseFulfilledResult<unknown>).value) as unknown as T;
 }
 
-// Barrierless per-item streaming: each item enters stage n+1 as soon as its own stage n finishes.
-// A StepError drops that item to undefined while siblings finish; other errors rethrow after settle.
 export async function pipeline<I, A>(
   items: readonly I[],
   s1: (item: I) => Promise<A>
@@ -298,21 +278,21 @@ export async function pipeline<I, A, B, C, D>(
 ): Promise<(D | undefined)[]>;
 export async function pipeline(
   items: readonly unknown[],
-  ...stages: Array<(prev: unknown, item?: unknown) => Promise<unknown>>
-): Promise<unknown[]> {
-  let fatal: unknown;
-  let hasFatal = false;
+  ...stages: Array<(a: unknown, b?: unknown) => Promise<unknown>>
+) {
+  let fatal: unknown,
+    hasFatal = false;
   const out = await Promise.all(
     items.map(async (item) => {
       try {
-        let value: unknown = await stages[0]!(item);
-        for (let i = 1; i < stages.length; i++) value = await stages[i]!(value, item);
-        return value;
-      } catch (error) {
-        if (error instanceof StepError) return undefined;
+        let v: unknown = await stages[0]!(item);
+        for (let i = 1; i < stages.length; i++) v = await stages[i]!(v, item);
+        return v;
+      } catch (e) {
+        if (e instanceof StepError) return undefined;
         if (!hasFatal) {
           hasFatal = true;
-          fatal = error;
+          fatal = e;
         }
         return undefined;
       }
@@ -324,10 +304,9 @@ export async function pipeline(
 
 const WORKFLOW = Symbol.for('expedition.workflow');
 export type WorkflowPlan = { readonly [WORKFLOW]: WorkflowConfig };
-
 export function workflow(config: WorkflowConfig): WorkflowPlan {
-  if (!config.goal?.trim()) throw new Error('workflow() requires a non-empty goal');
-  if (typeof config.run !== 'function') throw new Error('workflow() requires a run() function');
+  if (!config.goal?.trim() || typeof config.run !== 'function')
+    throw new Error('workflow() requires goal and run()');
   return { [WORKFLOW]: config };
 }
 
@@ -359,27 +338,21 @@ export function normalizeContract(c: WorkflowConfig, defaultRepo: string): Contr
 }
 
 let hooked = false;
-function ensureImportHook(): void {
-  if (hooked) return;
-  hooked = true;
-  const selfUrl = pathToFileURL(__filename).href;
-  const req = createRequire(__filename);
-  registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === 'expedition') return { url: selfUrl, shortCircuit: true };
-      if (specifier === 'zod' || specifier.startsWith('zod/')) {
-        return { url: pathToFileURL(req.resolve(specifier)).href, shortCircuit: true };
-      }
-      return next(specifier, context);
-    },
-  });
-}
-
-// Prevent tsc (module: commonjs) from rewriting dynamic import() to require().
 const nativeImport = new Function('u', 'return import(u)') as (u: string) => Promise<unknown>;
-
 export async function loadWorkflow(filePath: string): Promise<WorkflowConfig> {
-  ensureImportHook();
+  if (!hooked) {
+    hooked = true;
+    const selfUrl = pathToFileURL(__filename).href,
+      req = createRequire(__filename);
+    registerHooks({
+      resolve(spec, context, next) {
+        if (spec === 'expedition') return { url: selfUrl, shortCircuit: true };
+        if (spec === 'zod' || spec.startsWith('zod/'))
+          return { url: pathToFileURL(req.resolve(spec)).href, shortCircuit: true };
+        return next(spec, context);
+      },
+    });
+  }
   const mod = (await nativeImport(pathToFileURL(filePath).href)) as {
     default?: WorkflowPlan & { default?: WorkflowPlan };
   };

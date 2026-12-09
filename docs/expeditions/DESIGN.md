@@ -9,7 +9,7 @@ Plans run **in-process** inside the runner (`await import(planFile)` via `AsyncL
 | File | Responsibility |
 |---|---|
 | `server/src/expedition/author.ts` | Flat authoring API: `workflow`, `agent`, `cmd`, `parallel`, barrierless `pipeline`, `ask`, `confirm`, `file`, `StepError`, `mode: 'read' \| 'code-only' \| 'verify'` |
-| `server/src/expedition/engine.ts` | Single-run in-process runner (`cache/<hash>.json`, atomic `state.json`, `events.jsonl`, `inbox/`/`outbox/`): budget admission, retries, surgical `abort`, live `rewrite` (reuses cache, joins matching in-flight work, cancels dropped steps), crash recovery |
+| `server/src/expedition/engine.ts` | Single-run in-process runner (`cache/<hash>.json`, atomic `state.json`, `events.jsonl`): budget admission, retries, surgical `abort`, live `rewrite` (reuses cache, joins matching in-flight work, cancels dropped steps), crash recovery |
 | `server/src/expedition/call.ts` | Turn execution: `cambium` write checkouts, base-pinned static `reads`, materialized `Held` commit checkouts + diffs (`READS:`), detached exact-commit `judge` (`check` / opposite-model `review`), canonical `priceUsd`, `capabilitiesOf`, `prompt`, `readAnswer`, `releaseRun` |
 | `server/src/expedition/exec.ts` | Proven final-JSON extraction, shell-free scrubbed-env commands + `agent-build` wrapping, scrubbed git + `resolveBase`, abortable `memoryLocks` and `perl` `flockLocks` |
 | `server/src/expedition/cli.ts` + `bin/expedition.mjs` | Standalone runner over `@nbardy/agent-cli` (`executeCommand` / `attachExecution` with journaled detach & adoption) and 6-command CLI (`run`, `status`, `abort`, `rewrite`, `answer`, `stop`) |
@@ -17,7 +17,7 @@ Plans run **in-process** inside the runner (`await import(planFile)` via `AsyncL
 
 ## Standalone CLI
 
-Run home defaults to `$EXPEDITION_HOME ?? ~/.expedition/runs/<id>/` (one flat folder per run, single-writer `runner.lock` + `inbox/`/`outbox/`):
+Run home defaults to `$EXPEDITION_HOME ?? ~/.expedition/runs/<id>/` (one flat folder per run, single-writer Unix socket `ctl.sock` for lock + sub-millisecond RPC):
 
 ```bash
 expedition run plan.workflow.ts [--id X] [--detach] [--json]

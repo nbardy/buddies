@@ -4,8 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const hash = (value: unknown): string =>
-  createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 
 export function writeJson(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -23,9 +22,8 @@ export function readJson<T>(file: string): T | undefined {
   }
 }
 
-// --- Final-message JSON extraction (Run 3: last fenced block, else whole text, else last complete value) ---
+// Final-message JSON extraction (Run 3): last fenced json block, else whole text, else last complete value.
 const JSON_FENCE = /```json[^\S\n]*\n([\s\S]*?)\n?```/g;
-
 export function answerValue(body: string): unknown {
   let last: string | undefined;
   for (const m of body.matchAll(JSON_FENCE)) last = m[1];
@@ -35,27 +33,26 @@ export function answerValue(body: string): unknown {
   } catch {
     let found: { value: unknown } | undefined;
     for (let i = 0; i < body.length; i++) {
-      const start = i;
-      const ch = body[i];
+      const start = i,
+        ch = body[i];
       if (i > 0 && /[\w]/.test(body[i - 1]!)) continue;
       if (ch === '{' || ch === '[' || ch === '"') {
-        const stack: string[] = ch === '"' ? [] : [ch === '{' ? '}' : ']'];
-        let quoted = ch === '"';
-        let escaped = false;
+        const stack = ch === '"' ? [] : [ch === '{' ? '}' : ']'];
+        let q = ch === '"',
+          esc = false;
         for (i++; i < body.length; i++) {
           const c = body[i];
-          if (quoted) {
-            if (escaped) escaped = false;
-            else if (c === '\\') escaped = true;
+          if (q) {
+            if (esc) esc = false;
+            else if (c === '\\') esc = true;
             else if (c === '"') {
-              quoted = false;
-              if (stack.length === 0) break;
+              q = false;
+              if (!stack.length) break;
             }
-          } else if (c === '"') quoted = true;
+          } else if (c === '"') q = true;
           else if (c === '{' || c === '[') stack.push(c === '{' ? '}' : ']');
           else if (c === '}' || c === ']') {
-            if (c !== stack.pop()) break;
-            if (stack.length === 0) break;
+            if (c !== stack.pop() || !stack.length) break;
           }
         }
       } else {
@@ -75,13 +72,12 @@ export function answerValue(body: string): unknown {
   }
 }
 
-// --- Scrubbed Git + base resolution (hooks disabled so repo hooks never inherit provider keys) ---
-const GIT_ENV =
+// Scrubbed git (hooks disabled so repo hooks never inherit provider keys) + base resolution.
+const KEEP_ENV =
   /^(PATH|HOME|USER|LOGNAME|LANG|LC_ALL|TZ|TMPDIR|GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL))$/;
-
 export function exec(bin: 'git' | 'git-cambium', cwd: string, args: string[], timeout = 900_000) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => GIT_ENV.test(k)));
-  return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => KEEP_ENV.test(k)));
+  return new Promise<{ code: number; stdout: string; stderr: string }>((resolve) =>
     execFile(
       bin,
       args,
@@ -99,95 +95,88 @@ export function exec(bin: 'git' | 'git-cambium', cwd: string, args: string[], ti
           GIT_TERMINAL_PROMPT: '0',
         },
       },
-      (error, stdout, stderr) =>
-        resolve({ code: error ? -1 : 0, stdout, stderr: stderr + (error?.message ?? '') })
-    );
-  });
+      (err, stdout, stderr) =>
+        resolve({ code: err ? -1 : 0, stdout, stderr: stderr + (err?.message ?? '') })
+    )
+  );
 }
-
-export async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[]) {
   const r = await exec('git', cwd, args);
   if (r.code) throw new Error(`git ${args.join(' ')}: ${r.stderr.slice(-600)}`);
   return r.stdout.trim();
 }
-
 export async function resolveBase(repo: string, override?: string) {
   const fetched = await exec('git', repo, ['fetch', 'origin'], 15_000);
-  const recorded = () =>
+  const head = () =>
     exec('git', repo, ['rev-parse', '--symbolic-full-name', 'refs/remotes/origin/HEAD']);
-  let remote = await recorded();
+  let remote = await head();
   if (remote.code !== 0) {
     await exec('git', repo, ['remote', 'set-head', 'origin', '--auto'], 5_000);
-    remote = await recorded();
+    remote = await head();
   }
   const fallback = !override && remote.code !== 0;
   const ref = override ?? (fallback ? 'HEAD' : remote.stdout.trim());
   const commit = await git(repo, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
-  const branch = await exec('git', repo, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const br = await exec('git', repo, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
   const name = fallback
-    ? `this folder's ${branch.code === 0 ? `current branch ${branch.stdout.trim()}` : 'detached HEAD'}`
+    ? `this folder's ${br.code === 0 ? `current branch ${br.stdout.trim()}` : 'detached HEAD'}`
     : ref.replace(/^refs\/remotes\//, '');
   return {
     commit,
-    line: `starts from ${name} at ${commit.slice(0, 7)}${fallback ? ': the repository has no origin default branch' : ''}, fetch ${fetched.code === 0 ? 'succeeded' : 'failed'}`,
+    line: `starts from ${name} at ${commit.slice(0, 7)}${fallback ? ': no origin default branch' : ''}, fetch ${fetched.code === 0 ? 'succeeded' : 'failed'}`,
   };
 }
 
-// --- Shell-free host commands with scrubbed env and optional agent-build wrapping ---
-export function argv(command: string): string[] {
+// Shell-free host commands with scrubbed env and optional agent-build wrapping.
+export function argv(cmd: string): string[] {
   const words: string[] = [];
-  let word = '',
-    quote = '',
-    started = false;
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i]!;
-    if (c === quote) {
-      quote = '';
+  let w = '',
+    q = '',
+    on = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i]!;
+    if (c === q) {
+      q = '';
       continue;
     }
-    if (quote) {
-      if (quote === '"' && /[$`]/.test(c)) throw new Error('Shell expansion is not supported');
-      word += c;
+    if (q) {
+      if (q === '"' && /[$`]/.test(c)) throw new Error('Shell expansion is not supported');
+      w += c;
       continue;
     }
     if (/\s/.test(c)) {
-      if (started) words.push(word);
-      word = '';
-      started = false;
+      if (on) words.push(w);
+      w = '';
+      on = false;
     } else if (c === '"' || c === "'") {
-      quote = c;
-      started = true;
+      q = c;
+      on = true;
     } else if (c === '\\') {
-      word += command[++i] ?? '';
-      started = true;
-    } else {
-      if (/[|&;<>`$*?()[\]\n]/.test(c)) throw new Error('Commands run without shell syntax');
-      word += c;
-      started = true;
+      w += cmd[++i] ?? '';
+      on = true;
+    } else if (/[|&;<>`$*?()[\]\n]/.test(c)) throw new Error('Commands run without shell syntax');
+    else {
+      w += c;
+      on = true;
     }
   }
-  if (quote) throw new Error('Unclosed command quote');
-  if (started) words.push(word);
+  if (q) throw new Error('Unclosed command quote');
+  if (on) words.push(w);
   if (!words.length) throw new Error('Empty command');
   return words;
 }
 
-const findBin = (name: string): string | undefined => {
-  for (const dir of [
-    ...(process.env.PATH ?? '').split(path.delimiter),
-    path.join(os.homedir(), '.local/bin'),
-  ]) {
-    if (!dir) continue;
-    const p = path.join(dir, name);
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
-    } catch {}
-  }
-  return undefined;
-};
-
-export const agentBuild = (): string | undefined => findBin('agent-build');
+const findBin = (name: string) =>
+  [...(process.env.PATH ?? '').split(path.delimiter), path.join(os.homedir(), '.local/bin')].find(
+    (d) => {
+      try {
+        fs.accessSync(path.join(d, name), fs.constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  );
 
 export async function command(
   text: string,
@@ -203,11 +192,10 @@ export async function command(
       process.env[k] ? [[k, process.env[k]]] : []
     )
   );
-  const hasBuild = locks.includes('build');
-  const hasGpu = locks.includes('gpu');
-  const ab = hasBuild || hasGpu ? agentBuild() : undefined;
-  // agent-build needs real HOME; the inner command runs with scratch HOME/TMPDIR via `env`.
-  const spawnBin = ab ?? bin!;
+  const hasBuild = locks.includes('build'),
+    hasGpu = locks.includes('gpu');
+  const abDir = hasBuild || hasGpu ? findBin('agent-build') : undefined;
+  const ab = abDir ? path.join(abDir, 'agent-build') : undefined;
   const spawnArgs = ab
     ? [
         ...(hasGpu ? ['--gpu'] : []),
@@ -227,7 +215,7 @@ export async function command(
   try {
     return await new Promise<{ code: number; stdout: string; tail: string; wrapped: boolean }>(
       (resolve, reject) => {
-        const child = spawn(spawnBin, spawnArgs, {
+        const child = spawn(ab ?? bin!, spawnArgs, {
           cwd,
           env: spawnEnv,
           detached: true,
@@ -264,7 +252,7 @@ export async function command(
   }
 }
 
-// --- Abortable resource locks: in-memory pools or OS-level flock (perl bound helper) ---
+// Abortable resource locks: in-memory pools or OS-level flock (perl bound helper).
 export type Locks = {
   acquire(
     names: readonly string[],
@@ -273,11 +261,11 @@ export type Locks = {
   ): Promise<() => void>;
 };
 const abortErr = () => Object.assign(new Error('Lock wait aborted'), { name: 'AbortError' });
-export const isAbortError = (e: unknown): boolean => e instanceof Error && e.name === 'AbortError';
+export const isAbortError = (e: unknown) => e instanceof Error && e.name === 'AbortError';
 
 export function memoryLocks(): Locks {
-  const held = new Map<string, number>();
-  const waiters = new Set<() => void>();
+  const held = new Map<string, number>(),
+    waiters = new Set<() => void>();
   return {
     acquire(names, limits, signal) {
       const unique = [...new Set(names)];
@@ -310,27 +298,10 @@ export function memoryLocks(): Locks {
   };
 }
 
-const FLOCK_PERL = String.raw`
-use strict; use Fcntl qw(:flock); use Time::HiRes qw(usleep);
-$| = 1;
-my $dir = shift @ARGV;
-while (1) {
-  my @held; my $ok = 1;
-  for my $spec (@ARGV) {
-    my ($name, $limit) = $spec =~ /^(.+):(\d+)$/ or die "bad spec $spec";
-    my $got;
-    for my $i (0 .. $limit - 1) {
-      open(my $fh, '>>', "$dir/$name.$i") or die "open $dir/$name.$i: $!";
-      if (flock($fh, LOCK_EX | LOCK_NB)) { $got = $fh; last }
-      close($fh);
-    }
-    if ($got) { push @held, $got } else { $ok = 0; last }
-  }
-  if ($ok) { print "ok\n"; while (<STDIN>) {} exit 0 }
-  close($_) for @held;
-  usleep(150000 + int(rand(100000)));
-}
-`;
+const FLOCK = String.raw`use strict; use Fcntl qw(:flock); use Time::HiRes qw(usleep); $|=1; my $d=shift @ARGV;
+while(1){my @h;my $ok=1;for my $s(@ARGV){my($n,$l)=$s=~/^(.+):(\d+)$/ or die;my $g;
+for my $i(0..$l-1){open(my $f,'>>',"$d/$n.$i") or die $!;if(flock($f,LOCK_EX|LOCK_NB)){$g=$f;last}close($f)}
+if($g){push @h,$g}else{$ok=0;last}}if($ok){print "ok\n";while(<STDIN>){}exit 0}close($_) for @h;usleep(150000+int(rand(100000)))}`;
 
 export function flockLocks(dir?: string): Locks {
   const root =
@@ -344,35 +315,32 @@ export function flockLocks(dir?: string): Locks {
       fs.mkdirSync(root, { recursive: true });
       const specs = unique.map((n) => `${n.replace(/[^A-Za-z0-9._-]/g, '_')}:${limits[n] ?? 1}`);
       return new Promise((resolve, reject) => {
-        const helper = spawn('perl', ['-e', FLOCK_PERL, root, ...specs], {
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const p = spawn('perl', ['-e', FLOCK, root, ...specs], { stdio: ['pipe', 'pipe', 'pipe'] });
         let out = '',
           err = '',
-          settled = false;
+          done = false;
         const fail = (e: Error) => {
-          if (settled) return;
-          settled = true;
+          if (done) return;
+          done = true;
           signal.removeEventListener('abort', onAbort);
-          helper.kill('SIGKILL');
+          p.kill('SIGKILL');
           reject(e);
         };
         const onAbort = () => fail(abortErr());
         signal.addEventListener('abort', onAbort, { once: true });
-        helper.on('error', fail);
-        helper.stderr.on('data', (b) => {
-          err = (err + b).slice(-1000);
+        p.on('error', fail);
+        p.stderr.on('data', (b) => {
+          err = (err + b).slice(-500);
         });
-        helper.stdout.on('data', (b) => {
+        p.stdout.on('data', (b) => {
           out += b;
-          if (settled || !out.includes('ok\n')) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          resolve(() => helper.stdin.end());
+          if (!done && out.includes('ok\n')) {
+            done = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve(() => p.stdin.end());
+          }
         });
-        helper.on('exit', (code, sig) =>
-          fail(new Error(`flock helper exited (${code ?? sig}): ${err}`))
-        );
+        p.on('exit', (c, s) => fail(new Error(`flock exited (${c ?? s}): ${err}`)));
       });
     },
   };

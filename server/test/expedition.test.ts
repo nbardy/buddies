@@ -276,6 +276,51 @@ export default workflow({
     assert.equal(st.view.status, 'met');
     assert.equal(st.view.steps.length, 2);
     assert.equal(st.graph.nodes.length, 2);
+
+    // Live ctl.sock RPC: start a workflow blocked on confirm(), answer it via a second CLI call.
+    const qPlan = path.join(repo, 'q.workflow.ts');
+    fs.writeFileSync(
+      qPlan,
+      `import { confirm, workflow } from 'expedition';
+export default workflow({
+  goal: 'CTL test',
+  async run() {
+    const ok = await confirm('proceed?');
+    return { ok };
+  }
+});`
+    );
+    const runner = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `const { spawn, execFileSync } = require('node:child_process');
+         const fs = require('node:fs'), path = require('node:path');
+         const env = process.env;
+         const child = spawn(process.execPath, [${JSON.stringify(bin)}, 'run', ${JSON.stringify(qPlan)}, '--id', 'c2', '--json'], { cwd: ${JSON.stringify(repo)}, env, stdio: 'pipe' });
+         const sock = path.join(${JSON.stringify(root)}, 'c2', 'ctl.sock');
+         const stateFile = path.join(${JSON.stringify(root)}, 'c2', 'state.json');
+         const wait = setInterval(() => {
+           if (!fs.existsSync(sock) || !fs.existsSync(stateFile)) return;
+           const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+           if (!state.questions['confirm/proceed?']) return;
+           clearInterval(wait);
+           execFileSync(process.execPath, [${JSON.stringify(bin)}, 'answer', 'c2', 'confirm/proceed?', 'true', '--json'], { cwd: ${JSON.stringify(repo)}, env });
+         }, 50);
+         child.on('exit', (code) => { clearInterval(wait); process.exit(code ?? 1); });`,
+      ],
+      { cwd: repo, env, encoding: 'utf8', timeout: 15_000 }
+    );
+    assert.equal(runner.status, 0, runner.stderr);
+    const st2 = JSON.parse(
+      execFileSync(process.execPath, [bin, 'status', 'c2', '--json'], {
+        cwd: repo,
+        env,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(st2.view.status, 'met');
+    assert.equal(fs.existsSync(path.join(root, 'c2', 'ctl.sock')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

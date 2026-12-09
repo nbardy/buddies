@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { parseArgs } from 'node:util';
 import {
   type ExecuteCommandRequest,
   type ExecutionHandle,
@@ -16,144 +17,118 @@ import {
 import { priceUsd, turnUsage } from '../providers/pricing';
 import type { RunTurnOutcome, RunTurnRequest } from '../turns/run-turn';
 import { type Beat, type CallDeps, modelOf } from './call';
-import {
-  type InboxCommand,
-  type InboxReply,
-  createExpeditions,
-  graphOfState,
-  readState,
-  viewOfState,
-} from './engine';
+import { type CtlCommand, createExpeditions, graphOfState, readState, viewOfState } from './engine';
 import { exec, flockLocks, hash, readJson, writeJson } from './exec';
 
-// --- Standalone turn runner over @nbardy/agent-cli (journaled detach & adoption, zero Buddies server) ---
-type Started = { request: RunTurnRequest; conversationId: string; startedAt: number };
-type Stopping = { why: 'cancel' | 'timeout' };
-
-async function followTurn(
-  handle: ExecutionHandle,
-  beat: ((b: Beat) => void) | undefined,
-  seat: { provider: string; model: string }
-) {
-  let text = '',
-    final: string | undefined,
-    error: string | undefined,
-    tools = 0,
-    last: string | undefined;
-  const usages: Extract<UnifiedAgentEvent, { type: 'usage' }>['usage'][] = [];
-  const pulse = () => {
-    const usage = turnUsage(usages);
-    const priced =
-      usage.t === 'reported'
-        ? priceUsd(seat.provider as Parameters<typeof priceUsd>[0], seat.model, {
-            ...usage.tokens,
-            reportedCostUsd: 0,
-          })
-        : undefined;
-    beat?.({
-      at: Date.now(),
-      phase: 'running',
-      pid: handle.pid,
-      tools,
-      ...(usage.t === 'reported'
-        ? {
-            tokens: {
-              in: usage.tokens.input + usage.tokens.cacheRead + usage.tokens.cacheWrite,
-              out: usage.tokens.output,
-            },
-          }
-        : {}),
-      ...(priced?.t === 'priced' ? { usd: priced.usd } : {}),
-      ...(last ? { last } : {}),
-    });
-  };
-  pulse();
-  for await (const e of handle.events) {
-    if (e.type === 'text.delta') {
-      text += e.text;
-      last = text.slice(-160).trim();
-      pulse();
-    } else if (e.type === 'tool.use') {
-      if (e.phase !== 'completed') tools++;
-      last = (e.displayText ?? e.name).slice(0, 160);
-      pulse();
-    } else if (e.type === 'usage') {
-      usages.push(e.usage);
-      pulse();
-    } else if (e.type === 'error') error = e.message;
-    else if (e.type === 'turn.complete' && e.text !== undefined) final = e.text;
-  }
-  const completion = await handle.completed;
-  return { completion, text: final ?? text, error, usage: turnUsage(usages) };
-}
-
+// Standalone turn runner over @nbardy/agent-cli: journalDir gives detach & adoption for free.
 export function createStandaloneDeps(runFolder: string): CallDeps {
   const root = path.join(runFolder, 'turns');
-  const active = new Map<string, { promise?: Promise<RunTurnOutcome>; handle?: ExecutionHandle }>();
+  const live = new Map<string, { handle?: ExecutionHandle; promise?: Promise<RunTurnOutcome> }>();
   const dir = (key: string) => path.join(root, createHash('sha256').update(key).digest('hex'));
-  const settle = (key: string, outcome: RunTurnOutcome) => {
-    const existing = readJson<RunTurnOutcome>(path.join(dir(key), 'outcome.json'));
-    if (existing) return existing;
-    writeJson(path.join(dir(key), 'outcome.json'), outcome);
-    return outcome;
+  const settle = (key: string, o: RunTurnOutcome) => {
+    const file = path.join(dir(key), 'outcome.json');
+    const prev = readJson<RunTurnOutcome>(file);
+    if (prev) return prev;
+    writeJson(file, o);
+    return o;
   };
-  const fail = (s: Started, cause: string, detail: string) =>
-    settle(s.request.key, {
-      t: 'failed',
-      cause,
-      detail,
-      usage: turnUsage([]),
-      conversationId: s.conversationId,
-    });
 
   async function drive(
-    s: Started,
+    r: RunTurnRequest,
+    convId: string,
     entry: { handle?: ExecutionHandle },
     beat?: (b: Beat) => void
   ): Promise<RunTurnOutcome> {
-    const r = s.request,
-      at = dir(r.key),
+    const at = dir(r.key),
       journal = path.join(at, 'journal');
     let handle: ExecutionHandle;
-    if (readPid(journal) !== null) handle = attachExecution(journal);
-    else if (fs.existsSync(path.join(at, 'spawning')))
-      return fail(s, 'runner_lost', 'Runner stopped before journaled pid was written');
-    else {
-      fs.writeFileSync(path.join(at, 'spawning'), '');
-      try {
-        handle = executeCommand({
-          harness: r.provider,
-          mode: 'conversation',
-          prompt: r.prompt,
-          cwd: r.cwd,
-          model: r.model,
-          ...(r.effort ? { reasoningEffort: r.effort } : {}),
-          ...(r.capabilities ? { capabilities: r.capabilities } : { yolo: false }),
-          journalDir: journal,
-        } as ExecuteCommandRequest);
-      } catch (e) {
-        return fail(s, 'spawn_failed', String(e));
-      }
+    try {
+      handle =
+        readPid(journal) !== null
+          ? attachExecution(journal)
+          : executeCommand({
+              harness: r.provider,
+              mode: 'conversation',
+              prompt: r.prompt,
+              cwd: r.cwd,
+              model: r.model,
+              ...(r.effort ? { reasoningEffort: r.effort } : {}),
+              ...(r.capabilities ? { capabilities: r.capabilities } : { yolo: false }),
+              journalDir: journal,
+            } as ExecuteCommandRequest);
+    } catch (e) {
+      return settle(r.key, {
+        t: 'failed',
+        cause: 'spawn_failed',
+        detail: String(e),
+        usage: turnUsage([]),
+        conversationId: convId,
+      });
     }
     entry.handle = handle;
-    const timer = setTimeout(
-      () => {
-        writeJson(path.join(at, 'stopping.json'), { why: 'timeout' } satisfies Stopping);
-        handle.stop();
-        killExecution(handle.pid, journal);
-      },
-      Math.max(0, s.startedAt + r.maxRuntimeMs - Date.now())
-    );
+    let stopWhy: 'cancel' | 'timeout' | undefined;
+    const timer = setTimeout(() => {
+      stopWhy = 'timeout';
+      handle.stop();
+      killExecution(handle.pid, journal);
+    }, r.maxRuntimeMs);
+    let text = '',
+      final: string | undefined,
+      err: string | undefined,
+      tools = 0,
+      last: string | undefined;
+    const usages: Extract<UnifiedAgentEvent, { type: 'usage' }>['usage'][] = [];
+    const pulse = () => {
+      const u = turnUsage(usages);
+      const p =
+        u.t === 'reported'
+          ? priceUsd(r.provider as Parameters<typeof priceUsd>[0], r.model, {
+              ...u.tokens,
+              reportedCostUsd: 0,
+            })
+          : undefined;
+      beat?.({
+        at: Date.now(),
+        phase: 'running',
+        pid: handle.pid,
+        tools,
+        ...(u.t === 'reported'
+          ? {
+              tokens: {
+                in: u.tokens.input + u.tokens.cacheRead + u.tokens.cacheWrite,
+                out: u.tokens.output,
+              },
+            }
+          : {}),
+        ...(p?.t === 'priced' ? { usd: p.usd } : {}),
+        ...(last ? { last } : {}),
+      });
+    };
     try {
-      const seen = await followTurn(handle, beat, r);
-      const stopping = readJson<Stopping>(path.join(at, 'stopping.json'));
-      const base = { usage: seen.usage, conversationId: s.conversationId };
-      const { reason } = seen.completion;
+      pulse();
+      for await (const e of handle.events) {
+        if (e.type === 'text.delta') {
+          text += e.text;
+          last = text.slice(-160).trim();
+          pulse();
+        } else if (e.type === 'tool.use') {
+          if (e.phase !== 'completed') tools++;
+          last = (e.displayText ?? e.name).slice(0, 160);
+          pulse();
+        } else if (e.type === 'usage') {
+          usages.push(e.usage);
+          pulse();
+        } else if (e.type === 'error') err = e.message;
+        else if (e.type === 'turn.complete' && e.text !== undefined) final = e.text;
+      }
+      const { reason } = await handle.completed;
+      const base = { usage: turnUsage(usages), conversationId: convId };
+      if (fs.existsSync(path.join(at, 'cancelled'))) stopWhy = 'cancel';
       return settle(
         r.key,
-        stopping?.why === 'cancel'
+        stopWhy === 'cancel'
           ? { t: 'cancelled', ...base }
-          : stopping?.why === 'timeout'
+          : stopWhy === 'timeout'
             ? {
                 t: 'failed',
                 cause: 'max_runtime_timeout',
@@ -161,16 +136,22 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
                 ...base,
               }
             : reason === 'success'
-              ? { t: 'complete', text: seen.text, ...base }
+              ? { t: 'complete', text: final ?? text, ...base }
               : {
                   t: 'failed',
                   cause: reason === 'out_of_tokens' ? 'out_of_tokens' : 'process_exit',
-                  detail: seen.error ?? reason,
+                  detail: err ?? reason,
                   ...base,
                 }
       );
     } catch (e) {
-      return fail(s, 'runner_lost', `Lost execution journal: ${e}`);
+      return settle(r.key, {
+        t: 'failed',
+        cause: 'runner_lost',
+        detail: String(e),
+        usage: turnUsage([]),
+        conversationId: convId,
+      });
     } finally {
       clearTimeout(timer);
     }
@@ -180,133 +161,119 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
     async resolve(who) {
       if (who.startsWith('buddy:'))
         throw new Error(
-          `${who}: standalone expedition has no Buddies; use claude:<model>, codex:<model>, or gemini:<model>.`
+          `${who}: standalone mode needs a concrete seat (claude:*, codex:*, gemini:*).`
         );
       return modelOf(who);
     },
-    async runTurn(request, beat) {
-      const r = JSON.parse(JSON.stringify(request)) as RunTurnRequest;
-      const at = dir(r.key);
-      const started = readJson<Started>(path.join(at, 'request.json'));
-      if (started && !isDeepStrictEqual(started.request, r))
-        throw new Error(`Different request for turn key ${r.key}`);
-      const live = active.get(r.key);
-      if (live?.promise) return live.promise;
-      const done = readJson<RunTurnOutcome>(path.join(at, 'outcome.json'));
+    async runTurn(r, beat) {
+      const existing = live.get(r.key);
+      if (existing?.promise) return existing.promise;
+      const done = readJson<RunTurnOutcome>(path.join(dir(r.key), 'outcome.json'));
       if (done) return done;
-      const s = started ?? { request: r, conversationId: randomUUID(), startedAt: Date.now() };
-      if (!started) writeJson(path.join(at, 'request.json'), s);
-      const entry: { promise?: Promise<RunTurnOutcome>; handle?: ExecutionHandle } = {};
-      active.set(r.key, entry);
-      entry.promise = drive(s, entry, beat).finally(() => active.delete(r.key));
+      fs.mkdirSync(dir(r.key), { recursive: true, mode: 0o700 });
+      const entry: { handle?: ExecutionHandle; promise?: Promise<RunTurnOutcome> } = {};
+      live.set(r.key, entry);
+      entry.promise = drive(r, randomUUID(), entry, beat).finally(() => live.delete(r.key));
       return entry.promise;
     },
     async cancelTurn(key) {
-      const at = dir(key);
-      const started = readJson<Started>(path.join(at, 'request.json'));
-      if (!started || fs.existsSync(path.join(at, 'outcome.json'))) return;
-      writeJson(path.join(at, 'stopping.json'), { why: 'cancel' } satisfies Stopping);
-      const live = active.get(key);
-      if (live?.handle) {
-        live.handle.stop();
-        killExecution(live.handle.pid, live.handle.journalDir);
-        await live.promise?.catch(() => undefined);
+      const at = dir(key),
+        journal = path.join(at, 'journal');
+      if (!fs.existsSync(at) || fs.existsSync(path.join(at, 'outcome.json'))) return;
+      fs.writeFileSync(path.join(at, 'cancelled'), '');
+      const e = live.get(key);
+      if (e?.handle) {
+        e.handle.stop();
+        killExecution(e.handle.pid, journal);
+        await e.promise?.catch(() => {});
         return;
       }
-      const journal = path.join(at, 'journal');
       const pid = readPid(journal);
       if (pid !== null) killExecution(pid, journal);
-      settle(key, { t: 'cancelled', usage: turnUsage([]), conversationId: started.conversationId });
+      settle(key, { t: 'cancelled', usage: turnUsage([]), conversationId: randomUUID() });
     },
   };
 }
 
-// --- Single-writer runner lock + inbox client ---
-const TRY_LOCK = String.raw`
-use strict; use Fcntl qw(:flock);
-$| = 1;
-open(my $fh, '>>', $ARGV[0]) or die "open: $!";
-if (flock($fh, LOCK_EX | LOCK_NB)) { print "ok\n"; while (<STDIN>) {} exit 0 }
-print "busy\n"; exit 0;
-`;
+// Single-writer Unix domain socket (<run>/ctl.sock): acts as both the runner lock and <1 ms RPC channel.
+const sockPath = (folder: string) => path.join(folder, 'ctl.sock');
 
-function tryRunnerLock(
-  lockFile: string
-): Promise<{ held: true; release(): void } | { held: false }> {
-  fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
-  return new Promise((resolve, reject) => {
-    const p = spawn('perl', ['-e', TRY_LOCK, lockFile], { stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '';
-    p.on('error', reject);
-    p.stdout.on('data', (b) => {
-      out += b;
-      if (out.includes('ok\n')) resolve({ held: true, release: () => p.stdin.end() });
-      else if (out.includes('busy\n')) {
-        p.stdin.end();
-        resolve({ held: false });
+function ctlRequest(
+  folder: string,
+  cmd: CtlCommand
+): Promise<{ ok: boolean; view?: unknown; error?: string } | null> {
+  return new Promise((resolve) => {
+    const s = net.createConnection(sockPath(folder));
+    let buf = '';
+    s.on('error', () => resolve(null));
+    s.on('connect', () => s.end(`${JSON.stringify(cmd)}\n`));
+    s.on('data', (b) => {
+      buf += b;
+    });
+    s.on('end', () => {
+      try {
+        resolve(JSON.parse(buf.trim()));
+      } catch {
+        resolve({ ok: false, error: 'Invalid ctl reply' });
       }
     });
   });
 }
 
-async function sendInbox(
+async function bindCtl(
   folder: string,
-  cmd: InboxCommand,
-  timeoutMs = 30_000
-): Promise<InboxReply> {
-  const inbox = path.join(folder, 'inbox'),
-    outbox = path.join(folder, 'outbox');
-  fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(outbox, { recursive: true, mode: 0o700 });
-  writeJson(path.join(inbox, `${Date.now()}-${cmd.id}.json`), cmd);
-  const replyFile = path.join(outbox, `${cmd.id}.json`);
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const r = readJson<InboxReply>(replyFile);
-    if (r) {
-      fs.rmSync(replyFile, { force: true });
-      return r;
-    }
-    await new Promise((res) => setTimeout(res, 100));
+  onCmd: (cmd: CtlCommand) => Promise<unknown>
+): Promise<() => void> {
+  const sp = sockPath(folder);
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(sp)) {
+    const alive = await new Promise<boolean>((r) => {
+      const c = net.createConnection(sp);
+      c.on('connect', () => {
+        c.end();
+        r(true);
+      });
+      c.on('error', () => r(false));
+    });
+    if (alive) throw new Error(`Expedition already has an active runner (${sp})`);
+    fs.rmSync(sp, { force: true });
   }
-  throw new Error(`Timed out waiting for runner reply to ${cmd.do}`);
+  const srv = net.createServer((conn) => {
+    let buf = '';
+    conn.on('data', (b) => {
+      buf += b;
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      void Promise.resolve()
+        .then(() => onCmd(JSON.parse(buf.slice(0, nl)) as CtlCommand))
+        .then((res) => conn.end(`${JSON.stringify(res)}\n`))
+        .catch((e) => conn.end(`${JSON.stringify({ ok: false, error: String(e) })}\n`));
+    });
+  });
+  await new Promise<void>((res, rej) => {
+    srv.once('error', rej);
+    srv.listen(sp, () => res());
+  });
+  fs.chmodSync(sp, 0o600);
+  return () => {
+    srv.close();
+    fs.rmSync(sp, { force: true });
+  };
 }
 
-// --- 6-command standalone CLI: run | status | abort | rewrite | answer | stop ---
 export const runHome = (env = process.env) =>
   env.EXPEDITION_HOME ?? path.join(os.homedir(), '.expedition', 'runs');
-
-function parseFlags(args: string[]) {
-  const pos: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a.startsWith('--')) {
-      const k = a.slice(2);
-      const next = args[i + 1];
-      if (['json', 'detach', 'keep-worktrees'].includes(k) || !next || next.startsWith('--'))
-        flags[k] = true;
-      else {
-        flags[k] = next;
-        i++;
-      }
-    } else pos.push(a);
-  }
-  return { pos, flags };
-}
 
 async function stayRunning(
   host: ReturnType<typeof createExpeditions>,
   id: string,
-  release: () => void,
+  closeCtl: () => void,
   json: boolean
 ) {
-  const stopWatch = host.watchInbox(id);
   let detached = false;
   const onSig = () => {
     detached = true;
-    stopWatch();
-    release();
+    closeCtl();
     if (!json)
       console.error(
         `\nDetached from ${id}. Resume: expedition run --id ${id} | Stop: expedition stop ${id}`
@@ -318,79 +285,75 @@ async function stayRunning(
   try {
     for (;;) {
       const v = host.view(id);
-      if (['met', 'stopped'].includes(v.status)) return v;
-      await new Promise((r) => setTimeout(r, 250));
-      if (detached) return v;
+      if (['met', 'stopped'].includes(v.status) || detached) return v;
+      await new Promise((r) => setTimeout(r, 200));
     }
   } finally {
     process.off('SIGINT', onSig);
     process.off('SIGTERM', onSig);
-    stopWatch();
-    release();
+    closeCtl();
   }
 }
 
 export async function main(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
-  const { pos, flags } = parseFlags(rest);
-  const home = runHome();
-  const json = Boolean(flags.json);
-  const print = (v: unknown) =>
-    console.log(
-      json ? JSON.stringify(v, null, 2) : typeof v === 'string' ? v : JSON.stringify(v, null, 2)
-    );
-
   if (!sub || sub === 'help' || sub === '--help') {
     console.log('Usage: expedition <run|status|abort|rewrite|answer|stop> [args] [--json]');
     return 0;
   }
+  const { values: flags, positionals: pos } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      id: { type: 'string' },
+      why: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      detach: { type: 'boolean', default: false },
+      'keep-worktrees': { type: 'boolean', default: false },
+    },
+  });
+  const home = runHome(),
+    print = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
   if (sub === 'status') {
-    const id = pos[0];
-    if (!id) {
+    if (!pos[0]) {
       const ids = fs.existsSync(home)
         ? fs.readdirSync(home).filter((d) => fs.existsSync(path.join(home, d, 'state.json')))
         : [];
-      const rows = ids.map((d) => viewOfState(readState(path.join(home, d))!));
-      print(rows);
+      print(ids.map((d) => viewOfState(readState(path.join(home, d))!)));
       return 0;
     }
-    const state = readState(path.join(home, id));
-    if (!state) throw new Error(`No expedition ${id}`);
-    print({ id, view: viewOfState(state), graph: graphOfState(state) });
+    const state = readState(path.join(home, pos[0]));
+    if (!state) throw new Error(`No expedition ${pos[0]}`);
+    print({ id: pos[0], view: viewOfState(state), graph: graphOfState(state) });
     return 0;
   }
 
   if (sub === 'run') {
-    const planArg = pos[0];
-    const id = typeof flags.id === 'string' ? flags.id : randomUUID().slice(0, 8);
-    const folder = path.join(home, id);
+    const planArg = pos[0],
+      id = flags.id ?? randomUUID().slice(0, 8),
+      folder = path.join(home, id);
     if (flags.detach) {
       const child = spawn(
         process.execPath,
         [process.argv[1]!, 'run', ...(planArg ? [planArg] : []), '--id', id],
-        {
-          detached: true,
-          stdio: 'ignore',
-          env: process.env,
-        }
+        { detached: true, stdio: 'ignore', env: process.env }
       );
       child.unref();
       print({ id, detached: true, pid: child.pid });
       return 0;
     }
-    const lock = await tryRunnerLock(path.join(folder, 'runner.lock'));
-    if (!lock.held) throw new Error(`Expedition ${id} already has an active runner`);
     const host = createExpeditions({
       root: home,
       gate: { t: 'enabled' },
       locks: flockLocks(),
       ...createStandaloneDeps(folder),
     });
+    const closeCtl = await bindCtl(folder, (cmd) => host.applyCtl(id, cmd));
     try {
       if (planArg) {
-        const file = path.resolve(planArg);
-        const source = fs.readFileSync(file, 'utf8');
+        const file = path.resolve(planArg),
+          source = fs.readFileSync(file, 'utf8');
         const top = await exec('git', process.cwd(), ['rev-parse', '--show-toplevel']);
         await host.launch({
           id,
@@ -404,58 +367,53 @@ export async function main(argv: string[]): Promise<number> {
           await host.act(id, { t: 'owner' }, 'continue', 'resumed via CLI');
       }
     } catch (e) {
-      lock.release();
+      closeCtl();
       throw e;
     }
-    const finalView = await stayRunning(host, id, lock.release, json);
-    print(finalView);
-    return finalView.status === 'met' ? 0 : 1;
+    const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
+    print(v);
+    return v.status === 'met' ? 0 : 1;
   }
 
   const id = pos[0];
   if (!id) throw new Error(`expedition ${sub} requires <id>`);
   const folder = path.join(home, id);
-  const cmdId = randomUUID().slice(0, 8);
-  let cmd: InboxCommand;
-  if (sub === 'abort') {
-    const key = pos[1];
-    if (!key) throw new Error('expedition abort <id> <stepKey> [--why text]');
-    cmd = {
-      id: cmdId,
-      do: 'abort',
-      key,
-      why: typeof flags.why === 'string' ? flags.why : 'aborted via CLI',
-    };
-  } else if (sub === 'rewrite') {
-    const planFile = pos[1];
-    if (!planFile) throw new Error('expedition rewrite <id> <plan.ts> [--why text]');
-    fs.copyFileSync(path.resolve(planFile), path.join(folder, 'plan.expedition.ts'));
-    cmd = {
-      id: cmdId,
-      do: 'rewrite',
-      why: typeof flags.why === 'string' ? flags.why : 'rewritten via CLI',
-    };
-  } else if (sub === 'answer') {
-    const [, key, raw] = pos;
-    if (!key || raw === undefined) throw new Error('expedition answer <id> <questionKey> <value>');
-    const value = raw === 'true' ? true : raw === 'false' ? false : raw;
-    cmd = { id: cmdId, do: 'answer', key, value };
-  } else if (sub === 'stop') {
-    cmd = {
-      id: cmdId,
-      do: 'stop',
-      why: typeof flags.why === 'string' ? flags.why : 'stopped via CLI',
-      ...(flags['keep-worktrees'] ? { keepWorktrees: true } : {}),
-    };
-  } else {
-    throw new Error(`Unknown command: ${sub}`);
-  }
+  const cmd: CtlCommand =
+    sub === 'abort'
+      ? (() => {
+          if (!pos[1]) throw new Error('expedition abort <id> <stepKey>');
+          return { do: 'abort', key: pos[1], why: flags.why ?? 'aborted via CLI' };
+        })()
+      : sub === 'rewrite'
+        ? (() => {
+            if (!pos[1]) throw new Error('expedition rewrite <id> <plan.ts>');
+            fs.copyFileSync(path.resolve(pos[1]), path.join(folder, 'plan.expedition.ts'));
+            return { do: 'rewrite', why: flags.why ?? 'rewritten via CLI' };
+          })()
+        : sub === 'answer'
+          ? (() => {
+              if (!pos[1] || pos[2] === undefined)
+                throw new Error('expedition answer <id> <key> <value>');
+              return {
+                do: 'answer',
+                key: pos[1],
+                value: pos[2] === 'true' ? true : pos[2] === 'false' ? false : pos[2],
+              };
+            })()
+          : sub === 'stop'
+            ? {
+                do: 'stop',
+                why: flags.why ?? 'stopped via CLI',
+                ...(flags['keep-worktrees'] ? { keepWorktrees: true } : {}),
+              }
+            : (() => {
+                throw new Error(`Unknown command: ${sub}`);
+              })();
 
-  const lock = await tryRunnerLock(path.join(folder, 'runner.lock'));
-  if (!lock.held) {
-    const reply = await sendInbox(folder, cmd);
-    if (!reply.ok) throw new Error(reply.error);
-    print(reply.view ?? reply);
+  const remote = await ctlRequest(folder, cmd);
+  if (remote) {
+    if (!remote.ok) throw new Error(remote.error);
+    print(remote.view ?? remote);
     return 0;
   }
   const host = createExpeditions({
@@ -464,26 +422,27 @@ export async function main(argv: string[]): Promise<number> {
     locks: flockLocks(),
     ...createStandaloneDeps(folder),
   });
+  const closeCtl = await bindCtl(folder, (c) => host.applyCtl(id, c));
   await host.boot(id);
-  const reply = await host.applyInbox(id, cmd);
-  if (!reply.ok) {
-    lock.release();
-    throw new Error(reply.error);
+  const res = await host.applyCtl(id, cmd);
+  if (!res.ok) {
+    closeCtl();
+    throw new Error(res.error);
   }
   if (sub === 'stop' || sub === 'abort') {
-    lock.release();
-    print(reply.view ?? reply);
+    closeCtl();
+    print(res.view);
     return 0;
   }
-  const finalView = await stayRunning(host, id, lock.release, json);
-  print(finalView);
-  return finalView.status === 'met' ? 0 : 1;
+  const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
+  print(v);
+  return v.status === 'met' ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
   main(process.argv.slice(2))
-    .then((code) => {
-      process.exitCode = code;
+    .then((c) => {
+      process.exitCode = c;
     })
     .catch((e) => {
       console.error(String(e));

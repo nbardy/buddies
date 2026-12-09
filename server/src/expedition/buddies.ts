@@ -18,47 +18,44 @@ import { loadWorkflow, normalizeContract } from './author';
 import type { Expeditions } from './engine';
 import { exec, git, hash, resolveBase } from './exec';
 
-// --- HTTP routes behind the existing auth gate ---
 export function registerExpeditionRoutes(app: Express, host: Expeditions) {
-  const root = '/api/buddies/expeditions';
-  const route = (method: 'get' | 'post', sub: string, load: (req: Request) => unknown) => {
-    app[method](root + sub, async (req: Request, res: Response) => {
+  const route = (m: 'get' | 'post', sub: string, fn: (req: Request) => unknown) =>
+    app[m](`/api/buddies/expeditions${sub}`, async (req: Request, res: Response) => {
       try {
-        if (method === 'post') host.allowed();
-        res.json(await load(req));
-      } catch (error) {
-        res.status((error as { status?: number }).status ?? 409).json({ error: String(error) });
+        if (m === 'post') host.allowed();
+        res.json(await fn(req));
+      } catch (e) {
+        res.status((e as { status?: number }).status ?? 409).json({ error: String(e) });
       }
     });
-  };
-  route('get', '', (req) =>
-    host.rows().filter((r) => !req.query.workspaceId || r.workspaceId === req.query.workspaceId)
+  route('get', '', (r) =>
+    host.rows().filter((x) => !r.query.workspaceId || x.workspaceId === r.query.workspaceId)
   );
-  route('get', '/:id', (req) => host.view(String(req.params.id)));
-  route('get', '/:id/graph', (req) => host.graph(String(req.params.id)));
-  route('post', '/launch', (req) =>
-    host.launch(buddyMutations['expedition.launch'].body.parse(req.body))
+  route('get', '/:id', (r) => host.view(String(r.params.id)));
+  route('get', '/:id/graph', (r) => host.graph(String(r.params.id)));
+  route('post', '/launch', (r) =>
+    host.launch(buddyMutations['expedition.launch'].body.parse(r.body))
   );
-  route('post', '/:id/discussion', (req) => host.discussion(String(req.params.id)));
-  route('post', '/:id/answer', (req) => {
+  route('post', '/:id/discussion', (r) => host.discussion(String(r.params.id)));
+  route('post', '/:id/answer', (r) => {
     const p = z
       .object({ key: z.string(), value: z.union([z.string(), z.boolean()]) })
       .strict()
-      .parse(req.body);
-    return host.answer(String(req.params.id), p.key, p.value);
+      .parse(r.body);
+    return host.answer(String(r.params.id), p.key, p.value);
   });
-  route('post', '/:id/abort', (req) => {
+  route('post', '/:id/abort', (r) => {
     const p = z
       .object({ key: z.string().min(1), why: z.string().min(1) })
       .strict()
-      .parse(req.body);
-    return host.abort(String(req.params.id), p.key, 'owner', p.why);
+      .parse(r.body);
+    return host.abort(String(r.params.id), p.key, 'owner', p.why);
   });
 }
 
-// --- Buddy manager DM & wakeups ---
-export function managerDiscussion(core: BuddiesCore, events: BuddyEvents) {
-  return async (
+export const managerDiscussion =
+  (core: BuddiesCore, events: BuddyEvents) =>
+  async (
     id: string,
     workspaceId: string,
     buddyId: string,
@@ -73,22 +70,22 @@ export function managerDiscussion(core: BuddiesCore, events: BuddyEvents) {
       {
         kind: 'inform',
         purpose: 'expedition_chat',
-        body: `Discussion for expedition ${id}. Use expedition {action:{do:"status",id:"${id}"}}. Read ${folder}/state.json and ${folder}/plan.expedition.ts.`,
         mentions: [],
         evidence: [],
         broadcast: false,
         key: `expedition:${id}:discussion`,
+        body: `Discussion for expedition ${id}. Use expedition {action:{do:"status",id:"${id}"}}. Read ${folder}/state.json and ${folder}/plan.expedition.ts.`,
       }
     );
     if (created) await announcePost({ core, events }, OWNER, post);
     return { channelId: post.channelId, rootId: post.id };
   };
-}
 
-export function manager(core: BuddiesCore, events: BuddyEvents) {
-  return async (id: string, buddyId: string, question: string, folder: string, key: string) => {
+export const manager =
+  (core: BuddiesCore, events: BuddyEvents) =>
+  async (id: string, buddyId: string, question: string, folder: string, key: string) => {
     const self = buddyActor(buddyId);
-    const result = await core.post(
+    const { post, created } = await core.post(
       self,
       { kind: 'direct', members: [self] },
       {
@@ -101,13 +98,11 @@ export function manager(core: BuddiesCore, events: BuddyEvents) {
         body: `Expedition ${id} needs your decision: ${question}\nRead ${folder}/state.json and ${folder}/plan.expedition.ts. Act via expedition {action:{do:"continue"|"stop"|"rewrite"|"abort",id:"${id}",why}}.`,
       }
     );
-    if (result.created) await announcePost({ core, events }, OWNER, result.post);
+    if (created) await announcePost({ core, events }, OWNER, post);
   };
-}
 
-// --- Buddy MCP tool ---
-const act = <T extends 'continue' | 'stop' | 'rewrite'>(doWhat: T) =>
-  z.object({ do: z.literal(doWhat), id: z.string(), why: z.string().min(1) }).strict();
+const act = <T extends 'continue' | 'stop' | 'rewrite'>(d: T) =>
+  z.object({ do: z.literal(d), id: z.string(), why: z.string().min(1) }).strict();
 const Action = z.union([
   z
     .object({ do: z.literal('propose'), file: z.string(), at: z.literal('base').optional() })
@@ -126,20 +121,22 @@ const Action = z.union([
   act('stop'),
   act('rewrite'),
 ]);
-type Action = z.infer<typeof Action>;
 
-async function handle(deps: ToolDeps, grant: BuddyGrant, action: Action): Promise<unknown> {
-  const host = deps.expeditions;
-  if (!host) throw new Error('Expeditions unavailable');
-  const here = () => host.rows().filter((r) => r.workspaceId === grant.workspaceId);
-  if ('id' in action && !here().some((r) => r.id === action.id))
-    throw new Error('No expedition in this workspace');
-  switch (action.do) {
-    case 'list':
-      return here();
-    case 'status':
-      return host.view(action.id);
-    case 'abort': {
+export const EXPEDITION_TOOL = {
+  writes: true,
+  description: `Expeditions: propose {file} checks a workspace workflow file and posts an owner Launch card; list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.
+Import {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).
+agent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/.`,
+  schema: z.object({ action: Action }).strict(),
+  async handler(deps: ToolDeps, grant: BuddyGrant, { action }: { action: z.infer<typeof Action> }) {
+    const host = deps.expeditions;
+    if (!host) throw new Error('Expeditions unavailable');
+    const here = () => host.rows().filter((r) => r.workspaceId === grant.workspaceId);
+    if ('id' in action && !here().some((r) => r.id === action.id))
+      throw new Error('No expedition in this workspace');
+    if (action.do === 'list') return here();
+    if (action.do === 'status') return host.view(action.id);
+    if (action.do === 'abort') {
       if (host.view(action.id).managerId !== grant.buddyId)
         return { issues: ['Only the manager may act'] };
       try {
@@ -148,99 +145,83 @@ async function handle(deps: ToolDeps, grant: BuddyGrant, action: Action): Promis
         return { issues: [String(e)] };
       }
     }
-    case 'continue':
-    case 'stop':
-    case 'rewrite':
+    if (action.do !== 'propose') {
       try {
         return await host.act(action.id, { t: 'buddy', id: grant.buddyId }, action.do, action.why);
       } catch (e) {
         return { issues: [String(e)] };
       }
-    case 'propose': {
-      host.allowed();
-      const ws = (await deps.core.listWorkspaces()).find((w) => w.id === grant.workspaceId);
-      if (!ws || path.isAbsolute(action.file) === Boolean(action.at))
-        throw new Error('Use an absolute workspace file, or a repo-relative file with at:base');
-      const repo = action.at
-        ? await git(ws.rootPath, ['rev-parse', '--show-toplevel'])
-        : ws.rootPath;
-      const file = action.at ? path.resolve(repo, action.file) : fs.realpathSync(action.file);
-      const start = action.at ? await resolveBase(repo) : undefined;
-      const committed = action.at
-        ? await exec('git', repo, ['show', `${start!.commit}:${action.file}`])
-        : undefined;
-      if (committed?.code) throw new Error(committed.stderr);
-      const source = committed?.stdout ?? fs.readFileSync(file, 'utf8');
-      const tmp = path.join(os.tmpdir(), `expedition-propose-${hash(source).slice(0, 12)}.ts`);
-      fs.writeFileSync(tmp, source);
-      let contract: ReturnType<typeof normalizeContract>;
-      try {
-        contract = normalizeContract(await loadWorkflow(tmp), repo);
-      } catch (e) {
-        return { issues: [String(e)] };
-      } finally {
-        fs.rmSync(tmp, { force: true });
-      }
-      const targetRepo = contract.repo.replace(/^~(?=\/)/, os.homedir());
-      const resolvedStart =
-        start && !contract.base && targetRepo === repo
-          ? start
-          : await resolveBase(targetRepo, contract.base);
-      const proposal: ExpeditionProposal = {
-        file,
-        source: committed?.stdout,
-        hash: hash(source),
-        workspaceId: grant.workspaceId,
-        preview: {
-          goal: contract.goal,
-          leader: contract.leader,
-          repo: contract.repo,
-          start: resolvedStart,
-          budget: contract.budget,
-          costUsd: contract.call.usd,
-          firstWave: [],
-          defaults: [
-            `pools = ${JSON.stringify(contract.pools)}`,
-            `call = ${JSON.stringify(contract.call)}`,
-          ],
-        },
-      };
-      let replyToId: string | undefined;
-      let channel: Parameters<typeof deps.core.post>[1] = {
+    }
+    host.allowed();
+    const ws = (await deps.core.listWorkspaces()).find((w) => w.id === grant.workspaceId);
+    if (!ws || path.isAbsolute(action.file) === Boolean(action.at))
+      throw new Error('Use an absolute workspace file, or a repo-relative file with at:base');
+    const repo = action.at ? await git(ws.rootPath, ['rev-parse', '--show-toplevel']) : ws.rootPath;
+    const f = action.at ? path.resolve(repo, action.file) : fs.realpathSync(action.file);
+    const start = action.at ? await resolveBase(repo) : undefined;
+    const committed = action.at
+      ? await exec('git', repo, ['show', `${start!.commit}:${action.file}`])
+      : undefined;
+    if (committed?.code) throw new Error(committed.stderr);
+    const source = committed?.stdout ?? fs.readFileSync(f, 'utf8');
+    const tmp = path.join(os.tmpdir(), `expedition-propose-${hash(source).slice(0, 12)}.ts`);
+    fs.writeFileSync(tmp, source);
+    let contract: ReturnType<typeof normalizeContract>;
+    try {
+      contract = normalizeContract(await loadWorkflow(tmp), repo);
+    } catch (e) {
+      return { issues: [String(e)] };
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+    const targetRepo = contract.repo.replace(/^~(?=\/)/, os.homedir());
+    const resolvedStart =
+      start && !contract.base && targetRepo === repo
+        ? start
+        : await resolveBase(targetRepo, contract.base);
+    const proposal: ExpeditionProposal = {
+      file: f,
+      source: committed?.stdout,
+      hash: hash(source),
+      workspaceId: grant.workspaceId,
+      preview: {
+        goal: contract.goal,
+        leader: contract.leader,
+        repo: contract.repo,
+        start: resolvedStart,
+        budget: contract.budget,
+        costUsd: contract.call.usd,
+        firstWave: [],
+        defaults: [
+          `pools = ${JSON.stringify(contract.pools)}`,
+          `call = ${JSON.stringify(contract.call)}`,
+        ],
+      },
+    };
+    let replyToId: string | undefined,
+      channel: Parameters<typeof deps.core.post>[1] = {
         kind: 'direct',
         members: [grant.author, { kind: 'owner' }],
       };
-      if (grant.runId) {
-        const run = await deps.core.getRun(grant.runId);
-        if (run.input.kind === 'post' || run.input.kind === 'deliver') {
-          const post = await deps.core.getPost(grant.author, run.input.postId);
-          channel = { kind: 'id', id: post.channelId };
-          replyToId = post.rootId ?? post.id;
-        }
+    if (grant.runId) {
+      const run = await deps.core.getRun(grant.runId);
+      if (run.input.kind === 'post' || run.input.kind === 'deliver') {
+        const post = await deps.core.getPost(grant.author, run.input.postId);
+        channel = { kind: 'id', id: post.channelId };
+        replyToId = post.rootId ?? post.id;
       }
-      const posted = await deps.core.post(buddyActor(grant.buddyId), channel, {
-        kind: 'inform',
-        replyToId,
-        mentions: [],
-        broadcast: false,
-        body: `Proposed expedition: ${contract.goal}\nBudget $${contract.budget.usd}. Launch from this card.`,
-        purpose: 'expedition',
-        key: `expedition:${hash([proposal.hash, resolvedStart])}`,
-        evidence: [EXPEDITION_PROPOSAL + JSON.stringify(proposal)],
-      });
-      if (posted.created) await announcePost(deps, { kind: 'owner' }, posted.post);
-      return { ...proposal.preview, card: posted.post.id, next: 'Owner launches from the card.' };
     }
-  }
-}
-
-export const EXPEDITION_TOOL = {
-  writes: true,
-  description: `Expeditions: propose {file} checks a workspace workflow file and posts an owner Launch card; list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.
-Import {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).
-agent(key,{by,brief,mode?:'read'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/standalone/.`,
-  schema: z.object({ action: Action }).strict(),
-  handler(deps: ToolDeps, grant: BuddyGrant, { action }: { action: Action }) {
-    return handle(deps, grant, action);
+    const { post, created } = await deps.core.post(buddyActor(grant.buddyId), channel, {
+      kind: 'inform',
+      replyToId,
+      mentions: [],
+      broadcast: false,
+      purpose: 'expedition',
+      body: `Proposed expedition: ${contract.goal}\nBudget $${contract.budget.usd}. Launch from this card.`,
+      key: `expedition:${hash([proposal.hash, resolvedStart])}`,
+      evidence: [EXPEDITION_PROPOSAL + JSON.stringify(proposal)],
+    });
+    if (created) await announcePost(deps, { kind: 'owner' }, post);
+    return { ...proposal.preview, card: post.id, next: 'Owner launches from the card.' };
   },
 };

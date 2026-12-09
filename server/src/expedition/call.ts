@@ -9,7 +9,6 @@ import type { Call, Contract } from './author';
 import { answerValue, command, exec, git, hash } from './exec';
 
 const ajv = new Ajv({ strictTypes: false, strictTuples: false, validateFormats: false });
-const MAX_FILE_BYTES = 256 * 1024;
 const RETRY = new Map<string, 'transport' | 'answer'>([
   ['spawn_failed', 'transport'],
   ['server_restart', 'transport'],
@@ -41,6 +40,9 @@ export type Receipt = {
   review?: Receipt & { who: string };
   retry?: 'transport' | 'answer';
 };
+export type Turn =
+  | { t: 'read'; reads: string[]; web: boolean }
+  | { t: 'checkout'; tree: string; temp: string; reads: string[]; web: boolean; git: TurnGit };
 
 export const verdict = {
   type: 'object',
@@ -48,21 +50,18 @@ export const verdict = {
   required: ['verdict', 'why'],
   additionalProperties: false,
 };
-
 export const turnKey = (sid: string, attempt: number) =>
   attempt === 1 ? sid : hash([sid, attempt]);
-
 export const defaultCap = (c: Contract) => ({
   usd: Math.min(c.budget.usd, Math.min(1, Math.max(0.25, c.budget.usd * 0.1))),
   minutes: Math.min(c.budget.hours * 60, Math.min(20, Math.max(5, c.budget.hours * 6))),
 });
 
 export function readAnswer(body: string, schema: object): unknown {
-  const value = answerValue(body);
-  if (!ajv.validate(schema, value)) throw new Error(`Malformed answer: ${ajv.errorsText()}`);
-  return value;
+  const v = answerValue(body);
+  if (!ajv.validate(schema, v)) throw new Error(`Malformed answer: ${ajv.errorsText()}`);
+  return v;
 }
-
 export const modelOf = (who: string): Seat => {
   const m = parseModelString(who);
   if (m.t === 'invalid') throw new Error(m.why);
@@ -72,32 +71,24 @@ export const modelOf = (who: string): Seat => {
     effort: m.effort.t === 'none' ? '' : m.effort.value,
   };
 };
-
-export type Turn =
-  | { t: 'read'; reads: string[]; web: boolean }
-  | { t: 'checkout'; tree: string; temp: string; reads: string[]; web: boolean; git: TurnGit };
-
-export function capabilitiesOf(turn: Turn): TurnCapabilities {
-  return {
-    files:
-      turn.t === 'read'
-        ? { t: 'read', roots: turn.reads }
-        : {
-            t: 'write',
-            dir: turn.tree,
-            temp: turn.temp,
-            reads: turn.reads,
-            shell: 'on',
-            git: turn.git,
-          },
-    web: turn.web ? 'on' : 'off',
-    instructions: turn.t === 'read' ? 'none' : 'project',
-    agents: 'off',
-    schedule: 'off',
-    mcp: 'none',
-  };
-}
-
+export const capabilitiesOf = (turn: Turn): TurnCapabilities => ({
+  files:
+    turn.t === 'read'
+      ? { t: 'read', roots: turn.reads }
+      : {
+          t: 'write',
+          dir: turn.tree,
+          temp: turn.temp,
+          reads: turn.reads,
+          shell: 'on',
+          git: turn.git,
+        },
+  web: turn.web ? 'on' : 'off',
+  instructions: turn.t === 'read' ? 'none' : 'project',
+  agents: 'off',
+  schedule: 'off',
+  mcp: 'none',
+});
 export function prompt(
   brief: string,
   inputs: unknown,
@@ -105,13 +96,12 @@ export function prompt(
   schema: object,
   provider: string
 ): string {
-  const location =
+  const loc =
     caps.files.t === 'write'
       ? `Write and commit only in ${caps.files.dir}; private temp ${caps.files.temp}. Git commit metadata is writable. Shell chains and heredocs are allowed. Use mktemp "$TMPDIR/x.XXXXXX". Report refusals; never escape the sandbox.`
       : `Read only: ${caps.files.roots.join(', ')}. Codex: use the shell tool (exec_command, directly or through the code execution tool) to open the files before answering; the shell can read files without writing them.`;
-  return `${brief}\n\nINPUTS\n${JSON.stringify(inputs)}\n\nLIMITS (${provider})\n${location}\nWeb ${caps.web}. No helpers, scheduling, or MCP. ${caps.instructions === 'project' ? 'Load project instructions.' : 'No additional instructions requested.'}\nCodex read roots, helper exclusion, shell-off intent and global instructions are advisory. Claude checkout shell reads are advisory.\n\nANSWER FORMAT\nThe final message is your answer: LAST fenced json block, otherwise the whole message as JSON, otherwise its last complete top-level JSON value. End with JSON matching ${JSON.stringify(schema)}. Bare JSON or progress followed by JSON is allowed. Files are relative paths inside your own directory.`;
+  return `${brief}\n\nINPUTS\n${JSON.stringify(inputs)}\n\nLIMITS (${provider})\n${loc}\nWeb ${caps.web}. No helpers, scheduling, or MCP. ${caps.instructions === 'project' ? 'Load project instructions.' : 'No additional instructions requested.'}\nCodex read roots, helper exclusion, shell-off intent and global instructions are advisory. Claude checkout shell reads are advisory.\n\nANSWER FORMAT\nThe final message is your answer: LAST fenced json block, otherwise the whole message as JSON, otherwise its last complete top-level JSON value. End with JSON matching ${JSON.stringify(schema)}. Bare JSON or progress followed by JSON is allowed. Files are relative paths inside your own directory.`;
 }
-
 export async function worktreeGit(tree: string, branch: string): Promise<TurnGit> {
   const [admin, common] = (
     await git(tree, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'])
@@ -130,17 +120,21 @@ export function readContainedFile(
   roots: string[],
   filePath: string
 ): { content: string; sha: string } {
-  const abs = path.isAbsolute(filePath) ? filePath : path.resolve(roots[0]!, filePath);
-  const real = fs.realpathSync(abs);
-  const inside = roots.some((r) => {
-    if (!fs.existsSync(r)) return false;
-    const rel = path.relative(fs.realpathSync(r), real);
-    return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-  });
-  if (!inside) throw new Error(`File ${filePath} is outside allowed roots`);
-  const stat = fs.statSync(real);
-  if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-  if (stat.size > MAX_FILE_BYTES) throw new Error(`File ${filePath} exceeds 256 KiB limit`);
+  const real = fs.realpathSync(
+    path.isAbsolute(filePath) ? filePath : path.resolve(roots[0]!, filePath)
+  );
+  if (
+    !roots.some(
+      (r) =>
+        fs.existsSync(r) &&
+        !path.relative(fs.realpathSync(r), real).startsWith('..') &&
+        !path.isAbsolute(path.relative(fs.realpathSync(r), real))
+    )
+  )
+    throw new Error(`File ${filePath} is outside allowed roots`);
+  const st = fs.statSync(real);
+  if (!st.isFile() || st.size > 256 * 1024)
+    throw new Error(`Invalid or >256 KiB file: ${filePath}`);
   const content = fs.readFileSync(real, 'utf8');
   return { content, sha: hash(content) };
 }
@@ -148,9 +142,9 @@ export function readContainedFile(
 const bases = new Map<string, Promise<string>>();
 function baseTree(folder: string, repo: string, base: string): Promise<string> {
   const dir = path.join(folder, 'base');
-  let ready = bases.get(dir);
-  if (!ready) {
-    ready = (async () => {
+  let p = bases.get(dir);
+  if (!p) {
+    p = (async () => {
       if (!fs.existsSync(path.join(dir, '.git'))) {
         fs.rmSync(dir, { recursive: true, force: true });
         await exec('git', repo, ['worktree', 'prune']);
@@ -160,29 +154,16 @@ function baseTree(folder: string, repo: string, base: string): Promise<string> {
         throw new Error(`Base checkout ${dir} is not at ${base}`);
       return dir;
     })();
-    bases.set(dir, ready);
-    ready.catch(() => bases.delete(dir));
+    bases.set(dir, p);
+    p.catch(() => bases.delete(dir));
   }
-  return ready;
+  return p;
 }
 
 export async function releaseRun(folder: string, repo: string): Promise<void> {
   const baseDir = path.join(folder, 'base');
   bases.delete(baseDir);
   if (fs.existsSync(baseDir)) await exec('git', repo, ['worktree', 'remove', '--force', baseDir]);
-  const work = path.join(folder, 'work');
-  if (fs.existsSync(work)) {
-    for (const entry of fs.readdirSync(work)) {
-      const sub = path.join(work, entry);
-      if (fs.existsSync(path.join(sub, 'r'))) {
-        for (const r of fs.readdirSync(path.join(sub, 'r'))) {
-          const p = path.join(sub, 'r', r);
-          if (fs.existsSync(path.join(p, '.git')))
-            await exec('git', repo, ['worktree', 'remove', '--force', p]);
-        }
-      }
-    }
-  }
   await exec('git', repo, ['worktree', 'prune']);
 }
 
@@ -200,17 +181,16 @@ export async function execute(
     beat?: (b: Beat) => void;
   }
 ): Promise<Receipt> {
-  const tk = turnKey(at.token, at.attempt ?? 1);
-  const own = path.join(at.folder, 'work', tk);
+  const tk = turnKey(at.token, at.attempt ?? 1),
+    own = path.join(at.folder, 'work', tk);
   fs.mkdirSync(own, { recursive: true });
   const tree = path.join(own, tk),
     temp = path.join(own, 'tmp'),
     branch = `expedition/${tk}`;
-  const candidate = c.inputs.on;
-  const base = candidate?.ref.commit ?? at.base;
-  const ref: ExpeditionRef = { id: at.token, base, commit: base };
-  const readTrees: string[] = [];
-  const turns: string[] = [];
+  const base = c.inputs.on?.ref.commit ?? at.base,
+    ref: ExpeditionRef = { id: at.token, base, commit: base };
+  const readTrees: string[] = [],
+    turns: string[] = [];
   const errored = (why: string, retry?: 'transport' | 'answer'): Receipt => ({
     cost: 0,
     result: { t: 'errored', why },
@@ -225,20 +205,12 @@ export async function execute(
           '--verify',
           `refs/heads/${branch}`,
         ]);
-        if (exists.code === 0) await git(at.repo, ['worktree', 'add', tree, branch]);
-        else
-          await git(at.repo, [
-            'cambium',
-            'add',
-            '-json',
-            '-b',
-            branch,
-            '-name',
-            tk,
-            '-ephemeral',
-            tree,
-            base,
-          ]);
+        await git(
+          at.repo,
+          exists.code === 0
+            ? ['worktree', 'add', tree, branch]
+            : ['cambium', 'add', '-json', '-b', branch, '-name', tk, '-ephemeral', tree, base]
+        );
       } else await git(at.repo, ['worktree', 'add', '--detach', tree, base]);
     }
     fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
@@ -343,6 +315,8 @@ export async function execute(
         | { t: 'check'; check: string }
         | { t: 'review'; review: string | { readonly file: string }; by: string; seat: Seat }
         | undefined;
+    let pinned: string | false | undefined, caps: TurnCapabilities, renderedBrief: string;
+    const readLines: string[] = [];
     try {
       writer = await d.resolve(c.by);
       judge = !c.judge
@@ -350,28 +324,13 @@ export async function execute(
         : 'check' in c.judge
           ? { t: 'check', check: c.judge.check }
           : { t: 'review', ...c.judge, seat: await d.resolve(c.judge.by) };
-    } catch (e) {
-      return errored(String(e));
-    }
-
-    let pinned: string | false | undefined;
-    let caps: TurnCapabilities;
-    const readLines: string[] = [];
-    let renderedBrief: string;
-    try {
-      const allowedRoots = [at.repo, at.folder];
-      const ctxBlocks = [...(c.context ?? []), ...(c.unkeyed ?? [])].map((p) => {
-        const { content } = readContainedFile(allowedRoots, p);
-        return `--- ${p} ---\n${content}\n\n`;
-      });
-      const briefBody =
-        typeof c.brief === 'string'
-          ? c.brief
-          : readContainedFile(allowedRoots, c.brief.file).content;
-      renderedBrief = `${ctxBlocks.join('')}${briefBody}${c.modeSuffix ? `\n\n${c.modeSuffix}` : ''}`;
-
+      const allowed = [at.repo, at.folder];
+      const ctx = [...(c.context ?? []), ...(c.unkeyed ?? [])]
+        .map((p) => `--- ${p} ---\n${readContainedFile(allowed, p).content}\n\n`)
+        .join('');
+      renderedBrief = `${ctx}${typeof c.brief === 'string' ? c.brief : readContainedFile(allowed, c.brief.file).content}${c.modeSuffix ? `\n\n${c.modeSuffix}` : ''}`;
       if (c.checkout) await checkout(true);
-      pinned = !c.checkout && candidate?.ref.commit;
+      pinned = !c.checkout && c.inputs.on?.ref.commit;
       if (pinned) {
         await checkout(false);
         fs.writeFileSync(
@@ -385,34 +344,34 @@ export async function execute(
           path.isAbsolute(p) ? path.relative(fs.realpathSync(at.repo), fs.realpathSync(p)) : p
         );
         if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
-          throw new Error(`Read ${p} is outside repository ${at.repo}`);
+          throw new Error(`Read ${p} is outside repository`);
         const full = path.join(await baseTree(at.folder, at.repo, at.base), rel);
         if (!fs.existsSync(full))
           throw new Error(`Read ${p} is not in base commit ${at.base.slice(0, 12)}`);
         roots.push(full);
       }
-      const commits = new Set<string>();
-      for (const r of c.inputs.reads ?? []) {
-        const commit = typeof r === 'string' ? undefined : 'ref' in r ? r.ref.commit : r.commit;
-        if (commit) commits.add(commit);
-      }
+      const commits = new Set(
+        (c.inputs.reads ?? [])
+          .map((r) => (typeof r === 'string' ? undefined : 'ref' in r ? r.ref.commit : r.commit))
+          .filter((x): x is string => Boolean(x))
+      );
       if (commits.size) {
         const rdir = path.join(own, 'r');
         fs.mkdirSync(rdir, { recursive: true });
         roots.push(rdir);
-        for (const commit of commits) {
+        for (const cm of commits) {
           const dir =
-            commit === at.base
+            cm === at.base
               ? await baseTree(at.folder, at.repo, at.base)
-              : path.join(rdir, commit.slice(0, 12));
-          if (commit !== at.base && !fs.existsSync(path.join(dir, '.git'))) {
-            await git(at.repo, ['worktree', 'add', '--detach', dir, commit]);
+              : path.join(rdir, cm.slice(0, 12));
+          if (cm !== at.base && !fs.existsSync(path.join(dir, '.git'))) {
+            await git(at.repo, ['worktree', 'add', '--detach', dir, cm]);
             readTrees.push(dir);
           }
-          const diff = path.join(rdir, `${commit.slice(0, 12)}.diff`);
-          fs.writeFileSync(diff, await git(at.repo, ['diff', at.base, commit]));
+          const diff = path.join(rdir, `${cm.slice(0, 12)}.diff`);
+          fs.writeFileSync(diff, await git(at.repo, ['diff', at.base, cm]));
           roots.push(dir);
-          readLines.push(`READS: commit ${commit} at ${dir}; diff ${diff}`);
+          readLines.push(`READS: commit ${cm} at ${dir}; diff ${diff}`);
         }
       }
       if (pinned) roots.push(tree, own);
@@ -443,8 +402,7 @@ export async function execute(
       c.usd,
       c.inputs
     );
-
-    const postError = (why: string): Receipt => ({
+    const postErr = (why: string): Receipt => ({
       cost: r.cost,
       conversationId: r.conversationId,
       commit: ref.commit,
@@ -466,11 +424,10 @@ export async function execute(
         }
       }
     } catch (e) {
-      return postError(String(e));
+      return postErr(String(e));
     }
 
-    let why: string | undefined;
-    let reviewReceipt: Receipt['review'];
+    let why: string | undefined, reviewReceipt: Receipt['review'];
     if (judge) {
       const judged = path.join(own, 'judge');
       at.beat?.({ at: Date.now(), phase: 'judging' });
@@ -478,8 +435,8 @@ export async function execute(
         if (!fs.existsSync(judged))
           await git(at.repo, ['worktree', 'add', '--detach', judged, ref.commit!]);
         if (judge.t === 'check') {
-          const check = await command(judge.check, judged, c.minutes, at.signal);
-          if (check.code !== 0) why = check.tail;
+          const chk = await command(judge.check, judged, c.minutes, at.signal);
+          if (chk.code !== 0) why = chk.tail;
         } else {
           const diff = path.join(own, 'changes.diff');
           fs.writeFileSync(diff, await git(at.repo, ['diff', base, ref.commit!]));
@@ -503,13 +460,12 @@ export async function execute(
           reviewReceipt = { ...rev, who: judge.by };
         }
       } catch (e) {
-        return postError(`Review could not finish: ${e}`);
+        return postErr(`Review could not finish: ${e}`);
       } finally {
         if (fs.existsSync(judged))
           await exec('git', at.repo, ['worktree', 'remove', '--force', judged]);
       }
     }
-
     return {
       ...r,
       cost: r.cost + (reviewReceipt?.cost ?? 0),
@@ -524,7 +480,7 @@ export async function execute(
     at.signal.removeEventListener('abort', cancel);
     for (const d of readTrees)
       if (fs.existsSync(d)) await exec('git', at.repo, ['worktree', 'remove', '--force', d]);
-    if (c.t === 'agent' && c.checkout) {
+    if (c.t === 'agent' && c.checkout)
       await exec('git', at.repo, [
         'cambium',
         'remove',
@@ -534,7 +490,7 @@ export async function execute(
         `refs/expedition-salvage/${tk}`,
         tk,
       ]);
-    } else if (fs.existsSync(tree))
+    else if (fs.existsSync(tree))
       await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
     fs.rmSync(temp, { recursive: true, force: true });
   }
