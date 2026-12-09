@@ -656,6 +656,67 @@ test('persisted Codex launch tool output rehydrates the worker badge', async () 
   assert.equal(response.parts[0].workerThreads?.[0].conversationId, 'durable-worker');
 });
 
+test('worker-launch parentRunId receipts collect once on the assistant response without creating legacy badges', async () => {
+  const timestamp = new Date('2026-12-09T07:00:00.000Z');
+  const launchOutput = (requestId: string) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          buddyWorkerThread: { parentRunId: 'run-parent-1', requestId, label: requestId },
+        }),
+      },
+    ],
+  });
+  const messages = await savedCodexMessages([
+    {
+      timestamp: timestamp.toISOString(),
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        name: 'mcp__unleashd_buddy__post',
+        call_id: 'req-1',
+        arguments: '{}',
+      },
+    },
+    {
+      timestamp: timestamp.toISOString(),
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'req-1',
+        output: JSON.stringify(launchOutput('post-req-1')),
+      },
+    },
+    {
+      timestamp: timestamp.toISOString(),
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        name: 'mcp__unleashd_buddy__post',
+        call_id: 'req-2',
+        arguments: '{}',
+      },
+    },
+    {
+      timestamp: timestamp.toISOString(),
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'req-2',
+        output: JSON.stringify(launchOutput('post-req-2')),
+      },
+    },
+  ]);
+  const response = groupChatMessages(messages)[0];
+  assert.equal(response.type, 'assistant');
+  if (response.type !== 'assistant') throw new Error('Expected assistant response');
+  assert.deepEqual(response.workerParents, ['run-parent-1']);
+  for (const part of response.parts) {
+    if (part.type === 'tool_calls') assert.equal(part.workerThreads, undefined);
+  }
+});
+
 // A transcript long enough to make whole-transcript regrouping visible, with
 // tool records and multi-part responses so the tail is not trivially simple.
 function longTranscript(turns: number): Message[] {

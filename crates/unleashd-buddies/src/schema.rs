@@ -173,6 +173,15 @@ DROP TABLE IF EXISTS post_search;";
 /// - `run_deliver`: who a post was delivered to, and the read fence (deliveries.rs);
 /// - `thread_read_conversation`: a delivery composes every thread its conversation subscribes to.
 pub const INDEXES: &str = "
+CREATE TABLE IF NOT EXISTS worker_launch (
+    request_id TEXT PRIMARY KEY REFERENCES post(id),
+    parent_id TEXT NOT NULL REFERENCES run(id),
+    receipt_id TEXT REFERENCES post(id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS run_worker_request ON run(input_id,attempt DESC) WHERE input_kind='post';
+CREATE INDEX IF NOT EXISTS worker_launch_parent ON worker_launch(parent_id);
+CREATE INDEX IF NOT EXISTS worker_launch_receipt ON worker_launch(receipt_id);
+
 CREATE INDEX IF NOT EXISTS buddy_manager ON buddy(manager_id) WHERE manager_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS task_owner ON task(owner_id, updated_at);
 CREATE INDEX IF NOT EXISTS workspace_repository ON workspace(repository_identity);

@@ -1,6 +1,17 @@
 import type { Actor, BuddiesCore, Channel, Post, Run } from '@unleashd/buddies-core';
 import type { ConversationConfig } from '@unleashd/shared';
 
+/** A worker answer stays private. Its parent can report progress in the launch thread. */
+export function workerReturnAddress(post: Post): string {
+  const states = post.workerStatuses ?? [];
+  const pending = states.filter(
+    (s) => s === 'running' || s === 'queued' || s === 'cancel_requested'
+  ).length;
+  return post.returnChannelId && post.returnThreadId
+    ? ` ${pending} of ${states.length} workers still active. For a public update, post({ channel: { id: "${post.returnChannelId}" }, replyToId: "${post.returnThreadId}", body, key }). Keep private answer content in this thread.`
+    : '';
+}
+
 /** The owner's mention-chip picks: the harness each mentioned Buddy answers on (ride the post's wake). */
 export type MentionPicks = ReadonlyMap<string, ConversationConfig>;
 export const NO_PICKS: MentionPicks = new Map();
@@ -17,7 +28,7 @@ export type BuddyEvent =
   /** A CREATED post (never a replayed key): the channel's views refresh. */
   | { kind: 'posted'; post: Post; channel: Channel }
   /** A delivery started or ended: who is replying in this channel changed. */
-  | { kind: 'responding'; channelId: string }
+  | { kind: 'responding'; channelId: string; rootId?: string }
   /** A cancel was recorded (owner route or a Buddy's `runs` tool); the runner stops its turn. */
   | { kind: 'cancelled'; run: Run };
 

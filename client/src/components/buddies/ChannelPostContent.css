@@ -91,14 +91,3 @@
   font-family: inherit;
   font-weight: 700;
 }
-/* Pattern: .ui-raised for the workers badge, which another session owns (its sheet is not here). */
-.channel-post-content .worker-launch-toggle {
-  box-shadow: var(--elev-1);
-  transition: var(--elev-transition);
-}
-.channel-post-content .worker-launch-toggle:is(:hover, :focus-visible) {
-  box-shadow: var(--elev-2);
-}
-.channel-post-content .worker-launch-toggle:active {
-  box-shadow: var(--elev-0);
-}

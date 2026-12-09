@@ -52,8 +52,13 @@ impl BuddiesCore {
     }
 
     #[napi]
-    pub async fn post(&self, actor: Actor, channel: ChannelRef, input: PostInput) -> napi::Result<PostWrite> {
-        on_writer(&self.store, move |s| s.write_post(&actor, channel, input)).await
+    pub async fn post(&self, actor: Actor, channel: ChannelRef, input: PostInput, parent_run_id: Option<String>) -> napi::Result<PostWrite> {
+        on_writer(&self.store, move |s| s.write_post_from_run(&actor, channel, input, parent_run_id.as_deref())).await
+    }
+
+    #[napi]
+    pub async fn workers_started(&self, parent: String) -> napi::Result<Vec<WorkerLaunch>> {
+        on_reader(&self.store, move |s| s.workers_started(&parent)).await
     }
 
     #[napi]

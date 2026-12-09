@@ -38,7 +38,7 @@ import {
   taskChanges,
   taskDetail,
 } from './core';
-import { type BuddyEvents, NO_PICKS, announcePost } from './events';
+import { type BuddyEvents, NO_PICKS, announcePost, workerReturnAddress } from './events';
 import type { BuddyGrant, Grants, OwnerChat, Role, TurnGrant } from './grants';
 import { attachToRelay } from './mcp-relay';
 import { resolveForWorkspace, wakes } from './mentions';
@@ -454,7 +454,7 @@ const BUDDY_TOOLS = {
       // A request message (`{request, to}`) is placed and authorized by the crate against the
       // request's endpoints (messages.rs); its receipt is its only delivery, so it wakes no mention.
       const addressed = target.kind === 'request';
-      const { post, created } = await deps.core.post(
+      const { post, created, receipt, launchParentId } = await deps.core.post(
         grant.author,
         target,
         // Buddies never send a reply to the channel: that is the owner's call (THREADS_VIEW §3).
@@ -466,11 +466,25 @@ const BUDDY_TOOLS = {
           mentions: addressed ? [] : wakes(channel, grant.author, input.kind, body, NO_PICKS),
           runConfig,
           broadcast: false,
-        }
+        },
+        input.kind === 'request' ? (grant.runId ?? undefined) : undefined
       );
       // A replayed key (a retried tool call) announces nothing: it would wake everyone again.
-      if (created) deps.events.emit({ kind: 'posted', post, channel });
-      return withMentions(post, resolved);
+      if (created) {
+        deps.events.emit({ kind: 'posted', post, channel });
+        if (receipt) await announcePost(deps, grant.author, receipt);
+      }
+      const result = withMentions(post, resolved);
+      return launchParentId
+        ? {
+            ...result,
+            buddyWorkerThread: {
+              parentRunId: launchParentId,
+              requestId: post.id,
+              label: post.purpose ?? 'Worker',
+            },
+          }
+        : result;
     },
   }),
   inbox: buddyTool({
@@ -869,7 +883,7 @@ function steeringText(header: string, root: string, unread: ThreadUnread): strin
       : []),
     ...unread.posts.map(
       (post) =>
-        `[${post.createdAt}] ${post.author.kind === 'owner' ? 'the owner' : post.author.id}: ${post.body} (${post.id}, thread ${root}, channel ${post.channelId})`
+        `[${post.createdAt}] ${post.author.kind === 'owner' ? 'the owner' : post.author.id}: ${post.body} (${post.id}, thread ${root}, channel ${post.channelId})${workerReturnAddress(post)}`
     ),
   ].join('\n');
 }

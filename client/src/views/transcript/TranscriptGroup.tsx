@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import { AskUserQuestionWidget } from '../../components/AskUserQuestion';
 import { BuddyBuilderResultCard } from '../../components/buddies/BuddyBuilderResultCard';
+import { WorkersStarted } from '../../components/buddies/WorkersStarted';
 import { ChatActivity } from '../../ui/ChatActivity';
 import type { AssistantResponse, MessageGroup } from '../../utils/chat-message-groups';
 import {
@@ -217,6 +218,9 @@ function AssistantResponseBlock({
             <span className="typing-dot" aria-hidden="true" />
           </div>
         )}
+        {response.workerParents?.map((id) => (
+          <WorkersStarted key={id} parentId={id} />
+        ))}
         {response.parts.map((part, partIndex) => {
           // Streaming text only ever grows the response's last part.
           const markdown =

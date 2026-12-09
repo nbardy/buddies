@@ -1,5 +1,4 @@
-/* The chat's tool-call disclosure (ui/ChatActivity.tsx), shared by /chat and
-   the channel views. Chat-only spacing around it stays in Chat.css. */
+/* Shared tool-call disclosure (ui/ChatActivity.tsx); chat spacing stays in Chat.css. */
 .chat-activity-toggle {
   display: inline-flex;
   vertical-align: middle;
@@ -17,15 +16,27 @@
   cursor: pointer;
   text-align: left;
 }
-
 .chat-activity-toggle:hover {
   color: var(--text-bright);
 }
-
 .chat-activity-history {
   margin: 4px 0;
 }
-
 .chat-activity-history > .message-content + .message-content {
   margin-top: 8px;
+}
+button.chat-activity-toggle.worker-launch-toggle {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--ui-radius);
+  background: var(--elev-surface-1);
+  padding: var(--sp-1) var(--sp-4);
+  flex-wrap: wrap;
+}
+.worker-launch-toggle:is(:hover, :focus-visible) {
+  border-color: var(--accent-primary);
+}
+.worker-launch-summary {
+  color: var(--text-secondary);
+  border-inline-start: 1px solid var(--border-subtle);
+  padding-inline-start: var(--sp-3);
 }

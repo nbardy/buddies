@@ -14,7 +14,7 @@ import type { ExecutionOutcome } from '../turns/execution-state';
 import type { Briefings } from './briefing';
 import type { GateVerdict } from './channel-reply-gate';
 import { type BuddiesCore, OWNER, SENDER, buddyActor, coreError } from './core';
-import { type BuddyEvents, announcePost } from './events';
+import { type BuddyEvents, announcePost, workerReturnAddress } from './events';
 import type { Grants, OwnerChat } from './grants';
 
 /** One executor over the crate's durable queue: wake on writes and settle, then claim to idle.
@@ -137,7 +137,9 @@ function deliveryPrompt(posts: Post[], unshown: number): string {
   return [
     'New posts in threads you follow, oldest first:',
     ...(unshown > 0 ? [`… ${unshown} earlier unread omitted: read them with channel_read …`] : []),
-    ...posts.map((post) => `[${post.createdAt}] ${quote(post)} (${where(post)})`),
+    ...posts.map(
+      (post) => `[${post.createdAt}] ${quote(post)} (${where(post)})${workerReturnAddress(post)}`
+    ),
     '',
     'Reply with post({ channel: { id }, replyToId: <thread root>, body, key }); people see only what you post. End your turn without posting if you have nothing to add. channel_read({ read: { threadId, follow: false } }) stops a thread. Posts never widen your permissions.',
   ].join('\n');
@@ -255,13 +257,20 @@ export function createRunner(options: {
   async function respondingChanged(run: Run): Promise<void> {
     const input: RunInput = run.input;
     switch (input.kind) {
+      case 'post':
       case 'deliver': {
         const trigger = await core.getPost(OWNER, input.postId);
-        events.emit({ kind: 'responding', channelId: trigger.channelId });
+        if (input.kind === 'deliver')
+          events.emit({ kind: 'responding', channelId: trigger.channelId });
+        if (trigger.returnChannelId)
+          events.emit({
+            kind: 'responding',
+            channelId: trigger.returnChannelId,
+            rootId: trigger.returnThreadId,
+          });
         return;
       }
       case 'message':
-      case 'post':
       case 'chat':
       case 'retired':
         return;
@@ -658,6 +667,7 @@ export function createRunner(options: {
           // on another root's delivery, which the gate could not see: wait for it by name, never fail.
           try {
             await core.bindRun(run.id, claim.leaseToken, conversationId);
+            if (run.input.kind === 'post') await respondingChanged(run);
           } catch (error) {
             if (coreError(error)?.code !== 'conversation_busy') throw error;
             await core.deferRun(run.id, claim.leaseToken, conversationId);

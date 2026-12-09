@@ -4,7 +4,8 @@
 export declare class BuddiesCore {
   /** Opens (or creates) the database. Refuses a file that is not a buddies-core database. */
   static open(path: string): Promise<BuddiesCore>
-  post(actor: Actor, channel: ChannelRef, input: PostInput): Promise<PostWrite>
+  post(actor: Actor, channel: ChannelRef, input: PostInput, parentRunId?: string | undefined | null): Promise<PostWrite>
+  workersStarted(parent: string): Promise<Array<WorkerLaunch>>
   editPost(actor: Actor, id: string, body: string, baseRevision: number, key: string): Promise<Post>
   reactPost(actor: Actor, id: string, emoji: string, active: boolean, key: string): Promise<Post>
   answer(actor: Actor, input: AnswerInput): Promise<Post>
@@ -403,6 +404,10 @@ export type ParentRef =
   | { kind: 'task'; id: string }
 
 export interface Post {
+  workerParentRunId?: string
+  workerStatuses?: Array<RunStatus>
+  returnThreadId?: string
+  returnChannelId?: string
   editRevision?: number
   editedAt?: string
   reactions?: Array<PostReaction>
@@ -469,8 +474,9 @@ export interface PostReaction {
   actorKey: string
 }
 
-/** A post write: the post, and whether this call created it (false: its key replayed). */
 export interface PostWrite {
+  receipt?: Post
+  launchParentId?: string
   post: Post
   created: boolean
 }
@@ -808,6 +814,21 @@ export type ThreadTail =
 export interface ThreadUnread {
   posts: Array<Post>
   unshown: number
+}
+
+/** Owner-facing projection of the latest attempt for one launched request. */
+export interface WorkerLaunch {
+  name: string
+  purpose: string
+  requestId: string
+  channelId: string
+  rootId: string
+  workspaceId: string
+  status: RunStatus
+  conversationId?: string
+  errorCode?: string
+  error?: string
+  config?: RunConfig
 }
 
 export interface Workspace {

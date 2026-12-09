@@ -4,7 +4,11 @@ import { Link } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import './BuddyWorkerThreadBadge.css';
 
-export function BuddyWorkerThreadBadge({ thread }: { thread: BuddyWorkerThread }) {
+export function BuddyWorkerThreadBadge({
+  thread,
+}: {
+  thread: Extract<BuddyWorkerThread, { conversationId: string }>;
+}) {
   const available = useAtomValue(listField('idSet'));
   const label = `${thread.label} · worker`;
   return available.has(thread.conversationId) ? (

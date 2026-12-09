@@ -128,7 +128,7 @@ export function createChannels(ports: ChannelsPorts) {
         return ports.channelChanged(event.channel.id, [event.post.rootId ?? event.post.id]);
       case 'responding':
         // Who is replying lives under the channel's /responding key; no thread's posts moved.
-        return ports.channelChanged(event.channelId, []);
+        return ports.channelChanged(event.channelId, event.rootId ? [event.rootId] : []);
       case 'changed':
       case 'cancelled':
         return;

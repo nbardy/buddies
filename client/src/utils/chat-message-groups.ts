@@ -8,11 +8,12 @@ export type AssistantResponsePart =
       key: string;
       messages: Message[];
       count: number;
-      workerThreads?: BuddyWorkerThread[];
+      workerThreads?: Extract<BuddyWorkerThread, { conversationId: string }>[];
     };
 
 export type AssistantResponse = {
   type: 'assistant';
+  workerParents?: string[];
   messages: Message[];
   parts: AssistantResponsePart[];
   copyText: string;
@@ -48,6 +49,12 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
   };
   const worker = (thread: BuddyWorkerThread, key: string) => {
     if (!response) return;
+    if ('parentRunId' in thread) {
+      response.workerParents ??= [];
+      if (!response.workerParents.includes(thread.parentRunId))
+        response.workerParents.push(thread.parentRunId);
+      return;
+    }
     let last = response.parts.at(-1);
     if (last?.type !== 'tool_calls') {
       last = { type: 'tool_calls', key, messages: [], count: 0 };

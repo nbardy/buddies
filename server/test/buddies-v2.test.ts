@@ -6819,3 +6819,66 @@ test('owner routes: the task directory and inbox requests ship previews, full te
     await w.close();
   }
 });
+
+test('a public launch receipt counts requests once and sends the parent back to its original thread', async () => {
+  const w = await world();
+  try {
+    const root = await w.post(
+      OWNER,
+      { kind: 'id', id: w.general.id },
+      {
+        kind: 'inform',
+        body: `[@Lead](buddy:${w.lead.id}) delegate this`,
+        evidence: [],
+        mentions: [],
+        broadcast: false,
+        key: 'public-launch',
+      }
+    );
+    let parentRunId = '';
+    w.during.set(1, async (turn) => {
+      for (const key of ['first', 'first', 'second']) {
+        const result = await call(turn.mcp, 'post', {
+          channel: { direct: [] },
+          kind: 'request',
+          body: `Private brief ${key}`,
+          purpose: key,
+          key,
+        });
+        assert.equal(result.isError, false, result.text);
+        parentRunId = result.value.buddyWorkerThread.parentRunId;
+      }
+    });
+    const answer = async (turn: Turn) => {
+      if (!turn.request.prompt.includes('For a public update')) return;
+      assert.ok(turn.request.prompt.includes(`replyToId: "${root.id}"`));
+      assert.ok(!(await toolNames(turn.mcp)).includes('team_admin'));
+      const posted = await call(turn.mcp, 'post', {
+        channel: { id: w.general.id },
+        replyToId: root.id,
+        body: 'Worker update received',
+        key: 'public-return',
+      });
+      assert.equal(posted.isError, false, posted.text);
+    };
+    for (let n = 2; n <= 8; n++) w.during.set(n, answer);
+    w.announce(root);
+    const page = await until(async () => {
+      const page = await w.core.listPosts(OWNER, { kind: 'thread', rootId: root.id }, null, 50);
+      return page.posts.some((p) => p.body === 'Worker update received') && page;
+    }, 'the worker return posted in the public thread');
+    assert.deepEqual(
+      page.posts.filter((p) => p.workerParentRunId).map((p) => [p.body, p.workerParentRunId]),
+      [['I started 2 workers', parentRunId]]
+    );
+    assert.ok(page.posts.every((p) => !p.body.includes('Private brief')));
+    const workers = await w.core.workersStarted(parentRunId);
+    assert.deepEqual(
+      workers.map((w) => w.purpose),
+      ['first', 'second']
+    );
+    assert.equal(new Set(workers.map((w) => w.requestId)).size, 2);
+  } finally {
+    await w.close();
+  }
+});

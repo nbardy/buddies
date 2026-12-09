@@ -27,6 +27,7 @@ import { ProposalCard } from './ExpeditionProposal';
 import { ReplyRetry } from './HarnessPicker';
 import { ReplyStatus } from './ReplyStatus';
 import type { ClippedPost, ThreadPage } from './types';
+import { WorkersStarted } from './WorkersStarted';
 import './ChannelPostContent.css';
 
 // Pattern: fix-guards (docs/patterns.md#fix-guards)
@@ -212,6 +213,14 @@ function PostBody({
   directory: WorkspaceDirectory;
   initiallyExpanded: boolean;
 }) {
+  if (post.workerParentRunId)
+    return (
+      <WorkersStarted
+        parentId={post.workerParentRunId}
+        label={post.body}
+        statuses={post.workerStatuses}
+      />
+    );
   if (post.purpose === 'reply_failed')
     return isHarnessRetryFailure(post.body) ? (
       <ReplyRetry post={post} />

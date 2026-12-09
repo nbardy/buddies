@@ -394,10 +394,28 @@ pub struct Channel {
     pub created_at: String,
 }
 
-/// A post write: the post, and whether this call created it (false: its key replayed).
+/// Owner-facing projection of the latest attempt for one launched request.
+#[cfg_attr(feature = "node", napi_derive::napi(object))]
+#[derive(Debug, Clone)]
+pub struct WorkerLaunch {
+    pub name: String,
+    pub purpose: String,
+    pub request_id: String,
+    pub channel_id: String,
+    pub root_id: String,
+    pub workspace_id: String,
+    pub status: RunStatus,
+    pub conversation_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub config: Option<RunConfig>,
+}
+
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone)]
 pub struct PostWrite {
+    pub receipt: Option<Post>,
+    pub launch_parent_id: Option<String>,
     pub post: Post,
     pub created: bool,
 }
@@ -405,6 +423,10 @@ pub struct PostWrite {
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone)]
 pub struct Post {
+    pub worker_parent_run_id: Option<String>,
+    pub worker_statuses: Option<Vec<RunStatus>>,
+    pub return_thread_id: Option<String>,
+    pub return_channel_id: Option<String>,
     pub edit_revision: Option<i64>,
     pub edited_at: Option<String>,
     pub reactions: Option<Vec<PostReaction>>,

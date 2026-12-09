@@ -19,7 +19,13 @@ use serde_json::json;
 
 pub(crate) const POST_COLS: &str = "p.id, p.channel_id, p.author_id, p.root_id, p.reply_to_id, p.task_id, p.purpose, p.body, p.evidence, \
     p.request, p.answer_id, p.conversation_id, p.created_at, p.ord, p.broadcast, p.edit_revision, p.edited_at, \
-    (SELECT json_group_array(json_object('emoji', r.emoji, 'actorKey', r.actor)) FROM post_reaction r WHERE r.post_id = p.id)";
+    (SELECT json_group_array(json_object('emoji', r.emoji, 'actorKey', r.actor)) FROM post_reaction r WHERE r.post_id = p.id),
+    (SELECT parent_id FROM worker_launch WHERE receipt_id = p.id LIMIT 1),
+    (SELECT s.root_id FROM worker_launch w JOIN post s ON s.id=w.receipt_id WHERE w.request_id=CASE WHEN p.request IS NULL THEN p.reply_to_id ELSE p.id END),
+    (SELECT s.channel_id FROM worker_launch w JOIN post s ON s.id=w.receipt_id WHERE w.request_id=CASE WHEN p.request IS NULL THEN p.reply_to_id ELSE p.id END),
+    (SELECT json_group_array((SELECT status FROM run WHERE input_kind='post' AND input_id=w.request_id ORDER BY attempt DESC LIMIT 1))
+     FROM worker_launch w WHERE w.receipt_id = CASE WHEN p.request IS NULL AND p.reply_to_id IS NOT NULL THEN
+       coalesce((SELECT receipt_id FROM worker_launch WHERE request_id=p.reply_to_id),p.id) ELSE p.id END HAVING count(*)>0)";
 
 /// The channels `actor_param` (an actor key) may read: the owner every one, a buddy the public and
 /// task channels and the direct channels it is a member of. `c` is the channel.
@@ -68,6 +74,12 @@ pub(crate) fn post_row(r: &Row) -> rusqlite::Result<Post> {
         (state, answer) => return Err(corrupt(CoreError::Corrupt(format!("request {state:?} with answer {answer:?}")))),
     };
     Ok(Post {
+        worker_parent_run_id: r.get(18)?,
+        return_thread_id: r.get(19)?,
+        return_channel_id: r.get(20)?,
+        worker_statuses: r.get::<_, Option<String>>(21)?.map(|json| -> Result<Vec<RunStatus>> {
+            serde_json::from_str::<Vec<String>>(&json)?.iter().map(|s| RunStatus::parse(s)).collect()
+        }).transpose().map_err(corrupt)?,
         id: r.get(0)?,
         channel_id: r.get(1)?,
         author: Actor::from_nullable(r.get(2)?),
@@ -290,6 +302,10 @@ impl Store {
     /// created post: a replayed key used to re-run its @mentions and follow-up gates (2026-09-28
     /// review R2, agent_notes/2026-09-28_channels-state-machine-review.md).
     pub fn write_post(&mut self, actor: &Actor, channel_ref: ChannelRef, input: PostInput) -> Result<PostWrite> {
+        self.write_post_from_run(actor, channel_ref, input, None)
+    }
+
+    pub fn write_post_from_run(&mut self, actor: &Actor, channel_ref: ChannelRef, input: PostInput, parent_id: Option<&str>) -> Result<PostWrite> {
         self.write(|tx| {
             let channel = open_channel(tx, actor, &channel_ref)?;
             require(tx, actor, Op::Post, &Subject::Channel { id: channel.id.clone() })?;
@@ -315,7 +331,17 @@ impl Store {
                 ChannelRef::Request { request_id, to } => crate::messages::write(tx, actor, request_id, *to, &input),
                 ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => insert_post(tx, actor, &channel, &input, task_id.as_deref()),
             })?;
-            Ok(PostWrite { post: get_post(tx, &id)?, created })
+            if let (true, PostKind::Request, Some(parent)) = (created, input.kind, parent_id) {
+                // Requests to the owner have no worker run.
+                let launched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM run WHERE input_kind='post' AND input_id=?1)", [&id], |r| r.get(0))?;
+                if launched { record_launch(tx, actor, parent, &id)?; }
+            }
+            let launch: Option<(String, Option<String>)> = tx.query_row(
+                "SELECT parent_id, receipt_id FROM worker_launch WHERE request_id=?1", [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            let receipt = launch.as_ref().and_then(|(_, receipt)| receipt.as_deref()).map(|id| get_post(tx, id)).transpose()?;
+            Ok(PostWrite { post: get_post(tx, &id)?, created, receipt, launch_parent_id: launch.map(|(parent, _)| parent) })
         })
     }
 
@@ -363,6 +389,33 @@ impl Store {
             })?;
             get_post(tx, &id)
         })
+    }
+
+    pub fn workers_started(&self, parent: &str) -> Result<Vec<WorkerLaunch>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT b.name, COALESCE(NULLIF(p.purpose,''),substr(p.body,1,200)), p.id, p.channel_id,
+             COALESCE(p.root_id,p.id), c.workspace_id, r.status, r.conversation_id, r.error_code, r.error, r.config FROM worker_launch w JOIN post p ON p.id=w.request_id
+             JOIN channel c ON c.id=p.channel_id JOIN run r ON r.id=(SELECT id FROM run WHERE input_kind='post' AND input_id=p.id ORDER BY attempt DESC LIMIT 1)
+             JOIN buddy b ON b.id=r.buddy_id WHERE w.parent_id=?1 ORDER BY p.ord"
+        )?;
+        let mut rows = query.query([parent])?;
+        let mut workers = Vec::new();
+        while let Some(row) = rows.next()? {
+            workers.push(WorkerLaunch {
+                name: row.get(0)?,
+                purpose: row.get(1)?,
+                request_id: row.get(2)?,
+                channel_id: row.get(3)?,
+                root_id: row.get(4)?,
+                workspace_id: row.get(5)?,
+                status: row.get(6)?,
+                conversation_id: row.get(7)?,
+                error_code: row.get(8)?,
+                error: row.get(9)?,
+                config: row.get::<_, Option<String>>(10)?.map(|json| serde_json::from_str(&json)).transpose()?,
+            });
+        }
+        Ok(workers)
     }
 
     pub fn get_post(&self, actor: &Actor, id: &str) -> Result<Post> {
@@ -907,6 +960,35 @@ fn insert_post(
         })?;
     }
     Ok(id)
+}
+
+// The public receipt and private request commit with the worker. Retries cannot duplicate
+// the count, and the receipt itself never dispatches another turn or copies a private answer.
+fn record_launch(tx: &Transaction, actor: &Actor, parent: &str, request: &str) -> Result<()> {
+    let run = crate::runs::get_run(tx, parent)?;
+    if actor.buddy_id() != Some(run.buddy_id.as_str()) { return Err(CoreError::Invalid("launch belongs to another Buddy".into())); }
+    let mut receipt: Option<String> = tx.query_row("SELECT receipt_id FROM worker_launch WHERE parent_id=?1 LIMIT 1",
+        [parent], |r| r.get(0)).optional()?.flatten();
+    if receipt.is_none() {
+        if let RunInput::Deliver { post_id } = &run.input {
+            let trigger = get_post(tx, post_id)?;
+            let origin = match &trigger.return_thread_id {
+                Some(id) => get_post(tx, id)?,
+                None => trigger,
+            };
+            if matches!(get_channel(tx, &origin.channel_id)?.kind, ChannelKind::Public { .. } | ChannelKind::Task { .. }) {
+                receipt = Some(write_post(tx, NewPost { channel_id: &origin.channel_id, author: actor.buddy_id(),
+                    root_id: Some(origin.root()), reply_to_id: Some(&origin.id), task_id: origin.task_id.as_deref(),
+                    conversation_id: run.conversation_id.as_deref(), body: "I started 1 worker", ..NewPost::default() })?);
+            }
+        }
+    }
+    tx.execute("INSERT INTO worker_launch(request_id,parent_id,receipt_id) VALUES(?1,?2,?3)", params![request,parent,receipt])?;
+    if let Some(id) = receipt {
+        tx.execute("UPDATE post SET body='I started ' || (SELECT count(*) FROM worker_launch WHERE parent_id=?1) || ' workers'
+            WHERE id=?2 AND (SELECT count(*) FROM worker_launch WHERE parent_id=?1)>1", params![parent,id])?;
+    }
+    Ok(())
 }
 
 /// A worker: a request whose recipients' runs execute with `config`, not their profile. Only a

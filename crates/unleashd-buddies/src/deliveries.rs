@@ -553,10 +553,12 @@ impl Store {
         collect(
             self.conn
                 .prepare_cached(
-                    &format!("SELECT r.buddy_id, coalesce(p.root_id, p.id), coalesce(r.started_at, r.created_at), r.status <> 'queued',
+                    &format!("SELECT r.buddy_id, CASE WHEN p.channel_id = ?2 THEN coalesce(p.root_id,p.id) ELSE receipt.root_id END, coalesce(r.started_at, r.created_at), r.status <> 'queued',
                      CASE WHEN r.status = 'queued' THEN ({WAITING_REASON_SQL}) ELSE NULL END, r.conversation_id, r.config IS NOT NULL
                      {RUN_WITH_ACTIVITY_SQL} JOIN post p ON p.id = r.input_id
-                     WHERE r.input_kind = 'deliver' AND r.delivery_scope = 'thread' AND r.status IN ('queued','running','cancel_requested') AND p.channel_id = ?2
+                     LEFT JOIN worker_launch launch ON launch.request_id=p.reply_to_id
+                     LEFT JOIN post receipt ON receipt.id=launch.receipt_id AND receipt.author_id=r.buddy_id
+                     WHERE r.input_kind = 'deliver' AND r.delivery_scope = 'thread' AND r.status IN ('queued','running','cancel_requested') AND (p.channel_id = ?2 OR receipt.channel_id = ?2)
                      ORDER BY r.created_at"),
                 )?
                 .query_map(params![now_iso(), channel_id], |r| {

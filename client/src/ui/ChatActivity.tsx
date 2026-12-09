@@ -28,9 +28,11 @@ export function ChatActivity({
         <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
         {label}
       </button>
-      {workerThreads?.map((thread) => (
-        <BuddyWorkerThreadBadge key={thread.conversationId} thread={thread} />
-      ))}
+      {workerThreads
+        ?.filter((thread) => 'conversationId' in thread)
+        .map((thread) => (
+          <BuddyWorkerThreadBadge key={thread.conversationId} thread={thread} />
+        ))}
       {expanded && <div className="chat-activity-history">{children}</div>}
     </div>
   );

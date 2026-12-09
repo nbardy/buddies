@@ -416,6 +416,7 @@ export function registerBuddyRoutes(app: Express, deps: BuddyRouteDeps): void {
       if (!found) throw new Error('runs need buddyId, taskId, conversationId or liveInWorkspace');
       return core.listRuns(found[1](q(req, found[0])!), 100);
     },
+    'GET 200 /api/buddies/runs/:runId/workers': (req) => core.workersStarted(p(req, 'runId')),
     'GET 200 /api/buddies/runs/:runId': (req) => core.getRun(p(req, 'runId')),
     [buddyMutationRoute('run.cancel')]: async (req) => {
       return runner.cancel(p(req, 'runId'));
