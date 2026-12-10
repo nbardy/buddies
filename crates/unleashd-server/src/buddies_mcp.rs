@@ -1,5 +1,5 @@
 //! Loopback Buddy MCP endpoint + turn capability grants (port of `server/src/buddies/mcp.ts`,
-//! `grants.ts` and `tool-views.ts`).
+//! `grants.ts`, `tool-views.ts` and the `expedition` tool of `server/src/expedition/buddies.ts`).
 //!
 //! The endpoint listens on its OWN loopback port: a turn's bearer is not the owner secret and never
 //! reaches the owner routes, and the owner secret never reaches a turn. Each turn holds one grant,
@@ -8,10 +8,8 @@
 //! Transport: MCP Streamable HTTP, stateless, JSON responses only (no SSE stream, no session id).
 //! Tool visibility is presentation only: the crate's `authorize` decides every call.
 //!
-//! Not ported here (no Rust counterpart yet): the `expedition` tool, the memory-reviewer role,
-//! catalog validation of a `worker` pick (passed through verbatim, the crate stores it), @Name
-//! body rewriting (`buddies_mentions` owns mentions), the native-hook endpoints and an owner chat's
-//! background branch (a non-`self` seat cannot `follow`, and its posts carry no return address).
+//! Not ported here: the memory-reviewer role, @Name body rewriting (`buddies_mentions` owns
+//! mentions), the native-hook endpoints, and expedition `propose` (it type-loads a TS workflow).
 
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 
@@ -28,15 +26,16 @@ use serde::de::{DeserializeOwned, Deserializer};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::types::{
-    Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate,
-    ChannelInput, ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef,
-    Mention, ParentRef, Post, PostInput, PostKind, PostQuery, RequestEndpoint, Run, RunConfig,
-    RunInput, RunStatus, ScheduleInput, SearchQuery, Setting, SteerBoundary, Steering, TaskChanges,
-    TaskQuery, TaskStatus, TaskWrite, ThreadUnread, Workspace,
+    Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelRef, Cursor, DocKind,
+    DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput, PostKind, PostQuery, RequestEndpoint, Run,
+    RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, Setting, SteerBoundary, Steering, TaskChanges, TaskQuery, TaskStatus,
+    TaskWrite, ThreadUnread, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -124,9 +123,7 @@ pub async fn spawn_mcp_server(state: AppState) -> ApiResult<SocketAddr> {
 }
 
 fn router(state: AppState) -> Router {
-    let mcp = axum::routing::post(mcp_post)
-        .get(|| async { StatusCode::METHOD_NOT_ALLOWED })
-        .delete(|| async { StatusCode::NO_CONTENT });
+    let mcp = axum::routing::post(mcp_post).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::NO_CONTENT });
     Router::new().route("/mcp", mcp).with_state(state)
 }
 
@@ -185,10 +182,7 @@ async fn handle_rpc(state: &AppState, grant: &TurnGrant, message: Value) -> Opti
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": visible(grant).map(Tool::listing).collect::<Vec<_>>() })),
         "tools/call" => match params.get("name").and_then(Value::as_str) {
-            Some(name) => {
-                let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-                Ok(call_tool(state, grant, name, args).await)
-            }
+            Some(name) => Ok(call_tool(state, grant, name, params.get("arguments").cloned().unwrap_or(Value::Null)).await),
             None => Err((INVALID_PARAMS, "tools/call needs params.name".to_string())),
         },
         other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
@@ -238,10 +232,7 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
             }
             json!({ "content": content })
         }
-        Err(error) => {
-            let (_, code) = error.status_and_code();
-            tool_error(format!("[{code}] {error}"))
-        }
+        Err(error) => tool_error(format!("[{}] {error}", error.status_and_code().1)),
     }
 }
 
@@ -279,128 +270,72 @@ fn visible(grant: &TurnGrant) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().filter(move |tool| tool.audience & who != 0)
 }
 
+macro_rules! tool {
+    ($name:literal, $audience:expr, $writes:literal, $schema:expr, $description:expr) => {
+        Tool { name: $name, audience: $audience, writes: $writes, schema: $schema, description: $description }
+    };
+}
+
 // Pattern: table-driven (docs/patterns.md#table-driven)
 static TOOLS: &[Tool] = &[
-    Tool {
-        name: "post",
-        audience: SEAT,
-        writes: true,
-        description: "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path).",
-        schema: post_schema,
-    },
-    Tool {
-        name: "inbox",
-        audience: SEAT,
-        writes: false,
-        description: "Requests you owe, your open requests (clipped), channels with unread posts (readChannels counts the rest).",
-        schema: || obj(json!({}), &[]),
-    },
-    Tool {
-        name: "channel",
-        audience: SEAT,
-        writes: true,
-        description: "Create a public channel, or rename, archive or restore one.",
-        schema: channel_schema,
-    },
-    Tool {
-        name: "channel_read",
-        audience: SEAT,
-        writes: false,
-        description: "Read a channel (newest first), a thread, or search every channel here; returns {posts, next} (page older: `next` as `before`). Search text: words (all match; stems and one typo count), \"phrase\", -excluded, OR, @Name (posts by that Buddy or @owner). Reading from the newest post marks it read.",
-        schema: channel_read_schema,
-    },
-    Tool {
-        name: "tasks",
-        audience: SEAT | BUILDER,
-        writes: false,
-        description: "List tasks by {buddyId}, {taskId} (children) or {workspace}, or get one; include:'all' adds closed ones.",
-        schema: tasks_schema,
-    },
-    Tool {
-        name: "task_write",
-        audience: SEAT,
-        writes: true,
-        description: "Create or compare-and-swap update a task; pausing, cancelling or reassigning cancels queued runs. changes.pin: N>0 pins a top-level task on Home (lower first, max + 1 appends), 0 unpins. Comment with post {channel:{task}}.",
-        schema: task_write_schema,
-    },
-    Tool {
-        name: "task_write",
-        audience: BUILDER,
-        writes: true,
-        description: "Create a task (ownerId required), or compare-and-swap update one. Comments use post {channel:{task}}.",
-        schema: task_write_schema,
-    },
-    Tool {
-        name: "doc_read",
-        audience: SEAT,
-        writes: false,
-        description: "Read soul, working or long-term memory, or a shared doc; returns the revision for doc_write. Notes are agent_notes/*.md files: use your own file tools.",
-        schema: || doc_schema(false),
-    },
-    Tool {
-        name: "doc_write",
-        audience: SEAT,
-        writes: true,
-        description: "Replace a doc with its complete content (compare-and-swap on baseRevision). Never copy task status into memory.",
-        schema: || doc_schema(true),
-    },
-    Tool {
-        name: "runs",
-        audience: SEAT,
-        writes: true,
-        description: "List runs by {buddyId}, {taskId} or {workspace} (live first, then ended in the last 12 h) as {runs, truncated}; rows give purpose, taskTitle, status, errorCode (lease_expired = the holder died mid-run), conversationId, waiting. get {tail:n} adds its last n assistant entries. Also cancel, or retry a failed or cancelled run (same input, optionally another `worker`; reopens the request it answers).",
-        schema: runs_schema,
-    },
-    Tool {
-        name: "schedule",
-        audience: SEAT,
-        writes: true,
-        description: "List schedules, or create/update one (cron + IANA timezone + prompt). A due slot posts in its thread and wakes you there.",
-        schema: schedule_schema,
-    },
-    Tool {
-        name: "team",
-        audience: SEAT | BUILDER,
-        writes: false,
-        description: "List workspace and Buddy rows, or get one full workspace or Buddy.",
-        schema: team_schema,
-    },
-    Tool {
-        name: "team_admin",
-        audience: OWNER | BUILDER,
-        writes: true,
-        description: "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive).",
-        schema: team_admin_schema,
-    },
+    tool!("post", SEAT, true, post_schema,
+        "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."),
+    tool!("inbox", SEAT, false, || obj(json!({}), &[]),
+        "Requests you owe, your open requests (clipped), channels with unread posts (readChannels counts the rest)."),
+    tool!("channel", SEAT, true, channel_schema, "Create a public channel, or rename, archive or restore one."),
+    tool!("channel_read", SEAT, false, channel_read_schema,
+        "Read a channel (newest first), a thread, or search every channel here; returns {posts, next} (page older: `next` as `before`). Search text: words (all match; stems and one typo count), \"phrase\", -excluded, OR, @Name (posts by that Buddy or @owner). Reading from the newest post marks it read."),
+    tool!("tasks", SEAT | BUILDER, false, tasks_schema,
+        "List tasks by {buddyId}, {taskId} (children) or {workspace}, or get one; include:'all' adds closed ones."),
+    tool!("task_write", SEAT, true, task_write_schema,
+        "Create or compare-and-swap update a task; pausing, cancelling or reassigning cancels queued runs. changes.pin: N>0 pins a top-level task on Home (lower first, max + 1 appends), 0 unpins. Comment with post {channel:{task}}."),
+    tool!("task_write", BUILDER, true, task_write_schema,
+        "Create a task (ownerId required), or compare-and-swap update one. Comments use post {channel:{task}}."),
+    tool!("doc_read", SEAT, false, || doc_schema(false),
+        "Read soul, working or long-term memory, or a shared doc; returns the revision for doc_write. Notes are agent_notes/*.md files: use your own file tools."),
+    tool!("doc_write", SEAT, true, || doc_schema(true),
+        "Replace a doc with its complete content (compare-and-swap on baseRevision). Never copy task status into memory."),
+    tool!("runs", SEAT, true, runs_schema,
+        "List runs by {buddyId}, {taskId} or {workspace} (live first, then ended in the last 12 h) as {runs, truncated}; rows give purpose, taskTitle, status, errorCode (lease_expired = the holder died mid-run), conversationId, waiting. get {tail:n} adds its last n assistant entries. Also cancel, or retry a failed or cancelled run (same input, optionally another `worker`; reopens the request it answers)."),
+    tool!("schedule", SEAT, true, schedule_schema,
+        "List schedules, or create/update one (cron + IANA timezone + prompt). A due slot posts in its thread and wakes you there."),
+    tool!("team", SEAT | BUILDER, false, team_schema, "List workspace and Buddy rows, or get one full workspace or Buddy."),
+    tool!("team_admin", OWNER | BUILDER, true, team_admin_schema,
+        "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive)."),
+    // The description is EXPEDITION_TOOL's (server/src/expedition/buddies.ts), sent on every Buddy turn.
+    tool!("expedition", SEAT, true, expedition_schema,
+        "Expeditions: propose {file} checks a workspace workflow file and posts an owner Launch card; list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."),
 ];
+
+fn denied(name: &str) -> ApiError {
+    ApiError::Forbidden(format!("{name} is not available to this turn"))
+}
 
 /// The one dispatcher: `visible` already admitted `name` for this grant's audience.
 async fn dispatch(state: &AppState, grant: &TurnGrant, name: &str, args: Value) -> ApiResult<Value> {
     let actor = grant.actor.clone();
-    let Some(seat) = Seat::of(grant) else {
-        return match name {
-            "team" => team(state, parse(args)?).await,
-            "team_admin" => team_admin(state, actor, parse(args)?).await,
-            "tasks" => tasks(state, actor, None, parse(args)?).await,
-            "task_write" => task_write(state, actor, None, parse(args)?).await,
-            other => Err(ApiError::Forbidden(format!("{other} is not available to this turn"))),
-        };
-    };
-    let home = Some(seat.workspace_id.clone());
+    let seat = Seat::of(grant);
+    // The Builder (no seat) lists any workspace and names every task's owner.
+    let (home, me) = (seat.as_ref().map(|s| s.workspace_id.clone()), seat.as_ref().map(|s| s.buddy_id.clone()));
     match name {
-        "post" => post(state, &seat, parse(args)?).await,
-        "inbox" => inbox(state, &seat).await,
-        "channel" => channel(state, &seat, parse(args)?).await,
-        "channel_read" => channel_read(state, &seat, parse(args)?).await,
-        "tasks" => tasks(state, actor, home, parse(args)?).await,
-        "task_write" => task_write(state, actor, Some(seat.buddy_id.clone()), parse(args)?).await,
-        "doc_read" => doc_read(state, &seat, parse(args)?).await,
-        "doc_write" => doc_write(state, &seat, parse(args)?).await,
-        "runs" => runs(state, &seat, parse(args)?).await,
-        "schedule" => schedule(state, &seat, parse(args)?).await,
-        "team" => team(state, parse(args)?).await,
-        "team_admin" => team_admin(state, actor, parse(args)?).await,
-        other => Err(ApiError::Forbidden(format!("{other} is not available to this turn"))),
+        "team" => return team(state, parse(args)?).await,
+        "team_admin" => return team_admin(state, actor, parse(args)?).await,
+        "tasks" => return tasks(state, actor, home, parse(args)?).await,
+        "task_write" => return task_write(state, actor, me, parse(args)?).await,
+        _ => {}
+    }
+    let Some(seat) = &seat else { return Err(denied(name)) };
+    match name {
+        "post" => post(state, seat, parse(args)?).await,
+        "inbox" => inbox(state, seat).await,
+        "channel" => channel(state, seat, parse(args)?).await,
+        "channel_read" => channel_read(state, seat, parse(args)?).await,
+        "doc_read" => doc_read(state, seat, parse(args)?).await,
+        "doc_write" => doc_write(state, seat, parse(args)?).await,
+        "runs" => runs(state, seat, parse(args)?).await,
+        "schedule" => schedule(state, seat, parse(args)?).await,
+        "expedition" => expedition(state, seat, parse(args)?).await,
+        other => Err(denied(other)),
     }
 }
 
@@ -417,27 +352,26 @@ struct Seat {
 
 impl Seat {
     fn of(grant: &TurnGrant) -> Option<Seat> {
-        match &grant.role {
-            TurnGrantRole::Builder { .. } => None,
-            TurnGrantRole::Buddy { buddy_id, workspace_id, conversation_id, run_id, subscribes_self } => {
-                Some(Seat {
-                    actor: grant.actor.clone(),
-                    buddy_id: buddy_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                    run_id: run_id.clone(),
-                    subscribes_self: *subscribes_self,
-                })
-            }
-        }
+        let TurnGrantRole::Buddy { buddy_id, workspace_id, conversation_id, run_id, subscribes_self } = &grant.role else {
+            return None;
+        };
+        Some(Seat {
+            actor: grant.actor.clone(),
+            buddy_id: buddy_id.clone(),
+            workspace_id: workspace_id.clone(),
+            conversation_id: conversation_id.clone(),
+            run_id: run_id.clone(),
+            subscribes_self: *subscribes_self,
+        })
     }
 
-    // Pattern: route-at-send (docs/patterns.md#route-at-send) — later posts reach this conversation.
-    fn subscriber(&self) -> ApiResult<String> {
+    // Pattern: route-at-send (docs/patterns.md#route-at-send) — later posts reach this conversation,
+    // or, for an owner chat, its background branch (opened on first use).
+    async fn subscriber(&self, state: &AppState) -> ApiResult<String> {
         if self.subscribes_self {
             return Ok(self.conversation_id.clone());
         }
-        Err(bad("this chat has no background branch on this backend to follow threads from"))
+        crate::buddies_channels::open_owner_branch(state, &self.buddy_id, &self.conversation_id).await
     }
 }
 
@@ -470,6 +404,12 @@ fn patch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::E
     Option::<String>::deserialize(d).map(Some)
 }
 
+/// `{action}`: the argument shape of every multi-action tool.
+#[derive(Deserialize)]
+struct Act<T> {
+    action: T,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScopeArg {
@@ -491,11 +431,21 @@ fn list_scope(scope: ScopeArg, home: Option<&str>) -> ApiResult<ListScope> {
     }
 }
 
+/// A worker pick: an alias becomes its canonical catalog id, and a provider the catalog knows must
+/// know the model. A provider outside the catalog passes through verbatim (the crate stores it).
 fn worker_config(worker: Option<RunConfig>) -> ApiResult<Option<RunConfig>> {
-    match worker {
-        Some(config) if config.provider.trim().is_empty() => Err(bad("worker provider is empty")),
-        other => Ok(other),
+    let Some(mut config) = worker else { return Ok(None) };
+    if config.provider.trim().is_empty() {
+        return Err(bad("worker provider is empty"));
     }
+    if let (Some(model), Some(_)) = (config.model.as_deref(), crate::catalog::provider_entry(&config.provider)) {
+        let canonical = crate::catalog::normalize_model_id(&config.provider, model);
+        if !crate::catalog::is_model_valid(&config.provider, &canonical) {
+            return Err(bad(format!("worker model {model} is not in the {} catalog", config.provider)));
+        }
+        config.model = Some(canonical);
+    }
+    Ok(Some(config))
 }
 
 // ---- views (tool-views.ts) --------------------------------------------------------------------
@@ -509,6 +459,7 @@ const TAIL_MAX: usize = 20;
 const TAIL_TEXT_CHARS: usize = 600;
 const TAIL_ARGS_CHARS: usize = 200;
 const TAIL_ROWS_PER_ENTRY: usize = 4; // an assistant turn is text then a row per tool call
+const PREVIEW_KEYS: &str = "id channelId author rootId replyToId taskId purpose request createdAt";
 
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -523,11 +474,12 @@ fn to_json<T: serde::Serialize>(value: &T) -> ApiResult<Value> {
 
 /// The named fields of a serialized row; absent and null fields are left out.
 fn pick(row: &Value, keys: &str) -> Value {
-    let picked: Map<String, Value> = keys
-        .split(' ')
-        .filter_map(|k| row.get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone())))
-        .collect();
-    Value::Object(picked)
+    Value::Object(keys.split(' ').filter_map(|k| row.get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect())
+}
+
+/// `pick` over every row.
+fn pick_all<T: serde::Serialize>(rows: &[T], keys: &str) -> ApiResult<Vec<Value>> {
+    rows.iter().map(|row| Ok(pick(&to_json(row)?, keys))).collect()
 }
 
 fn post_preview(post: &Post, keys: &str) -> ApiResult<Value> {
@@ -536,8 +488,6 @@ fn post_preview(post: &Post, keys: &str) -> ApiResult<Value> {
     view["body"] = json!(clip(&post.body, PREVIEW_CHARS));
     Ok(view)
 }
-
-const PREVIEW_KEYS: &str = "id channelId author rootId replyToId taskId purpose request createdAt";
 
 /// Evidence is capped where WRITTEN; the error names the entry, so the writer cites a file.
 fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
@@ -574,9 +524,9 @@ impl ChannelArg {
             ChannelArg::Task { task } => ChannelRef::Task { task_id: task },
             ChannelArg::Request { request, to } => ChannelRef::Request { request_id: request, to },
             // You are always in a direct channel, so [] is you alone.
-            ChannelArg::Direct { direct } => ChannelRef::Direct {
-                members: std::iter::once(author.clone()).chain(direct.iter().map(|m| Actor::from_key(m))).collect(),
-            },
+            ChannelArg::Direct { direct } => {
+                ChannelRef::Direct { members: std::iter::once(author.clone()).chain(direct.iter().map(|m| Actor::from_key(m))).collect() }
+            }
         }
     }
 }
@@ -612,7 +562,8 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
     }
     let key = idem_key(a.key)?;
     let actor = seat.actor.clone();
-    let from = seat.subscribes_self.then(|| seat.conversation_id.clone());
+    // The return address: this conversation, or an owner chat's background branch.
+    let from = Some(seat.subscriber(state).await?);
     if let Some(request_id) = a.answers {
         // An answer lands in the request's thread: other post fields are refused, never dropped.
         let extra = [
@@ -649,19 +600,12 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
     let (sent, channel, receipt, mentioned) = state
         .buddies_write(move |s| {
             let channel = s.open_channel(&actor, target.clone())?;
-            let (body, resolved_ids) =
-                crate::buddies_mentions::resolve_post_mentions(s, &channel.workspace_id, &body)?;
+            let (body, resolved_ids) = crate::buddies_mentions::resolve_post_mentions(s, &channel.workspace_id, &body)?;
             // A `{request, to}` message's receipt is its only delivery: it wakes no mention.
             let mentioned = match target {
                 ChannelRef::Request { .. } => Vec::new(),
                 ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => {
-                    crate::buddies_mentions::compute_wakes(
-                        &channel,
-                        &actor,
-                        kind,
-                        &body,
-                        &resolved_ids,
-                    )
+                    crate::buddies_mentions::compute_wakes(&channel, &actor, kind, &body, &resolved_ids)
                 }
             };
             let mentions = mentioned.iter().map(|id| Mention { buddy_id: id.clone(), config: None }).collect();
@@ -750,8 +694,7 @@ async fn channel(state: &AppState, seat: &Seat, a: ChannelArgs) -> ApiResult<Val
     let channel = state
         .buddies_write(move |s| match a.action {
             ChannelAction::Create { name, purpose } => {
-                let input = ChannelInput { workspace_id, name: name.trim().into(), purpose: purpose.trim().into(), key };
-                s.create_channel(&actor, input)
+                s.create_channel(&actor, ChannelInput { workspace_id, name: name.trim().into(), purpose: purpose.trim().into(), key })
             }
             ChannelAction::Rename { channel_id, name } => s.rename_channel(&actor, &channel_id, name.trim(), &key),
             ChannelAction::Archive { channel_id } => s.set_channel_archived(&actor, &channel_id, true, &key),
@@ -842,14 +785,8 @@ fn classify_read(r: ReadArg) -> ApiResult<Read> {
             if q.channels.len() > 20 || q.from.len() > 20 {
                 return Err(bad("search.channels and search.from take at most 20 entries"));
             }
-            Ok(Read::Search(SearchQuery {
-                text: q.text,
-                channels: q.channels,
-                from: q.from,
-                after: q.after,
-                before: q.before,
-                in_thread: q.in_thread,
-            }))
+            let SearchArg { text, channels, from, after, before, in_thread } = q;
+            Ok(Read::Search(SearchQuery { text, channels, from, after, before, in_thread }))
         }
         _ => Err(bad("read takes exactly one of {channelId}, {threadId, follow?}, {search}")),
     }
@@ -863,8 +800,7 @@ async fn channel_read(state: &AppState, seat: &Seat, a: ChannelReadArgs) -> ApiR
     let query = match classify_read(a.read)? {
         Read::Search(q) => {
             let workspace = seat.workspace_id.clone();
-            let page = state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?;
-            return to_json(&page);
+            return to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?);
         }
         Read::Follow(..) if before.is_some() => return Err(bad("follow reads from the newest post: drop before")),
         Read::Follow(root, follow) => return follow_thread(state, seat, root, follow, limit).await,
@@ -892,11 +828,11 @@ fn unread(kind: &str, read: ThreadUnread) -> ApiResult<Value> {
 }
 
 // Pattern: route-at-send (docs/patterns.md#route-at-send) — subscribe, then read unread posts; later
-// ones start this conversation's next turn.
+// ones start this conversation's (or the owner chat's branch's) next turn.
 async fn follow_thread(state: &AppState, seat: &Seat, root: String, follow: Follow, limit: i64) -> ApiResult<Value> {
     let to = match follow {
         Follow::Off => None,
-        Follow::Wait(_) => Some(seat.subscriber()?),
+        Follow::Wait(_) => Some(seat.subscriber(state).await?),
     };
     // Listen before reading: a post between the read and the wait still ends the wait.
     let mut events = state.events.subscribe_buddies();
@@ -935,11 +871,6 @@ async fn follow_thread(state: &AppState, seat: &Seat, root: String, follow: Foll
 // ---- tasks / task_write -----------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct TasksArgs {
-    action: TasksAction,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum TasksAction {
     List {
@@ -961,17 +892,13 @@ enum Include {
 }
 
 // Open tasks by default: all 109 (~206k chars) overflowed a tool result (2026-09-27).
-async fn tasks(state: &AppState, actor: Actor, home: Option<String>, a: TasksArgs) -> ApiResult<Value> {
+async fn tasks(state: &AppState, actor: Actor, home: Option<String>, a: Act<TasksAction>) -> ApiResult<Value> {
     match a.action {
         TasksAction::Get { task_id } => {
             let detail = state.buddies_write(move |s| s.task_detail(&actor, &task_id, 20)).await?;
             let mut task = detail.task;
             task.evidence = task.evidence.iter().map(|e| clip(e, EVIDENCE_MAX_CHARS)).collect();
-            let children = detail
-                .children
-                .iter()
-                .map(|c| Ok(pick(&to_json(c)?, "id ownerId title status paused updatedAt")))
-                .collect::<ApiResult<Vec<_>>>()?;
+            let children = pick_all(&detail.children, "id ownerId title status paused updatedAt")?;
             let comments = detail
                 .comments
                 .iter()
@@ -989,14 +916,9 @@ async fn tasks(state: &AppState, actor: Actor, home: Option<String>, a: TasksArg
                 ListScope::Task { task_id } => TaskQuery::Children { parent_id: task_id },
                 ListScope::Workspace { workspace_id } => TaskQuery::Workspace { workspace_id },
             };
-            let list = state.buddies_read(move |s| s.list_tasks(query)).await?;
-            let open = |status: TaskStatus| include == Include::All || !matches!(status, TaskStatus::Done | TaskStatus::Cancelled);
-            let rows = list
-                .iter()
-                .filter(|t| open(t.status))
-                .map(|t| Ok(pick(&to_json(t)?, "id ownerId parentId title status paused pin updatedAt")))
-                .collect::<ApiResult<Vec<_>>>()?;
-            Ok(Value::Array(rows))
+            let mut list = state.buddies_read(move |s| s.list_tasks(query)).await?;
+            list.retain(|t| include == Include::All || !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
+            Ok(Value::Array(pick_all(&list, "id ownerId parentId title status paused pin updatedAt")?))
         }
     }
 }
@@ -1031,8 +953,7 @@ async fn task_write(state: &AppState, actor: Actor, me: Option<String>, a: TaskW
             TaskWrite::Update { task_id, base_revision, changes: task_changes(changes)?, key }
         }
     };
-    let task = state.buddies_write(move |s| s.upsert_task(&actor, write)).await?;
-    to_json(&task)
+    to_json(&state.buddies_write(move |s| s.upsert_task(&actor, write)).await?)
 }
 
 /// κ for a task change: wire `parentId` (absent = no move, null = top level) becomes a `ParentRef`.
@@ -1091,12 +1012,7 @@ fn doc_ref(seat: &Seat, doc: DocArg) -> DocRef {
         DocAudience::Buddy => DocScope::Buddy,
         DocAudience::Workspace => DocScope::Workspace { workspace_id: seat.workspace_id.clone() },
     };
-    DocRef {
-        buddy_id: doc.buddy_id.unwrap_or_else(|| seat.buddy_id.clone()),
-        scope,
-        kind: doc.kind,
-        name: doc.name.unwrap_or_default(),
-    }
+    DocRef { buddy_id: doc.buddy_id.unwrap_or_else(|| seat.buddy_id.clone()), scope, kind: doc.kind, name: doc.name.unwrap_or_default() }
 }
 
 async fn doc_read(state: &AppState, seat: &Seat, a: DocArg) -> ApiResult<Value> {
@@ -1110,23 +1026,13 @@ async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs) -> ApiResult<
     if a.base_revision < 0 {
         return Err(bad("baseRevision must be 0 (new) or the revision you read"));
     }
-    let input = DocWrite {
-        doc: doc_ref(seat, a.doc),
-        content: a.content,
-        base_revision: a.base_revision,
-        reason: a.reason,
-        key: idem_key(a.key)?,
-    };
+    let key = idem_key(a.key)?;
+    let input = DocWrite { doc: doc_ref(seat, a.doc), content: a.content, base_revision: a.base_revision, reason: a.reason, key };
     let actor = seat.actor.clone();
     to_json(&state.buddies_write(move |s| s.write_doc(&actor, input)).await?)
 }
 
 // ---- runs / schedule --------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct RunsArgs {
-    action: RunsAction,
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
@@ -1137,7 +1043,7 @@ enum RunsAction {
     Retry { run_id: String, worker: Option<RunConfig>, key: String },
 }
 
-async fn runs(state: &AppState, seat: &Seat, a: RunsArgs) -> ApiResult<Value> {
+async fn runs(state: &AppState, seat: &Seat, a: Act<RunsAction>) -> ApiResult<Value> {
     let actor = seat.actor.clone();
     match a.action {
         RunsAction::List { scope } => {
@@ -1146,16 +1052,12 @@ async fn runs(state: &AppState, seat: &Seat, a: RunsArgs) -> ApiResult<Value> {
                 ListScope::Workspace { .. } => 100,
                 ListScope::Buddy { .. } | ListScope::Task { .. } => 20,
             };
-            let rows = state.buddies_read(move |s| s.list_run_rows(&actor, scope, limit as i64 + 1)).await?;
+            let mut rows = state.buddies_read(move |s| s.list_run_rows(&actor, scope, limit as i64 + 1)).await?;
             let truncated = rows.len() > limit;
-            let rows: Vec<_> = rows
-                .into_iter()
-                .take(limit)
-                .map(|mut row| {
-                    row.error = row.error.map(|e| clip(&e, ERROR_CHARS));
-                    row
-                })
-                .collect();
+            rows.truncate(limit);
+            for row in &mut rows {
+                row.error = row.error.as_deref().map(|e| clip(e, ERROR_CHARS));
+            }
             Ok(json!({ "runs": rows, "truncated": truncated }))
         }
         RunsAction::Get { run_id, tail } => {
@@ -1205,15 +1107,11 @@ fn tail_entry(message: &Value) -> Option<Value> {
         "parts" => {
             let parts = body.get("parts")?.as_array()?;
             let text = parts.iter().filter(|p| p["t"] == "text").filter_map(|p| p["text"].as_str()).collect::<String>();
-            let tools = parts
-                .iter()
-                .filter(|p| p["t"] == "tool")
-                .map(|p| {
-                    let args = p.get("input").cloned().unwrap_or(Value::Null).to_string();
-                    json!({ "name": p.get("name"), "args": clip(&args, TAIL_ARGS_CHARS) })
-                })
-                .collect::<Vec<_>>();
-            (text, tools)
+            let tool = |p: &Value| {
+                let args = p.get("input").cloned().unwrap_or(Value::Null).to_string();
+                json!({ "name": p.get("name"), "args": clip(&args, TAIL_ARGS_CHARS) })
+            };
+            (text, parts.iter().filter(|p| p["t"] == "tool").map(tool).collect::<Vec<_>>())
         }
         _ => return None,
     };
@@ -1222,11 +1120,6 @@ fn tail_entry(message: &Value) -> Option<Value> {
     }
     let text = (!text.is_empty()).then(|| clip(&text, TAIL_TEXT_CHARS));
     Some(json!({ "at": message.get("timestamp"), "text": text, "tools": tools }))
-}
-
-#[derive(Deserialize)]
-struct ScheduleArgs {
-    action: ScheduleAction,
 }
 
 #[derive(Deserialize)]
@@ -1248,7 +1141,7 @@ enum ScheduleAction {
     },
 }
 
-async fn schedule(state: &AppState, seat: &Seat, a: ScheduleArgs) -> ApiResult<Value> {
+async fn schedule(state: &AppState, seat: &Seat, a: Act<ScheduleAction>) -> ApiResult<Value> {
     match a.action {
         ScheduleAction::List { scope } => {
             let scope = list_scope(scope, Some(seat.workspace_id.as_str()))?;
@@ -1257,17 +1150,8 @@ async fn schedule(state: &AppState, seat: &Seat, a: ScheduleArgs) -> ApiResult<V
         ScheduleAction::Put { id, buddy_id, task_id, name, cron, timezone, prompt, enabled, key } => {
             len_in("name", &name, 1, 120)?;
             len_in("prompt", &prompt, 1, 16_000)?;
-            let input = ScheduleInput {
-                id,
-                buddy_id: buddy_id.unwrap_or_else(|| seat.buddy_id.clone()),
-                task_id,
-                name,
-                cron,
-                timezone,
-                prompt,
-                enabled,
-                key: idem_key(key)?,
-            };
+            let buddy_id = buddy_id.unwrap_or_else(|| seat.buddy_id.clone());
+            let input = ScheduleInput { id, buddy_id, task_id, name, cron, timezone, prompt, enabled, key: idem_key(key)? };
             let actor = seat.actor.clone();
             to_json(&state.buddies_write(move |s| s.put_schedule(&actor, input)).await?)
         }
@@ -1309,9 +1193,8 @@ async fn team(state: &AppState, a: TeamArgs) -> ApiResult<Value> {
             let workspaces: Vec<Workspace> =
                 s.list_workspaces()?.into_iter().filter(|w| want.as_ref().is_none_or(|want| *want == w.id)).collect();
             if get {
-                let found = workspaces.into_iter().next();
                 let missing = || CoreError::not_found("workspace", want.as_deref().unwrap_or_default());
-                return Ok(serde_json::to_value(found.ok_or_else(missing)?)?);
+                return Ok(serde_json::to_value(workspaces.into_iter().next().ok_or_else(missing)?)?);
             }
             let mut buddies = Vec::new();
             for w in &workspaces {
@@ -1399,15 +1282,13 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
                 len_in("soul", soul, 0, 10_000)?;
             }
             let soul_key = format!("{key}:soul");
-            let input =
-                BuddyCreate { workspace_id, slug, name, role, manager: manager(manager_id), provider, model, reasoning_effort, key };
+            let input = BuddyCreate { workspace_id, slug, name, role, manager: manager(manager_id), provider, model, reasoning_effort, key };
             let buddy = state
                 .buddies_write(move |s| {
                     let buddy = s.create_buddy(&actor, input)?;
                     if let Some(content) = soul.filter(|soul| !soul.is_empty()) {
                         let doc = DocRef { buddy_id: buddy.id.clone(), scope: DocScope::Buddy, kind: DocKind::Soul, name: String::new() };
-                        let hired = DocWrite { doc, content, base_revision: 0, reason: "hired".into(), key: soul_key };
-                        s.write_doc(&actor, hired)?;
+                        s.write_doc(&actor, DocWrite { doc, content, base_revision: 0, reason: "hired".into(), key: soul_key })?;
                     }
                     Ok(buddy)
                 })
@@ -1415,6 +1296,152 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
             to_json(&buddy)
         }
     }
+}
+
+// ---- expedition (bridge to the standalone `bin/expedition.mjs` host) -------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+enum ExpeditionAction {
+    Propose {
+        #[allow(dead_code)] // refused below; kept so the wire shape matches EXPEDITION_TOOL
+        file: String,
+        #[allow(dead_code)]
+        at: Option<String>,
+    },
+    List,
+    Status { id: String },
+    Abort { id: String, key: String, why: String },
+    Continue { id: String, why: String },
+    Stop { id: String, why: String },
+    Rewrite { id: String, why: String },
+}
+
+// A call that answers at once (list/status/abort/stop) gets this long; continue/rewrite host the
+// run until it settles, so they are answered after a short grace and left running.
+const EXPEDITION_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+const EXPEDITION_HOST_GRACE: Duration = Duration::from_secs(5);
+
+fn unavailable(message: impl Into<String>) -> ApiError {
+    ApiError::Conflict { code: "unavailable".into(), message: message.into() }
+}
+
+/// `bin/expedition.mjs` of this install: `UNLEASHD_CHECKOUT_ROOT`, the crate's checkout, then the
+/// working directory and its ancestors.
+fn expedition_cli() -> ApiResult<PathBuf> {
+    let mut roots: Vec<PathBuf> = std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map(PathBuf::from).into_iter().collect();
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.extend(cwd.ancestors().map(Path::to_path_buf));
+    }
+    roots
+        .into_iter()
+        .map(|root| root.join("bin/expedition.mjs"))
+        .find(|cli| cli.is_file())
+        .ok_or_else(|| unavailable("bin/expedition.mjs is absent: this install has no expedition host"))
+}
+
+/// The CLI's run folder for `id` (its `runHome()`: `EXPEDITION_HOME` or `~/.expedition/runs`).
+fn expedition_folder(id: &str) -> ApiResult<PathBuf> {
+    let home = match std::env::var_os("EXPEDITION_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| unavailable("HOME is unset"))?).join(".expedition/runs"),
+    };
+    Ok(home.join(id))
+}
+
+fn json_or_text(output: &str) -> Value {
+    serde_json::from_str(output.trim()).unwrap_or_else(|_| json!({ "output": clip(output.trim(), ERROR_CHARS) }))
+}
+
+/// One CLI call that answers at once. `Err(text)` is the CLI's failure, which the TS tool
+/// returned as `{issues}`.
+async fn expedition_call(args: &[&str]) -> ApiResult<Result<Value, String>> {
+    let mut command = tokio::process::Command::new("node");
+    command.arg(expedition_cli()?).args(args).arg("--json").stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(EXPEDITION_CLI_TIMEOUT, command.output())
+        .await
+        .map_err(|_| ApiError::Internal(format!("expedition {} timed out", args[0])))??;
+    if out.status.success() {
+        return Ok(Ok(json_or_text(&String::from_utf8_lossy(&out.stdout))));
+    }
+    Ok(Err(clip(String::from_utf8_lossy(&out.stderr).trim(), ERROR_CHARS)))
+}
+
+/// A CLI call that hosts the run (continue, rewrite): a fast failure is reported; one still up
+/// after the grace keeps running as the run's host, its output in `log`.
+async fn expedition_host(id: &str, args: &[&str]) -> ApiResult<Value> {
+    let log = std::env::temp_dir().join(format!("expedition-{id}-{}-{}.log", args[0], uuid::Uuid::new_v4().simple()));
+    let file = std::fs::File::create(&log)?;
+    let mut child = tokio::process::Command::new("node")
+        .arg(expedition_cli()?)
+        .args(args)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .spawn()?;
+    let Ok(status) = tokio::time::timeout(EXPEDITION_HOST_GRACE, child.wait()).await else {
+        return Ok(json!({ "id": id, "running": true, "pid": child.id(), "log": log }));
+    };
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    Ok(if status?.success() { json_or_text(&output) } else { json!({ "issues": [clip(output.trim(), ERROR_CHARS)] }) })
+}
+
+async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> ApiResult<Value> {
+    let issues = |message: String| Ok(json!({ "issues": [message] }));
+    // Fix-guard: proposing type-loads a TS workflow and posts the owner's Launch card; there is no
+    // CLI form of it, and `run` would launch without the owner's approval.
+    if let ExpeditionAction::Propose { .. } = a.action {
+        return Err(unavailable("propose needs the TypeScript expedition host; this backend cannot check a workflow file"));
+    }
+    let here = match expedition_call(&["status"]).await? {
+        Ok(Value::Array(rows)) => rows.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect::<Vec<_>>(),
+        Ok(other) => return Err(ApiError::Internal(format!("expedition status returned {other}"))),
+        Err(error) => return Err(ApiError::Internal(error)),
+    };
+    let id = match &a.action {
+        ExpeditionAction::List => return Ok(Value::Array(here)),
+        ExpeditionAction::Propose { .. } => unreachable!("refused above"),
+        ExpeditionAction::Status { id }
+        | ExpeditionAction::Abort { id, .. }
+        | ExpeditionAction::Continue { id, .. }
+        | ExpeditionAction::Stop { id, .. }
+        | ExpeditionAction::Rewrite { id, .. } => id.clone(),
+    };
+    let Some(view) = here.into_iter().find(|r| r["id"] == id.as_str()) else {
+        return Err(ApiError::NotFound("No expedition in this workspace".into()));
+    };
+    if let ExpeditionAction::Status { .. } = a.action {
+        return Ok(view);
+    }
+    // The CLI acts with the owner's authority, so the manager check is made here.
+    if view["managerId"] != seat.buddy_id.as_str() {
+        return issues("Only the manager may act".into());
+    }
+    // The copied-store guard: a copy of the live stores never drives agent turns.
+    if !state.config.execution_enabled {
+        let why = state.config.execution_disabled_reason.clone().unwrap_or_default();
+        return Err(ApiError::Forbidden(format!("expeditions are disabled on this backend: {why}")));
+    }
+    let answered = match a.action {
+        ExpeditionAction::Abort { key, why, .. } => expedition_call(&["abort", &id, &key, "--why", &why]).await?,
+        ExpeditionAction::Stop { why, .. } => expedition_call(&["stop", &id, "--why", &why]).await?,
+        // `run --id` with no plan boots the run and continues it when held.
+        ExpeditionAction::Continue { .. } => return expedition_host(&id, &["run", "--id", &id]).await,
+        ExpeditionAction::Rewrite { why, .. } => {
+            // The CLI copies its argument over plan.expedition.ts: hand it a snapshot, never the
+            // file itself (a copy onto itself can truncate it).
+            let plan = expedition_folder(&id)?.join("plan.expedition.ts");
+            let snapshot = std::env::temp_dir().join(format!("expedition-{id}-{}.ts", uuid::Uuid::new_v4().simple()));
+            std::fs::copy(&plan, &snapshot).map_err(|e| bad(format!("cannot read {}: {e}", plan.display())))?;
+            let snapshot = snapshot.to_string_lossy().into_owned();
+            return expedition_host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await;
+        }
+        ExpeditionAction::List | ExpeditionAction::Status { .. } | ExpeditionAction::Propose { .. } => unreachable!("answered above"),
+    };
+    answered.or_else(issues)
 }
 
 // ---- live delivery at the tool boundary -------------------------------------------------------
@@ -1447,10 +1474,7 @@ fn worker_return_address(post: &Post) -> String {
         return String::new();
     };
     let states = post.worker_statuses.as_deref().unwrap_or_default();
-    let active = states
-        .iter()
-        .filter(|s| matches!(s, RunStatus::Running | RunStatus::Queued | RunStatus::CancelRequested))
-        .count();
+    let active = states.iter().filter(|s| matches!(s, RunStatus::Running | RunStatus::Queued | RunStatus::CancelRequested)).count();
     format!(
         " {active} of {} workers still active. For a public update, post({{ channel: {{ id: \"{channel}\" }}, replyToId: \"{thread}\", body, key }}). Keep private answer content in this thread.",
         states.len()
@@ -1467,14 +1491,8 @@ fn steering_text(root: &str, posts: &[Post], unshown: i64) -> String {
             Actor::Owner => "the owner",
             Actor::Buddy { id } => id.as_str(),
         };
-        lines.push(format!(
-            "[{}] {who}: {} ({}, thread {root}, channel {}){}",
-            post.created_at,
-            post.body,
-            post.id,
-            post.channel_id,
-            worker_return_address(post)
-        ));
+        let (at, body, id, channel) = (&post.created_at, &post.body, &post.id, &post.channel_id);
+        lines.push(format!("[{at}] {who}: {body} ({id}, thread {root}, channel {channel}){}", worker_return_address(post)));
     }
     lines.join("\n")
 }
@@ -1554,11 +1572,21 @@ fn strict(props: Value, required: &[&str]) -> Value {
     schema
 }
 
-fn act(kind: &str, mut props: Value, required: &[&str]) -> Value {
-    props["kind"] = json!({ "const": kind });
-    let mut all = vec!["kind"];
+/// One variant of a sum type tagged by `tag` (`kind`, or `do` for expeditions).
+fn tagged(tag: &str, name: &str, mut props: Value, required: &[&str]) -> Value {
+    props[tag] = json!({ "const": name });
+    let mut all = vec![tag];
     all.extend_from_slice(required);
     obj(props, &all)
+}
+
+fn act(kind: &str, props: Value, required: &[&str]) -> Value {
+    tagged("kind", kind, props, required)
+}
+
+/// `{action: anyOf(variants)}`, the shape of every multi-action tool.
+fn actions(variants: Vec<Value>) -> Value {
+    obj(json!({ "action": any_of(variants) }), &["action"])
 }
 
 fn any_of(variants: Vec<Value>) -> Value {
@@ -1586,16 +1614,25 @@ fn nullable() -> Value {
     json!({ "type": ["string", "null"], "minLength": 1 })
 }
 
+fn enum_of(values: &[&str]) -> Value {
+    json!({ "type": "string", "enum": values })
+}
+
+fn int(min: i64) -> Value {
+    json!({ "type": "integer", "minimum": min })
+}
+
+fn ids(max: usize) -> Value {
+    json!({ "type": "array", "items": id(), "maxItems": max })
+}
+
 fn key_schema() -> Value {
     desc(bounded(1, 200), "A retried key replays the first result")
 }
 
-fn scope_schema() -> Value {
-    any_of(vec![
-        strict(json!({ "buddyId": id() }), &["buddyId"]),
-        strict(json!({ "taskId": id() }), &["taskId"]),
-        strict(json!({ "workspace": id() }), &["workspace"]),
-    ])
+/// Exactly one of the named id fields.
+fn one_of_ids(fields: &[&str]) -> Value {
+    any_of(fields.iter().map(|&f| strict(json!({ f: id() }), &[f])).collect())
 }
 
 fn worker_schema() -> Value {
@@ -1610,10 +1647,7 @@ fn worker_schema() -> Value {
 fn post_schema() -> Value {
     let channel = any_of(vec![
         obj(json!({ "id": id() }), &["id"]),
-        desc(
-            obj(json!({ "direct": { "type": "array", "items": id() } }), &["direct"]),
-            "Buddy ids or 'owner'; you are always in it, so [] is you alone",
-        ),
+        desc(obj(json!({ "direct": { "type": "array", "items": id() } }), &["direct"]), "Buddy ids or 'owner'; you are always in it, so [] is you alone"),
         obj(json!({ "task": id() }), &["task"]),
         obj(json!({ "request": id(), "to": { "enum": ["worker", "parent"] } }), &["request", "to"]),
     ]);
@@ -1648,72 +1682,54 @@ fn channel_read_schema() -> Value {
         any_of(vec![obj(json!({ "wait": wait }), &[]), json!({ "const": false })]),
         "Subscribe: later posts by others here start THIS conversation's next turn. Returns unread posts now or within `wait` s (≤30). false unsubscribes.",
     );
-    let search = obj(
-        json!({
-            "text": bounded(1, 200),
-            "channels": desc(json!({ "type": "array", "items": id(), "maxItems": 20 }), "ids or public names"),
-            "from": desc(json!({ "type": "array", "items": id(), "maxItems": 20 }), "buddy ids or 'owner'"),
-            "after": desc(string(), "YYYY-MM-DD or RFC 3339, inclusive"),
-            "before": desc(string(), "YYYY-MM-DD or RFC 3339, exclusive"),
-            "inThread": desc(string(), "root post id"),
-        }),
-        &["text"],
-    );
+    let search = json!({
+        "text": bounded(1, 200),
+        "channels": desc(ids(20), "ids or public names"),
+        "from": desc(ids(20), "buddy ids or 'owner'"),
+        "after": desc(string(), "YYYY-MM-DD or RFC 3339, inclusive"),
+        "before": desc(string(), "YYYY-MM-DD or RFC 3339, exclusive"),
+        "inThread": desc(string(), "root post id"),
+    });
     let read = any_of(vec![
         obj(json!({ "channelId": id() }), &["channelId"]),
         obj(json!({ "threadId": id(), "follow": follow }), &["threadId"]),
-        obj(json!({ "search": search }), &["search"]),
+        obj(json!({ "search": obj(search, &["text"]) }), &["search"]),
     ]);
-    let props = json!({
-        "read": read,
-        "before": obj(json!({ "ord": string() }), &["ord"]),
-        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 },
-    });
-    obj(props, &["read"])
+    let limit = json!({ "type": "integer", "minimum": 1, "maximum": 100, "default": 30 });
+    obj(json!({ "read": read, "before": obj(json!({ "ord": string() }), &["ord"]), "limit": limit }), &["read"])
 }
 
 fn tasks_schema() -> Value {
     let include = json!({ "type": "string", "enum": ["open", "all"], "default": "open" });
-    let action = any_of(vec![
-        act("list", json!({ "scope": scope_schema(), "include": include }), &["scope"]),
+    actions(vec![
+        act("list", json!({ "scope": one_of_ids(&["buddyId", "taskId", "workspace"]), "include": include }), &["scope"]),
         act("get", json!({ "taskId": id() }), &["taskId"]),
-    ]);
-    obj(json!({ "action": action }), &["action"])
+    ])
 }
 
 fn task_write_schema() -> Value {
-    let changes = obj(
-        json!({
-            "title": string(),
-            "doneCriteria": string(),
-            "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
-            "nextAction": string(),
-            "blockedReason": string(),
-            "evidence": { "type": "array", "items": string() },
-            "paused": { "type": "boolean" },
-            "position": { "type": "integer" },
-            "pin": { "type": "integer", "minimum": 0 },
-            "ownerId": string(),
-            "parentId": nullable(),
-        }),
-        &[],
-    );
+    let changes = json!({
+        "title": string(),
+        "doneCriteria": string(),
+        "status": enum_of(&["open", "in_progress", "blocked", "review", "done", "cancelled"]),
+        "nextAction": string(),
+        "blockedReason": string(),
+        "evidence": { "type": "array", "items": string() },
+        "paused": { "type": "boolean" },
+        "position": { "type": "integer" },
+        "pin": int(0),
+        "ownerId": string(),
+        "parentId": nullable(),
+    });
+    let create = json!({
+        "ownerId": desc(string(), "Default: you"),
+        "parentId": string(),
+        "title": bounded(1, 300),
+        "doneCriteria": bounded(1, 4000),
+    });
     let write = any_of(vec![
-        act(
-            "create",
-            json!({
-                "ownerId": desc(string(), "Default: you"),
-                "parentId": string(),
-                "title": bounded(1, 300),
-                "doneCriteria": bounded(1, 4000),
-            }),
-            &["title", "doneCriteria"],
-        ),
-        act(
-            "update",
-            json!({ "taskId": id(), "baseRevision": { "type": "integer", "minimum": 1 }, "changes": changes }),
-            &["taskId", "baseRevision", "changes"],
-        ),
+        act("create", create, &["title", "doneCriteria"]),
+        act("update", json!({ "taskId": id(), "baseRevision": int(1), "changes": obj(changes, &[]) }), &["taskId", "baseRevision", "changes"]),
     ]);
     obj(json!({ "write": write, "key": key_schema() }), &["write", "key"])
 }
@@ -1721,7 +1737,7 @@ fn task_write_schema() -> Value {
 fn doc_schema(write: bool) -> Value {
     let mut props = json!({
         "buddyId": desc(string(), "Default: you"),
-        "kind": { "type": "string", "enum": ["soul", "working", "long_term", "shared"] },
+        "kind": enum_of(&["soul", "working", "long_term", "shared"]),
         "scope": desc(json!({ "type": "string", "enum": ["buddy", "workspace"], "default": "buddy" }), "'workspace' for a shared doc"),
         "name": string(),
     });
@@ -1729,27 +1745,21 @@ fn doc_schema(write: bool) -> Value {
         return obj(props, &["kind"]);
     }
     props["content"] = bounded(0, 40_000);
-    props["baseRevision"] = desc(
-        json!({ "type": "integer", "minimum": 0 }),
-        "The revision you read (0 = new); a stale write conflicts: re-read",
-    );
+    props["baseRevision"] = desc(int(0), "The revision you read (0 = new); a stale write conflicts: re-read");
     props["reason"] = bounded(1, 2000);
     props["key"] = key_schema();
     obj(props, &["kind", "content", "baseRevision", "reason", "key"])
 }
 
 fn runs_schema() -> Value {
-    let action = any_of(vec![
-        act("list", json!({ "scope": scope_schema() }), &["scope"]),
-        act("get", json!({ "runId": id(), "tail": { "type": "integer", "minimum": 1, "maximum": TAIL_MAX } }), &["runId"]),
+    let tail = json!({ "type": "integer", "minimum": 1, "maximum": TAIL_MAX });
+    let retry = json!({ "runId": id(), "worker": desc(worker_schema(), "Absent: same as the failed run"), "key": key_schema() });
+    actions(vec![
+        act("list", json!({ "scope": one_of_ids(&["buddyId", "taskId", "workspace"]) }), &["scope"]),
+        act("get", json!({ "runId": id(), "tail": tail }), &["runId"]),
         act("cancel", json!({ "runId": id() }), &["runId"]),
-        act(
-            "retry",
-            json!({ "runId": id(), "worker": desc(worker_schema(), "Absent: same as the failed run"), "key": key_schema() }),
-            &["runId", "key"],
-        ),
-    ]);
-    obj(json!({ "action": action }), &["action"])
+        act("retry", retry, &["runId", "key"]),
+    ])
 }
 
 fn schedule_schema() -> Value {
@@ -1764,21 +1774,16 @@ fn schedule_schema() -> Value {
         "buddyId": string(),
         "key": key_schema(),
     });
-    let action = any_of(vec![
-        act("list", json!({ "scope": scope_schema() }), &["scope"]),
+    actions(vec![
+        act("list", json!({ "scope": one_of_ids(&["buddyId", "taskId", "workspace"]) }), &["scope"]),
         act("put", put, &["name", "cron", "timezone", "prompt", "enabled", "key"]),
-    ]);
-    obj(json!({ "action": action }), &["action"])
+    ])
 }
 
 fn team_schema() -> Value {
-    let target = any_of(vec![
-        strict(json!({ "buddyId": id() }), &["buddyId"]),
-        strict(json!({ "workspace": id() }), &["workspace"]),
-    ]);
     let action = any_of(vec![
         act("list", json!({ "workspace": id() }), &[]),
-        act("get", json!({ "target": target }), &["target"]),
+        act("get", json!({ "target": one_of_ids(&["buddyId", "workspace"]) }), &["target"]),
     ]);
     obj(json!({ "action": desc(action, "Default: {kind:'list'}") }), &[])
 }
@@ -1804,14 +1809,24 @@ fn team_admin_schema() -> Value {
         "provider": profile(),
         "model": profile(),
         "reasoningEffort": profile(),
-        "maxActiveRuns": { "type": "integer", "minimum": 1 },
-        "status": { "type": "string", "enum": ["active", "archived"] },
+        "maxActiveRuns": int(1),
+        "status": enum_of(&["active", "archived"]),
     });
-    let change = any_of(vec![
-        act("create", create, &["workspaceId", "slug", "name", "role"]),
-        act("update", update, &["buddyId"]),
-    ]);
+    let change = any_of(vec![act("create", create, &["workspaceId", "slug", "name", "role"]), act("update", update, &["buddyId"])]);
     obj(json!({ "change": change, "key": key_schema() }), &["change", "key"])
+}
+
+fn expedition_schema() -> Value {
+    let manage = |verb: &str| tagged("do", verb, json!({ "id": string(), "why": id() }), &["id", "why"]);
+    actions(vec![
+        tagged("do", "propose", json!({ "file": string(), "at": { "const": "base" } }), &["file"]),
+        tagged("do", "list", json!({}), &[]),
+        tagged("do", "status", json!({ "id": string() }), &["id"]),
+        tagged("do", "abort", json!({ "id": string(), "key": id(), "why": id() }), &["id", "key", "why"]),
+        manage("continue"),
+        manage("stop"),
+        manage("rewrite"),
+    ])
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -1926,7 +1941,9 @@ mod tests {
         let (_dir, state) = test_state().await;
         let worker = state.grants.issue(worker_role());
         let names = tool_names(&rpc(&state, &worker.token, "tools/list", json!({})).await);
-        for name in ["post", "inbox", "channel", "channel_read", "tasks", "task_write", "doc_read", "doc_write", "runs", "schedule", "team"] {
+        for name in
+            ["post", "inbox", "channel", "channel_read", "tasks", "task_write", "doc_read", "doc_write", "runs", "schedule", "team", "expedition"]
+        {
             assert!(names.iter().any(|n| n == name), "worker misses {name}");
         }
         assert!(!names.iter().any(|n| n == "team_admin"), "a Buddy-authored turn never sees team_admin");
@@ -1998,6 +2015,26 @@ mod tests {
         assert!(listed["result"]["isError"].is_null(), "{listed}");
         let body: Value = serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(body["workspaces"].is_array() && body["buddies"].is_array());
+    }
+
+    #[tokio::test]
+    async fn expedition_propose_is_refused_with_a_reason() {
+        let (_dir, state) = test_state().await;
+        let worker = state.grants.issue(worker_role());
+        let call = json!({ "name": "expedition", "arguments": { "action": { "do": "propose", "file": "/tmp/x.ts" } } });
+        let reply = rpc(&state, &worker.token, "tools/call", call).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("[unavailable] propose"), "{reply}");
+    }
+
+    #[test]
+    fn worker_config_checks_the_pick() {
+        assert!(worker_config(None).unwrap().is_none());
+        let empty = RunConfig { provider: " ".into(), model: None, reasoning_effort: None };
+        assert!(worker_config(Some(empty)).is_err());
+        // A provider outside the catalog passes through verbatim.
+        let unknown = RunConfig { provider: "no-such-harness".into(), model: Some("m1".into()), reasoning_effort: None };
+        assert_eq!(worker_config(Some(unknown)).unwrap().unwrap().model.as_deref(), Some("m1"));
     }
 
     #[test]
