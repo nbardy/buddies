@@ -1,0 +1,132 @@
+//! Runtime paths, listen config, and the copied-store execution gate.
+//!
+//! Mirrors `server/src/app-data.ts`, `server/src/buddies/core.ts`, and
+//! `server/src/buddies/execution-gate.ts`: any non-default store path disables
+//! background Buddy execution unless `UNLEASHD_BUDDY_EXECUTION=1` is explicit.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+/// Explicit opt-in for running Buddies against a non-default store (tests only).
+pub const BUDDY_EXECUTION_ENV: &str = "UNLEASHD_BUDDY_EXECUTION";
+
+/// Foreground Buddy turn deadline (never derived from lease).
+pub const TURN_MAX_RUNTIME_MS: u64 = 10 * 60 * 1000;
+/// Background Buddy turn deadline.
+pub const BUDDY_BACKGROUND_TURN_MS: u64 = 10 * 60 * 1000;
+/// 5-minute lease heartbeat — strictly separate from turn deadlines.
+pub const BUDDY_RUN_LEASE_MS: u64 = 5 * 60 * 1000;
+/// Runner backstop poll interval (wake-on-write handles normal traffic).
+pub const BUDDY_RUNNER_BACKSTOP_MS: u64 = 30 * 1000;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    pub buddies_home: PathBuf,
+    pub buddies_db: PathBuf,
+    pub records_db: PathBuf,
+    pub ingest_db: PathBuf,
+    pub attempts_db: PathBuf,
+    pub uploads_dir: PathBuf,
+    pub executions_dir: PathBuf,
+    pub client_dist: Option<PathBuf>,
+    pub default_cwd: PathBuf,
+    pub execution_enabled: bool,
+    pub execution_disabled_reason: Option<String>,
+}
+
+impl ServerConfig {
+    pub fn from_env(host: Option<String>, port: Option<u16>, client_dist: Option<PathBuf>) -> Self {
+        let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let default_data = home.join(".agent-viewer");
+        let default_buddies = home.join(".buddies");
+
+        let custom_data = env::var_os("UNLEASHD_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let custom_buddies_home = env::var_os("BUDDIES_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let custom_buddies_db = env::var_os("UNLEASHD_BUDDIES_DB").filter(|v| !v.is_empty()).map(PathBuf::from);
+
+        let data_dir = custom_data.clone().unwrap_or(default_data);
+        let buddies_home = custom_buddies_home.clone().unwrap_or(default_buddies);
+        let buddies_db = custom_buddies_db.clone().unwrap_or_else(|| buddies_home.join("buddies-v3.sqlite"));
+        let records_db = data_dir.join("records-v1.sqlite");
+        let ingest_db = data_dir.join("ingest-v1.sqlite");
+        let attempts_db = data_dir.join("attempts-v1.sqlite");
+        let uploads_dir = data_dir.join("uploads");
+        let executions_dir = data_dir.join("executions");
+
+        let non_default_store =
+            custom_data.is_some() || custom_buddies_home.is_some() || custom_buddies_db.is_some();
+        let explicit_exec = env::var(BUDDY_EXECUTION_ENV).ok().as_deref() == Some("1");
+        let (execution_enabled, execution_disabled_reason) = if non_default_store && !explicit_exec {
+            (
+                false,
+                Some("non-default store path without UNLEASHD_BUDDY_EXECUTION=1".to_string()),
+            )
+        } else {
+            (true, None)
+        };
+
+        let port = port
+            .or_else(|| env::var("PORT").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(3001);
+        let host = host
+            .or_else(|| env::var("HOST").ok())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let default_cwd = env::current_dir().unwrap_or_else(|_| home.clone());
+
+        Self {
+            host,
+            port,
+            data_dir,
+            buddies_home,
+            buddies_db,
+            records_db,
+            ingest_db,
+            attempts_db,
+            uploads_dir,
+            executions_dir,
+            client_dist,
+            default_cwd,
+            execution_enabled,
+            execution_disabled_reason,
+        }
+    }
+
+    /// Ensure required parent directories exist before opening SQLite files.
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        for dir in [
+            &self.data_dir,
+            &self.buddies_home,
+            &self.uploads_dir,
+            &self.executions_dir,
+        ] {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(parent) = self.buddies_db.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(())
+    }
+
+    pub fn channel_media_dir(&self, channel_id: &str) -> PathBuf {
+        self.uploads_dir.join("channel-media").join(channel_id)
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    pub fn palettes_path(&self) -> PathBuf {
+        self.data_dir.join("custom-palettes.json")
+    }
+
+    pub fn auth_token_default_path(&self) -> PathBuf {
+        self.data_dir.join("auth-token")
+    }
+
+    pub fn is_subpath(root: &Path, candidate: &Path) -> bool {
+        candidate.starts_with(root)
+    }
+}

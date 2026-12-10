@@ -1,0 +1,39 @@
+[package]
+name = "unleashd-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+unleashd-buddies = { path = "../unleashd-buddies", default-features = false }
+unleashd-ingest = { path = "../unleashd-ingest", default-features = false }
+
+axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "trace", "limit"] }
+futures-util = "0.3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["clock", "std", "serde"] }
+croner = "2"
+sha2 = "0.10"
+base64 = "0.22"
+subtle = "2"
+rand = "0.8"
+url = "2"
+mime_guess = "2"
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
