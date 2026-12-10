@@ -14,13 +14,11 @@ import { runDetached } from './detached-cli';
 import type { BuddyGrant, Grants } from './grants';
 import { HARNESS_MEMORY_OFF } from './harness-memory';
 
-/**
- * The post-turn memory reviewer: a fresh CLI run, no Buddy session, that curates the Buddy's
- * memory through the same MCP endpoint as every turn, under a `reviewer` grant (doc_read and
- * doc_write on its own docs only). Its receipt is an `event` row (op `memory_review`), not a file.
- */
+// The post-turn memory reviewer: a fresh CLI run, no Buddy session, curating the Buddy's memory
+// through the turn MCP endpoint under a `reviewer` grant (doc_read/doc_write on its own docs only).
+// Its receipt is an `event` row (op `memory_review`).
 
-/** One reviewer launch identity. Recorded on the receipt, so a fallback is data, never a silent swap. */
+/** One reviewer launch identity, recorded on the receipt: a fallback is data, never a silent swap. */
 export interface MemoryReviewModelChoice {
   readonly harness: 'codex' | 'cursor' | 'claude' | 'muse';
   readonly model: string;
@@ -40,10 +38,7 @@ export const MEMORY_REVIEW_MODELS: readonly MemoryReviewModelChoice[] = [
   { harness: 'claude', model: 'sonnet', reasoningEffort: 'low' },
   { harness: 'muse', model: 'muse-spark-1.3-contributor', reasoningEffort: 'low' },
 ];
-/**
- * Per ladder rung, not per review: one 120 s budget shared by every rung timed out 41 reviews
- * (grok p50 ~93 s incl. queue; memory lean-scope evidence, 2026-09-26). A rung that times out climbs like `out_of_tokens`.
- */
+/** Per rung, not per review: one shared 120 s budget timed out 41 reviews (2026-09-26). */
 export const MEMORY_REVIEW_TIMEOUT_MS = 300_000;
 const MAX_TOOL_CALLS = 32;
 
@@ -94,22 +89,18 @@ Your working directory is the Buddy's workspace. You may read its files to check
 
 doc_write replaces a whole doc: pass kind, content, reason and the revision you read as baseRevision. On revision_conflict, re-read, reconcile and retry. Preserve unrelated useful content. Finish with a brief report of what you actually saved, or NONE.`;
 
-/** One tool call as a transcript line: its verbatim harness name plus a bounded input. */
 const TOOL_INPUT_MAX = 400;
 const cleanProse = (text: string) =>
   text
     .replace(/<!-- unleashd:buddy-context-v2[\s\S]*?<!-- \/unleashd:buddy-context-v2 -->/g, '')
     .trim();
+/** One tool call as a transcript line: its verbatim harness name plus a bounded input. */
 function toolLine({ name, input }: Extract<ContentPart, { t: 'tool' }>): string {
   const text = input === undefined ? '' : typeof input === 'string' ? input : JSON.stringify(input);
-  const shown =
-    text.length > TOOL_INPUT_MAX
-      ? `${text.slice(0, TOOL_INPUT_MAX)}…[truncated ${text.length - TOOL_INPUT_MAX} chars]`
-      : text;
-  return `[tool call] ${name} ${shown}`.trimEnd();
+  const over = text.length - TOOL_INPUT_MAX;
+  return `[tool call] ${name} ${over > 0 ? `${text.slice(0, TOOL_INPUT_MAX)}…[truncated ${over} chars]` : text}`.trimEnd();
 }
-// One line per part kind; a new kind fails typecheck here instead of rendering as a stray line
-// (core review B13).
+// One line per part kind: a new kind fails typecheck here (core review B13).
 const PART_LINES: { [K in ContentPart['t']]: (part: Extract<ContentPart, { t: K }>) => string } = {
   text: (part) => cleanProse(part.text),
   tool: toolLine,
@@ -118,8 +109,6 @@ const PART_LINES: { [K in ContentPart['t']]: (part: Extract<ContentPart, { t: K 
   buddy_worker_thread: (part) => `[Buddy worker thread] ${JSON.stringify(part.thread)}`,
   swarm_launch: (part) => `[tool call] ${part.command}`,
 };
-const partLine = <P extends ContentPart>(part: P) =>
-  (PART_LINES[part.t] as (part: P) => string)(part);
 
 /** Bound prompt bytes, retaining recent messages and declaring omitted history. */
 export function reviewTranscript(messages: CompletedBuddyTurn['messages']) {
@@ -127,21 +116,23 @@ export function reviewTranscript(messages: CompletedBuddyTurn['messages']) {
   let omitted = 0;
   let truncated = false;
   const selected: Array<{ role: string; content: string }> = [];
-  for (const message of [...messages].reverse()) {
-    if (message.role !== 'user' && message.role !== 'assistant') continue;
+  for (const { role, body } of [...messages].reverse()) {
+    if (role !== 'user' && role !== 'assistant') continue;
     if (remaining <= 0) {
       omitted += 1;
       continue;
     }
-    const prose = message.body.t === 'text' ? cleanProse(message.body.text) : '';
-    const parts = message.body.t === 'parts' ? message.body.parts.map(partLine) : [];
-    const clean = [prose, ...parts].filter(Boolean).join('\n');
+    const lines =
+      body.t === 'text'
+        ? [cleanProse(body.text)]
+        : body.parts.map((p) => (PART_LINES[p.t] as (part: ContentPart) => string)(p));
+    const clean = lines.filter(Boolean).join('\n');
     const bytes = Buffer.from(clean);
+    truncated ||= bytes.length > remaining;
     const content =
       bytes.length > remaining ? bytes.subarray(bytes.length - remaining).toString('utf8') : clean;
-    truncated ||= bytes.length > remaining;
     remaining -= Buffer.byteLength(content);
-    selected.unshift({ role: message.role, content });
+    selected.unshift({ role, content });
   }
   if (omitted || truncated)
     selected.unshift({
@@ -151,140 +142,132 @@ export function reviewTranscript(messages: CompletedBuddyTurn['messages']) {
   return selected;
 }
 
-// ---- harness launches: one handler per reviewer harness ------------------------------------------
+// ---- one launch per reviewer harness ----------------------------------------------------------
 
 const SERVER = 'unleashd_memory';
-const TOOL_NAMES = new Set(['doc_read', 'doc_write']);
-const isMemoryTool = (name: string) => TOOL_NAMES.has(name.replace(`mcp__${SERVER}__`, ''));
+const TOOL_NAMES = ['doc_read', 'doc_write'];
+const isMemoryTool = (name: string) => TOOL_NAMES.includes(name.replace(`mcp__${SERVER}__`, ''));
+const words = (list: string) => list.trim().split(/\s+/);
+// Codex keeps its shell under the `-s read-only` OS sandbox (arrives as `shell`); apply_patch
+// arrives as `file_change`, which the guard refuses.
+const CODEX_DISABLED = words(`multi_agent multi_agent_v2 apps plugins browser_use computer_use
+  image_generation memories hooks goals view_image skill_search sleep_tool`);
+// --allowedTools governs approval, not availability (2.1.267 still called ToolSearch): deny by name.
+const CLAUDE_READ = ['Read', 'Glob', 'Grep'];
+const CLAUDE_DENIED = words(`ToolSearch Bash Write Edit WebFetch WebSearch Task Agent NotebookEdit
+  TodoWrite Skill`);
+// Cursor's `--mode ask` `<kind>ToolCall` keys; `shell` stays refused (ask mode may not sandbox it).
+const CURSOR_READ = ['read', 'glob', 'grep'];
 
-interface Launch {
+type Launch = {
   choice: MemoryReviewModelChoice;
   evidence: string;
   instructionsPath: string;
-  /** The Buddy's workspace root: the reviewer may read it to check a claim, never write it. */
+  /** The Buddy's workspace: readable to check a claim, never writable. */
   workspaceRoot: string;
   server: McpServerSpec;
-}
-interface Harness {
-  request(launch: Launch): ExecuteCommandRequest;
-  /**
-   * Which tool.use names this CLI may emit: the memory tools plus the harness's read-only file
-   * tools. Anything else ends the attempt at its tool.use. The event stream carries no call id,
-   * so "did the CLI execute or refuse it" cannot be attributed to one call; every write-capable
-   * tool is also removed at the CLI (sandbox, mode, deny list), so an unlisted name means the
-   * harness surface changed, and that must fail loudly rather than be guessed about.
-   */
-  authorizes(toolName: string): boolean;
+};
+function request(l: Launch, prompt: string, rest: object): ExecuteCommandRequest {
+  const { harness, model } = l.choice;
+  const base = {
+    harness,
+    mode: 'conversation',
+    model,
+    cwd: l.workspaceRoot,
+    prompt,
+    detached: true,
+  };
+  return {
+    ...base,
+    mcpServers: { [SERVER]: l.server },
+    yolo: false,
+    ...rest,
+  } as ExecuteCommandRequest;
 }
 
-const words = (list: string) => list.trim().split(/\s+/);
-// The shell stays on: `-s read-only` is codex's OS sandbox (no writes, no network), and its
-// command_execution items reach us as `shell` (agent-cli parsers/codex.ts). apply_patch arrives
-// as `file_change`, which the guard refuses.
-const CODEX_DISABLED = words(`multi_agent multi_agent_v2 apps plugins browser_use computer_use
-  image_generation memories hooks goals view_image skill_search sleep_tool`);
-const CODEX_READ = new Set(['shell']);
-// Claude's built-ins stay reachable under --allowedTools (it governs approval, not availability):
-// on 2.1.267 an allow-listed run still called ToolSearch, which the guard kills. Deny them by name.
-const CLAUDE_READ = new Set(['Read', 'Glob', 'Grep']);
-const CLAUDE_DENIED = words(`ToolSearch Bash Write Edit WebFetch WebSearch Task Agent NotebookEdit
-  TodoWrite Skill`);
-// `--mode ask` is Cursor's read-only mode; the names are its `<kind>ToolCall` keys (agent-cli
-// parsers/cursor.ts). `shell` stays refused: nothing documents that ask mode sandboxes a command.
-const CURSOR_READ = new Set(['read', 'glob', 'grep']);
-const base = (launch: Launch, prompt: string) => ({
-  mode: 'conversation' as const,
-  model: launch.choice.model,
-  cwd: launch.workspaceRoot,
-  prompt,
-  detached: true,
-  mcpServers: { [SERVER]: launch.server },
-});
-
-const HARNESSES: Record<MemoryReviewModelChoice['harness'], Harness> = {
+/**
+ * `authorizes`: the tool.use names a CLI may emit (memory tools plus read-only file tools). Anything
+ * else ends the attempt: the stream carries no call id, and every write tool is also removed at the
+ * CLI, so an unlisted name means the harness surface changed and must fail loudly.
+ */
+const HARNESSES: Record<
+  MemoryReviewModelChoice['harness'],
+  { request(l: Launch): ExecuteCommandRequest; authorizes(toolName: string): boolean }
+> = {
   codex: {
-    request: (l) => ({
-      harness: 'codex',
-      ...base(l, l.evidence),
-      reasoningEffort: l.choice.reasoningEffort,
-      yolo: false,
-      extraArgs: [
-        ...RESTRICTED_FLAGS.codex,
-        ...[
-          `model_instructions_file=${JSON.stringify(l.instructionsPath)}`,
-          'project_doc_max_bytes=0',
-          'web_search="disabled"',
-          'tools.update_plan.enabled=false',
-          'tools.experimental_request_user_input.enabled=false',
-          'orchestrator.skills.enabled=false',
-          `mcp_servers.${SERVER}.default_tools_approval_mode="approve"`,
-        ].flatMap((setting) => ['-c', setting]),
-        ...CODEX_DISABLED.flatMap((feature) => ['--disable', feature]),
-      ],
-    }),
+    request: (l) =>
+      request(l, l.evidence, {
+        reasoningEffort: l.choice.reasoningEffort,
+        extraArgs: [
+          ...RESTRICTED_FLAGS.codex,
+          ...[
+            `model_instructions_file=${JSON.stringify(l.instructionsPath)}`,
+            'project_doc_max_bytes=0',
+            'web_search="disabled"',
+            'tools.update_plan.enabled=false',
+            'tools.experimental_request_user_input.enabled=false',
+            'orchestrator.skills.enabled=false',
+            `mcp_servers.${SERVER}.default_tools_approval_mode="approve"`,
+          ].flatMap((setting) => ['-c', setting]),
+          ...CODEX_DISABLED.flatMap((feature) => ['--disable', feature]),
+        ],
+      }),
     // `mcp_tool` is codex's generic transport frame, not a distinct tool.
-    authorizes: (name) => name === 'mcp_tool' || CODEX_READ.has(name) || isMemoryTool(name),
+    authorizes: (name) => name === 'mcp_tool' || name === 'shell' || isMemoryTool(name),
   },
-  // Muse has no system-prompt flag: the contract rides ahead of the fenced evidence. Its model
-  // steps and `tool:` lifecycle records are bookkeeping, tolerated so a shape change cannot kill
-  // a review mid-write.
+  // Muse has no system-prompt flag; its `model.` steps and `tool:` records are tolerated bookkeeping.
   muse: {
-    request: (l) => ({
-      harness: 'muse',
-      ...base(l, `${MEMORY_REVIEW_INSTRUCTIONS}\n\n${l.evidence}`),
-      reasoningEffort: l.choice.reasoningEffort,
-      yolo: false,
-      extraArgs: [...RESTRICTED_FLAGS.muse, '--approval-mode', 'never'],
-    }),
+    request: (l) =>
+      request(l, `${MEMORY_REVIEW_INSTRUCTIONS}\n\n${l.evidence}`, {
+        reasoningEffort: l.choice.reasoningEffort,
+        extraArgs: [...RESTRICTED_FLAGS.muse, '--approval-mode', 'never'],
+      }),
     authorizes: (name) =>
       name === 'mcp_tool' || /^model\./.test(name) || isMemoryTool(name.replace(/^tool:/, '')),
   },
   claude: {
-    request: (l) => ({
-      harness: 'claude',
-      ...base(l, l.evidence),
-      reasoningEffort: l.choice.reasoningEffort,
-      yolo: false,
-      extraArgs: [
-        '--system-prompt',
-        MEMORY_REVIEW_INSTRUCTIONS,
-        ...RESTRICTED_FLAGS.claude,
-        ...HARNESS_MEMORY_OFF.claude,
-        '--allowedTools',
-        ...[...TOOL_NAMES].map((name) => `mcp__${SERVER}__${name}`),
-        ...CLAUDE_READ,
-        '--disallowedTools',
-        ...CLAUDE_DENIED,
-      ],
-    }),
-    authorizes: (name) => CLAUDE_READ.has(name) || isMemoryTool(name),
+    request: (l) =>
+      request(l, l.evidence, {
+        reasoningEffort: l.choice.reasoningEffort,
+        extraArgs: [
+          '--system-prompt',
+          MEMORY_REVIEW_INSTRUCTIONS,
+          ...RESTRICTED_FLAGS.claude,
+          ...HARNESS_MEMORY_OFF.claude,
+          '--allowedTools',
+          ...TOOL_NAMES.map((name) => `mcp__${SERVER}__${name}`),
+          ...CLAUDE_READ,
+          '--disallowedTools',
+          ...CLAUDE_DENIED,
+        ],
+      }),
+    authorizes: (name) => CLAUDE_READ.includes(name) || isMemoryTool(name),
   },
-  // Cursor executes an MCP call in print mode only under --force (yolo); `--mode ask` keeps it
-  // read-only. `getMcpTools` is its schema-discovery frame. It persists runs, so erase them.
+  // Cursor runs an MCP call in print mode only under --force (yolo); `--mode ask` keeps it
+  // read-only. `getMcpTools` is its schema-discovery frame; effort lives in the model id.
   cursor: {
-    request: (l) => ({
-      harness: 'cursor',
-      ...base(l, `${MEMORY_REVIEW_INSTRUCTIONS}\n\n${l.evidence}`),
-      yolo: true,
-      extraArgs: RESTRICTED_FLAGS.cursor,
-    }),
-    authorizes: (name) => name === 'getMcpTools' || CURSOR_READ.has(name) || isMemoryTool(name),
+    request: (l) =>
+      request(l, `${MEMORY_REVIEW_INSTRUCTIONS}\n\n${l.evidence}`, {
+        yolo: true,
+        extraArgs: RESTRICTED_FLAGS.cursor,
+      }),
+    authorizes: (name) =>
+      name === 'getMcpTools' || CURSOR_READ.includes(name) || isMemoryTool(name),
   },
 };
 
 /** `climb` is the one failure the ladder answers: credits ran out, or the rung ran out of time. */
 type Attempt = { kind: 'success'; diagnostics: string } | { kind: 'climb'; message: string };
 
-// Pattern: fix-guards (docs/patterns.md#fix-guards)
-// Six reviews exited 0 with no memory reads; discarded stderr hid a missing Codex tool host.
-// Guard: "a reviewer with no memory reads retains bounded, redacted CLI failure evidence".
+// Pattern: fix-guards (docs/patterns.md#fix-guards). Six reviews exited 0 with no memory reads and
+// stderr discarded. Guard: "a reviewer with no memory reads retains bounded, redacted CLI failure evidence".
 async function runAttempt(
-  harness: Harness,
   launch: Launch,
   execute: typeof executeCommand,
   signal: AbortSignal,
   timeoutMs: number
 ): Promise<Attempt> {
+  const harness = HARNESSES[launch.choice.harness];
   const startedAt = Date.now();
   let failure: string | undefined;
   let stderr = '';
@@ -293,15 +276,12 @@ async function runAttempt(
   let toolErrors = 0;
   const toolNames = new Set<string>();
   const headers = launch.server.kind === 'http' ? Object.values(launch.server.headers ?? {}) : [];
-  const scrub = (text: string, limit: number) => {
-    let redacted = text;
-    for (const header of headers) {
-      if (header) redacted = redacted.replaceAll(header, '[REDACTED]');
-      const token = /^Bearer (.+)$/i.exec(header)?.[1];
-      if (token) redacted = redacted.replaceAll(token, '[REDACTED]');
-    }
-    return redactAndBound(redacted, Number.MAX_SAFE_INTEGER).slice(-limit);
-  };
+  const secrets = headers.flatMap((h) => [h, /^Bearer (.+)$/i.exec(h)?.[1] ?? ''].filter(Boolean));
+  const scrub = (text: string, limit: number) =>
+    redactAndBound(
+      secrets.reduce((t, secret) => t.replaceAll(secret, '[REDACTED]'), text),
+      Number.MAX_SAFE_INTEGER
+    ).slice(-limit);
   const rung = new AbortController();
   const timer = setTimeout(() => rung.abort(), timeoutMs);
   const cancel = () => rung.abort();
@@ -310,13 +290,11 @@ async function runAttempt(
     if (event.type === 'stderr') stderr = `${stderr}${event.text}`.slice(-4000);
     if (event.type === 'text.delta') report = `${report}${event.text}`.slice(-1000);
     if (event.type === 'turn.complete' && event.text) report = event.text.slice(-1000);
-    if (event.type === 'tool.use') {
-      toolUses += 1;
-      if (toolNames.size < MAX_TOOL_CALLS) toolNames.add(event.name);
-    }
+    if (event.type === 'tool.use' && ++toolUses && toolNames.size < MAX_TOOL_CALLS)
+      toolNames.add(event.name);
     if (event.type === 'tool.result' && event.isError) toolErrors += 1;
-    // Native child states are tool activity too, even without a preceding tool.use.
-    // Guard: buddies-v2.test.ts "native child events cannot bypass restricted Buddy runs".
+    // Native child states are tool activity too. Guard: buddies-v2 "native child events cannot
+    // bypass restricted Buddy runs".
     if (event.type === 'subagent.state') {
       failure = `Memory reviewer attempted a sub-agent operation: ${event.operation}`;
       stop();
@@ -329,16 +307,17 @@ async function runAttempt(
     signal.removeEventListener('abort', cancel);
   });
   signal.throwIfAborted();
+  const { model } = launch.choice;
   if (rung.signal.aborted)
-    return { kind: 'climb', message: `${launch.choice.model} timed out after ${timeoutMs} ms` };
-  const completion = result();
+    return { kind: 'climb', message: `${model} timed out after ${timeoutMs} ms` };
+  const { sessionId, reason, exitCode, signal: killed } = result();
   const diagnostics = JSON.stringify({
     harness: launch.choice.harness,
-    model: launch.choice.model,
-    sessionId: completion.sessionId,
-    reason: completion.reason,
-    exitCode: completion.exitCode,
-    signal: completion.signal,
+    model,
+    sessionId,
+    reason,
+    exitCode,
+    signal: killed,
     elapsedMs: Date.now() - startedAt,
     toolUses,
     toolErrors,
@@ -346,12 +325,10 @@ async function runAttempt(
     stderr: scrub(stderr, 4000),
     report: scrub(report, 1000),
   });
-  if (!failure && completion.reason === 'success' && completion.exitCode === 0)
-    return { kind: 'success', diagnostics };
-  const message =
-    failure ?? `Memory reviewer exited: ${completion.reason} (${completion.exitCode})`;
+  if (!failure && reason === 'success' && exitCode === 0) return { kind: 'success', diagnostics };
+  const message = failure ?? `Memory reviewer exited: ${reason} (${exitCode})`;
   // A tool violation or crash does not climb: the next rung would repeat it.
-  if (!failure && completion.reason === 'out_of_tokens') return { kind: 'climb', message };
+  if (!failure && reason === 'out_of_tokens') return { kind: 'climb', message };
   throw new Error(`${message}\nReviewer diagnostics: ${diagnostics}`);
 }
 
@@ -372,24 +349,11 @@ export function createMemoryReviewer(options: {
   env?: NodeJS.ProcessEnv;
 }) {
   const { core, grants } = options;
-  const execute = options.execute ?? executeCommand;
   const logger = options.logger ?? console;
   const queue: Array<{ id: string; turn: CompletedBuddyTurn }> = [];
   const seen = new Set<string>();
   const active = new Map<string, { buddyId: string; controller: AbortController }>();
   let running = false;
-
-  async function receipt(r: MemoryReviewReceipt): Promise<void> {
-    await core
-      .appendEvent(buddyActor(r.buddyId), {
-        workspaceId: r.workspaceId,
-        buddyId: r.buddyId,
-        op: 'memory_review',
-        payload: JSON.stringify(r),
-        key: `memory-review:${r.id}`,
-      })
-      .catch((error) => logger.warn('[memory-review] receipt failed', r.id, String(error)));
-  }
 
   async function review(id: string, turn: CompletedBuddyTurn, signal: AbortSignal): Promise<void> {
     const { buddyId, workspaceId } = turn.context;
@@ -399,8 +363,8 @@ export function createMemoryReviewer(options: {
     let model = MEMORY_REVIEW_MODELS[0].model;
     let fallbackFrom: string | undefined;
     let skipReason: MemoryReviewReceipt['skipReason'];
-    const finish = (status: ReviewStatus, error?: string) =>
-      receipt({
+    const finish = async (status: ReviewStatus, error?: string) => {
+      const receipt: MemoryReviewReceipt = {
         id,
         buddyId,
         workspaceId,
@@ -413,40 +377,48 @@ export function createMemoryReviewer(options: {
         error: error?.slice(0, 1000),
         skipReason,
         finishedAt: new Date().toISOString(),
-      });
+      };
+      await core
+        .appendEvent(buddyActor(buddyId), {
+          workspaceId,
+          buddyId,
+          op: 'memory_review',
+          payload: JSON.stringify(receipt),
+          key: `memory-review:${id}`,
+        })
+        .catch((e) => logger.warn('[memory-review] receipt failed', id, String(e)));
+    };
     const buddy = await core.getBuddy(buddyId);
     if (buddy.status !== 'active' || buddy.workspaceId !== workspaceId)
       return finish('skipped', 'Buddy is inactive or outside this workspace');
     const workspace = (await core.listWorkspaces()).find((w) => w.id === workspaceId);
     if (!workspace) return finish('failed', `Buddy workspace ${workspaceId} not found`);
-    // The primary reviewer is owner-directed (codex gpt-6-luna). On an install without its binary
-    // every turn used to end in `spawn codex ENOENT` (fresh-install trial 2026-10-05). Skip with a
-    // recorded reason instead, and never substitute: the ladder below climbs only on
-    // out_of_tokens/timeout, and choosing another reviewer model is the owner's decision.
-    // Guard: buddies-v2 "a reviewer whose harness is not installed records a skip and spawns nothing".
-    const primary = MEMORY_REVIEW_MODELS[0];
-    if (!onPath(getHarness(primary.harness).binary, options.env ?? process.env)) {
-      skipReason = { kind: 'harness_missing', harness: primary.harness };
-      logger.warn(`[memory-review] skipped: ${primary.harness} is not installed`);
-      return finish('skipped', `Reviewer harness ${primary.harness} is not installed`);
+    // The owner-directed primary missing (`spawn codex ENOENT` on every turn, 2026-10-05) skips with
+    // a reason, never a substitute: the ladder climbs only on out_of_tokens/timeout. Guard:
+    // buddies-v2 "a reviewer whose harness is not installed records a skip and spawns nothing".
+    const primary = MEMORY_REVIEW_MODELS[0].harness;
+    if (!onPath(getHarness(primary).binary, options.env ?? process.env)) {
+      skipReason = { kind: 'harness_missing', harness: primary };
+      logger.warn(`[memory-review] skipped: ${primary} is not installed`);
+      return finish('skipped', `Reviewer harness ${primary} is not installed`);
     }
     // The reviewer reads and writes the Buddy's one memory, the rows every briefing reads.
     const { soul, working, longTerm, tasks } = await readBuddyState(core, buddyId);
     const evidence = `EVIDENCE_JSON:\n${JSON.stringify({
       buddy: { name: buddy.name, role: buddy.role, soul: soul?.content ?? '' },
       memory: { working, longTerm },
-      currentWork: tasks.slice(0, 20).map((t) => ({
-        id: t.id,
-        revision: t.revision,
-        title: t.title,
-        status: t.status,
-        updatedAt: t.updatedAt,
+      currentWork: tasks.slice(0, 20).map(({ id, revision, title, status, updatedAt }) => ({
+        id,
+        revision,
+        title,
+        status,
+        updatedAt,
       })),
       conversationId: turn.conversationId,
       completedAt: turn.completedAt,
       transcript: reviewTranscript(turn.messages),
     })}`;
-    // Codex reads its instructions from a file; it lives in a private temp dir, never the workspace.
+    // Codex reads its instructions from a file, in a private temp dir, never the workspace.
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'unleashd-memory-review-'));
     const instructionsPath = path.join(directory, 'instructions.md');
     fs.writeFileSync(instructionsPath, MEMORY_REVIEW_INSTRUCTIONS, { mode: 0o600 });
@@ -478,7 +450,6 @@ export function createMemoryReviewer(options: {
         });
         try {
           const outcome = await runAttempt(
-            HARNESSES[choice.harness],
             {
               choice,
               evidence,
@@ -486,16 +457,15 @@ export function createMemoryReviewer(options: {
               workspaceRoot: workspace.rootPath,
               server: options.spec(grant),
             },
-            execute,
+            options.execute ?? executeCommand,
             signal,
             options.timeoutMs ?? MEMORY_REVIEW_TIMEOUT_MS
           );
           if (outcome.kind === 'success') {
-            if (!memoryRead)
-              throw new Error(
-                `Memory reviewer completed without reading memory through its tools\nReviewer diagnostics: ${outcome.diagnostics}`
-              );
-            return finish('complete');
+            if (memoryRead) return finish('complete');
+            throw new Error(
+              `Memory reviewer completed without reading memory through its tools\nReviewer diagnostics: ${outcome.diagnostics}`
+            );
           }
           exhausted = outcome.message;
           logger.warn(`[memory-review] ${choice.model} failed; trying the next rung: ${exhausted}`);
@@ -505,11 +475,9 @@ export function createMemoryReviewer(options: {
       }
       throw new Error(exhausted);
     } catch (error) {
-      if (!signal.aborted) logger.warn('[memory-review] review failed', id, error);
-      return finish(
-        signal.aborted ? 'interrupted' : 'failed',
-        signal.aborted ? 'Memory review cancelled' : String(error)
-      );
+      if (signal.aborted) return finish('interrupted', 'Memory review cancelled');
+      logger.warn('[memory-review] review failed', id, error);
+      return finish('failed', String(error));
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
@@ -519,16 +487,17 @@ export function createMemoryReviewer(options: {
     if (!running) return;
     const busy = new Set([...active.values()].map((job) => job.buddyId));
     for (let i = 0; i < queue.length && active.size < (options.concurrency ?? 2); i++) {
-      const next = queue[i];
-      if (busy.has(next.turn.context.buddyId)) continue;
+      const { id, turn } = queue[i];
+      const { buddyId } = turn.context;
+      if (busy.has(buddyId)) continue;
       queue.splice(i--, 1);
       const controller = new AbortController();
-      active.set(next.id, { buddyId: next.turn.context.buddyId, controller });
-      busy.add(next.turn.context.buddyId);
-      void review(next.id, next.turn, controller.signal)
-        .catch((error) => logger.warn('[memory-review] review crashed', next.id, error))
+      active.set(id, { buddyId, controller });
+      busy.add(buddyId);
+      void review(id, turn, controller.signal)
+        .catch((error) => logger.warn('[memory-review] review crashed', id, error))
         .finally(() => {
-          active.delete(next.id);
+          active.delete(id);
           pump();
         });
     }

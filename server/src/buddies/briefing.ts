@@ -4,31 +4,28 @@ import type { BuddyContext, BuddyExecution, InstalledAgent } from '@unleashd/sha
 import { buddyExecutionPreferences } from '@unleashd/shared';
 import { type BuddiesCore, buddyActor } from './core';
 
-/** A composed Buddy conversation: its briefing plus what the creation service needs to open it. */
+/** A composed Buddy conversation: its briefing plus what the creation service needs to open it.
+ * `memoryGeneration`: the runtime re-briefs when it changes. `working`: the doc the briefing
+ * carries (a resumed session is told only its changes). `execution`: harness/model or `no-agent`. */
 export interface ResolvedBuddyConversation {
   context: BuddyContext;
   briefing: string;
-  /** Opaque token the runtime compares to decide whether to re-brief (runtime.ts). */
   memoryGeneration: string;
-  /** The working-memory doc the briefing carries (a resumed session is told only its changes). */
   working?: { revision: number; content: string };
   workingDirectory: string;
-  /** The profile's harness/model, or `no-agent` (config-mapping.ts buddyExecutionPreferences). */
   execution: BuddyExecution;
 }
 
 const MAX = { soul: 10_000, memory: 6_000, tasks: 4_000 } as const;
 const BRIEFING_MAX_CHARACTERS = 40_000;
 
-function bounded(text: string, max: number): string {
-  return text.length <= max
+const bounded = (text: string, max: number) =>
+  text.length <= max
     ? text
     : `${text.slice(0, max - 80)}\n… [truncated; read the doc for the rest]`;
-}
 
-// The tool guide names the 12 tools of the one `unleashd_buddy` endpoint (mcp.ts). It is prose
-// written here, so its size is a test invariant, not a runtime throw: a runtime throw failed every
-// owner-thread turn on 2026-09-21 when one feature line pushed it over.
+// The `unleashd_buddy` tools (mcp.ts). Its size is a test invariant, never a runtime throw (one
+// failed every owner-thread turn on 2026-09-21).
 export const BUDDY_TOOL_GUIDE = [
   'BUDDY TOOLS (`unleashd_buddy` MCP server, bound to you, this workspace and this turn)',
   'inbox: requests you owe, your open requests, unread channels. Start there.',
@@ -49,12 +46,9 @@ export const BUDDY_TOOL_GUIDE = [
 const memoryText = (doc: Doc | null, empty: string) =>
   doc ? `Revision: ${doc.revision}\n${bounded(doc.content, MAX.memory)}` : `Revision: 0\n${empty}`;
 
-/**
- * A Buddy's soul, working and long-term memory, and its tasks: the one read the briefing and the
- * memory reviewer share. Memory is addressed by the Buddy alone. Until 2026-09-26 owner chats used
- * per-chat copies (519; every new chat opened empty; the owner's Memory tab edited rows no agent
- * read). Guard: buddies-v2.test.ts "memory the reviewer saves after one chat is in the next chat's briefing".
- */
+/** The one read the briefing and memory reviewer share, addressed by the Buddy alone (per-chat
+ * copies until 2026-09-26). Guard: buddies-v2 "memory the reviewer saves after one chat is in the
+ * next chat's briefing". */
 export async function readBuddyState(core: BuddiesCore, buddyId: string) {
   const read = (kind: 'soul' | 'working' | 'long_term') =>
     core.readDoc(buddyActor(buddyId), { buddyId, scope: { kind: 'buddy' }, kind, name: '' });
@@ -67,23 +61,19 @@ export async function readBuddyState(core: BuddiesCore, buddyId: string) {
   return { soul, working, longTerm, tasks };
 }
 
-/**
- * The briefing for one Buddy: its soul, working and long-term memory, the same rows for every turn
- * kind (owner chat, channel post, worker, schedule, message) and the owner's Memory tab.
- */
+/** The same briefing rows for every turn kind and the owner's Memory tab. */
 export async function composeBriefing(
   core: BuddiesCore,
   context: BuddyContext,
   installed: InstalledAgent
 ): Promise<ResolvedBuddyConversation> {
-  const buddy: Buddy = await core.getBuddy(context.buddyId);
+  const buddy = await core.getBuddy(context.buddyId);
   if (buddy.status !== 'active')
     throw new Error(`Buddy is ${buddy.status}; only active Buddies can start conversations`);
   const workspace = (await core.listWorkspaces()).find((w) => w.id === context.workspaceId);
   if (!workspace) throw new Error(`Buddy workspace ${context.workspaceId} not found`);
   const { soul, working, longTerm, tasks } = await readBuddyState(core, buddy.id);
   const open = tasks.filter((task) => task.status !== 'done' && task.status !== 'cancelled');
-  const guide = BUDDY_TOOL_GUIDE;
   const briefing = [
     `You are ${buddy.name}. This is your persistent Buddy identity.`,
     `Role: ${buddy.role}`,
@@ -112,29 +102,31 @@ export async function composeBriefing(
       MAX.tasks
     ),
     '',
-    guide,
+    BUDDY_TOOL_GUIDE,
   ].join('\n');
   if (briefing.length > BRIEFING_MAX_CHARACTERS)
     throw new Error(`Buddy briefing exceeds ${BRIEFING_MAX_CHARACTERS} characters`);
-  // The tool guide and explicit ids are part of the identity: an existing conversation must
-  // re-brief after an MCP contract change, or it keeps calling removed tools forever.
-  // Guard: buddies-v2.test.ts "briefing generation tracks its MCP guide and scope identity".
+  // The guide and ids are identity: an MCP contract change re-briefs, or removed tools stay called.
+  // Guard: buddies-v2 "briefing generation tracks its MCP guide and scope identity".
   const identity = createHash('sha256')
     .update(
-      JSON.stringify([buddy.name, buddy.role, soul?.revision ?? 0, buddy.id, workspace.id, guide])
+      JSON.stringify([
+        buddy.name,
+        buddy.role,
+        soul?.revision ?? 0,
+        buddy.id,
+        workspace.id,
+        BUDDY_TOOL_GUIDE,
+      ])
     )
     .digest('hex');
   return {
     context,
     briefing,
     working: { revision: working?.revision ?? 0, content: working?.content ?? '' },
-    // Steady-state turns re-brief only when this changes: identity, soul, long-term memory. It
-    // leaves out tasks (they change every turn) and working memory: fix-guard 2026-12-07, a
-    // reviewer write to working memory re-briefed every live session (15 of 16 re-briefs in 3
-    // days); its edits now reach a resumed session as a short diff note (turn-policy.ts
-    // `workingMemoryNote`). Guard: token-saving.test.ts "working memory edits do not change ...".
-    // The `0` slot is the working-memory revision's old place, kept so the generation's shape (and
-    // buddies-v2's pinned `memory:0:0:identity:` expectation) is unchanged.
+    // Fix-guard 2026-12-07: working memory re-briefed every session (15 of 16 re-briefs); it now
+    // reaches one as a diff note (`workingMemoryNote`), and `0` keeps its old slot. Guard:
+    // token-saving.test.ts "working memory edits do not change ...". Tasks change every turn.
     memoryGeneration: `memory:0:${longTerm?.revision ?? 0}:identity:${identity}`,
     workingDirectory: workspace.rootPath,
     execution: profileExecution(buddy, installed),
