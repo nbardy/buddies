@@ -71,6 +71,7 @@ export function taskPlan(task, env = process.env) {
   // these exact sources (tools/ensure-addons.mjs; cargo runs only on a miss).
   // After that the backend runner re-ensures a crate when one of its sources is saved.
   const ensureAddons = { command: process.execPath, args: ['tools/ensure-addons.mjs'] };
+  const ensureRust = { command: process.execPath, args: ['tools/ensure-rust-server.mjs'] };
   switch (task) {
     case 'build':
       return {
@@ -78,6 +79,7 @@ export function taskPlan(task, env = process.env) {
           buildShared,
           buildCli,
           ensureAddons,
+          ensureRust,
           pnpm('--filter', '@unleashd/server', 'build'),
           pnpm('--filter', '@unleashd/client', 'build'),
         ],
@@ -87,18 +89,18 @@ export function taskPlan(task, env = process.env) {
       return {
         steps:
           env.UNLEASHD_DEV_PREBUILT === '1'
-            ? [ensureAddons]
-            : [buildShared, buildCli, ensureAddons],
+            ? [ensureAddons, ensureRust]
+            : [buildShared, buildCli, ensureAddons, ensureRust],
         // The client bundle builds beside the backend, never before it (tools/client-build.mjs).
         services: env.UNLEASHD_DEV_PREBUILT === '1' ? ['backend'] : ['client-build', 'backend'],
       };
     case 'dev-client':
       return { steps: [buildShared], services: ['vite'] };
-    // Only the addons: the compilers' first pass is the TS build, and the backend and Vite wait
-    // for it. The client bundle (backend-served, for phones) is skipped when fresh and otherwise
-    // builds in a child process in parallel with everything else.
     case 'dev':
-      return { steps: [ensureAddons], services: ['compilers', 'client-build', 'backend', 'vite'] };
+      return {
+        steps: [ensureAddons, ensureRust],
+        services: ['compilers', 'client-build', 'backend', 'vite'],
+      };
     default:
       throw new Error(`Unknown task "${task}"; expected dev, dev-server, dev-client or build`);
   }

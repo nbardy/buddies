@@ -21,8 +21,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ensureAddonBuild } from './ensure-addons.mjs';
+import { ensureRustServer, rustServerBinary } from './ensure-rust-server.mjs';
 import { tscLauncher } from './lib/tsc.mjs';
-import { createBackendRunner, esbuildCheck } from './watch-server.mjs';
+import { createBackendRunner } from './watch-server.mjs';
 
 const BOUND_CHILD = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -209,29 +210,27 @@ export async function startVite({ clientRoot, overrides = {} }) {
   return server;
 }
 
-/** The backend runner; its output is prefixed like the other tools. */
-export function startBackend({
-  repositoryRoot,
-  env,
-  log,
-  nodeArgs = [],
-  onReady = () => {},
-  onSpawn = () => {},
-}) {
-  const serverRoot = path.join(repositoryRoot, 'server');
+/** The native Rust backend runner; its output is prefixed like the other tools. */
+export function startBackend({ repositoryRoot, env, log, onReady = () => {}, onSpawn = () => {} }) {
+  const binary = existsSync(rustServerBinary(repositoryRoot))
+    ? rustServerBinary(repositoryRoot)
+    : ensureRustServer(repositoryRoot, { log });
+  const clientDist = path.join(repositoryRoot, 'client', 'dist');
+  const args = existsSync(clientDist) ? ['--client-dist', clientDist] : [];
   const runner = createBackendRunner({
-    command: process.execPath,
-    args: [...nodeArgs, '--import', 'tsx', 'src/server.ts'],
-    cwd: serverRoot,
-    env,
+    command: binary,
+    args,
+    cwd: repositoryRoot,
+    env: { RUST_LOG: 'info', ...env },
     watchRoot: repositoryRoot,
-    check: esbuildCheck('src/server.ts', serverRoot),
+    check: async () => ({ ok: true }),
     buildCrate: ensureAddonBuild(repositoryRoot, (line) => log(`[server-watch] ${line}`)),
     onSpawn,
     output: linePrefixer('[server]', (line) => {
       process.stdout.write(line);
-      // startup.ts prints this once the port is bound: the "backend-ready" boot phase.
-      if (line.includes('Server running on')) onReady();
+      if (line.includes('unleashd-server listening') || line.includes('Server running on')) {
+        onReady();
+      }
     }),
     log: (line) => log(`[server-watch] ${line}`),
     logError: (line) => log(`[server-watch] ${line}`),

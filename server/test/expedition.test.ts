@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { agent, ask, confirm, loadWorkflow, parallel, workflow } from '../src/expedition/author';
+import type { RunTurnOutcome, RunTurnRequest } from '../src/expedition/call';
 import { createExpeditions, readState } from '../src/expedition/engine';
 import { flockLocks, hash } from '../src/expedition/exec';
-import type { RunTurnOutcome, RunTurnRequest } from '../src/turns/run-turn';
 
 function tempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-lean-'));

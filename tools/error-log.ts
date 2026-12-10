@@ -1,11 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ErrorJournal, type ErrorJournalStatus } from '../server/src/observability';
 
 async function main(): Promise<void> {
   const argumentsList = process.argv.slice(2);
-  const status: ErrorJournalStatus | 'all' = argumentsList.includes('--all')
+  const status = argumentsList.includes('--all')
     ? 'all'
     : argumentsList.includes('--acknowledged')
       ? 'acknowledged'
@@ -19,24 +18,20 @@ async function main(): Promise<void> {
   const appDataDirectory = path.resolve(
     process.env.UNLEASHD_DATA_DIR ?? path.join(os.homedir(), '.agent-viewer')
   );
-  const journal = new ErrorJournal({
-    directory: path.join(appDataDirectory, 'observability'),
-  });
+  const port = process.env.PORT ?? (process.env.NODE_ENV === 'development' ? '7499' : '7489');
+  const baseUrl = process.env.UNLEASHD_API_URL?.trim() || `http://127.0.0.1:${port}`;
+  const token = readAuthToken(appDataDirectory);
+  const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
+
   if (acknowledgement) {
     const fingerprint = acknowledgement.slice('--ack='.length).trim();
     const note = noteArgument?.slice('--note='.length).trim();
     if (!fingerprint || !note) throw new Error('--ack requires a fingerprint and --note');
-    const port = process.env.PORT ?? (process.env.NODE_ENV === 'development' ? '7499' : '7489');
-    const baseUrl = process.env.UNLEASHD_API_URL?.trim() || `http://127.0.0.1:${port}`;
-    const token = readAuthToken(appDataDirectory);
     const response = await fetch(
       `${baseUrl}/api/diagnostics/errors/${encodeURIComponent(fingerprint)}/acknowledge`,
       {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
-        },
+        headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify({ note }),
       }
     );
@@ -46,12 +41,15 @@ async function main(): Promise<void> {
     process.stdout.write(`${result}\n`);
     return;
   }
-  await journal.initialize();
-  const groups = await journal.queryGroups({
-    status,
-    limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 100,
-  });
-  process.stdout.write(`${JSON.stringify({ status, groups }, null, 2)}\n`);
+
+  const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 100;
+  const response = await fetch(
+    `${baseUrl}/api/diagnostics/errors?status=${encodeURIComponent(status)}&limit=${limit}`,
+    { headers }
+  );
+  const result = await response.text();
+  if (!response.ok) throw new Error(`Error list failed (${response.status}): ${result}`);
+  process.stdout.write(`${result}\n`);
 }
 
 function readAuthToken(appDataDirectory: string): string | undefined {

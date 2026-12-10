@@ -3,10 +3,26 @@ import path from 'node:path';
 import { type TurnCapabilities, type TurnGit, parseModelString } from '@nbardy/agent-cli';
 import type { ExpeditionRef, ExpeditionResult } from '@unleashd/shared';
 import Ajv from 'ajv';
-import { priceUsd } from '../providers/pricing';
-import type { RunTurnOutcome, RunTurnRequest } from '../turns/run-turn';
+import { type Usage, priceUsd } from '../providers/pricing';
 import type { Call, Contract } from './author';
 import { answerValue, command, exec, git, hash } from './exec';
+
+export type RunTurnRequest = {
+  key: string;
+  provider: string;
+  model: string;
+  effort: string;
+  cwd: string;
+  prompt: string;
+  capabilities?: TurnCapabilities;
+  maxRuntimeMs: number;
+  title: string;
+};
+export type RunTurnOutcome = (
+  | { t: 'complete'; text: string }
+  | { t: 'failed'; cause: string; detail: string }
+  | { t: 'cancelled' }
+) & { usage: Usage; conversationId: string };
 
 const ajv = new Ajv({ strictTypes: false, strictTuples: false, validateFormats: false });
 const RETRY = new Map<string, 'transport' | 'answer'>([

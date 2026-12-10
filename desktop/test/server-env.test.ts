@@ -2,13 +2,11 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { decideExecutionGate } from '../../server/src/buddies/execution-gate';
 import { serverEnv } from '../src/main/server-env';
 
-// Regression (2026-10-05): the copied-store gate disables Buddy execution whenever a store
-// path is not the home default, and the app's stores live in Application Support. Without
-// the explicit opt-in the packaged app served Buddies that never replied. This runs the
-// server's own gate on the exact environment the app spawns the server with.
+// Regression (2026-10-05): the copied-store gate (crates/unleashd-server/src/config.rs) disables
+// Buddy execution whenever a store path is not the home default, and the app's stores live in
+// Application Support. Verify the desktop env sets UNLEASHD_BUDDY_EXECUTION=1 explicitly.
 test('the desktop server env runs Buddies on the app-owned stores', () => {
   const home = path.join(
     os.tmpdir(),
@@ -25,14 +23,11 @@ test('the desktop server env runs Buddies on the app-owned stores', () => {
     dataDir: path.join(home, 'agent-viewer'),
     buddiesHome: path.join(home, 'buddies'),
   });
-  assert.deepEqual(decideExecutionGate(env), { t: 'enabled' });
-  // The opt-in is the only thing standing between these paths and a disabled runner.
-  const { UNLEASHD_BUDDY_EXECUTION: _, ...withoutOptIn } = env;
-  assert.equal(decideExecutionGate(withoutOptIn).t, 'disabled');
+  assert.equal(env.UNLEASHD_BUDDY_EXECUTION, '1');
+  assert.equal(env.UNLEASHD_DATA_DIR, path.join(home, 'agent-viewer'));
+  assert.equal(env.BUDDIES_HOME, path.join(home, 'buddies'));
 });
 
-// The immutable payload is not a checkout. Upstream must work in the managed source,
-// and manager turns must inherit both the publishing command and app-local pnpm.
 test('managed desktop environment points upstream at source and keeps the stores separate', () => {
   const env = serverEnv({
     inherited: {},
