@@ -552,6 +552,14 @@ impl Store {
     /// The Buddies replying in a channel: its queued and running deliveries, by the thread of the
     /// post that triggered them ("X is replying…", derived from runs, not from host memory).
     pub fn responding(&self, channel_id: &str) -> Result<Vec<Responding>> {
+        let Some(workspace_id): Option<String> = self
+            .conn
+            .prepare_cached("SELECT workspace_id FROM channel WHERE id = ?1")?
+            .query_row([channel_id], |r| r.get(0))
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
         collect(
             self.conn
                 .prepare_cached(
@@ -560,10 +568,10 @@ impl Store {
                      {RUN_WITH_ACTIVITY_SQL} JOIN post p ON p.id = r.input_id
                      LEFT JOIN worker_launch launch ON launch.request_id=p.reply_to_id
                      LEFT JOIN post receipt ON receipt.id=launch.receipt_id AND receipt.author_id=r.buddy_id
-                     WHERE r.input_kind = 'deliver' AND r.delivery_scope = 'thread' AND r.status IN ('queued','running','cancel_requested') AND (p.channel_id = ?2 OR receipt.channel_id = ?2)
+                     WHERE r.workspace_id = ?3 AND r.input_kind = 'deliver' AND r.delivery_scope = 'thread' AND r.status IN ('queued','running','cancel_requested') AND (p.channel_id = ?2 OR receipt.channel_id = ?2)
                      ORDER BY r.created_at"),
                 )?
-                .query_map(params![now_iso(), channel_id], |r| {
+                .query_map(params![now_iso(), channel_id, workspace_id], |r| {
                     let waiting = r.get::<_, Option<String>>(4)?.map(|json| serde_json::from_str::<RunWaiting>(&json).map_err(|error| crate::store::corrupt(CoreError::Corrupt(format!("run waiting reason {json:?}: {error}"))))).transpose()?;
                     Ok(Responding { waiting, buddy_id: r.get(0)?, thread_root_id: r.get(1)?, started_at: r.get(2)?, running: r.get(3)?, conversation_id: r.get(5)?, picked: r.get(6)? })
                 })?,

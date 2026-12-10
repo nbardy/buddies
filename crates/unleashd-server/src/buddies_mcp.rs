@@ -1312,7 +1312,11 @@ enum ExpeditionAction {
     List,
     Status { id: String },
     Abort { id: String, key: String, why: String },
-    Continue { id: String, why: String },
+    Continue {
+        id: String,
+        #[allow(dead_code)] // validated on input to match EXPEDITION_TOOL wire shape
+        why: String,
+    },
     Stop { id: String, why: String },
     Rewrite { id: String, why: String },
 }
