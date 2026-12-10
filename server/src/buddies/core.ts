@@ -1,37 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  type Actor,
-  BuddiesCore,
-  type BuddyChanges,
-  type ManagerRef,
-  type ParentRef,
-  type RequestEndpoint,
-  type Setting,
-} from '@unleashd/buddies-core';
+import type * as C from '@unleashd/buddies-core';
+import { BuddiesCore } from '@unleashd/buddies-core';
 import type { BuddyChangesSchema, TaskChangesSchema as TaskChangesWire } from '@unleashd/shared';
 import type { z } from 'zod';
 
 export type { BuddiesCore } from '@unleashd/buddies-core';
-
-export const OWNER: Actor = { kind: 'owner' };
-export const buddyActor = (id: string): Actor => ({ kind: 'buddy', id });
-/** Who sent a request message addressed `to` an endpoint: the other end (crate messages.rs). */
-export const SENDER: Record<RequestEndpoint, RequestEndpoint> = {
-  worker: 'parent',
-  parent: 'worker',
-};
-
-/**
- * κ for a profile field on the wire: absent = unchanged, `null` = back to the default, a string =
- * that value. The crate's `Setting` names the clear, which `Option<String>` could not (T22).
- */
-export const settingOf = (value: string | null | undefined): Setting | undefined =>
-  value === undefined ? undefined : value === null ? { kind: 'default' } : { kind: 'set', value };
-
-// ---- κ shared by the owner routes and the Buddy tools: one definition of each write's fields ----
-
 export {
   BuddyChangesSchema,
   BuddyCreateFieldsSchema,
@@ -42,36 +17,40 @@ export {
   evidence,
   key,
 } from '@unleashd/shared';
-export const managerRef = (id: string | null): ManagerRef =>
+export const OWNER: C.Actor = { kind: 'owner' };
+export const buddyActor = (id: string): C.Actor => ({ kind: 'buddy', id });
+/** Who sent a request message addressed `to` an endpoint: the other end (crate messages.rs). */
+type Endpoint = C.RequestEndpoint;
+export const SENDER: Record<Endpoint, Endpoint> = { worker: 'parent', parent: 'worker' };
+/** κ for a profile field: absent = unchanged, `null` = the default, a string = that value. */
+export const settingOf = (value: string | null | undefined): C.Setting | undefined =>
+  value === undefined ? undefined : value === null ? { kind: 'default' } : { kind: 'set', value };
+export const managerRef = (id: string | null): C.ManagerRef =>
   id === null ? { kind: 'nobody' } : { kind: 'buddy', id };
-
 /** κ for a task change: wire `parentId` (absent = no move, null = top level) as a `ParentRef`. */
 export function taskChanges({ parentId, ...rest }: z.infer<typeof TaskChangesWire>) {
   if (parentId === undefined) return rest;
-  const parent: ParentRef = parentId === null ? { kind: 'top' } : { kind: 'task', id: parentId };
+  const parent: C.ParentRef = parentId === null ? { kind: 'top' } : { kind: 'task', id: parentId };
   return { ...rest, parent };
 }
-
-/** A parsed buddy change as the crate names it: its manager and profile `Setting`s. */
-export function buddyChanges(input: z.infer<typeof BuddyChangesSchema>): BuddyChanges {
+export function buddyChanges(input: z.infer<typeof BuddyChangesSchema>): C.BuddyChanges {
   const { managerId, provider, model, reasoningEffort, ...rest } = input;
-  return {
-    ...rest,
-    manager: managerId === undefined ? undefined : managerRef(managerId),
-    provider: settingOf(provider),
-    model: settingOf(model),
-    reasoningEffort: settingOf(reasoningEffort),
-  };
+  const manager = managerId === undefined ? undefined : managerRef(managerId);
+  const [p, m, r] = [provider, model, reasoningEffort].map(settingOf);
+  return { ...rest, manager, provider: p, model: m, reasoningEffort: r };
 }
-
-/** One task with its subtasks and latest comments (its task channel), read as `reader`. */
-export async function taskDetail(
-  core: BuddiesCore,
-  reader: Actor,
-  taskId: string,
-  comments: number
-) {
-  const task = await core.getTask(taskId);
+export const droppedFields = (fields: Record<string, unknown>) =>
+  Object.keys(fields)
+    .filter((name) => fields[name] !== undefined)
+    .join(', ');
+export const pick = <T, S extends string>(from: T, keys: S) =>
+  Object.fromEntries(keys.split(' ').map((k) => [k, from[k as keyof T]])) as unknown as Pick<
+    T,
+    Extract<Words<S>, keyof T>
+  >;
+type Words<S extends string> = S extends `${infer H} ${infer T}` ? H | Words<T> : S;
+export async function taskDetail(core: BuddiesCore, reader: C.Actor, id: string, comments: number) {
+  const task = await core.getTask(id);
   const channel = await core.openChannel(reader, { kind: 'task', taskId: task.id });
   const [children, page] = await Promise.all([
     core.listTasks({ kind: 'children', parentId: task.id }),
@@ -79,116 +58,63 @@ export async function taskDetail(
   ]);
   return { task, channel, children, comments: page.posts };
 }
-
-/**
- * The crate's error codes (a rejection's message is `[code] detail`, crate README), each with its
- * HTTP status: the owner's request was wrong (400/403/404), the data moved under it (409), or the
- * store failed (500).
- */
-// Pattern: table-driven (docs/patterns.md#table-driven)
-const HTTP_STATUS = {
-  denied: 403,
-  not_found: 404,
-  revision_conflict: 409,
-  idempotency_conflict: 409,
-  conversation_busy: 409,
-  lease_lost: 409,
-  invalid: 400,
-  corrupt: 500,
-  wrong_database: 500,
-  sqlite: 500,
-  json: 500,
-  io: 500,
+// Pattern: table-driven (docs/patterns.md#table-driven) — crate error codes (`[code] detail`) by status.
+const STATUS_CODES = {
+  400: ['invalid'],
+  403: ['denied'],
+  404: ['not_found'],
+  409: ['revision_conflict', 'idempotency_conflict', 'conversation_busy', 'lease_lost'],
+  500: ['corrupt', 'wrong_database', 'sqlite', 'json', 'io'],
 } as const;
-export type CoreErrorCode = keyof typeof HTTP_STATUS;
-
+export type CoreErrorCode = (typeof STATUS_CODES)[keyof typeof STATUS_CODES][number];
 export class CoreError extends Error {
+  name = 'CoreError';
   constructor(
     readonly code: CoreErrorCode,
     readonly detail: string
   ) {
     super(`[${code}] ${detail}`);
-    this.name = 'CoreError';
   }
   get httpStatus(): number {
-    return HTTP_STATUS[this.code];
+    const codes = Object.entries(STATUS_CODES) as [string, readonly string[]][];
+    return Number(codes.find(([, names]) => names.includes(this.code))?.[0]);
   }
 }
-
-/** Parse a crate rejection once, at the boundary. Anything else is not a core error. */
 export function coreError(error: unknown): CoreError | null {
   if (error instanceof CoreError) return error;
   const match = error instanceof Error ? /^\[([a-z_]+)\] ([\s\S]*)$/.exec(error.message) : null;
   return match ? new CoreError(match[1] as CoreErrorCode, match[2]) : null;
 }
-
-/**
- * The new-schema database. It is never the v33 `~/.buddies/buddies.sqlite`: the swap is the
- * owner-gated import (crates/unleashd-buddies/README.md, "Deploy").
- */
-export function buddiesDatabasePath(env: NodeJS.ProcessEnv = process.env): string {
-  return env.UNLEASHD_BUDDIES_DB ?? path.join(os.homedir(), '.buddies', 'buddies-v3.sqlite');
-}
-
-/**
- * Where the Buddies database stands on this machine, decided once at boot. Mirrors
- * `recordsLocation` (conversations/config-records.ts): `fresh` is a first-time install with no
- * v33 file either, and gets an empty database. Until 2026-09-26 a missing file was always
- * "import first", so a new user, with nothing to import, never had working Buddies.
- */
+/** The new-schema database, never the v33 file (the swap is the owner-gated import). */
+export const buddiesDatabasePath = (env: NodeJS.ProcessEnv = process.env): string =>
+  env.UNLEASHD_BUDDIES_DB ?? path.join(os.homedir(), '.buddies', 'buddies-v3.sqlite');
 export type BuddiesLocation =
   | { t: 'database'; file: string }
   | { t: 'fresh'; file: string }
   | { t: 'unimported'; file: string; legacy: string };
-
-/**
- * The v33 file the old Buddies package used: `$BUDDIES_HOME/buddies.sqlite`, default
- * `~/.buddies` (the package's store.js). Ignoring BUDDIES_HOME classified an owner who had set it
- * as a `fresh` install and opened an EMPTY database next to their unimported data.
- */
+/** The v33 file under `$BUDDIES_HOME` (default `~/.buddies`): ignoring it once ran an EMPTY DB. */
 export function legacyBuddiesDatabasePath(env: NodeJS.ProcessEnv = process.env): string {
   const home = env.BUDDIES_HOME?.trim() || path.join(os.homedir(), '.buddies');
   return path.join(home, 'buddies.sqlite');
 }
-
 export function buddiesLocation(
   file: string,
-  legacy: string = legacyBuddiesDatabasePath()
+  legacy = legacyBuddiesDatabasePath()
 ): BuddiesLocation {
   if (fs.existsSync(file)) return { t: 'database', file };
-  if (fs.existsSync(legacy)) return { t: 'unimported', file, legacy };
-  return { t: 'fresh', file };
+  return fs.existsSync(legacy) ? { t: 'unimported', file, legacy } : { t: 'fresh', file };
 }
-
-/**
- * Pattern: fix-guards (docs/patterns.md#fix-guards) — no silent fallback.
- * `BuddiesCore.open` creates an EMPTY database at a missing path, so a machine that still holds
- * the v33 file would run with no buddies instead of the owner's; that case fails loudly with
- * the import command (and never falls back to opening the old file). Guard: the
- * "missing Buddies database" tests in server/test/buddies-v2.test.ts.
- */
+// Pattern: fix-guards (docs/patterns.md#fix-guards). Guard: buddies-v2 "missing Buddies database".
 export async function openBuddiesCore(location: BuddiesLocation): Promise<BuddiesCore> {
-  switch (location.t) {
-    case 'database':
-      return BuddiesCore.open(location.file);
-    case 'fresh':
-      fs.mkdirSync(path.dirname(location.file), { recursive: true });
-      return BuddiesCore.open(location.file);
-    case 'unimported': {
-      const { file, legacy } = location;
-      throw new Error(
-        `Buddies database ${file} does not exist, but ${legacy} does. It needs the one-time v33/v34 import, whose tools
+  if (location.t === 'unimported')
+    throw new Error(
+      `Buddies database ${location.file} does not exist, but ${location.legacy} does. It needs the one-time v33/v34 import, whose tools
 (crates/unleashd-buddies-import) were deleted after the 2026-09-27 swap: check out archive/t15-importer-93367be and follow
 agent_notes/2026-09-25_lean-rewrite/T15-RUNBOOK.md (or set UNLEASHD_BUDDIES_DB).`
-      );
-    }
-  }
+    );
+  if (location.t === 'fresh') fs.mkdirSync(path.dirname(location.file), { recursive: true });
+  return BuddiesCore.open(location.file);
 }
-
-/**
- * The core behind a promise, so routes and modules can be built while it opens. Every method is
- * async already; a failed open rejects every call with the open error (the import command).
- */
 export function lateBoundCore(ready: Promise<BuddiesCore>): BuddiesCore {
   return new Proxy({} as BuddiesCore, {
     // Not a thenable: `await lateBoundCore(...)` must not treat the proxy as a promise.
@@ -196,12 +122,9 @@ export function lateBoundCore(ready: Promise<BuddiesCore>): BuddiesCore {
       name === 'then'
         ? undefined
         : (...args: unknown[]) =>
-            ready.then((core) =>
-              (core[name as keyof BuddiesCore] as (...a: unknown[]) => unknown).apply(core, args)
-            ),
+            ready.then((core) => Reflect.apply(Reflect.get(core, name), core, args)),
   });
 }
-
 export async function archivedBuddyIds(core: BuddiesCore): Promise<Set<string>> {
   const workspaces = await core.listWorkspaces();
   const buddies = (await Promise.all(workspaces.map((w) => core.listBuddies(w.id)))).flat();

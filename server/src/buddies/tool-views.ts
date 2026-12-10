@@ -1,62 +1,33 @@
 import type { Inbox, Post, Run, RunRow, Task } from '@unleashd/buddies-core';
 import { bodyText } from '@unleashd/shared';
 import type { MessageSource } from '../conversations/messages';
-import { CoreError } from './core';
+import { CoreError, pick } from './core';
 
-/**
- * What a Buddy's tools show of a record. Every view here is a SLIM projection: the full record is
- * one `get` away, and a list or preview says so by carrying only ids, short labels and a clipped
- * body. Fix-guard: until 2026-10-06 `tasks get` returned 60-95k chars (20 full comments, every
- * child task, uncapped evidence), `runs list` repeated each run's whole error and `inbox` carried
- * every owed request's full 32k body; one call could fill a turn's context (CEO feedback triage,
- * agent_notes/2026-10-06_ceo-tooling-feedback-triage.md). Guard: the "slim read surface" test in
- * server/test/buddies-v2.test.ts, which asserts a size bound on a seeded store.
- */
-
+// Fix-guard: slim tool views (`tasks get` was 60-95k chars). Guard: buddies-v2 "slim read surface".
 const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max)}…`);
-
 export const PREVIEW_CHARS = 300;
 const ERROR_CHARS = 500;
-/** A Task's evidence is pointers (a commit, a path, a test run), not a transcript. */
 export const EVIDENCE_MAX_ENTRIES = 32;
 export const EVIDENCE_MAX_CHARS = 500;
-
-/**
- * Evidence is capped where it is WRITTEN (the Task row is read on every `tasks get` forever, so a
- * long entry costs every later reader). A typed `invalid` error names the offending entry, so the
- * writer moves the long content into a file and cites the path instead of being cut silently.
- */
+/** Evidence is capped where WRITTEN; the error names the entry, so the writer cites a file. */
 export function checkedEvidence(evidence: readonly string[]): readonly string[] {
+  const fail = (detail: string) => new CoreError('invalid', `task evidence ${detail}`);
   if (evidence.length > EVIDENCE_MAX_ENTRIES)
-    throw new CoreError(
-      'invalid',
-      `task evidence takes at most ${EVIDENCE_MAX_ENTRIES} entries, got ${evidence.length}. Keep the newest pointers; long content goes in a file`
+    throw fail(
+      `takes at most ${EVIDENCE_MAX_ENTRIES} entries, got ${evidence.length}. Keep the newest pointers; long content goes in a file`
     );
   const long = evidence.findIndex((entry) => entry.length > EVIDENCE_MAX_CHARS);
   if (long >= 0)
-    throw new CoreError(
-      'invalid',
-      `task evidence entry ${long} is ${evidence[long].length} chars (max ${EVIDENCE_MAX_CHARS}). Put the content in a file and cite its path`
+    throw fail(
+      `entry ${long} is ${evidence[long].length} chars (max ${EVIDENCE_MAX_CHARS}). Put the content in a file and cite its path`
     );
   return evidence;
 }
-
-// ---- inbox -----------------------------------------------------------------------------------
-
 const postPreview = (post: Post) => ({
-  id: post.id,
-  channelId: post.channelId,
-  author: post.author,
-  rootId: post.rootId,
-  replyToId: post.replyToId,
-  taskId: post.taskId,
-  purpose: post.purpose,
-  request: post.request,
-  createdAt: post.createdAt,
+  ...pick(post, 'id channelId author rootId replyToId taskId purpose request createdAt'),
   bodyChars: post.body.length,
   body: clip(post.body, PREVIEW_CHARS),
 });
-
 /** Requests as previews (`channel_read` has the body); channels only if unread (F8: 17k inbox). */
 export const inboxView = ({ channels, ...inbox }: Inbox) => ({
   ...inbox,
@@ -65,99 +36,48 @@ export const inboxView = ({ channels, ...inbox }: Inbox) => ({
   requests: inbox.requests.map(postPreview),
   waitingOn: inbox.waitingOn.map(postPreview),
 });
-
-// ---- tasks -----------------------------------------------------------------------------------
-
-type TaskDetail = {
-  task: Task;
-  channel: unknown;
-  children: Task[];
-  comments: Post[];
-};
-
-/** One task record with evidence clipped: what `tasks get` returns. */
-const taskRecordView = (task: Task) => ({
-  ...task,
-  evidence: task.evidence.map((entry) => clip(entry, EVIDENCE_MAX_CHARS)),
-});
-
-/** `tasks get` for a Buddy: the task, its children as list rows, comments as previews. */
+type TaskDetail = { task: Task; channel: unknown; children: Task[]; comments: Post[] };
 export const taskDetailView = ({ task, channel, children, comments }: TaskDetail) => ({
-  task: taskRecordView(task),
+  task: { ...task, evidence: task.evidence.map((entry) => clip(entry, EVIDENCE_MAX_CHARS)) },
   channel,
-  children: children.map(({ id, ownerId, title, status, paused, updatedAt }) => ({
-    id,
-    ownerId,
-    title,
-    status,
-    paused,
-    updatedAt,
-  })),
+  children: children.map((child) => pick(child, 'id ownerId title status paused updatedAt')),
   comments: comments.map((post) => ({
-    id: post.id,
-    author: post.author,
-    createdAt: post.createdAt,
+    ...pick(post, 'id author createdAt'),
     evidenceCount: post.evidence.length,
     bodyChars: post.body.length,
     body: clip(post.body, PREVIEW_CHARS),
   })),
 });
-
-// ---- runs ------------------------------------------------------------------------------------
-
-/**
- * Run rows with what each run is FOR: the post's `purpose` and its Task's title, joined by the
- * crate's row SQL (F4, 2026-10-06; it was one `getPost` and one `getTask` per row). Absence is
- * meaning: `purpose` is null when the run has no post (a chat, a retired kind) or the post is not
- * one this Buddy may read (a DM between others). The error is clipped; `runs get` returns the
- * whole one.
- */
-export function runRowsView(rows: RunRow[]) {
-  return rows.map((row) => ({
+// Run rows with what each run is FOR (post `purpose`, Task title: F4); `runs get` has the error.
+export const runRowsView = (rows: RunRow[]) =>
+  rows.map((row) => ({
     ...row,
     purpose: row.purpose ?? null,
     taskTitle: row.taskTitle ?? null,
     error: row.error === undefined ? undefined : clip(row.error, ERROR_CHARS),
   }));
-}
-
 export const TAIL_MAX = 20;
 const TAIL_TEXT_CHARS = 600;
 const TAIL_ARGS_CHARS = 200;
-// An assistant turn is several rows (text, then each tool call): four rows per wanted entry reach
-// `n` entries in practice and bound the read.
-const TAIL_ROWS_PER_ENTRY = 4;
-
-/**
- * The last `n` assistant entries of a run's conversation: its text and the NAMES of the tools it
- * called, arguments clipped. Audit-only (decision L2): it answers "what did that worker say last",
- * e.g. to doubt an answer that came back, without opening the whole transcript. Read through
- * `MessageSource`, the one source of message bodies, in a window bounded by `n`.
- */
+const TAIL_ROWS_PER_ENTRY = 4; // an assistant turn is text then a row per tool call
+/** The last `n` assistant entries of a run (text, tool names, clipped args): audit-only (L2). */
 export async function runTail(messages: MessageSource, run: Run, n: number) {
   if (run.conversationId === undefined) return [];
   const probe = await messages(run.conversationId, { afterSeq: -1, limit: 1 });
   if (probe === null) return [];
-  const afterSeq = Math.max(-1, probe.total - 1 - n * TAIL_ROWS_PER_ENTRY);
-  const page = await messages(run.conversationId, { afterSeq, limit: n * TAIL_ROWS_PER_ENTRY });
+  const limit = n * TAIL_ROWS_PER_ENTRY;
+  const afterSeq = Math.max(-1, probe.total - 1 - limit);
+  const page = await messages(run.conversationId, { afterSeq, limit });
   return (page?.messages ?? [])
     .filter((m) => m.role === 'assistant' && (m.body.t === 'parts' || m.body.text !== ''))
     .slice(-n)
-    .map((message) => ({
-      at: message.timestamp,
-      text: clip(bodyText(message.body), TAIL_TEXT_CHARS) || undefined,
-      tools:
-        message.body.t === 'text'
-          ? []
-          : message.body.parts.flatMap((part) =>
-              part.t === 'tool'
-                ? [
-                    {
-                      name: part.name,
-                      args: clip(JSON.stringify(part.input ?? null), TAIL_ARGS_CHARS),
-                    },
-                  ]
-                : []
-            ),
+    .map(({ timestamp, body }) => ({
+      at: timestamp,
+      text: clip(bodyText(body), TAIL_TEXT_CHARS) || undefined,
+      tools: (body.t === 'text' ? [] : body.parts).flatMap((part) =>
+        part.t === 'tool'
+          ? [{ name: part.name, args: clip(JSON.stringify(part.input ?? null), TAIL_ARGS_CHARS) }]
+          : []
+      ),
     }));
 }
