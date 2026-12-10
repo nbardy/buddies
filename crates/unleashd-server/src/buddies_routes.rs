@@ -1,14 +1,13 @@
 //! Owner Buddy REST API `/api/buddies/*` (port of `server/src/buddies/routes.ts`), behind the auth
 //! gate. Every call acts as the Owner straight on `unleashd_buddies::Store`; bodies are parsed and
 //! bounded here (the zod schemas of `shared/src/buddy-api.ts`), the crate authorizes and writes.
-//!
-//! A write wakes clients and the runner (`notify_buddies_changed`). Not here: the DM/wake/new-chat,
-//! thread-seat and reply-retry routes, which ride the channels subsystem (`channels.ts`).
+//! A write wakes clients and the runner (`notify_buddies_changed`). DM, wake, thread seats and
+//! reply retry choose WHERE work runs, which is `buddies_channels`.
 
+use crate::buddies_channels as channels;
 use crate::buddies_mentions::{
-    CHANNEL_MEDIA_MAX_BYTES, checked_channel_id, compute_wakes, followed_threads_json,
-    post_preview, require_canonical_post_media, resolve_post_mentions, sanitize_file_name,
-    utf16_len,
+    CHANNEL_MEDIA_MAX_BYTES, checked_channel_id, compute_wakes, followed_threads_json, post_preview,
+    require_canonical_post_media, resolve_post_mentions, sanitize_file_name, utf16_len,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
@@ -29,15 +28,17 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput,
-    ChannelKind, ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef,
-    Mention, ParentRef, PostInput, PostKind, PostPage, PostQuery, RunConfig, RunQuery,
-    Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges, TaskQuery, TaskStatus, TaskWrite,
-    WorkspaceInput,
+    Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
+    ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput,
+    PostKind, PostPage, PostQuery, RunConfig, RunQuery, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
+    TaskQuery, TaskStatus, TaskWrite, WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
+use unleashd_ingest::records::ConversationConfig;
 
 type Q = Query<HashMap<String, String>>;
+type Id = Path<String>;
+type Ids = Path<(String, String)>;
 const OWNER: Actor = Actor::Owner;
 
 // Pattern: table-driven (docs/patterns.md#table-driven) — one row per route.
@@ -48,6 +49,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/overview", get(overview))
         .route("/api/buddies/builder", post(builder_open))
         .route("/api/buddies/read", post(read_mark))
+        .route("/api/buddies/threads/seats", get(thread_seats))
         .route("/api/buddies/workspaces", post(workspace_create))
         .route("/api/buddies/workspaces/{workspaceId}/tasks", get(workspace_tasks))
         .route("/api/buddies/workspaces/{workspaceId}/inbox", get(inbox))
@@ -59,14 +61,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/channels/{channelId}/rename", post(channel_rename))
         .route("/api/buddies/channels/{channelId}/posts", get(channel_posts).post(post_create))
         .route("/api/buddies/channels/{channelId}/responding", get(responding))
-        .route(
-            "/api/buddies/channels/{channelId}/media",
-            // Each file is capped while streaming; the app-wide request limit bounds the total.
-            post(media_upload).layer(DefaultBodyLimit::disable()),
-        )
+        // Each file is capped while streaming; the app-wide request limit bounds the total.
+        .route("/api/buddies/channels/{channelId}/media", post(media_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/buddies/posts/{postId}", patch(post_edit))
         .route("/api/buddies/posts/{postId}/thread", get(thread))
         .route("/api/buddies/posts/{postId}/reaction", put(post_react))
+        .route("/api/buddies/posts/{postId}/retry", post(reply_retry))
         .route("/api/buddies/tasks", get(tasks_list).post(task_create))
         .route("/api/buddies/tasks/{taskId}", get(task_get).patch(task_update))
         .route("/api/buddies/tasks/{taskId}/posts", get(task_posts))
@@ -77,6 +77,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/docs/{docId}/revisions", get(doc_revisions))
         // One buddy: static segments above win, so `/api/buddies/tasks` never reads as a buddy id.
         .route("/api/buddies/{buddyId}", get(buddy_get).patch(buddy_update).delete(buddy_archive))
+        .route("/api/buddies/{buddyId}/direct", post(direct_open))
+        .route("/api/buddies/{buddyId}/direct/chain", get(direct_chain))
+        .route("/api/buddies/{buddyId}/direct/new-chat", post(direct_new))
+        .route("/api/buddies/{buddyId}/wake", post(wake))
         .route("/api/buddies/{buddyId}/docs/{kind}", get(docs_get).put(doc_write))
         .route("/api/buddies/{buddyId}/schedules", get(schedules_list).post(schedule_create))
         .route("/api/buddies/{buddyId}/schedules/{scheduleId}", put(schedule_update))
@@ -114,12 +118,16 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> ApiResult<T> {
 
 /// 1..=max UTF-16 units (zod's `.min(1).max(max)`), checked as given.
 fn sized(field: &str, value: &str, max: usize) -> ApiResult<String> {
-    let n = utf16_len(value);
-    match (n, max) {
-        (0, _) => Err(bad(format!("{field} must not be empty"))),
-        (n, max) if n > max => Err(bad(format!("{field} must be at most {max} characters (got {n})"))),
+    match utf16_len(value) {
+        0 => Err(bad(format!("{field} must not be empty"))),
+        n if n > max => Err(bad(format!("{field} must be at most {max} characters (got {n})"))),
         _ => Ok(value.to_string()),
     }
+}
+
+/// zod's `.min(1)` with no maximum.
+fn filled(field: &str, value: &str) -> ApiResult<String> {
+    sized(field, value, usize::MAX)
 }
 
 /// zod's `.trim().min(1).max(max)`: the trimmed value is what is stored.
@@ -137,11 +145,8 @@ fn param(q: &HashMap<String, String>, name: &str) -> Option<String> {
 
 fn limit(q: &HashMap<String, String>, default: i64, max: i64) -> ApiResult<i64> {
     let Some(raw) = q.get("limit") else { return Ok(default) };
-    raw.trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|n| (1..=max).contains(n))
-        .ok_or_else(|| bad(format!("limit must be an integer 1-{max}")))
+    let n = raw.trim().parse::<i64>().ok().filter(|n| (1..=max).contains(n));
+    n.ok_or_else(|| bad(format!("limit must be an integer 1-{max}")))
 }
 
 /// Absent = unchanged, `null` = cleared, a value = set (a nullable optional field).
@@ -172,6 +177,110 @@ where
 async fn canonical_media(s: &AppState, channel_id: &str, body: String) -> ApiResult<String> {
     let directory = s.config.channel_media_dir(checked_channel_id(channel_id)?);
     Ok(tokio::task::spawn_blocking(move || require_canonical_post_media(&body, &directory)).await??)
+}
+
+/// The request bodies, one strict (`.strict()`, camelCase) struct per zod schema.
+macro_rules! bodies {
+    ($($name:ident { $($(#[$a:meta])* $f:ident: $t:ty),* $(,)? })*) => {$(
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct $name { $($(#[$a])* $f: $t),* }
+    )*};
+}
+
+bodies! {
+    WorkspaceBody { name: Option<String>, root_path: String }
+    BuilderBody { workspace_id: Option<String> }
+    BuddyCreateBody {
+        workspace_id: String, slug: String, name: String, role: String, manager_id: Option<String>,
+        provider: Option<String>, model: Option<String>, reasoning_effort: Option<String>, key: String,
+    }
+    BuddyPatchBody {
+        name: Option<String>, role: Option<String>,
+        #[serde(default, deserialize_with = "nullable")] manager_id: Option<Option<String>>,
+        #[serde(default, deserialize_with = "nullable")] provider: Option<Option<String>>,
+        #[serde(default, deserialize_with = "nullable")] model: Option<Option<String>>,
+        #[serde(default, deserialize_with = "nullable")] reasoning_effort: Option<Option<String>>,
+        max_active_runs: Option<i64>, status: Option<BuddyStatus>, key: String,
+    }
+    NewDirectBody { config: Option<ConversationConfig>, message: Option<String>, key: String }
+    DocWriteBody {
+        #[serde(default = "buddy_scope")] scope: String, scope_id: Option<String>,
+        #[serde(default)] name: String,
+        content: String, base_revision: i64, reason: String, key: String,
+    }
+    ScheduleBody {
+        task_id: Option<String>, name: String, cron: String, timezone: String, prompt: String, enabled: bool,
+        key: String,
+    }
+    TaskCreateBody { owner_id: String, parent_id: Option<String>, title: String, done_criteria: String, key: String }
+    TaskChangesBody {
+        title: Option<String>, done_criteria: Option<String>, status: Option<TaskStatus>,
+        next_action: Option<String>, blocked_reason: Option<String>, evidence: Option<Vec<String>>,
+        paused: Option<bool>, position: Option<i64>, pin: Option<i64>, owner_id: Option<String>,
+        #[serde(default, deserialize_with = "nullable")] parent_id: Option<Option<String>>,
+    }
+    TaskUpdateBody { base_revision: i64, changes: TaskChangesBody, key: String }
+    ChannelBody { name: String, purpose: String, key: String }
+    ArchiveBody { archived: bool, key: String }
+    RenameBody { name: String, key: String }
+    PostBody {
+        body: String, kind: Option<PostKind>, reply_to_id: Option<String>,
+        // Fix-guard: the owner rejected channel broadcast replies (2026-09-29); old clients still send one.
+        broadcast: Option<bool>, task_id: Option<String>, purpose: Option<String>,
+        #[serde(default)] evidence: Vec<String>,
+        #[serde(default)] mention_configs: Vec<MentionConfig>,
+        // The owner writes as one of its Buddies (a standup, a handoff); its @mentions start as that Buddy's.
+        as_buddy_id: Option<String>,
+        // Answers one request: the post lands in that request's thread, so it takes only body, evidence, key.
+        answers: Option<String>,
+        key: String,
+    }
+    PostEditBody { body: String, base_revision: i64, key: String }
+    ReactionBody { emoji: String, active: bool, key: String }
+    RetryBody { config: ConversationConfig, key: String }
+    ChannelMark { channel_id: String, post_id: String }
+    ThreadMark { root_id: String, post_id: String }
+    ThreadMarks { reads: Vec<ThreadMark> }
+}
+
+/// `OwnerPostMentionConfigSchema` (not strict).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MentionConfig {
+    buddy_id: String,
+    config: ConversationConfig,
+}
+
+/// One read mark for both feeds: a channel's, a followed thread's, or a batch of threads.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadBody {
+    Channel(ChannelMark),
+    Thread(ThreadMark),
+    Threads(ThreadMarks),
+}
+
+fn buddy_scope() -> String {
+    "buddy".into()
+}
+
+/// GET handlers that are one read keyed by one path id.
+macro_rules! reads {
+    ($($name:ident: |$st:ident, $id:ident| $call:expr;)*) => {$(
+        async fn $name(State(s): State<AppState>, Path($id): Id) -> ApiResult<Response> {
+            ok(s.buddies_read(move |$st| $call).await?)
+        }
+    )*};
+}
+
+reads! {
+    doc_revisions: |st, id| st.doc_revisions(&OWNER, &id);
+    schedules_list: |st, buddy_id| st.list_schedules(ListScope::Buddy { buddy_id });
+    // Fix-guard: the directory's polled Task list carries no free text (was 1.7 MB / 896 tasks).
+    workspace_tasks: |st, id| st.list_task_summaries(&id);
+    run_get: |st, id| st.get_run(&id);
+    run_workers: |st, id| st.workers_started(&id);
 }
 
 // Keyset pages on `Post.ord`, never timestamps; `from` is a permalink's page (T22).
@@ -209,25 +318,12 @@ async fn unread(State(s): State<AppState>) -> ApiResult<Response> {
 async fn overview(State(s): State<AppState>) -> ApiResult<Response> {
     let rows = s
         .buddies_read(|st| {
-            let workspaces = st.list_workspaces()?;
-            workspaces
-                .into_iter()
-                .map(|w| Ok((st.list_buddies(&w.id)?, st.task_counts(&w.id)?, w)))
-                .collect::<CoreResult<Vec<_>>>()
+            let rows = st.list_workspaces()?.into_iter().map(|w| Ok((st.list_buddies(&w.id)?, st.task_counts(&w.id)?, w)));
+            rows.collect::<CoreResult<Vec<_>>>()
         })
         .await?;
-    let out = rows
-        .iter()
-        .map(|(buddies, counts, w)| merged(w, json!({ "buddies": buddies, "taskCounts": counts })))
-        .collect::<ApiResult<Vec<_>>>()?;
-    ok(out)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WorkspaceBody {
-    name: Option<String>,
-    root_path: String,
+    let out = rows.iter().map(|(buddies, counts, w)| merged(w, json!({ "buddies": buddies, "taskCounts": counts })));
+    ok(out.collect::<ApiResult<Vec<_>>>()?)
 }
 
 /// κ for "New workspace": the real path, so `~/x`, `/x/` and a symlink find the one workspace.
@@ -251,9 +347,7 @@ fn workspace_input(body: WorkspaceBody) -> ApiResult<(String, PathBuf)> {
     if root.parent().is_none() {
         return Err(bad("the filesystem root cannot be a workspace"));
     }
-    let name = name.unwrap_or_else(|| {
-        root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    });
+    let name = name.unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     Ok((name, root))
 }
 
@@ -273,9 +367,7 @@ async fn git(root: &FsPath, args: &[&str]) -> ApiResult<Option<String>> {
     // into a second workspace.
     let stderr = String::from_utf8_lossy(&out.stderr);
     let absent = out.status.code() == Some(128)
-        && ["not a git repository", "ambiguous argument 'HEAD'", "bad revision 'HEAD'"]
-            .iter()
-            .any(|m| stderr.contains(m));
+        && ["not a git repository", "ambiguous argument 'HEAD'", "bad revision 'HEAD'"].iter().any(|m| stderr.contains(m));
     match absent {
         true => Ok(None),
         false => Err(ApiError::Internal(format!("git {}: {}", args.join(" "), stderr.trim()))),
@@ -286,10 +378,8 @@ async fn git(root: &FsPath, args: &[&str]) -> ApiResult<Option<String>> {
 /// Git history plus repo-relative folder, as `workspace-registration.ts` writes it (the crate
 /// compares the string, so it is the same compact JSON).
 async fn repository_identity(root: &FsPath) -> ApiResult<Option<String>> {
-    let (roots, prefix) = tokio::join!(
-        git(root, &["rev-list", "--max-parents=0", "HEAD"]),
-        git(root, &["rev-parse", "--show-prefix"])
-    );
+    let (roots, prefix) =
+        tokio::join!(git(root, &["rev-list", "--max-parents=0", "HEAD"]), git(root, &["rev-parse", "--show-prefix"]));
     let (Some(roots), Some(prefix)) = (roots?, prefix?) else { return Ok(None) };
     let mut roots: Vec<&str> = roots.trim().split('\n').collect();
     roots.sort_unstable();
@@ -299,15 +389,8 @@ async fn repository_identity(root: &FsPath) -> ApiResult<Option<String>> {
 async fn workspace_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let (name, root) = workspace_input(parse(&body)?)?;
     let repository_identity = repository_identity(&root).await?;
-    let root_path = root.to_string_lossy().into_owned();
-    let input = WorkspaceInput { repository_identity, name, root_path };
+    let input = WorkspaceInput { repository_identity, name, root_path: root.to_string_lossy().into_owned() };
     reply(StatusCode::CREATED, write(&s, move |st| st.create_workspace(&OWNER, input)).await?)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BuilderBody {
-    workspace_id: Option<String>,
 }
 
 /// Fix-guard: the Builder opens in the named workspace's root, not the unleashd checkout.
@@ -315,8 +398,7 @@ async fn builder_open(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
     let root = match parse::<BuilderBody>(&body)?.workspace_id {
         None => None,
         Some(id) => {
-            let workspaces = s.buddies_read(|st| st.list_workspaces()).await?;
-            let found = workspaces.into_iter().find(|w| w.id == id);
+            let found = s.buddies_read(|st| st.list_workspaces()).await?.into_iter().find(|w| w.id == id);
             Some(found.ok_or_else(|| ApiError::not_found(format!("workspace {id}")))?.root_path)
         }
     };
@@ -324,21 +406,7 @@ async fn builder_open(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
     reply(StatusCode::CREATED, json!({ "conversationId": conversation_id }))
 }
 
-// ---- buddies, docs, schedules ----------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BuddyCreateBody {
-    workspace_id: String,
-    slug: String,
-    name: String,
-    role: String,
-    manager_id: Option<String>,
-    provider: Option<String>,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    key: String,
-}
+// ---- buddies, DMs, docs, schedules -----------------------------------------------------------
 
 async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let b: BuddyCreateBody = parse(&body)?;
@@ -346,10 +414,10 @@ async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
         return Err(bad("slug must match [a-z0-9-]+"));
     }
     let input = BuddyCreate {
-        workspace_id: sized("workspaceId", &b.workspace_id, usize::MAX)?,
+        workspace_id: filled("workspaceId", &b.workspace_id)?,
         slug: b.slug,
-        name: sized("name", &b.name, usize::MAX)?,
-        role: sized("role", &b.role, usize::MAX)?,
+        name: filled("name", &b.name)?,
+        role: filled("role", &b.role)?,
         manager: manager_ref(b.manager_id),
         provider: b.provider,
         model: b.model,
@@ -359,7 +427,7 @@ async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
     reply(StatusCode::CREATED, write(&s, move |st| st.create_buddy(&OWNER, input)).await?)
 }
 
-async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Path<String>) -> ApiResult<Response> {
+async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
     let (buddy, tasks, schedules, runs) = s
         .buddies_read(move |st| {
             Ok((
@@ -373,24 +441,6 @@ async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Path<String>) -> A
     ok(json!({ "buddy": buddy, "tasks": tasks, "schedules": schedules, "runs": runs }))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BuddyPatchBody {
-    name: Option<String>,
-    role: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    manager_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
-    provider: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
-    model: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
-    reasoning_effort: Option<Option<String>>,
-    max_active_runs: Option<i64>,
-    status: Option<BuddyStatus>,
-    key: String,
-}
-
 async fn update_buddy(s: &AppState, buddy_id: String, changes: BuddyChanges, key: String) -> ApiResult<Response> {
     let buddy = write(s, move |st| st.update_buddy(&OWNER, BuddyUpdate { buddy_id, changes, key })).await?;
     if buddy.status == BuddyStatus::Archived {
@@ -399,9 +449,9 @@ async fn update_buddy(s: &AppState, buddy_id: String, changes: BuddyChanges, key
     ok(buddy)
 }
 
-async fn buddy_update(State(s): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn buddy_update(State(s): State<AppState>, Path(id): Id, body: Bytes) -> ApiResult<Response> {
     let b: BuddyPatchBody = parse(&body)?;
-    let present = |field: &str, v: Option<String>| v.map(|v| sized(field, &v, usize::MAX)).transpose();
+    let present = |field: &str, v: Option<String>| v.map(|v| filled(field, &v)).transpose();
     if b.max_active_runs.is_some_and(|n| n <= 0) {
         return Err(bad("maxActiveRuns must be positive"));
     }
@@ -418,10 +468,38 @@ async fn buddy_update(State(s): State<AppState>, Path(id): Path<String>, body: B
     update_buddy(&s, id, changes, key(&b.key)?).await
 }
 
-async fn buddy_archive(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn buddy_archive(State(s): State<AppState>, Path(id): Id) -> ApiResult<Response> {
     let changes = BuddyChanges { status: Some(BuddyStatus::Archived), ..Default::default() };
     let key = format!("archive:{id}");
     update_buddy(&s, id, changes, key).await
+}
+
+/// The owner's chat with the Buddy, plus the 1:1 DM channel itself: write to it with the channel
+/// post route (there is no separate direct-post route).
+async fn direct_open(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
+    let members = vec![OWNER, Actor::Buddy { id: buddy_id.clone() }];
+    let (chat, channel) = tokio::join!(
+        channels::open_dm(&s, &buddy_id),
+        s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Direct { members }))
+    );
+    ok(json!({ "conversationId": chat?, "channelId": channel?.id }))
+}
+
+async fn direct_chain(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
+    let generations = channels::dm_chain(&s, &buddy_id).await?;
+    ok(json!({ "buddyId": buddy_id, "generations": generations }))
+}
+
+/// `key` is accepted, not used: each call opens a chat (buddyWrite stamps every body with one).
+async fn direct_new(State(s): State<AppState>, Path(buddy_id): Id, body: Bytes) -> ApiResult<Response> {
+    let b: NewDirectBody = parse(&body)?;
+    key(&b.key)?;
+    let message = b.message.map(|m| trimmed("message", &m, 100_000)).transpose()?;
+    ok(json!({ "conversationId": channels::new_dm(&s, &buddy_id, b.config, message).await? }))
+}
+
+async fn wake(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
+    reply(StatusCode::ACCEPTED, json!({ "conversationId": channels::wake_buddy(&s, &buddy_id).await? }))
 }
 
 fn doc_kind(kind: &str) -> ApiResult<DocKind> {
@@ -432,14 +510,14 @@ fn doc_scope(scope: &str, scope_id: Option<String>) -> ApiResult<DocScope> {
     match scope {
         "buddy" => Ok(DocScope::Buddy),
         "workspace" => {
-            let workspace_id = scope_id.filter(|id| !id.is_empty());
-            Ok(DocScope::Workspace { workspace_id: workspace_id.ok_or_else(|| bad("scope workspace needs a scopeId"))? })
+            let workspace_id = scope_id.filter(|id| !id.is_empty()).ok_or_else(|| bad("scope workspace needs a scopeId"))?;
+            Ok(DocScope::Workspace { workspace_id })
         }
         other => Err(bad(format!("unknown doc scope {other}"))),
     }
 }
 
-async fn docs_get(State(s): State<AppState>, Path((buddy_id, kind)): Path<(String, String)>, Query(q): Q) -> ApiResult<Response> {
+async fn docs_get(State(s): State<AppState>, Path((buddy_id, kind)): Ids, Query(q): Q) -> ApiResult<Response> {
     let kind = doc_kind(&kind)?;
     if q.get("all").map(String::as_str) == Some("1") {
         return ok(s.buddies_read(move |st| st.list_docs(&OWNER, &buddy_id, kind)).await?);
@@ -449,25 +527,7 @@ async fn docs_get(State(s): State<AppState>, Path((buddy_id, kind)): Path<(Strin
     ok(s.buddies_read(move |st| st.read_doc(&OWNER, doc)).await?)
 }
 
-fn buddy_scope() -> String {
-    "buddy".into()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DocWriteBody {
-    #[serde(default = "buddy_scope")]
-    scope: String,
-    scope_id: Option<String>,
-    #[serde(default)]
-    name: String,
-    content: String,
-    base_revision: i64,
-    reason: String,
-    key: String,
-}
-
-async fn doc_write(State(s): State<AppState>, Path((buddy_id, kind)): Path<(String, String)>, body: Bytes) -> ApiResult<Response> {
+async fn doc_write(State(s): State<AppState>, Path((buddy_id, kind)): Ids, body: Bytes) -> ApiResult<Response> {
     let b: DocWriteBody = parse(&body)?;
     if utf16_len(&b.content) > 40_000 {
         return Err(bad("content must be at most 40000 characters"));
@@ -476,28 +536,9 @@ async fn doc_write(State(s): State<AppState>, Path((buddy_id, kind)): Path<(Stri
         return Err(bad("baseRevision must be >= 0"));
     }
     let doc = DocRef { buddy_id, scope: doc_scope(&b.scope, b.scope_id)?, kind: doc_kind(&kind)?, name: b.name };
-    let input = DocWrite { doc, content: b.content, base_revision: b.base_revision, reason: sized("reason", &b.reason, usize::MAX)?, key: key(&b.key)? };
+    let (reason, key) = (filled("reason", &b.reason)?, key(&b.key)?);
+    let input = DocWrite { doc, content: b.content, base_revision: b.base_revision, reason, key };
     ok(write(&s, move |st| st.write_doc(&OWNER, input)).await?)
-}
-
-async fn doc_revisions(State(s): State<AppState>, Path(doc_id): Path<String>) -> ApiResult<Response> {
-    ok(s.buddies_read(move |st| st.doc_revisions(&OWNER, &doc_id)).await?)
-}
-
-async fn schedules_list(State(s): State<AppState>, Path(buddy_id): Path<String>) -> ApiResult<Response> {
-    ok(s.buddies_read(move |st| st.list_schedules(ListScope::Buddy { buddy_id })).await?)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ScheduleBody {
-    task_id: Option<String>,
-    name: String,
-    cron: String,
-    timezone: String,
-    prompt: String,
-    enabled: bool,
-    key: String,
 }
 
 async fn put_schedule(s: &AppState, buddy_id: String, id: Option<String>, body: &Bytes) -> ApiResult<Schedule> {
@@ -505,10 +546,10 @@ async fn put_schedule(s: &AppState, buddy_id: String, id: Option<String>, body: 
     let input = ScheduleInput {
         id,
         buddy_id,
-        task_id: b.task_id.map(|t| sized("taskId", &t, usize::MAX)).transpose()?,
+        task_id: b.task_id.map(|t| filled("taskId", &t)).transpose()?,
         name: sized("name", &b.name, 120)?,
-        cron: sized("cron", &b.cron, usize::MAX)?,
-        timezone: sized("timezone", &b.timezone, usize::MAX)?,
+        cron: filled("cron", &b.cron)?,
+        timezone: filled("timezone", &b.timezone)?,
         prompt: sized("prompt", &b.prompt, 16_000)?,
         enabled: b.enabled,
         key: key(&b.key)?,
@@ -516,15 +557,15 @@ async fn put_schedule(s: &AppState, buddy_id: String, id: Option<String>, body: 
     write(s, move |st| st.put_schedule(&OWNER, input)).await
 }
 
-async fn schedule_create(State(s): State<AppState>, Path(buddy_id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn schedule_create(State(s): State<AppState>, Path(buddy_id): Id, body: Bytes) -> ApiResult<Response> {
     reply(StatusCode::CREATED, put_schedule(&s, buddy_id, None, &body).await?)
 }
 
-async fn schedule_update(State(s): State<AppState>, Path((buddy_id, id)): Path<(String, String)>, body: Bytes) -> ApiResult<Response> {
+async fn schedule_update(State(s): State<AppState>, Path((buddy_id, id)): Ids, body: Bytes) -> ApiResult<Response> {
     ok(put_schedule(&s, buddy_id, Some(id), &body).await?)
 }
 
-async fn schedule_run(State(s): State<AppState>, Path((_buddy, id)): Path<(String, String)>) -> ApiResult<Response> {
+async fn schedule_run(State(s): State<AppState>, Path((_buddy, id)): Ids) -> ApiResult<Response> {
     reply(StatusCode::ACCEPTED, write(&s, move |st| st.fire_schedule(&OWNER, &id)).await?)
 }
 
@@ -540,13 +581,8 @@ async fn tasks_list(State(s): State<AppState>, Query(q): Q) -> ApiResult<Respons
     ok(s.buddies_read(move |st| st.list_tasks(query)).await?)
 }
 
-// Fix-guard: the directory's polled Task list carries no free text (was 1.7 MB / 896 tasks).
-async fn workspace_tasks(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    ok(s.buddies_read(move |st| st.list_task_summaries(&id)).await?)
-}
-
 /// One transaction-backed read (`task_detail` opens the task channel on first use, so it writes).
-async fn task_get(State(s): State<AppState>, Path(task_id): Path<String>) -> ApiResult<Response> {
+async fn task_get(State(s): State<AppState>, Path(task_id): Id) -> ApiResult<Response> {
     let (detail, runs) = s
         .buddies_write(move |st| {
             let detail = st.task_detail(&OWNER, &task_id, 100)?;
@@ -556,56 +592,21 @@ async fn task_get(State(s): State<AppState>, Path(task_id): Path<String>) -> Api
     ok(merged(&detail, json!({ "runs": runs }))?)
 }
 
-async fn task_posts(State(s): State<AppState>, Path(task_id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+async fn task_posts(State(s): State<AppState>, Path(task_id): Id, Query(q): Q) -> ApiResult<Response> {
     let Page { before, limit, .. } = page(&q)?;
     ok(s.buddies_read(move |st| st.task_posts(&OWNER, &task_id, before, limit)).await?)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TaskCreateBody {
-    owner_id: String,
-    parent_id: Option<String>,
-    title: String,
-    done_criteria: String,
-    key: String,
 }
 
 async fn task_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let b: TaskCreateBody = parse(&body)?;
     let task = TaskWrite::Create {
-        owner_id: sized("ownerId", &b.owner_id, usize::MAX)?,
-        parent_id: b.parent_id.map(|p| sized("parentId", &p, usize::MAX)).transpose()?,
-        title: sized("title", &b.title, usize::MAX)?,
-        done_criteria: sized("doneCriteria", &b.done_criteria, usize::MAX)?,
+        owner_id: filled("ownerId", &b.owner_id)?,
+        parent_id: b.parent_id.map(|p| filled("parentId", &p)).transpose()?,
+        title: filled("title", &b.title)?,
+        done_criteria: filled("doneCriteria", &b.done_criteria)?,
         key: key(&b.key)?,
     };
     reply(StatusCode::CREATED, write(&s, move |st| st.upsert_task(&OWNER, task)).await?)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TaskChangesBody {
-    title: Option<String>,
-    done_criteria: Option<String>,
-    status: Option<TaskStatus>,
-    next_action: Option<String>,
-    blocked_reason: Option<String>,
-    evidence: Option<Vec<String>>,
-    paused: Option<bool>,
-    position: Option<i64>,
-    pin: Option<i64>,
-    owner_id: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    parent_id: Option<Option<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TaskUpdateBody {
-    base_revision: i64,
-    changes: TaskChangesBody,
-    key: String,
 }
 
 const EVIDENCE_MAX_ENTRIES: usize = 32;
@@ -619,16 +620,15 @@ fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
             evidence.len()
         )));
     }
-    match evidence.iter().position(|e| utf16_len(e) > EVIDENCE_MAX_CHARS) {
-        Some(i) => Err(bad(format!(
-            "task evidence entry {i} is {} chars (max {EVIDENCE_MAX_CHARS}). Put the content in a file and cite its path",
-            utf16_len(&evidence[i])
+    match evidence.iter().map(|e| utf16_len(e)).enumerate().find(|(_, n)| *n > EVIDENCE_MAX_CHARS) {
+        Some((i, n)) => Err(bad(format!(
+            "task evidence entry {i} is {n} chars (max {EVIDENCE_MAX_CHARS}). Put the content in a file and cite its path"
         ))),
         None => Ok(()),
     }
 }
 
-async fn task_update(State(s): State<AppState>, Path(task_id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn task_update(State(s): State<AppState>, Path(task_id): Id, body: Bytes) -> ApiResult<Response> {
     let TaskUpdateBody { base_revision, changes: c, key: k } = parse(&body)?;
     if base_revision <= 0 {
         return Err(bad("baseRevision must be positive"));
@@ -636,13 +636,11 @@ async fn task_update(State(s): State<AppState>, Path(task_id): Path<String>, bod
     if c.pin.is_some_and(|p| p < 0) {
         return Err(bad("pin must be >= 0"));
     }
-    if let Some(evidence) = &c.evidence {
-        checked_evidence(evidence)?;
-    }
+    checked_evidence(c.evidence.as_deref().unwrap_or_default())?;
     let parent = match c.parent_id {
         None => None,
         Some(None) => Some(ParentRef::Top),
-        Some(Some(id)) => Some(ParentRef::Task { id: sized("parentId", &id, usize::MAX)? }),
+        Some(Some(id)) => Some(ParentRef::Task { id: filled("parentId", &id)? }),
     };
     let changes = TaskChanges {
         title: c.title,
@@ -670,30 +668,20 @@ const RUN_QUERIES: [(&str, RunQueryOf); 4] = [
 ];
 
 async fn runs_list(State(s): State<AppState>, Query(q): Q) -> ApiResult<Response> {
-    let query = RUN_QUERIES
-        .iter()
-        .find_map(|(name, of)| param(&q, name).map(of))
-        .ok_or_else(|| bad("runs need buddyId, taskId, conversationId or liveInWorkspace"))?;
+    let query = RUN_QUERIES.iter().find_map(|(name, of)| param(&q, name).map(of));
+    let query = query.ok_or_else(|| bad("runs need buddyId, taskId, conversationId or liveInWorkspace"))?;
     ok(s.buddies_read(move |st| st.list_runs(query, 100)).await?)
 }
 
-async fn run_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    ok(s.buddies_read(move |st| st.get_run(&id)).await?)
-}
-
-async fn run_workers(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    ok(s.buddies_read(move |st| st.workers_started(&id)).await?)
-}
-
 /// Marks the run cancel-requested; the woken runner stops its live turn (it owns the process).
-async fn run_cancel(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn run_cancel(State(s): State<AppState>, Path(id): Id) -> ApiResult<Response> {
     ok(write(&s, move |st| st.cancel_run(&OWNER, &id)).await?)
 }
 
 // ---- channels --------------------------------------------------------------------------------
 
 /// `requests` show only as excerpts, so their bodies are previews; `waitingOn` stays whole.
-async fn inbox(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn inbox(State(s): State<AppState>, Path(id): Id) -> ApiResult<Response> {
     let mut inbox = s.buddies_read(move |st| st.inbox(&OWNER, &id)).await?;
     inbox.requests = inbox.requests.into_iter().map(post_preview).collect();
     ok(inbox)
@@ -726,46 +714,28 @@ fn channels_named(channels: Vec<Channel>, text: &str) -> Vec<Channel> {
     channels.into_iter().filter(named).collect()
 }
 
-async fn search(State(s): State<AppState>, Path(id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+fn listed(st: &Store, workspace_id: &str) -> CoreResult<Vec<Channel>> {
+    Ok(st.inbox(&OWNER, workspace_id)?.channels.into_iter().map(|row| row.channel).collect())
+}
+
+async fn search(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let text = trimmed("q", q.get("q").map_or("", String::as_str), usize::MAX)?;
     let words = text.clone();
     let (posts, channels) = s
-        .buddies_read(move |st| {
-            let posts = st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts;
-            let channels: Vec<Channel> = st.inbox(&OWNER, &id)?.channels.into_iter().map(|row| row.channel).collect();
-            Ok((posts, channels))
-        })
+        .buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?)))
         .await?;
     ok(json!({ "channels": channels_named(channels, &words), "posts": posts }))
 }
 
-async fn channels_list(State(s): State<AppState>, Path(id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+async fn channels_list(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let archived = q.get("archived").map(String::as_str) == Some("1");
-    let channels = s
-        .buddies_read(move |st| match archived {
-            true => st.archived_channels(&OWNER, &id),
-            false => Ok(st.inbox(&OWNER, &id)?.channels.into_iter().map(|row| row.channel).collect()),
-        })
-        .await?;
-    ok(channels)
+    ok(s.buddies_read(move |st| if archived { st.archived_channels(&OWNER, &id) } else { listed(st, &id) }).await?)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChannelBody {
-    name: String,
-    purpose: String,
-    key: String,
-}
-
-async fn channel_create(State(s): State<AppState>, Path(workspace_id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn channel_create(State(s): State<AppState>, Path(workspace_id): Id, body: Bytes) -> ApiResult<Response> {
     let b: ChannelBody = parse(&body)?;
-    let input = ChannelInput {
-        workspace_id,
-        name: trimmed("name", &b.name, 80)?,
-        purpose: trimmed("purpose", &b.purpose, 500)?,
-        key: key(&b.key)?,
-    };
+    let (name, purpose, key) = (trimmed("name", &b.name, 80)?, trimmed("purpose", &b.purpose, 500)?, key(&b.key)?);
+    let input = ChannelInput { workspace_id, name, purpose, key };
     reply(StatusCode::CREATED, write(&s, move |st| st.create_channel(&OWNER, input)).await?)
 }
 
@@ -780,37 +750,23 @@ where
     ok(channel)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArchiveBody {
-    archived: bool,
-    key: String,
-}
-
-async fn channel_archive(State(s): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn channel_archive(State(s): State<AppState>, Path(id): Id, body: Bytes) -> ApiResult<Response> {
     let b: ArchiveBody = parse(&body)?;
     let (archived, k) = (b.archived, key(&b.key)?);
     channel_admin(&s, id, move |st, id| st.set_channel_archived(&OWNER, id, archived, &k)).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RenameBody {
-    name: String,
-    key: String,
-}
-
-async fn channel_rename(State(s): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn channel_rename(State(s): State<AppState>, Path(id): Id, body: Bytes) -> ApiResult<Response> {
     let b: RenameBody = parse(&body)?;
     let (name, k) = (trimmed("name", &b.name, 80)?, key(&b.key)?);
     channel_admin(&s, id, move |st, id| st.rename_channel(&OWNER, id, &name, &k)).await
 }
 
-async fn channel_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn channel_get(State(s): State<AppState>, Path(id): Id) -> ApiResult<Response> {
     ok(s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Id { id })).await?)
 }
 
-async fn channel_posts(State(s): State<AppState>, Path(channel_id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+async fn channel_posts(State(s): State<AppState>, Path(channel_id): Id, Query(q): Q) -> ApiResult<Response> {
     let args = page(&q)?;
     let (page, threads) = s
         .buddies_read(move |st| {
@@ -824,7 +780,7 @@ async fn channel_posts(State(s): State<AppState>, Path(channel_id): Path<String>
 }
 
 // Fix-guard: no seats (request storm 2026-10-23). Guard: "thread route carries no seats".
-async fn thread(State(s): State<AppState>, Path(post_id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+async fn thread(State(s): State<AppState>, Path(post_id): Id, Query(q): Q) -> ApiResult<Response> {
     let args = page(&q)?;
     let (root, page) = s
         .buddies_read(move |st| {
@@ -836,106 +792,39 @@ async fn thread(State(s): State<AppState>, Path(post_id): Path<String>, Query(q)
     ok(merged(&page, json!({ "root": root }))?)
 }
 
-async fn threads(State(s): State<AppState>, Path(id): Path<String>, Query(q): Q) -> ApiResult<Response> {
+/// `?roots=a,b`: the composers' model chips for up to 50 threads in one request.
+async fn thread_seats(State(s): State<AppState>, Query(q): Q) -> ApiResult<Response> {
+    let roots: Vec<String> = q.get("roots").map_or("", String::as_str).split(',').filter(|id| !id.is_empty()).map(String::from).collect();
+    if !(1..=50).contains(&roots.len()) {
+        return Err(bad("roots takes 1-50 thread root ids"));
+    }
+    ok(channels::thread_seats(&s, roots).await?)
+}
+
+async fn threads(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let limit = limit(&q, 30, 200)?;
     let followed = s.buddies_read(move |st| st.followed_threads(&OWNER, &id, limit)).await?;
     ok(followed_threads_json(&followed)?)
 }
 
 /// "X is replying…": a running delivery replies, a queued one says why it waits.
-async fn responding(State(s): State<AppState>, Path(channel_id): Path<String>) -> ApiResult<Response> {
+async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResult<Response> {
     let id = channel_id.clone();
     let rows = s.buddies_read(move |st| st.responding(&id)).await?;
-    let out: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            let mut row = json!({
-                "channelId": channel_id,
-                "threadRootId": r.thread_root_id,
-                "buddyId": r.buddy_id,
-                "startedAt": r.started_at,
-                "state": if r.running { "replying" } else { "queued" },
-            });
-            if let Some(waiting) = r.waiting {
-                row["waiting"] = json!(waiting);
-            }
-            row
-        })
-        .collect();
-    ok(out)
+    let row = |r: unleashd_buddies::types::Responding| {
+        let state = if r.running { "replying" } else { "queued" };
+        let mut row = json!({ "channelId": channel_id, "threadRootId": r.thread_root_id, "buddyId": r.buddy_id, "startedAt": r.started_at, "state": state });
+        if let Some(waiting) = r.waiting {
+            row["waiting"] = json!(waiting);
+        }
+        row
+    };
+    ok(rows.into_iter().map(row).collect::<Vec<_>>())
 }
 
 // ---- posts -----------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct ConversationPick {
-    provider: String,
-    model: ModelPick,
-    reasoning: ReasoningPick,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-enum ModelPick {
-    Default,
-    Explicit {
-        #[serde(rename = "modelId")]
-        model_id: String,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-enum ReasoningPick {
-    Default,
-    Disabled,
-    Explicit { effort: String },
-}
-
-impl ConversationPick {
-    /// `runConfigOfPick`: a default model or effort stays absent; the host resolves it at claim.
-    fn run_config(self) -> RunConfig {
-        let model = match self.model {
-            ModelPick::Explicit { model_id } => Some(model_id),
-            ModelPick::Default => None,
-        };
-        let reasoning_effort = match self.reasoning {
-            ReasoningPick::Explicit { effort } => Some(effort),
-            ReasoningPick::Default | ReasoningPick::Disabled => None,
-        };
-        RunConfig { provider: self.provider, model, reasoning_effort }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MentionConfig {
-    buddy_id: String,
-    config: ConversationPick,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PostBody {
-    body: String,
-    kind: Option<PostKind>,
-    reply_to_id: Option<String>,
-    // Fix-guard: the owner rejected channel broadcast replies (2026-09-29); old clients still send one.
-    broadcast: Option<bool>,
-    task_id: Option<String>,
-    purpose: Option<String>,
-    #[serde(default)]
-    evidence: Vec<String>,
-    #[serde(default)]
-    mention_configs: Vec<MentionConfig>,
-    // The owner writes as one of its Buddies (a standup, a handoff); its @mentions start as that Buddy's.
-    as_buddy_id: Option<String>,
-    // Answers one request: the post lands in that request's thread, so it takes only body, evidence, key.
-    answers: Option<String>,
-    key: String,
-}
-
-async fn post_create(State(s): State<AppState>, Path(channel_id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn post_create(State(s): State<AppState>, Path(channel_id): Id, body: Bytes) -> ApiResult<Response> {
     let p: PostBody = parse(&body)?;
     let text = trimmed("body", &p.body, 32_000)?;
     let k = key(&p.key)?;
@@ -973,7 +862,7 @@ async fn post_create(State(s): State<AppState>, Path(channel_id): Path<String>, 
     let target = s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Id { id: channel_id })).await?;
     let text = canonical_media(&s, &target.id, text).await?;
     let picks: Vec<(String, RunConfig)> =
-        p.mention_configs.into_iter().map(|m| (m.buddy_id, m.config.run_config())).collect();
+        p.mention_configs.into_iter().map(|m| (m.buddy_id, channels::run_config_of(&m.config))).collect();
     let (reply_to_id, task_id, evidence) = (p.reply_to_id, p.task_id, p.evidence);
     let (written, channel) = s
         .buddies_write(move |st| {
@@ -981,9 +870,8 @@ async fn post_create(State(s): State<AppState>, Path(channel_id): Path<String>, 
             let mut seen = HashSet::new();
             for (buddy_id, _) in &picks {
                 if !mentioned.contains(buddy_id) || !seen.insert(buddy_id.as_str()) {
-                    return Err(CoreError::Invalid(format!(
-                        "mentionConfigs must name each mentioned Buddy at most once ({buddy_id})"
-                    )));
+                    let message = format!("mentionConfigs must name each mentioned Buddy at most once ({buddy_id})");
+                    return Err(CoreError::Invalid(message));
                 }
             }
             let mentions = compute_wakes(&target, &author, kind, &body, &mentioned)
@@ -1034,7 +922,8 @@ async fn owner_answer(
         }
         let channel = st.open_channel(&OWNER, ChannelRef::Id { id: channel_id })?;
         let (body, _) = resolve_post_mentions(st, &channel.workspace_id, &body)?;
-        let answer = st.answer(&OWNER, AnswerInput { request_id: request.id, body, evidence, from_conversation_id: None, key })?;
+        let input = AnswerInput { request_id: request.id, body, evidence, from_conversation_id: None, key };
+        let answer = st.answer(&OWNER, input)?;
         let home = st.open_channel(&OWNER, ChannelRef::Id { id: answer.channel_id.clone() })?;
         Ok((answer, home))
     })
@@ -1043,16 +932,8 @@ async fn owner_answer(
     reply(StatusCode::CREATED, json!({ "post": answer }))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PostEditBody {
-    body: String,
-    base_revision: i64,
-    key: String,
-}
-
 /// An edit emits no `posted`, so it starts no Buddy replies.
-async fn post_edit(State(s): State<AppState>, Path(post_id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn post_edit(State(s): State<AppState>, Path(post_id): Id, body: Bytes) -> ApiResult<Response> {
     let b: PostEditBody = parse(&body)?;
     let (text, k) = (trimmed("body", &b.body, 32_000)?, key(&b.key)?);
     if b.base_revision <= 0 {
@@ -1061,8 +942,7 @@ async fn post_edit(State(s): State<AppState>, Path(post_id): Path<String>, body:
     let (id, channel) = s
         .buddies_write(move |st| {
             let original = st.get_post(&OWNER, &post_id)?;
-            let channel = st.open_channel(&OWNER, ChannelRef::Id { id: original.channel_id })?;
-            Ok((original.id, channel))
+            Ok((original.id, st.open_channel(&OWNER, ChannelRef::Id { id: original.channel_id })?))
         })
         .await?;
     let text = canonical_media(&s, &channel.id, text).await?;
@@ -1079,15 +959,7 @@ static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\x{FE0F}?\x{20E3})").unwrap()
 });
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReactionBody {
-    emoji: String,
-    active: bool,
-    key: String,
-}
-
-async fn post_react(State(s): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn post_react(State(s): State<AppState>, Path(id): Id, body: Bytes) -> ApiResult<Response> {
     let b: ReactionBody = parse(&body)?;
     let emoji = sized("emoji", &b.emoji, 64)?;
     if !EMOJI.is_match(&emoji) {
@@ -1097,33 +969,11 @@ async fn post_react(State(s): State<AppState>, Path(id): Path<String>, body: Byt
     ok(write(&s, move |st| st.react_post(&OWNER, &id, &emoji, active, &k)).await?)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ChannelMark {
-    channel_id: String,
-    post_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ThreadMark {
-    root_id: String,
-    post_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ThreadMarks {
-    reads: Vec<ThreadMark>,
-}
-
-/// One read mark for both feeds: a channel's, a followed thread's, or a batch of threads.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ReadBody {
-    Channel(ChannelMark),
-    Thread(ThreadMark),
-    Threads(ThreadMarks),
+/// A failed reply's retry on another harness (493c1c7); the new attempt is a later reply.
+async fn reply_retry(State(s): State<AppState>, Path(post_id): Id, body: Bytes) -> ApiResult<Response> {
+    let b: RetryBody = parse(&body)?;
+    key(&b.key)?;
+    reply(StatusCode::ACCEPTED, channels::retry_reply(&s, post_id, &b.config).await?)
 }
 
 /// Read through `postId`, the newest post rendered: a later post stays unread.
@@ -1132,7 +982,7 @@ enum ReadBody {
 async fn read_mark(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let marks = match parse::<ReadBody>(&body)? {
         ReadBody::Channel(ChannelMark { channel_id, post_id }) => {
-            let (channel, post) = (sized("channelId", &channel_id, usize::MAX)?, sized("postId", &post_id, usize::MAX)?);
+            let (channel, post) = (filled("channelId", &channel_id)?, filled("postId", &post_id)?);
             let id = channel.clone();
             s.buddies_write(move |st| st.mark_read(&OWNER, &id, &post)).await?;
             s.events.emit_buddy(BuddyEvent::ChannelChanged { channel_id: channel, threads: ChannelThreads::none() });
@@ -1202,7 +1052,7 @@ async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mu
 
 /// Upload up to 10 files (50 MB each) into the channel's media directory; the composer then links
 /// them as `[name](/absolute/path)`, the one canonical form (`BuddyMediaResult`).
-async fn media_upload(State(s): State<AppState>, Path(channel_id): Path<String>, mut multipart: Multipart) -> ApiResult<Response> {
+async fn media_upload(State(s): State<AppState>, Path(channel_id): Id, mut multipart: Multipart) -> ApiResult<Response> {
     let directory = s.config.channel_media_dir(checked_channel_id(&channel_id)?);
     tokio::fs::create_dir_all(&directory).await?;
     let mut saved = Vec::new();
