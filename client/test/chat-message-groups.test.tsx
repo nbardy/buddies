@@ -12,7 +12,6 @@ import { MemoryRouter } from 'react-router-dom';
 import {
   groupsFamily,
   messagesOf,
-  rowsAtom,
   streamStore,
   transcriptFamily,
   transcriptStore,
@@ -426,14 +425,14 @@ test('saved freeform input reaches desktop and mobile as literal code, with comp
   assert.equal(conversation.messages[2], toolMessage);
 });
 
-test('worker launch receipts stay inline in collapsed tool rows on both shells', () => {
-  const thread = { conversationId: 'worker-thread', buddyId: 'engineer', label: 'Engineering' };
+test('worker launch receipts parse cleanly and render WorkersStarted on both shells', () => {
+  const thread = { parentRunId: 'run-parent-1', requestId: 'post-req-1', label: 'Engineering' };
   const receipt = parseBuddyWorkerToolResult({
     content: [
       {
         type: 'text',
         text: JSON.stringify({
-          operation: 'buddy.send',
+          operation: 'buddy.post',
           data: { buddyWorkerThread: thread },
         }),
       },
@@ -450,7 +449,7 @@ test('worker launch receipts stay inline in collapsed tool rows on both shells',
   );
   for (const messages of [
     [
-      toolMessage('unleashd_buddy.send'),
+      toolMessage('unleashd_buddy.post'),
       {
         ...message('assistant', ''),
         body: { t: 'parts' as const, parts: [{ t: 'buddy_worker_thread' as const, thread }] },
@@ -462,7 +461,7 @@ test('worker launch receipts stay inline in collapsed tool rows on both shells',
         body: {
           t: 'parts' as const,
           parts: [
-            { t: 'tool' as const, name: 'unleashd_buddy.send' },
+            { t: 'tool' as const, name: 'unleashd_buddy.post' },
             { t: 'buddy_worker_thread' as const, thread },
             { t: 'text' as const, text: 'Done dispatching.' },
           ],
@@ -473,44 +472,34 @@ test('worker launch receipts stay inline in collapsed tool rows on both shells',
     const response = groupChatMessages(messages)[0];
     assert.equal(response.type, 'assistant');
     if (response.type !== 'assistant') throw new Error('Expected response');
-    assert.equal(response.parts[0].type, 'tool_calls');
-    for (const available of [true, false]) {
-      const store = createStore();
-      if (available)
-        store.set(
-          rowsAtom,
-          new Map([
-            [thread.conversationId, syntheticConversation(1, { id: thread.conversationId })],
-          ])
-        );
-      for (const view of [
-        <TranscriptGroup
-          presentation="hover"
-          key="desktop"
-          group={response}
-          isLastGroup
-          lastMessageRef={{ current: null }}
-          workingDirectory="/tmp"
-        />,
-        <TranscriptGroup
-          key="mobile"
-          presentation="footer"
-          group={response}
-          isLastGroup
-          lastMessageRef={{ current: null }}
-          workingDirectory="/tmp"
-        />,
-      ]) {
-        const markup = renderToStaticMarkup(
-          <Provider store={store}>
-            <MemoryRouter>{view}</MemoryRouter>
-          </Provider>
-        );
-        assert.match(markup, /aria-expanded="false"/);
-        assert.match(markup, /Engineering/);
-        assert.equal(markup.includes('href="/chat/worker-thread"'), available);
-        assert.doesNotMatch(markup, /buddy_worker_thread:/);
-      }
+    assert.deepEqual(response.workerParents, ['run-parent-1']);
+    const store = createStore();
+    for (const view of [
+      <TranscriptGroup
+        presentation="hover"
+        key="desktop"
+        group={response}
+        isLastGroup
+        lastMessageRef={{ current: null }}
+        workingDirectory="/tmp"
+      />,
+      <TranscriptGroup
+        key="mobile"
+        presentation="footer"
+        group={response}
+        isLastGroup
+        lastMessageRef={{ current: null }}
+        workingDirectory="/tmp"
+      />,
+    ]) {
+      const markup = renderToStaticMarkup(
+        <Provider store={store}>
+          <MemoryRouter>{view}</MemoryRouter>
+        </Provider>
+      );
+      assert.match(markup, /aria-expanded="false"/);
+      assert.match(markup, /worker-launch-toggle/);
+      assert.doesNotMatch(markup, /buddy_worker_thread:/);
     }
   }
 });
@@ -618,8 +607,8 @@ test('persisted Codex launch tool output rehydrates the worker badge', async () 
           operation: 'buddy.send',
           data: {
             buddyWorkerThread: {
-              conversationId: 'durable-worker',
-              buddyId: 'engineer',
+              parentRunId: 'durable-parent',
+              requestId: 'durable-request',
               label: 'Engineering',
             },
           },
@@ -633,7 +622,7 @@ test('persisted Codex launch tool output rehydrates the worker badge', async () 
       type: 'response_item',
       payload: {
         type: 'function_call',
-        name: 'mcp__unleashd_buddy__send',
+        name: 'mcp__unleashd_buddy__post',
         call_id: 'launch',
         arguments: '{}',
       },
@@ -653,7 +642,7 @@ test('persisted Codex launch tool output rehydrates the worker badge', async () 
   if (response.type !== 'assistant' || response.parts[0].type !== 'tool_calls')
     throw new Error('Expected tool row');
   assert.equal(response.parts[0].count, 1);
-  assert.equal(response.parts[0].workerThreads?.[0].conversationId, 'durable-worker');
+  assert.deepEqual(response.workerParents, ['durable-parent']);
 });
 
 test('worker-launch parentRunId receipts collect once on the assistant response without creating legacy badges', async () => {
@@ -712,9 +701,6 @@ test('worker-launch parentRunId receipts collect once on the assistant response 
   assert.equal(response.type, 'assistant');
   if (response.type !== 'assistant') throw new Error('Expected assistant response');
   assert.deepEqual(response.workerParents, ['run-parent-1']);
-  for (const part of response.parts) {
-    if (part.type === 'tool_calls') assert.equal(part.workerThreads, undefined);
-  }
 });
 
 // A transcript long enough to make whole-transcript regrouping visible, with

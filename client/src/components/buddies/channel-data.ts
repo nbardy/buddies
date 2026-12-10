@@ -12,8 +12,6 @@ import type { OwnerUnread } from '@unleashd/buddies-core';
  */
 import {
   type BuddyMemberExecution,
-  EXPEDITION_PROPOSAL,
-  ExpeditionProposal,
   type InstalledAgent,
   type MessageBody,
   ProviderSchema,
@@ -538,26 +536,6 @@ export function joinNames(names: readonly string[]): string {
 // Conversation.purpose there).
 export function postPurposeTag(post: Post): string | undefined {
   return post.purpose;
-}
-
-export type ExpeditionCard = { t: 'none' } | { t: 'proposal'; proposal: ExpeditionProposal };
-
-export function expeditionCardOf(post: Post): ExpeditionCard {
-  // κ: purpose is free text on the wire; only `expedition` with its evidence is a card.
-  if (post.purpose !== 'expedition') return { t: 'none' };
-  const proposed = post.evidence.find((e) => e.startsWith(EXPEDITION_PROPOSAL));
-  if (proposed !== undefined) return proposalOf(proposed.slice(EXPEDITION_PROPOSAL.length));
-
-  return { t: 'none' };
-}
-/** A proposal that does not parse is shown as its plain body (the fallback text), not guessed at. */
-function proposalOf(json: string): ExpeditionCard {
-  try {
-    const proposal = ExpeditionProposal.safeParse(JSON.parse(json));
-    return proposal.success ? { t: 'proposal', proposal: proposal.data } : { t: 'none' };
-  } catch {
-    return { t: 'none' };
-  }
 }
 
 export function postPurposeLabel(post: Post): string | null {

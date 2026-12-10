@@ -111,18 +111,11 @@ export function parseBuddyBuilderToolResult(value: unknown, depth = 0): BuddyBui
 }
 
 /** Host-issued launch receipt, preserved in live and hydrated tool output. */
-export const BuddyWorkerThreadSchema = z.union([
-  z.object({
-    parentRunId: z.string().min(1),
-    requestId: z.string().min(1),
-    label: z.string().min(1),
-  }),
-  z.object({
-    conversationId: z.string().min(1),
-    buddyId: z.string().min(1),
-    label: z.string().min(1),
-  }),
-]);
+export const BuddyWorkerThreadSchema = z.object({
+  parentRunId: z.string().min(1),
+  requestId: z.string().min(1),
+  label: z.string().min(1),
+});
 export type BuddyWorkerThread = z.infer<typeof BuddyWorkerThreadSchema>;
 
 export function parseBuddyWorkerToolResult(output: unknown): BuddyWorkerThread[] {
@@ -145,11 +138,7 @@ export function parseBuddyWorkerToolResult(output: unknown): BuddyWorkerThread[]
     const record = value as Record<string, unknown>;
     if (record.isError || record.is_error || record.error || record.preview) return;
     const thread = BuddyWorkerThreadSchema.safeParse(record.buddyWorkerThread);
-    if (thread.success)
-      threads.set(
-        'requestId' in thread.data ? thread.data.requestId : thread.data.conversationId,
-        thread.data
-      );
+    if (thread.success) threads.set(thread.data.requestId, thread.data);
     for (const key of ['structuredContent', 'content', 'text', 'result', 'data'])
       if (key in record) visit(record[key], depth + 1);
   };

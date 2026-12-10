@@ -562,7 +562,6 @@ export const ChannelMarkdown = memo(function ChannelMarkdown({
                       ? `${part.calls.length} tool ${part.calls.length === 1 ? 'call' : 'calls'}`
                       : 'Work launched'
                   }
-                  workerThreads={part.workers.map((worker) => worker.thread)}
                 >
                   {part.calls.map((call, callIndex) =>
                     markdown(

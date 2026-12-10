@@ -15,15 +15,12 @@ import { buddyWrite, errorText } from './api';
 import { ChannelComposer } from './ChannelComposer';
 import { ChannelMarkdown } from './ChannelMarkdown';
 import {
-  type ExpeditionCard,
   type WorkspaceDirectory,
   channelPostBody,
-  expeditionCardOf,
   threadPageResource,
   wholePostIn,
 } from './channel-data';
 import { EmojiPicker } from './EmojiPicker';
-import { ProposalCard } from './ExpeditionProposal';
 import { ReplyRetry } from './HarnessPicker';
 import { ReplyStatus } from './ReplyStatus';
 import type { ClippedPost, ThreadPage } from './types';
@@ -202,8 +199,6 @@ export function ChannelPostContent({
   );
 }
 
-/** δ: a post's text, or the expedition card a host post carries in place of its plain fallback
- * text (the fallback is for readers without the card: a Buddy reading the thread). */
 function PostBody({
   post,
   directory,
@@ -227,25 +222,18 @@ function PostBody({
     ) : (
       <ReplyStatus message={post.body} pending={false} />
     );
-  const card: ExpeditionCard = expeditionCardOf(post);
-  switch (card.t) {
-    case 'none': {
-      const markdown = (
-        <ChannelMarkdown
-          body={channelPostBody(post)}
-          buddyNames={directory.buddyNames}
-          tasks={directory.taskById}
-        />
-      );
-      return post.clippedFrom !== undefined ? (
-        markdown
-      ) : (
-        <ExpandableMessage initiallyExpanded={initiallyExpanded}>{markdown}</ExpandableMessage>
-      );
-    }
-    case 'proposal':
-      return <ProposalCard proposal={card.proposal} />;
-  }
+  const markdown = (
+    <ChannelMarkdown
+      body={channelPostBody(post)}
+      buddyNames={directory.buddyNames}
+      tasks={directory.taskById}
+    />
+  );
+  return post.clippedFrom !== undefined ? (
+    markdown
+  ) : (
+    <ExpandableMessage initiallyExpanded={initiallyExpanded}>{markdown}</ExpandableMessage>
+  );
 }
 
 const MESSAGE_PREVIEW_HEIGHT = 320;

@@ -235,7 +235,6 @@ function AssistantResponseBlock({
                   ? `${part.count} tool ${part.count === 1 ? 'call' : 'calls'}`
                   : 'Work launched'
               }
-              workerThreads={part.workerThreads}
             >
               {part.messages.map((msg, index) => (
                 <MessageContent

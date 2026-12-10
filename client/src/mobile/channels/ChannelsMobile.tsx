@@ -6,7 +6,6 @@ import { buddyRailFamily, channelRailFamily } from '../../atoms/channel-rail';
 import { listField, rowFamily } from '../../atoms/conversations';
 import { ActionTooltip } from '../../components/buddies/ActionTooltip';
 import { AppSettingsDropdown } from '../../components/buddies/AppSettingsDropdown';
-import { errorText } from '../../components/buddies/api';
 import { BuddyBackgroundLink } from '../../components/buddies/BuddyBackgroundLink';
 import { BuddySigil } from '../../components/buddies/BuddySigil';
 import { useBuddyDirectActions, useNewBuddy } from '../../components/buddies/buddy-direct-actions';
@@ -25,7 +24,6 @@ import {
   channelRequestCount,
   channelRows,
   channelUnreadAttr,
-  createChannel,
   feedPhase,
   isGroupDm,
   newestServedId,
@@ -47,10 +45,9 @@ import {
   channelsHref,
   channelsView,
 } from '../../components/buddies/channels-view';
-import { RailExpeditions, type RailRowClasses } from '../../components/buddies/ExpeditionRail';
-import { ExpeditionView } from '../../components/buddies/ExpeditionView';
 import { GroupDmNotice } from '../../components/buddies/GroupDmNotice';
 import { HighlightRow } from '../../components/buddies/HighlightRow';
+import { NewChannelForm } from '../../components/buddies/NewChannelForm';
 import { TaskFilter } from '../../components/buddies/TaskFilter';
 import { TaskPage } from '../../components/buddies/TaskPage';
 import type { Buddy, Channel, ChannelUnread, Inbox } from '../../components/buddies/types';
@@ -120,16 +117,6 @@ function renderScreen(screen: ChannelsView, context: ScreenContext) {
           buddyId={screen.buddyId}
           buddyName={context.directory.buddyNames[screen.buddyId] ?? 'Buddy'}
           workspaceId={context.workspaceId}
-        />
-      );
-    case 'expedition':
-      return (
-        <ExpeditionView
-          key={screen.id}
-          id={screen.id}
-          conversationId={screen.conversationId}
-          workspaceId={context.workspaceId}
-          frame="mobile"
         />
       );
     case 'home':
@@ -406,24 +393,12 @@ function ChannelsHome({ context }: { context: ScreenContext }) {
         {inbox === null && <MobileEmptyPanel>Loading channels…</MobileEmptyPanel>}
       </MobileSection>
       <ArchivedChannels workspaceId={workspaceId} channels={context.archived} />
-      <RailExpeditions workspaceId={workspaceId} classes={MOBILE_ROW} />
       <MobileSection title="Buddies" meta="Tap to message · ☀ to wake">
         <BuddySection members={directory.activeMembers} workspaceId={workspaceId} />
       </MobileSection>
     </MobilePage>
   );
 }
-
-// Desktop's rail Expeditions section as touch rows.
-const MOBILE_ROW: RailRowClasses = {
-  section: 'mobile-ui-section',
-  headingRow: 'ui-section__header',
-  heading: 'ui-section__title',
-  list: 'mobile-channels-list',
-  row: 'mobile-channels-row ui-row',
-  hash: 'mobile-channels-row__hash',
-  name: 'mobile-channels-row__name ui-truncate',
-};
 
 // The rail's '+' and "Creating buddy" row (desktop e9e3426), as touch rows: New Buddy starts a
 // Buddy Builder chat in the channel screen; × archives that setup chat.
@@ -459,7 +434,7 @@ function BuddySection({
           <span className="mobile-channels-row__name ui-truncate">New Buddy</span>
         </button>
         {newBuddy.state.kind === 'failed' && (
-          <p className="mobile-channels-new__problem" role="alert">
+          <p className="mobile-channel__error" role="alert">
             {newBuddy.state.message}
           </p>
         )}
@@ -554,64 +529,6 @@ function BuddyRow({ member }: { member: Buddy }) {
         </span>
       </button>
     </HighlightRow>
-  );
-}
-
-function NewChannelForm({
-  workspaceId,
-  onCreated,
-  onCancel,
-}: {
-  workspaceId: string;
-  onCreated(): void;
-  onCancel(): void;
-}) {
-  const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const cleanName = name.trim().replace(/^#/, '');
-  return (
-    <form
-      className="mobile-channels-new"
-      onSubmit={(event) => {
-        event.preventDefault();
-        setBusy(true);
-        setProblem(null);
-        void createChannel(workspaceId, cleanName, purpose.trim())
-          .then(onCreated)
-          .catch((cause: unknown) => setProblem(errorText(cause)))
-          .finally(() => setBusy(false));
-      }}
-    >
-      <input
-        value={name}
-        maxLength={80}
-        placeholder="# channel-name"
-        aria-label="Channel name"
-        onChange={(event) => setName(event.target.value)}
-      />
-      <input
-        value={purpose}
-        maxLength={400}
-        placeholder="What is it for?"
-        aria-label="Channel purpose"
-        onChange={(event) => setPurpose(event.target.value)}
-      />
-      {problem && (
-        <p className="mobile-channels-new__problem" role="alert">
-          {problem}
-        </p>
-      )}
-      <div className="mobile-channels-new__actions">
-        <button type="button" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" disabled={busy || !cleanName || !purpose.trim()}>
-          {busy ? 'Creating…' : 'Create'}
-        </button>
-      </div>
-    </form>
   );
 }
 

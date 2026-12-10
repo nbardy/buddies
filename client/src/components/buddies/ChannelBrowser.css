@@ -616,8 +616,7 @@ a.channel-browser-buddy-done {
   justify-content: space-between;
   margin-bottom: var(--sp-3);
 }
-.channel-browser-rail-section-row:not(:first-child),
-.channel-browser-rail-scroll > .expedition-rail {
+.channel-browser-rail-section-row:not(:first-child) {
   margin-top: var(--sp-8);
 }
 .channel-browser-rail-add {
@@ -694,6 +693,14 @@ a.channel-browser-buddy-done {
   background: color-mix(in srgb, var(--theme-user) 32%, transparent);
   color: var(--text-bright);
 }
+[data-device="mobile"] .channel-browser-new-channel input {
+  min-height: 44px;
+  font-size: var(--fs-6);
+}
+[data-device="mobile"] .channel-browser-new-channel-actions button {
+  min-height: 44px;
+  padding: 0 var(--sp-7);
+}
 .channel-browser-new-channel-actions button:disabled {
   opacity: 0.5;
   cursor: default;
@@ -732,11 +739,6 @@ a.channel-browser-buddy-done {
 .channel-browser-message-actions .channel-post-tools { position: static; display: contents; }
 .channel-browser-message-actions .channel-post-tools button { height: 24px; min-height: 24px; }
 .channel-browser-message-actions .channel-browser-message-action { width: 28px; height: 24px; }
-/* Host status lines (expedition progress) read as quiet log lines, not conversation. */
-.channel-browser-message[data-purpose="expedition_status"] .channel-markdown {
-  color: var(--text-muted);
-  font-size: var(--fs-4);
-}
 .channel-browser-message-action,
 .channel-browser-header-action {
   display: grid;

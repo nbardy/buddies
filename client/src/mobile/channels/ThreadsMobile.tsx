@@ -1,6 +1,5 @@
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { ChannelLoader } from '../../components/buddies/ChannelLoader';
 import { TypingDots } from '../../components/buddies/ChannelMarkdown';
 import {
   type WorkspaceDirectory,
@@ -11,6 +10,7 @@ import {
   useMarkRead,
 } from '../../components/buddies/channel-data';
 import { channelsHref } from '../../components/buddies/channels-view';
+import { ThreadsBody, ThreadsUpdatedPill } from '../../components/buddies/ThreadsPane';
 import {
   type ThreadCard,
   participantNames,
@@ -32,7 +32,7 @@ export function ThreadsScreen({
   directory: WorkspaceDirectory;
 }) {
   const threads = useThreadsView(workspaceId);
-  const { view, followed } = threads;
+  const { view } = threads;
   return (
     <MobilePage
       title="Threads"
@@ -48,42 +48,21 @@ export function ThreadsScreen({
         </Link>
       }
     >
-      {view !== null && view.updated > 0 && (
-        <button
-          type="button"
-          className="threads-pill ui-control ui-badge--accent"
-          onClick={threads.resort}
-        >
-          {view.updated} {view.updated === 1 ? 'thread' : 'threads'} updated · Show
-        </button>
-      )}
-      {(followed.kind === 'failed' || followed.kind === 'stale') && (
-        <p className="mobile-channel__error" role="alert">
-          Threads could not refresh: {followed.error.message}
-        </p>
-      )}
-      {view === null ? (
-        <ChannelLoader label="Loading threads…" />
-      ) : view.cards.length === 0 ? (
-        <MobileEmptyPanel>Threads you start or reply in show up here.</MobileEmptyPanel>
-      ) : (
-        <ol className="threads-list ui-stack">
-          {view.cards.map((card) => (
-            <ThreadCardMobile
-              key={card.thread.root.id}
-              card={card}
-              workspaceId={workspaceId}
-              directory={directory}
-              onPosted={() => void followed.refetch()}
-            />
-          ))}
-        </ol>
-      )}
-      {threads.more && (
-        <button type="button" className="threads-pill ui-control" onClick={threads.showMore}>
-          Show more threads
-        </button>
-      )}
+      <ThreadsUpdatedPill threads={threads} />
+      <ThreadsBody
+        threads={threads}
+        errorClassName="mobile-channel__error"
+        empty={<MobileEmptyPanel>Threads you start or reply in show up here.</MobileEmptyPanel>}
+        renderCard={(card, onPosted) => (
+          <ThreadCardMobile
+            key={card.thread.root.id}
+            card={card}
+            workspaceId={workspaceId}
+            directory={directory}
+            onPosted={onPosted}
+          />
+        )}
+      />
     </MobilePage>
   );
 }

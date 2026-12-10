@@ -8,7 +8,6 @@ export type AssistantResponsePart =
       key: string;
       messages: Message[];
       count: number;
-      workerThreads?: Extract<BuddyWorkerThread, { conversationId: string }>[];
     };
 
 export type AssistantResponse = {
@@ -47,22 +46,11 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
       last.count += 1;
     } else response.parts.push({ type: 'tool_calls', key, messages: [message], count: 1 });
   };
-  const worker = (thread: BuddyWorkerThread, key: string) => {
+  const worker = (thread: BuddyWorkerThread) => {
     if (!response) return;
-    if ('parentRunId' in thread) {
-      response.workerParents ??= [];
-      if (!response.workerParents.includes(thread.parentRunId))
-        response.workerParents.push(thread.parentRunId);
-      return;
-    }
-    let last = response.parts.at(-1);
-    if (last?.type !== 'tool_calls') {
-      last = { type: 'tool_calls', key, messages: [], count: 0 };
-      response.parts.push(last);
-    }
-    last.workerThreads ??= [];
-    if (!last.workerThreads.some((item) => item.conversationId === thread.conversationId))
-      last.workerThreads.push(thread);
+    response.workerParents ??= [];
+    if (!response.workerParents.includes(thread.parentRunId))
+      response.workerParents.push(thread.parentRunId);
   };
   for (const [localIndex, message] of messages.entries()) {
     const index = firstIndex + localIndex;
@@ -92,7 +80,7 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
     for (const [partIndex, part] of msg.body.parts.entries()) {
       const key = `${index}:${partIndex}`;
       if (part.t === 'buddy_worker_thread') {
-        worker(part.thread, key);
+        worker(part.thread);
         continue;
       }
       if (part.t === 'tool') {

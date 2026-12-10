@@ -10,7 +10,6 @@ import { useScrollActivity } from '../../hooks/useScrollActivity';
 import { rowBuddy } from '../../utils/conversation-row';
 import { Chat } from '../Chat';
 import { AppSettingsDropdown } from './AppSettingsDropdown';
-import { errorText } from './api';
 import { BuddyRailRow, CreatingBuddyRailRow } from './BuddyRailRow';
 import { BuddySigil } from './BuddySigil';
 import { useNewBuddy } from './buddy-direct-actions';
@@ -34,7 +33,6 @@ import {
   channelRequestCount,
   channelRows,
   channelUnreadAttr,
-  createChannel,
   feedPhase,
   firstUnreadPostId,
   isGroupDm,
@@ -54,10 +52,9 @@ import {
 import { channelLinkPath } from './channel-link';
 import { plainChannelText } from './channel-text';
 import { type ChannelsView, channelsHref, channelsView } from './channels-view';
-import { DESKTOP_ROW, RailExpeditions } from './ExpeditionRail';
-import { ExpeditionView } from './ExpeditionView';
 import { GroupDmNotice } from './GroupDmNotice';
 import { HighlightRow } from './HighlightRow';
+import { NewChannelForm } from './NewChannelForm';
 import { TaskFilter } from './TaskFilter';
 import { TaskPage } from './TaskPage';
 import { ThreadResize, useThreadPaneStyle } from './ThreadResize';
@@ -502,73 +499,6 @@ function WorkspaceSwitcher({
   );
 }
 
-function NewChannelForm({
-  workspaceId,
-  onCreated,
-  onCancel,
-}: {
-  workspaceId: string;
-  onCreated(channelId: string): void;
-  onCancel(): void;
-}) {
-  const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const cleanName = name.trim().replace(/^#/, '');
-  return (
-    <form
-      className="channel-browser-new-channel"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!cleanName || !purpose.trim()) return;
-        setBusy(true);
-        setProblem(null);
-        void createChannel(workspaceId, cleanName, purpose.trim())
-          .then((channel) => onCreated(channel.id))
-          .catch((cause: unknown) => setProblem(errorText(cause)))
-          .finally(() => setBusy(false));
-      }}
-    >
-      <label>
-        <span className="channel-browser-hash ui-muted" aria-hidden="true">
-          #
-        </span>
-        <input
-          autoFocus
-          value={name}
-          maxLength={80}
-          placeholder="channel-name"
-          aria-label="Channel name"
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => event.key === 'Escape' && onCancel()}
-        />
-      </label>
-      <input
-        value={purpose}
-        maxLength={400}
-        placeholder="What is it for?"
-        aria-label="Channel purpose"
-        onChange={(event) => setPurpose(event.target.value)}
-        onKeyDown={(event) => event.key === 'Escape' && onCancel()}
-      />
-      {problem && (
-        <p className="channel-browser-new-channel-problem" role="alert">
-          {problem}
-        </p>
-      )}
-      <div className="channel-browser-new-channel-actions">
-        <button type="button" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" disabled={busy || !cleanName || !purpose.trim()}>
-          {busy ? 'Creating…' : 'Create'}
-        </button>
-      </div>
-    </form>
-  );
-}
-
 // The red count is only what waits on the owner: requests in a DM.
 function RequestsBadge({ count }: { count: number }) {
   return count === 0 ? null : (
@@ -787,6 +717,7 @@ export function ChannelBrowser({
           {creating && (
             <NewChannelForm
               workspaceId={workspaceId}
+              autoFocus
               onCancel={() => setCreating(false)}
               onCreated={(channelId) => {
                 setCreating(false);
@@ -803,7 +734,6 @@ export function ChannelBrowser({
           ) : (
             <ul className="channel-browser-channels">{rail.channels.map(railRow)}</ul>
           )}
-          <RailExpeditions workspaceId={workspaceId} classes={DESKTOP_ROW} />
           <div className="channel-browser-rail-section-row ui-row">
             <h3 className="channel-browser-rail-section ui-muted">Buddies</h3>
             <button
@@ -885,15 +815,6 @@ export function ChannelBrowser({
               onConversation={openDm}
             />
           ),
-          expedition: ({ id, conversationId }) => (
-            <ExpeditionView
-              key={id}
-              id={id}
-              conversationId={conversationId}
-              workspaceId={workspaceId}
-              frame="desktop"
-            />
-          ),
           threads: () => (
             <ThreadsPane
               key={workspaceId}
@@ -961,7 +882,6 @@ type MainPanes = {
   home(): ReactNode;
   workers(buddyId: string): ReactNode;
   dm(conversationId: string): ReactNode;
-  expedition(view: Extract<ChannelsView, { kind: 'expedition' }>): ReactNode;
   threads(): ReactNode;
   channel(): ReactNode;
   task(taskId: string, channelId: string): ReactNode;
@@ -976,8 +896,6 @@ function mainPane(view: ChannelsView, panes: MainPanes): ReactNode {
       return panes.workers(view.buddyId);
     case 'dm':
       return panes.dm(view.conversationId);
-    case 'expedition':
-      return panes.expedition(view);
     case 'threads':
       return panes.threads();
     case 'task':

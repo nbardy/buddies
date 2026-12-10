@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { OpenDm } from './ChannelAuthor';
 import { ChannelComposer } from './ChannelComposer';
@@ -24,6 +24,57 @@ type CardBase = Omit<RowContext, 'place'>;
 // Slack's Threads view (product/buddies/THREADS_VIEW_2026-09-28.md): every thread the owner
 // started or replied in, unread first, each card its root, a fold, the new replies and a reply box.
 // Mount keyed by workspace: the held order is per visit.
+export function ThreadsBody({
+  threads,
+  errorClassName,
+  empty,
+  renderCard,
+}: {
+  threads: ReturnType<typeof useThreadsView>;
+  errorClassName: string;
+  empty: ReactNode;
+  renderCard(card: ThreadCard, onPosted: () => void): ReactNode;
+}) {
+  const { view, followed } = threads;
+  const refetch = () => void followed.refetch();
+  return (
+    <>
+      {(followed.kind === 'failed' || followed.kind === 'stale') && (
+        <p className={errorClassName} role="alert">
+          Threads could not refresh: {followed.error.message}
+        </p>
+      )}
+      {view === null ? (
+        <ChannelLoader label="Loading threads…" />
+      ) : view.cards.length === 0 ? (
+        empty
+      ) : (
+        <ol className="threads-list ui-stack">
+          {view.cards.map((card) => renderCard(card, refetch))}
+        </ol>
+      )}
+      {threads.more && (
+        <button type="button" className="threads-pill ui-control" onClick={threads.showMore}>
+          Show more threads
+        </button>
+      )}
+    </>
+  );
+}
+
+export function ThreadsUpdatedPill({ threads }: { threads: ReturnType<typeof useThreadsView> }) {
+  const { view } = threads;
+  return view !== null && view.updated > 0 ? (
+    <button
+      type="button"
+      className="threads-pill ui-control ui-badge--accent"
+      onClick={threads.resort}
+    >
+      {view.updated} {view.updated === 1 ? 'thread' : 'threads'} updated · Show
+    </button>
+  ) : null;
+}
+
 export function ThreadsPane({
   workspaceId,
   directory,
@@ -36,7 +87,7 @@ export function ThreadsPane({
   openDm: OpenDm;
 }) {
   const threads = useThreadsView(workspaceId);
-  const { view, followed } = threads;
+  const { view } = threads;
   const base: CardBase = {
     workspaceId,
     directory,
@@ -44,7 +95,6 @@ export function ThreadsPane({
     openDm,
     linkedPostId: null,
   };
-  const refetch = () => void followed.refetch();
   return (
     <section className="channel-browser-pane ui-stack" aria-label="Threads">
       <header className="channel-browser-pane-header ui-row" data-channel-header>
@@ -57,44 +107,20 @@ export function ThreadsPane({
           )}
         </div>
       </header>
-      {view !== null && view.updated > 0 && (
-        <button
-          type="button"
-          className="threads-pill ui-control ui-badge--accent"
-          onClick={threads.resort}
-        >
-          {view.updated} {view.updated === 1 ? 'thread' : 'threads'} updated · Show
-        </button>
-      )}
+      <ThreadsUpdatedPill threads={threads} />
       <div className="channel-browser-scroll ui-stack">
-        {(followed.kind === 'failed' || followed.kind === 'stale') && (
-          <p className="channel-browser-error" role="alert">
-            Threads could not refresh: {followed.error.message}
-          </p>
-        )}
-        {view === null ? (
-          <ChannelLoader label="Loading threads…" />
-        ) : view.cards.length === 0 ? (
-          <div className="channel-browser-empty ui-muted ui-row">
-            <span>Threads you start or reply in show up here.</span>
-          </div>
-        ) : (
-          <ol className="threads-list ui-stack">
-            {view.cards.map((card) => (
-              <ThreadCardView
-                key={card.thread.root.id}
-                card={card}
-                base={base}
-                onPosted={refetch}
-              />
-            ))}
-          </ol>
-        )}
-        {threads.more && (
-          <button type="button" className="threads-pill ui-control" onClick={threads.showMore}>
-            Show more threads
-          </button>
-        )}
+        <ThreadsBody
+          threads={threads}
+          errorClassName="channel-browser-error"
+          empty={
+            <div className="channel-browser-empty ui-muted ui-row">
+              <span>Threads you start or reply in show up here.</span>
+            </div>
+          }
+          renderCard={(card, onPosted) => (
+            <ThreadCardView key={card.thread.root.id} card={card} base={base} onPosted={onPosted} />
+          )}
+        />
       </div>
     </section>
   );

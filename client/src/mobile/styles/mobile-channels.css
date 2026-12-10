@@ -176,47 +176,7 @@ a.mobile-channels-wake-done {
   color: var(--success-bright);
   text-decoration: none;
 }
-.mobile-channels-new {
-  display: grid;
-  gap: var(--sp-4);
-  padding: var(--sp-5) var(--sp-2);
-}
-.mobile-channels-new input {
-  min-height: 44px;
-  padding: 0 var(--sp-6);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--ui-radius);
-  background: var(--bg-base);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-6); /* 16px stops iOS zooming into the field */
-}
-.mobile-channels-new__problem {
-  margin: 0;
-  color: var(--theme-warning);
-  font-size: var(--fs-4);
-}
-.mobile-channels-new__actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--sp-4);
-}
-.mobile-channels-new__actions button {
-  min-height: 44px;
-  padding: 0 var(--sp-7);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--ui-radius);
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-}
-.mobile-channels-new__actions button[type="submit"] {
-  border-color: transparent;
-  background: var(--accent-primary);
-  color: var(--text-on-accent);
-}
-.mobile-channels-wake:disabled,
-.mobile-channels-new__actions button:disabled {
+.mobile-channels-wake:disabled {
   opacity: 0.5;
 }
 /* ── Channel / thread screen: a pane, header + transcript + composer ──── */
@@ -379,10 +339,6 @@ a.mobile-channels-wake-done {
 .mobile-channel-post__purpose[data-purpose="reply_failed"] {
   background: color-mix(in srgb, var(--theme-warning) 16%, transparent);
   color: var(--theme-warning);
-}
-.mobile-channel-post[data-purpose="expedition_status"] .channel-markdown {
-  color: var(--text-muted);
-  font-size: var(--fs-4);
 }
 .mobile-channel .channel-markdown {
   font-size: var(--fs-post);

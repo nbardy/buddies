@@ -4,15 +4,11 @@
  * Which view a channels URL names, for BOTH shells:
  * /buddies/workspaces/:id/channels?channel=&thread=&post=&task=&dm=&workers=&view=home|threads.
  * Mobile renders it one screen at a time, as Slack does on a phone; desktop picks its main pane
- * from it. (It was mobile's parser alone until the Threads view, while desktop read the same
- * params with its own if-ladder.) Pure: mobile may import it (gate G3). `post` is the reply a permalink names (components/buddies/channel-link.ts);
- * `task` is the Task filter (one Task's posts across every channel), opened
- * from its channel.
+ * from it. Pure: mobile may import it (gate G3). `post` is the reply a permalink names
+ * (components/buddies/channel-link.ts); `task` is the Task filter (one Task's posts across every
+ * channel), opened from its channel.
  *
  *   D = Home (channel list + Buddies) ⊕ Landing (the workspace Home) ⊕ Threads ⊕ Channel ⊕ Thread ⊕ Task ⊕ DM ⊕ Workers
- *       ⊕ Expedition
- *
- * `expedition` opens a run; `conversation` selects a step transcript within that run.
  *
  * `dm` is a Buddy DM conversation drawn as a thread (493c1c7). It wins over the other params,
  * which stay in the URL so Back (dropping `dm`) returns to the screen the DM was opened from.
@@ -25,8 +21,7 @@ export type ChannelsView =
   | { kind: 'thread'; channelId: string; rootId: string; linkedPostId: string | null }
   | { kind: 'task'; channelId: string; taskId: string }
   | { kind: 'dm'; conversationId: string }
-  | { kind: 'workers'; buddyId: string }
-  | { kind: 'expedition'; id: string; conversationId?: string };
+  | { kind: 'workers'; buddyId: string };
 
 export function channelsView(search: string): ChannelsView {
   const params = new URLSearchParams(search);
@@ -35,11 +30,6 @@ export function channelsView(search: string): ChannelsView {
   const taskId = params.get('task');
   const workers = params.get('workers');
   if (workers) return { kind: 'workers', buddyId: workers };
-  const expedition = params.get('expedition');
-  if (expedition) {
-    const conversationId = params.get('conversation');
-    return { kind: 'expedition', id: expedition, ...(conversationId ? { conversationId } : {}) };
-  }
   const dm = params.get('dm');
   if (dm) return { kind: 'dm', conversationId: dm };
   if (params.get('view') === 'home') return { kind: 'landing' };
@@ -74,7 +64,5 @@ export function channelsHref(workspaceId: string, screen: ChannelsView): string 
       return `${base}?workers=${encodeURIComponent(screen.buddyId)}`;
     case 'dm':
       return `${base}?dm=${encodeURIComponent(screen.conversationId)}`;
-    case 'expedition':
-      return `${base}?expedition=${encodeURIComponent(screen.id)}${screen.conversationId ? `&conversation=${encodeURIComponent(screen.conversationId)}` : ''}`;
   }
 }
