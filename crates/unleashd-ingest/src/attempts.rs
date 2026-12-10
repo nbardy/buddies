@@ -1,18 +1,15 @@
 //! Durable attempt snapshots and ordered event history. Execution stays in TurnRunner.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-#[cfg(any(feature = "node", test))]
 use std::path::PathBuf;
 
 const KEEP_TERMINAL: i64 = 10_000;
 
 /// A usable store, and where a corrupt predecessor was moved (None: the file was sound).
-#[cfg(any(feature = "node", test))]
 pub struct Opened {
     pub db: Connection,
     pub quarantined: Option<PathBuf>,
 }
 
-#[cfg(any(feature = "node", test))]
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     #[error(transparent)]
@@ -26,8 +23,6 @@ pub enum OpenError {
 // the first append and the backend crash-looped until the file was hand-repaired. This journal is
 // diagnostics, never authority, so a corrupt file is moved aside (kept for `sqlite3 .recover`) and
 // a fresh one opened. Guard: `corrupt_store_is_quarantined_and_replaced`.
-#[cfg(any(feature = "node", test))]
-#[cfg_attr(not(test), allow(dead_code))] // the server uses `open_fast`; this is the strict form
 pub fn open(path: &PathBuf) -> Result<Opened, OpenError> {
     match open_checked(path) {
         Ok(db) => Ok(Opened { db, quarantined: None }),
@@ -39,13 +34,11 @@ pub fn open(path: &PathBuf) -> Result<Opened, OpenError> {
     }
 }
 
-#[cfg(any(feature = "node", test))]
 fn is_corrupt(e: &rusqlite::Error) -> bool {
     matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase))
 }
 
 /// Move the database and its WAL/SHM siblings into `corrupt-<unix seconds>/` beside it.
-#[cfg(any(feature = "node", test))]
 fn quarantine(path: &PathBuf) -> std::io::Result<PathBuf> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let dir = path.with_file_name(format!("corrupt-{secs}"));
@@ -60,7 +53,6 @@ fn quarantine(path: &PathBuf) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-#[cfg(any(feature = "node", test))]
 fn open_checked(path: &PathBuf) -> rusqlite::Result<Connection> {
     let db = open_unverified(path)?;
     verify(&db)?;
@@ -69,7 +61,6 @@ fn open_checked(path: &PathBuf) -> rusqlite::Result<Connection> {
 
 /// Open and migrate without reading every page. Open, the pragmas and the schema batch still touch
 /// the header and schema b-tree, so a hard failure there still surfaces as SQLITE_CORRUPT.
-#[cfg(any(feature = "node", test))]
 fn open_unverified(path: &PathBuf) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
@@ -107,7 +98,6 @@ fn open_unverified(path: &PathBuf) -> rusqlite::Result<Connection> {
 
 /// quick_check reads every page (~0.5 s on a 75 MB store, 1.3 s on 198 MB) and reports damage as
 /// rows, or fails outright with SQLITE_CORRUPT on a broken b-tree; both mean "corrupt".
-#[cfg(any(feature = "node", test))]
 fn verify(db: &Connection) -> rusqlite::Result<()> {
     let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     match verdict.as_str() {
@@ -125,8 +115,7 @@ fn verify(db: &Connection) -> rusqlite::Result<()> {
 // Fix-guard: the synchronous quick_check ran serially before the HTTP listener, 1.3 s over a
 // 198 MB store + 45 MB WAL, for a diagnostics-only journal (2026-10-23 boot profile).
 // Guard: `torn_store_is_replaced_after_a_background_check`.
-#[cfg(feature = "node")]
-fn open_fast(path: &PathBuf) -> Result<Opened, OpenError> {
+pub fn open_fast(path: &PathBuf) -> Result<Opened, OpenError> {
     match open_unverified(path) {
         Ok(db) => Ok(Opened { db, quarantined: None }),
         Err(e) if is_corrupt(&e) => {
@@ -140,8 +129,7 @@ fn open_fast(path: &PathBuf) -> Result<Opened, OpenError> {
 /// Run `quick_check` on a separate read-only connection (WAL readers do not block the writer). On
 /// damage, swap a fresh store in under the writer's lock and move the old files aside, exactly as
 /// `open` does for a file that fails at open. Returns where the damage went.
-#[cfg(any(feature = "node", test))]
-fn check_and_replace(
+pub fn check_and_replace(
     db: &std::sync::Mutex<Connection>,
     path: &PathBuf,
 ) -> Result<Option<PathBuf>, OpenError> {
