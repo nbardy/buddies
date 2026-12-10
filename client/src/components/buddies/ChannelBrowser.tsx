@@ -119,7 +119,7 @@ function ThreadPane(props: {
             {heading.name}
           </p>
         </div>
-        <div className="channel-thread-header-actions">
+        <div className="channel-thread-header-actions ui-row">
           <CopyLinkButton
             className="channel-browser-header-action"
             path={channelLinkPath(context.workspaceId, { kind: 'thread', channelId, rootId })}

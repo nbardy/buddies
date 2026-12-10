@@ -228,9 +228,12 @@ function PostMeta({ post, context }: { post: Post; context: RowContext }) {
   );
 }
 
-export function Replying({ text }: { text: string }) {
+export function Replying({ text, className = '' }: { text: string; className?: string }) {
   return (
-    <span className="channel-browser-replying ui-inline-row ui-muted" aria-live="polite">
+    <span
+      className={`channel-browser-replying ui-inline-row ui-muted ${className}`}
+      aria-live="polite"
+    >
       <TypingDots />
       {text}
     </span>
@@ -316,6 +319,77 @@ function MessageActions({
 
 type RowProps = { post: Post; context: RowContext };
 
+/**
+ * One transcript row in both shells: the avatar (lead) or `gutter`, the author line (lead) or
+ * inline meta, the body, then `children`. `meta` follows the time and "edited" mark.
+ */
+export function PostFrame(props: {
+  post: Post;
+  context: AttrContext & { directory: WorkspaceDirectory };
+  lead: boolean;
+  openDm: OpenDm;
+  meta: ReactNode;
+  /** Between the author and the time (desktop's instance tag). */
+  tag?: ReactNode;
+  gutter?: ReactNode;
+  toolsHost: HTMLElement | null;
+  children?: ReactNode;
+  after?: ReactNode;
+}) {
+  const { post, context } = props;
+  const { buddyNames } = context.directory;
+  return (
+    <li
+      className={`channel-browser-message channel-browser-message--${props.lead ? 'lead' : 'continuation'}`}
+      {...postAttrs(post, context)}
+    >
+      {props.lead ? (
+        <AuthorAvatar
+          author={post.author}
+          className="channel-browser-avatar"
+          name={authorName(post.author, buddyNames)}
+        />
+      ) : (
+        props.gutter
+      )}
+      <div className="channel-browser-message-content">
+        {props.lead ? (
+          <div className="channel-browser-message-heading">
+            <ChannelAuthor
+              className="channel-browser-author"
+              author={post.author}
+              buddyNames={buddyNames}
+              openDm={props.openDm}
+            />
+            {props.tag}
+            {postTime(post)}
+            <EditedMark post={post} />
+            {props.meta}
+          </div>
+        ) : (
+          <span className="channel-browser-inline-meta">
+            <EditedMark post={post} />
+            {props.meta}
+          </span>
+        )}
+        <ChannelPostContent post={post} directory={context.directory} toolsHost={props.toolsHost} />
+        {props.children}
+      </div>
+      {props.after}
+    </li>
+  );
+}
+
+const postTime = (post: Post, className?: string) => (
+  <time
+    className={className}
+    dateTime={post.createdAt}
+    title={new Date(post.createdAt).toLocaleString()}
+  >
+    {clockTime(post.createdAt)}
+  </time>
+);
+
 function PostRow({
   post,
   context,
@@ -323,68 +397,35 @@ function PostRow({
   children,
 }: RowProps & { lead: boolean; children?: ReactNode }) {
   const [toolsHost, setToolsHost] = useState<HTMLElement | null>(null);
-  const time = (className?: string) => (
-    <time
-      className={className}
-      dateTime={post.createdAt}
-      title={new Date(post.createdAt).toLocaleString()}
-    >
-      {clockTime(post.createdAt)}
-    </time>
-  );
-  const { buddyNames } = context.directory;
   return (
-    <li
-      className={`channel-browser-message channel-browser-message--${lead ? 'lead' : 'continuation'}`}
-      {...postAttrs(post, context)}
+    <PostFrame
+      post={post}
+      context={context}
+      lead={lead}
+      openDm={context.openDm}
+      tag={
+        post.conversationId && (
+          <InstanceTag
+            conversationId={post.conversationId}
+            available={context.availableConversationIds.has(post.conversationId)}
+          />
+        )
+      }
+      gutter={postTime(post, 'channel-browser-gutter-time ui-muted')}
+      meta={<PostMeta post={post} context={context} />}
+      toolsHost={toolsHost}
+      after={<MessageActions post={post} context={context} hostRef={setToolsHost} />}
     >
-      {lead ? (
-        <AuthorAvatar
-          author={post.author}
-          className="channel-browser-avatar"
-          name={authorName(post.author, buddyNames)}
-        />
-      ) : (
-        time('channel-browser-gutter-time ui-muted')
-      )}
-      <div className="channel-browser-message-content">
-        {lead ? (
-          <div className="channel-browser-message-heading">
-            <ChannelAuthor
-              className="channel-browser-author"
-              author={post.author}
-              buddyNames={buddyNames}
-              openDm={context.openDm}
-            />
-            {post.conversationId && (
-              <InstanceTag
-                conversationId={post.conversationId}
-                available={context.availableConversationIds.has(post.conversationId)}
-              />
-            )}
-            {time()}
-            <EditedMark post={post} />
-            <PostMeta post={post} context={context} />
-          </div>
-        ) : (
-          <span className="channel-browser-inline-meta">
-            <EditedMark post={post} />
-            <PostMeta post={post} context={context} />
-          </span>
-        )}
-        <ChannelPostContent post={post} directory={context.directory} toolsHost={toolsHost} />
-        <ThreadSummary post={post} context={context} />
-        {children}
-      </div>
-      <MessageActions post={post} context={context} hostRef={setToolsHost} />
-    </li>
+      <ThreadSummary post={post} context={context} />
+      {children}
+    </PostFrame>
   );
 }
 
 export const LeadRow = (props: RowProps & { children?: ReactNode }) => <PostRow {...props} lead />;
 
 // Slack's "New messages" line above the first post unread on arrival (T22): the day rule, in red.
-const dayRow = (key: string, label: string, extra = '') => (
+export const dayRow = (key: string, label: string, extra = '') => (
   <li key={key} className={`channel-browser-day${extra} ui-row`} aria-label={label}>
     <span>{label}</span>
   </li>

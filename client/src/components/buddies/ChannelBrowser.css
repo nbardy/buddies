@@ -41,7 +41,6 @@
   color: var(--text-bright);
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 .channel-browser-workspace:hover,
 .channel-browser-workspace[aria-expanded="true"] {
@@ -131,7 +130,6 @@
   border-top: 1px solid var(--border-subtle);
   background: transparent;
   font: 500 var(--fs-3) / 1 var(--font-mono);
-  cursor: pointer;
 }
 .channel-browser-rail-connect:hover {
   color: var(--text-primary);
@@ -165,13 +163,11 @@
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
-  font-family: inherit;
   font-size: var(--fs-5);
   font-weight: 500;
   line-height: 1;
   text-align: left;
   text-decoration: none;
-  cursor: pointer;
 }
 .channel-browser-channels > li:not(.highlight-row) > button:hover,
 .channel-browser-buddy:not(.highlight-row) .channel-browser-buddy-link:hover {
@@ -207,6 +203,11 @@
   color: #fff;
   font: 700 11px / 1 var(--font-mono);
   text-align: center;
+}
+[data-device="mobile"] .channel-browser-badge {
+  min-width: 20px;
+  padding-inline: var(--sp-4);
+  font-size: var(--fs-3);
 }
 .channel-browser-workspace-mark {
   display: grid;
@@ -388,7 +389,7 @@
   color: var(--text-emphasis);
   font-size: var(--fs-post);
 }
-/* ── Messages ─────────────────────────────────────────────────────────── */
+/* ── Messages (both shells: the phone's transcript rows wear these classes) ── */
 /* Fix guard: an owner DM body wrapped at ~5 characters while its composer stayed full width;
    keep a one-row message list pinned to the pane instead of its min-content width. */
 .channel-browser-messages {
@@ -397,6 +398,9 @@
   margin: auto 0 0;
   padding: var(--sp-6) 0 var(--sp-8);
   list-style: none;
+}
+[data-device="mobile"] .channel-browser-messages {
+  padding: 0;
 }
 /* The thread pane starts at the top; only a channel anchors to the bottom. */
 .channel-thread-root,
@@ -430,6 +434,21 @@
   font-size: var(--fs-3);
   font-weight: 600;
 }
+/* The phone's day label is a plain outlined pill in the flow: no sticky band, no rule. */
+[data-device="mobile"] .channel-browser-day {
+  position: static;
+  margin: 14px 0 4px;
+  padding: 0;
+  background: none;
+}
+[data-device="mobile"] .channel-browser-day::before {
+  content: none;
+}
+[data-device="mobile"] .channel-browser-day span {
+  padding: var(--sp-1) var(--sp-5);
+  background: none;
+  box-shadow: none;
+}
 .channel-browser-new-messages {
   position: relative;
 }
@@ -446,12 +465,25 @@
   width: 100%;
   padding: var(--sp-1) var(--sp-9);
 }
-.channel-browser-message:hover {
-  background: color-mix(in srgb, var(--text-emphasis) 4%, transparent);
+@media (hover: hover) {
+  .channel-browser-message:hover {
+    background: color-mix(in srgb, var(--text-emphasis) 4%, transparent);
+  }
 }
 .channel-browser-message--lead {
   margin-top: 10px;
   padding-block: var(--sp-3) var(--sp-2);
+}
+/* Phone: a tighter gutter; a tapped post (focus) is tinted, tying its tool pill to it. */
+[data-device="mobile"] .channel-browser-message {
+  column-gap: var(--sp-5);
+  padding: var(--sp-2) var(--sp-7);
+}
+[data-device="mobile"] .channel-browser-message--lead {
+  margin-top: 8px;
+}
+[data-device="mobile"] .channel-browser-message:focus-within:not([data-linked="true"]) {
+  background: var(--bg-hover);
 }
 .channel-browser-avatar {
   /* Generated per-Buddy sigil (BuddySigil.tsx), seeded by the Buddy name. */
@@ -747,7 +779,6 @@ a.channel-browser-buddy-done {
   color: var(--text-muted);
   font: inherit;
   font-size: var(--fs-4);
-  cursor: pointer;
 }
 .channel-browser-message-action:hover,
 .channel-browser-header-action:hover,
@@ -762,8 +793,14 @@ a.channel-browser-buddy-done {
 .channel-browser-header-action {
   flex: none;
 }
+[data-device="mobile"] .channel-browser-header-action {
+  width: 40px;
+  height: 40px;
+  margin-left: auto;
+  border-radius: 8px;
+  font-size: var(--fs-post);
+}
 .channel-thread-header-actions {
-  display: flex;
   gap: var(--sp-1);
 }
 /* The message a permalink opened (`?post=`), highlighted as Slack does. */

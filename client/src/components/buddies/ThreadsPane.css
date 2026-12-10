@@ -67,17 +67,24 @@
   grid-column: 2;
   grid-row: 1;
 }
-.threads-card .mobile-channel-post {
+/* Phone cards: one gutter, full-width bodies; the author line keeps the avatar's row. */
+[data-device="mobile"] .threads-card .channel-browser-message {
+  grid-template-columns: 28px minmax(0, 1fr);
+  column-gap: var(--sp-4);
   padding: var(--sp-2) 0;
 }
-.threads-card .mobile-channel-post__content {
+[data-device="mobile"] .threads-card .channel-browser-message-content {
   display: contents;
 }
-.threads-card .mobile-channel-post__content > :not(.mobile-channel-post__heading) {
+[data-device="mobile"]
+  .threads-card
+  .channel-browser-message-content
+  > :not(.channel-browser-message-heading) {
   grid-column: 1 / -1;
 }
 .threads-card .mobile-channel__replying {
   margin: 0;
+  padding: 0;
 }
 
 .threads-mobile .mobile-ui-page__title {
@@ -94,22 +101,17 @@
 }
 .threads-participants {
   margin: var(--sp-2) 0 var(--sp-3);
-  color: var(--text-muted);
   font-size: var(--fs-2);
 }
-.threads-card .mobile-channel-post--lead {
-  grid-template-columns: 28px minmax(0, 1fr);
-  column-gap: var(--sp-4);
-}
-.threads-card .mobile-channel-post__avatar {
+[data-device="mobile"] .threads-card .channel-browser-avatar {
   width: 28px;
   height: 28px;
 }
-.threads-card .mobile-channel-post__heading {
+[data-device="mobile"] .threads-card .channel-browser-message-heading {
   flex-wrap: nowrap;
   align-items: center;
 }
-.threads-card .mobile-channel-post__author {
+[data-device="mobile"] .threads-card .channel-browser-author {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -117,11 +119,11 @@
   white-space: nowrap;
   text-align: left;
 }
-.threads-card .mobile-channel-post__heading time {
+[data-device="mobile"] .threads-card .channel-browser-message-heading time {
   flex: none;
   white-space: nowrap;
 }
-.threads-card .mobile-channel-day span {
+[data-device="mobile"] .threads-card .channel-browser-day span {
   border: 0;
   color: var(--text-muted);
   font-weight: 400;

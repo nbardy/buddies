@@ -14,6 +14,7 @@ import { ChannelHistory, ChannelLoader } from '../../components/buddies/ChannelL
 import {
   ChannelCompose,
   RefreshError,
+  Replying,
   useBuddyCreation,
   useWorkspaceChannels,
 } from '../../components/buddies/ChannelRows';
@@ -48,13 +49,7 @@ import { useBuddyOverview } from '../../hooks/useBuddyData';
 import { mobileConversationRouteState } from '../../utils/conversation-route-state';
 import { MobileEmptyPanel, MobilePage, MobileSection } from '../components/MobileUI';
 import { ChannelComposerMobile, MobileChannelComposeFrame } from './ChannelComposerMobile';
-import {
-  MobileReplying,
-  Row,
-  type RowContext,
-  ScreenHeader,
-  useChannelsDm,
-} from './ChannelRowsMobile';
+import { Row, type RowContext, ScreenHeader, useChannelsDm } from './ChannelRowsMobile';
 import { ThreadsScreen } from './ThreadsMobile';
 
 // Channels on a phone, following Slack's mobile app: one screen at a time (Home with the tab
@@ -178,7 +173,7 @@ function ChannelsHome({ s }: { s: Screen }) {
       title={
         <button
           type="button"
-          className="mobile-channels-switcher ui-row"
+          className="mobile-channels-switcher ui-row ui-control"
           aria-haspopup="true"
           aria-expanded={switching}
           onClick={() => setSwitching((value) => !value)}
@@ -255,7 +250,7 @@ function ChannelsHome({ s }: { s: Screen }) {
                   {label(heading.mark, heading.name)}
                   {requests > 0 && (
                     <span
-                      className="mobile-channels-row__badge"
+                      className="channel-browser-badge"
                       role="img"
                       aria-label={`${requests} requests waiting on you`}
                     >
@@ -338,7 +333,7 @@ function BuddySection({
           </button>
           <button
             type="button"
-            className="mobile-channels-wake ui-muted"
+            className="mobile-channels-wake ui-muted ui-control"
             aria-label="Archive Buddy setup"
             onClick={() => setConversationDone(creating.id, true)}
           >
@@ -370,7 +365,7 @@ function BuddyRow({ member }: { member: Buddy }) {
             <ActionTooltip text={`Wake up ${member.name}: catch up on the channels and act`}>
               <button
                 type="button"
-                className="mobile-channels-wake ui-muted"
+                className="mobile-channels-wake ui-muted ui-control"
                 aria-label={wake}
                 disabled={action.kind === 'pending'}
                 onClick={direct.wake}
@@ -481,7 +476,7 @@ function ChannelScreen({ channelId, s }: { channelId: string; s: Screen }) {
           posts: () => (
             <>
               <ChannelHistory {...older} />
-              <ol className="mobile-channel__posts">
+              <ol className="channel-browser-messages">
                 {rows.map((row) => (
                   <Row key={row.key} row={row} context={context} />
                 ))}
@@ -541,19 +536,23 @@ function ThreadScreen(props: {
         {thread.latest.kind === 'loading' && <ChannelLoader label="Loading thread…" />}
         {root && (
           <>
-            <ol className="mobile-channel__posts">
+            <ol className="channel-browser-messages">
               <Row row={{ kind: 'lead', key: root.id, post: root }} context={context} />
             </ol>
-            <div className="mobile-channel-divider ui-row ui-muted">Replies</div>
+            <div className="channel-thread-divider ui-row ui-muted">
+              <span>Replies</span>
+            </div>
             <ChannelHistory {...older} />
           </>
         )}
-        <ol className="mobile-channel__posts">
+        <ol className="channel-browser-messages">
           {replyRows.map((row) => (
             <Row key={row.key} row={row} context={context} />
           ))}
         </ol>
-        {replying !== undefined && <MobileReplying text={replying} />}
+        {replying !== undefined && (
+          <Replying className="mobile-channel__replying" text={replying} />
+        )}
       </div>
       <ChannelCompose channel={entry?.channel}>
         <ChannelComposerMobile

@@ -1,21 +1,19 @@
 import type { ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { AuthorAvatar } from '../../components/buddies/BuddySigil';
 import { ChannelHeaderControls } from '../../components/buddies/ChannelArchive';
-import { ChannelAuthor, type OpenDm } from '../../components/buddies/ChannelAuthor';
-import { TypingDots } from '../../components/buddies/ChannelMarkdown';
-import { ChannelPostContent, EditedMark } from '../../components/buddies/ChannelPostContent';
-import { PostPurpose, postAttrs } from '../../components/buddies/ChannelRows';
+import type { OpenDm } from '../../components/buddies/ChannelAuthor';
+import { PostFrame, PostPurpose, Replying, dayRow } from '../../components/buddies/ChannelRows';
 import { ConversationEye } from '../../components/buddies/ConversationEye';
 import { CopyLinkButton } from '../../components/buddies/CopyLinkButton';
 import {
   type ChannelRow,
   type WorkspaceDirectory,
-  authorName,
   clockTime,
 } from '../../components/buddies/channel-data';
 import type { Channel, Post, ThreadStat } from '../../components/buddies/types';
 import { mobileConversationRouteState } from '../../utils/conversation-route-state';
+// The rows wear the desktop transcript's classes; their phone overrides live beside them.
+import '../../components/buddies/ChannelBrowser.css';
 
 // The mobile transcript's rows and screen header, shared by the channel, thread and Threads
 // screens. A Buddy DM stays inside Channels (493c1c7): the current query is kept, so Back
@@ -54,7 +52,7 @@ function PostFooter({ post, place }: { post: Post; place: RowContext['place'] })
   const replying = place.responding.get(post.id);
   const stat = place.threads.get(post.id);
   return (
-    <div className="mobile-channel-post__footer mobile-channel-post__footer--root ui-row">
+    <div className="mobile-channel-post__footer ui-row">
       <Link
         className="mobile-channel-post__reply ui-inline-row ui-muted"
         to={place.threadHref(post.rootId ?? post.id)}
@@ -68,77 +66,39 @@ function PostFooter({ post, place }: { post: Post; place: RowContext['place'] })
           </>
         )}
       </Link>
-      {replying !== undefined && (
-        <span className="mobile-channel-post__replying">
-          <TypingDots /> {replying}
-        </span>
-      )}
+      {replying !== undefined && <Replying text={replying} />}
     </div>
   );
 }
 
+// The desktop row's frame (ChannelRows PostFrame) with touch affordances: the conversation eye
+// beside the meta instead of a hover toolbar, and the thread entry as a footer.
 export function Row({ row, context }: { row: ChannelRow; context: RowContext }) {
   const openDm = useChannelsDm();
   // Back from the conversation page returns to this channel screen.
   const linkState = mobileConversationRouteState(useLocation());
-  if (row.kind === 'day')
-    return (
-      <li className="mobile-channel-day">
-        <span>{row.label}</span>
-      </li>
-    );
+  if (row.kind === 'day') return dayRow(row.key, row.label);
   const { post } = row;
-  const { buddyNames } = context.directory;
-  const meta = (
-    <>
-      <EditedMark post={post} />
-      <PostPurpose post={post} className="mobile-channel-post__purpose" />
-      <ConversationEye
-        post={post}
-        className="mobile-channel-post__reply ui-inline-row ui-muted"
-        linkState={linkState}
-      />
-    </>
-  );
   return (
-    <li
-      className={`mobile-channel-post mobile-channel-post--${row.kind}`}
-      {...postAttrs(post, context)}
+    <PostFrame
+      post={post}
+      context={context}
+      lead={row.kind === 'lead'}
+      openDm={openDm}
+      meta={
+        <>
+          <PostPurpose post={post} className="channel-browser-purpose" />
+          <ConversationEye
+            post={post}
+            className="mobile-channel-post__reply ui-inline-row ui-muted"
+            linkState={linkState}
+          />
+        </>
+      }
+      toolsHost={null}
     >
-      {row.kind === 'lead' && (
-        <AuthorAvatar
-          author={post.author}
-          className="mobile-channel-post__avatar"
-          name={authorName(post.author, buddyNames)}
-        />
-      )}
-      <div className="mobile-channel-post__content">
-        {row.kind === 'lead' ? (
-          <div className="mobile-channel-post__heading">
-            <ChannelAuthor
-              className="mobile-channel-post__author"
-              author={post.author}
-              buddyNames={buddyNames}
-              openDm={openDm}
-            />
-            <time dateTime={post.createdAt}>{clockTime(post.createdAt)}</time>
-            {meta}
-          </div>
-        ) : (
-          meta
-        )}
-        <ChannelPostContent post={post} directory={context.directory} toolsHost={null} />
-        <PostFooter post={post} place={context.place} />
-      </div>
-    </li>
-  );
-}
-
-export function MobileReplying({ text }: { text: string }) {
-  return (
-    <p className="mobile-channel__replying">
-      <TypingDots /> {text}
-    </p>
+      <PostFooter post={post} place={context.place} />
+    </PostFrame>
   );
 }
 
@@ -158,10 +118,10 @@ export function ScreenHeader(props: {
         ‹
       </Link>
       <div className="mobile-channel-header__heading">
-        <h1>
+        <h1 className="ui-truncate">
           <button
             type="button"
-            className="mobile-channel-header__top"
+            className="mobile-channel-header__top ui-truncate"
             aria-label={`Scroll ${title} to top`}
             onClick={props.onTop}
           >
@@ -175,7 +135,7 @@ export function ScreenHeader(props: {
         </ChannelHeaderControls>
       )}
       <CopyLinkButton
-        className="mobile-channel-header__link channel-header-copy ui-muted"
+        className="channel-browser-header-action channel-header-copy"
         path={props.link.path}
         label={props.link.label}
       />

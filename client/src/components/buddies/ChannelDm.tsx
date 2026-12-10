@@ -34,6 +34,7 @@ import type { OpenDm } from './ChannelAuthor';
 import { AttachButton, ComposerHint, type ComposerSubmit, useAutosize } from './ChannelComposer';
 import { ChannelHistory, ChannelLoader } from './ChannelLoader';
 import { ChannelMarkdown, TypingDots } from './ChannelMarkdown';
+import { dayRow } from './ChannelRows';
 import { CopyLinkButton } from './CopyLinkButton';
 import {
   type OlderEdge,
@@ -52,7 +53,7 @@ import './ChannelDm.css';
 // A Buddy DM inside Channels (493c1c7), drawn as a thread with a channel-style composer. It is
 // still the Buddy's ongoing owner conversation: "New chat" starts the next generation, earlier
 // ones stay above a divider, and a failed turn offers a retry here or on another harness.
-// Desktop and phone differ only in class names (the channel pane vs the phone channel screen).
+// Desktop and phone differ only in the pane's class names; the rows are the channel transcript's.
 export type DmFrame = 'desktop' | 'mobile';
 
 // Pattern: table-driven (docs/patterns.md#table-driven)
@@ -61,35 +62,17 @@ const FRAMES = {
     pane: 'channel-browser-pane ui-stack',
     header: 'channel-browser-pane-header ui-row',
     heading: 'channel-browser-pane-title',
-    link: 'channel-browser-header-action',
     scroll: 'channel-browser-scroll ui-stack',
     error: 'channel-browser-error',
-    list: 'channel-browser-messages',
-    day: 'channel-browser-day ui-row',
-    lead: 'channel-browser-message channel-browser-message--lead',
-    continuation: 'channel-browser-message channel-browser-message--continuation',
-    avatar: 'channel-browser-avatar',
-    content: 'channel-browser-message-content',
-    meta: 'channel-browser-message-heading',
-    author: 'channel-browser-author',
     note: 'channel-dm-replying channel-browser-replying ui-row ui-muted',
   },
   mobile: {
     pane: 'mobile-channel ui-stack',
     header: 'mobile-channel-header ui-row',
     heading: 'mobile-channel-header__heading',
-    link: 'mobile-channel-header__link ui-muted',
     scroll: 'mobile-channel__scroll',
     error: 'mobile-channel__error',
-    list: 'mobile-channel__posts',
-    day: 'mobile-channel-day',
-    lead: 'mobile-channel-post mobile-channel-post--lead',
-    continuation: 'mobile-channel-post mobile-channel-post--continuation',
-    avatar: 'mobile-channel-post__avatar',
-    content: 'mobile-channel-post__content',
-    meta: 'mobile-channel-post__heading',
-    author: 'mobile-channel-post__author',
-    note: 'mobile-channel__replying',
+    note: 'mobile-channel__replying channel-browser-replying ui-inline-row ui-muted',
   },
 } as const;
 
@@ -97,6 +80,7 @@ const FRAMES = {
 // long tasks per open). The open chat draws its newest DM_ROW_WINDOW rows and reveals more on
 // scroll-up; earlier chats load only on "Show earlier chats". Guard: channel-dm.test.tsx.
 const DM_ROW_WINDOW = 40;
+const CONTINUATION = 'channel-browser-message channel-browser-message--continuation';
 const MORE_ROWS: OlderEdge = { kind: 'more' };
 
 /** GET /api/buddies/:buddyId/direct/chain: live DM generations, oldest first. */
@@ -243,7 +227,11 @@ function ChannelDm({
   const note = (tone: 'info' | 'error', text: string | null | false) =>
     text ? [{ tone, text }] : [];
   const link = buddy && (
-    <CopyLinkButton className={f.link} path={buddy.linkPath} label="Copy link to DM" />
+    <CopyLinkButton
+      className="channel-browser-header-action"
+      path={buddy.linkPath}
+      label="Copy link to DM"
+    />
   );
   const actions = (
     <>
@@ -288,7 +276,7 @@ function ChannelDm({
           </Link>
         )}
         <div className={f.heading} style={mobile ? { flex: 1 } : undefined}>
-          {mobile ? <h1>{name}</h1> : <h2>{name}</h2>}
+          {mobile ? <h1 className="ui-truncate">{name}</h1> : <h2>{name}</h2>}
         </div>
         {buddy && (
           <BuddyAbout
@@ -493,11 +481,7 @@ function DmGeneration({
   const view = (row: DmRow) => {
     switch (row.kind) {
       case 'day':
-        return (
-          <li key={row.key} className={f.day}>
-            <span>{row.label}</span>
-          </li>
-        );
+        return dayRow(row.key, row.label);
       case 'notice':
         return (
           <li key={row.key} className="channel-dm-notice">
@@ -506,8 +490,8 @@ function DmGeneration({
         );
       case 'failure':
         return (
-          <li key={row.key} className={f.continuation}>
-            <div className={f.content}>
+          <li key={row.key} className={CONTINUATION}>
+            <div className="channel-browser-message-content">
               <ReplyStatus
                 message={row.label}
                 pending={row.retrying}
@@ -536,11 +520,11 @@ function DmGeneration({
       case 'lead': {
         const author = row.author === 'buddy' ? name : 'You';
         return (
-          <li key={row.key} className={f.lead}>
-            <BuddySigil className={f.avatar} name={author} />
-            <div className={f.content}>
-              <div className={f.meta}>
-                <span className={f.author}>{author}</span>
+          <li key={row.key} className="channel-browser-message channel-browser-message--lead">
+            <BuddySigil className="channel-browser-avatar" name={author} />
+            <div className="channel-browser-message-content">
+              <div className="channel-browser-message-heading">
+                <span className="channel-browser-author">{author}</span>
                 <time dateTime={row.at}>{clockTime(row.at)}</time>
               </div>
               {markdown(row)}
@@ -550,8 +534,8 @@ function DmGeneration({
       }
       case 'continuation':
         return (
-          <li key={row.key} className={f.continuation}>
-            <div className={f.content}>{markdown(row)}</div>
+          <li key={row.key} className={CONTINUATION}>
+            <div className="channel-browser-message-content">{markdown(row)}</div>
           </li>
         );
     }
@@ -572,7 +556,7 @@ function DmGeneration({
       {rows.length === 0 && previousId === null ? (
         <p className={f.note}>Send a message to start the conversation.</p>
       ) : (
-        <ol className={f.list}>{shown.map(view)}</ol>
+        <ol className="channel-browser-messages">{shown.map(view)}</ol>
       )}
       {pending &&
         stream.length === 0 &&
