@@ -2,18 +2,9 @@ import { type ComponentProps, type ReactNode, useRef, useState } from 'react';
 import { ChannelComposer } from '../../components/buddies/ChannelComposer';
 import { FullscreenComposer } from '../components/FullscreenComposer';
 
-// The channel composer on a phone, inside the conversation screen's
-// FullscreenComposer: focusing the field turns it into a frame sized to the
-// visual viewport, so it sits flush on the keyboard and fills the screen.
-// Pinned under the transcript instead, iOS panned the page while typing and
-// left the composer floating mid-screen with a gap above the keyboard
-// (owner report, #bugfixes 2026-09-25).
-//
-// Editing mode = the textarea has focus. Safari does not focus tapped
-// buttons, so a tap on Send / + / a mention chip blurs the field with no
-// relatedTarget; collapsing then would move the button before its click
-// lands. Pointer intent keeps the frame up until the click, then any click
-// that leaves the field unfocused ends editing.
+// The channel composer on a phone, inside FullscreenComposer: focusing the field turns it into a
+// frame sized to the visual viewport, flush on the keyboard. Pinned under the transcript, iOS
+// panned the page while typing and left the composer mid-screen (#bugfixes 2026-09-25).
 export function ChannelComposerMobile({
   title,
   ...composer
@@ -25,7 +16,10 @@ export function ChannelComposerMobile({
   );
 }
 
-/** The fullscreen frame alone, for a composer that is not ChannelComposer (the DM's, 493c1c7). */
+// Editing mode = the textarea has focus. Safari does not focus tapped buttons, so a tap on Send /
+// + / a mention chip blurs the field with no relatedTarget; collapsing then would move the button
+// before its click lands. Pointer intent keeps the frame up until the click; any click that
+// leaves the field unfocused ends editing. Also the frame for the DM's composer (493c1c7).
 export function MobileChannelComposeFrame({
   title,
   children,
@@ -36,17 +30,13 @@ export function MobileChannelComposeFrame({
   const [editing, setEditing] = useState(false);
   const buttonPointer = useRef(false);
   const stopEditing = () => {
-    blurActiveElement();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     setEditing(false);
   };
   return (
     <FullscreenComposer expanded={editing} onClose={stopEditing}>
       <div
-        className={
-          editing
-            ? 'mobile-channel-compose mobile-channel-compose--editing'
-            : 'mobile-channel-compose'
-        }
+        className={`mobile-channel-compose${editing ? ' mobile-channel-compose--editing' : ''}`}
         onPointerDownCapture={(event) => {
           buttonPointer.current = Boolean((event.target as HTMLElement).closest('button'));
         }}
@@ -76,9 +66,4 @@ export function MobileChannelComposeFrame({
       </div>
     </FullscreenComposer>
   );
-}
-
-function blurActiveElement() {
-  const active = document.activeElement;
-  if (active instanceof HTMLElement) active.blur();
 }

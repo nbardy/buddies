@@ -28,10 +28,9 @@ import { WorkersStarted } from './WorkersStarted';
 import './ChannelPostContent.css';
 
 // Pattern: fix-guards (docs/patterns.md#fix-guards)
-// Edit and the emoji picker live in a floating tool pill (ChannelPostContent.css) that is out of
-// flow: an in-flow action row under every post doubled the gap between messages, and
-// display:none resized posts on hover. Reaction chips and "edited" stay in flow.
-// Guard: tools/check-reaction-layout.mjs checks hover/focus dimensions and touch access.
+// Edit and the emoji picker live in a floating tool pill (ChannelPostContent.css), out of flow:
+// an in-flow action row doubled the gap between messages and display:none resized posts on
+// hover. Guard: tools/check-reaction-layout.mjs checks hover/focus dimensions and touch access.
 // Pattern: one-definition (docs/patterns.md#one-definition)
 // Both shells edit/react to the same post; the edit snapshot pins its revision until Save.
 /** "edited" lives in the post header beside the time, not on a row of its own. */
@@ -54,28 +53,26 @@ export function ChannelPostContent({
   directory: WorkspaceDirectory;
   toolsHost: HTMLElement | null;
 }) {
-  // A Threads card may hold only a preview (server routes.ts clipFollowedThreads). "Show full
-  // message" swaps in the whole copy from the thread resource. Fix-guard: Edit is hidden on a
-  // preview, or Save would overwrite the post with its clipped text.
+  // A Threads card may hold only a preview (server routes.ts clipFollowedThreads); "Show full
+  // message" swaps in the whole copy. Fix-guard: Edit is hidden on a preview, or Save would
+  // overwrite the post with its clipped text.
   const [asked, setAsked] = useState(false);
   const thread = usePolledFetch<ThreadPage>(
     asked && shown.clippedFrom !== undefined ? threadPageResource(shown.rootId ?? shown.id) : null,
     0
   );
-  const whole = thread.data === null ? null : wholePostIn(thread.data, shown.id);
-  const post: ClippedPost = whole ?? shown;
+  const post: ClippedPost = (thread.data && wholePostIn(thread.data, shown.id)) ?? shown;
   const clipped = post.clippedFrom !== undefined;
   const [editing, setEditing] = useState<ClippedPost | null>(null);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const reactions = new Map<string, { count: number; active: boolean }>();
-  for (const reaction of post.reactions ?? []) {
-    const entry = reactions.get(reaction.emoji) ?? { count: 0, active: false };
-    entry.count++;
-    entry.active ||= reaction.actorKey === 'owner';
-    reactions.set(reaction.emoji, entry);
+  for (const { emoji, actorKey } of post.reactions ?? []) {
+    const entry = reactions.get(emoji) ?? { count: 0, active: false };
+    reactions.set(emoji, { count: entry.count + 1, active: entry.active || actorKey === 'owner' });
   }
+  const invalidate = () => invalidateChannelResources(post.channelId, [post.rootId ?? post.id]);
   const react = (emoji: string, active: boolean) => {
     if (busy) return;
     setBusy(true);
@@ -84,7 +81,7 @@ export function ChannelPostContent({
     void buddyWrite('post.react', { postId: post.id }, { emoji, active })
       .then(() => {
         if (active) recordEmojiUse(emoji);
-        invalidateChannelResources(post.channelId, [post.rootId ?? post.id]);
+        invalidate();
       })
       .catch((cause: unknown) => setProblem(errorText(cause)))
       .finally(() => setBusy(false));
@@ -148,49 +145,51 @@ export function ChannelPostContent({
           onCancel={() => setEditing(null)}
           onPosted={() => {
             setEditing(null);
-            invalidateChannelResources(post.channelId, [post.rootId ?? post.id]);
+            invalidate();
           }}
         />
       ) : (
-        <PostBody
-          key={`${post.id}:${clipped}`}
-          post={post}
-          directory={directory}
-          initiallyExpanded={asked}
-        />
-      )}
-      {clipped && !editing && (
-        <button
-          type="button"
-          className="threads-fold"
-          disabled={thread.kind === 'loading'}
-          onClick={() => setAsked(true)}
-        >
-          {thread.kind === 'failed'
-            ? 'Could not load: retry'
-            : thread.data !== null
-              ? 'Longer than the latest page: open the thread to read it'
-              : `Show full message (${post.clippedFrom} characters)`}
-        </button>
-      )}
-      {!editing && reactions.size > 0 && (
-        <div className="channel-post-chips ui-row">
-          {[...reactions].map(([emoji, value]) => (
+        <>
+          <PostBody
+            key={`${post.id}:${clipped}`}
+            post={post}
+            directory={directory}
+            initiallyExpanded={asked}
+          />
+          {clipped && (
             <button
               type="button"
-              key={emoji}
-              className="channel-post-chip ui-inline-row"
-              aria-label={`${value.active ? 'Remove' : 'Add'} ${emoji} reaction`}
-              aria-pressed={value.active}
-              disabled={busy}
-              onClick={() => react(emoji, !value.active)}
+              className="threads-fold"
+              disabled={thread.kind === 'loading'}
+              onClick={() => setAsked(true)}
             >
-              {emoji} {value.count}
+              {thread.kind === 'failed'
+                ? 'Could not load: retry'
+                : thread.data !== null
+                  ? 'Longer than the latest page: open the thread to read it'
+                  : `Show full message (${post.clippedFrom} characters)`}
             </button>
-          ))}
-        </div>
+          )}
+          {reactions.size > 0 && (
+            <div className="channel-post-chips ui-row">
+              {[...reactions].map(([emoji, value]) => (
+                <button
+                  type="button"
+                  key={emoji}
+                  className="channel-post-chip ui-inline-row"
+                  aria-label={`${value.active ? 'Remove' : 'Add'} ${emoji} reaction`}
+                  aria-pressed={value.active}
+                  disabled={busy}
+                  onClick={() => react(emoji, !value.active)}
+                >
+                  {emoji} {value.count}
+                </button>
+              ))}
+            </div>
+          )}
+          {toolsHost === null ? tools : createPortal(tools, toolsHost)}
+        </>
       )}
-      {!editing && (toolsHost === null ? tools : createPortal(tools, toolsHost))}
       {problem && <span role="alert">{problem}</span>}
       {picking && (
         <EmojiPicker onPick={(emoji) => react(emoji, true)} onClose={() => setPicking(false)} />
@@ -199,15 +198,12 @@ export function ChannelPostContent({
   );
 }
 
-function PostBody({
-  post,
-  directory,
-  initiallyExpanded,
-}: {
+function PostBody(props: {
   post: ClippedPost;
   directory: WorkspaceDirectory;
   initiallyExpanded: boolean;
 }) {
+  const { post, directory } = props;
   if (post.workerParentRunId)
     return (
       <WorkersStarted
@@ -232,15 +228,15 @@ function PostBody({
   return post.clippedFrom !== undefined ? (
     markdown
   ) : (
-    <ExpandableMessage initiallyExpanded={initiallyExpanded}>{markdown}</ExpandableMessage>
+    <ExpandableMessage initiallyExpanded={props.initiallyExpanded}>{markdown}</ExpandableMessage>
   );
 }
 
 const MESSAGE_PREVIEW_HEIGHT = 320;
 
 // Pattern: one-definition (docs/patterns.md#one-definition)
-// Channel, thread and Threads-card posts in both shells share this fold. Measure rendered
-// height so narrow screens, code blocks and loaded images cannot turn a short string into a wall.
+// Channel, thread and Threads-card posts in both shells share this fold. Measure rendered height
+// so narrow screens, code blocks and loaded images cannot turn a short string into a wall.
 // Guard: tools/check-message-fold.mjs exercises real posts and both toggles in each shell.
 function ExpandableMessage({
   children,

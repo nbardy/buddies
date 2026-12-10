@@ -1,58 +1,44 @@
 import { useAtomValue } from 'jotai';
-import { useMemo, useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { setConversationDone } from '../../atoms/actions';
-import { buddyRailFamily, channelRailFamily } from '../../atoms/channel-rail';
-import { listField, rowFamily } from '../../atoms/conversations';
 import { ActionTooltip } from '../../components/buddies/ActionTooltip';
 import { AppSettingsDropdown } from '../../components/buddies/AppSettingsDropdown';
 import { BuddyBackgroundLink } from '../../components/buddies/BuddyBackgroundLink';
 import { BuddySigil } from '../../components/buddies/BuddySigil';
-import { useBuddyDirectActions, useNewBuddy } from '../../components/buddies/buddy-direct-actions';
-import { ArchivedChannels, useArchivedChannels } from '../../components/buddies/ChannelArchive';
-import { ChannelBuilder, ChannelDm } from '../../components/buddies/ChannelDm';
+import { useBuddyDirectActions } from '../../components/buddies/buddy-direct-actions';
+import { ArchivedChannels } from '../../components/buddies/ChannelArchive';
+import { ChannelDmRoute } from '../../components/buddies/ChannelDm';
 import { ChannelLanding } from '../../components/buddies/ChannelLanding';
 import { ChannelHistory, ChannelLoader } from '../../components/buddies/ChannelLoader';
-import { TypingDots } from '../../components/buddies/ChannelMarkdown';
+import {
+  ChannelCompose,
+  RefreshError,
+  useBuddyCreation,
+  useWorkspaceChannels,
+} from '../../components/buddies/ChannelRows';
 import { BuddyStar, ChannelStar } from '../../components/buddies/ChannelStar';
 import { ChannelWorkers } from '../../components/buddies/ChannelWorkers';
 import {
   type ChannelHeading,
   type WorkspaceDirectory,
-  channelFeed,
   channelHeading,
   channelRequestCount,
-  channelRows,
   channelUnreadAttr,
   feedPhase,
-  isGroupDm,
-  newestServedId,
-  railChannels,
   renderFeed,
-  useChannelFeed,
-  useChannelResponding,
-  useFollowBottom,
-  useMarkRead,
+  useChannelView,
   useThreadView,
-  useWarmChannelPosts,
-  useWithOutbox,
   useWorkspaceDirectory,
-  useWorkspaceInbox,
 } from '../../components/buddies/channel-data';
 import { channelLinkPath } from '../../components/buddies/channel-link';
-import {
-  type ChannelsView,
-  channelsHref,
-  channelsView,
-} from '../../components/buddies/channels-view';
-import { GroupDmNotice } from '../../components/buddies/GroupDmNotice';
+import { channelsHref, channelsView } from '../../components/buddies/channels-view';
 import { HighlightRow } from '../../components/buddies/HighlightRow';
 import { NewChannelForm } from '../../components/buddies/NewChannelForm';
 import { TaskFilter } from '../../components/buddies/TaskFilter';
 import { TaskPage } from '../../components/buddies/TaskPage';
-import type { Buddy, Channel, ChannelUnread, Inbox } from '../../components/buddies/types';
+import type { Buddy } from '../../components/buddies/types';
 import { WakeIcon, WakeIndicator } from '../../components/buddies/WakeIndicator';
-import { WorkspaceTeamDialog } from '../../components/buddies/WorkspaceTeamForm';
 import { NEW_WORKSPACE_PATH } from '../../components/buddies/workspace-home';
 import {
   buddyWorkspaceActivityAtom,
@@ -60,232 +46,132 @@ import {
 } from '../../components/buddies/workspace-order';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
 import { mobileConversationRouteState } from '../../utils/conversation-route-state';
-import { rowBuddy } from '../../utils/conversation-row';
 import { MobileEmptyPanel, MobilePage, MobileSection } from '../components/MobileUI';
 import { ChannelComposerMobile, MobileChannelComposeFrame } from './ChannelComposerMobile';
-import { Row, type RowContext, ScreenHeader, useChannelsDm } from './ChannelRowsMobile';
+import {
+  MobileReplying,
+  Row,
+  type RowContext,
+  ScreenHeader,
+  useChannelsDm,
+} from './ChannelRowsMobile';
 import { ThreadsScreen } from './ThreadsMobile';
 
-// Channels on a phone, following Slack's mobile app: one screen at a time.
-//   Home    — channels and Buddies, tab bar visible
-//   Channel — full-height transcript, composer pinned, no tab bar
-//   Thread  — the root, its replies, a reply composer
-//   Task    — one Task's posts across every channel (the Task filter)
-// Same URL as desktop (/buddies/workspaces/:id/channels?channel=&thread=), so
-// a link opens the right place on either device. `channel` names a public
-// channel or a DM channel. Desktop hover affordances become visible taps here
+// Channels on a phone, following Slack's mobile app: one screen at a time (Home with the tab
+// bar; Channel, Thread, Task and DM full height). Same URL as desktop (channels-view.ts), so a
+// link opens the right place on either device. Desktop hover affordances become visible taps
 // (docs/mobile-ui.md: hover needs a touch counterpart).
+
+type Screen = ReturnType<typeof useWorkspaceChannels> & {
+  workspaceId: string;
+  directory: WorkspaceDirectory;
+};
 
 export function ChannelsMobile() {
   const { workspaceId = '' } = useParams();
-  const location = useLocation();
-  const screen = channelsView(location.search);
+  const view = channelsView(useLocation().search);
   const directory = useWorkspaceDirectory(workspaceId);
-  const inbox = useWorkspaceInbox(workspaceId);
-  const archived = useArchivedChannels(workspaceId);
-  const rail = useMemo(() => railChannels(inbox.data), [inbox.data]);
-  useWarmChannelPosts(rail.channels);
-  return renderScreen(screen, {
-    workspaceId,
-    directory,
-    inbox: inbox.data,
-    listed: [
-      ...rail.channels,
-      ...rail.direct,
-      ...(archived.data ?? []).map((channel) => ({ channel, unread: 0 })),
-    ],
-    archived: archived.data ?? [],
-    refetchInbox: inbox.refetch,
-  });
-}
-
-type ScreenContext = {
-  workspaceId: string;
-  directory: WorkspaceDirectory;
-  inbox: Inbox | null;
-  archived: readonly Channel[];
-  /** Public channels, then DMs: what Home lists and a channel screen can open. */
-  listed: readonly ChannelUnread[];
-  refetchInbox(): Promise<void>;
-};
-
-function renderScreen(screen: ChannelsView, context: ScreenContext) {
-  switch (screen.kind) {
+  const s: Screen = { ...useWorkspaceChannels(workspaceId), workspaceId, directory };
+  switch (view.kind) {
     case 'workers':
       return (
         <ChannelWorkers
-          buddyId={screen.buddyId}
-          buddyName={context.directory.buddyNames[screen.buddyId] ?? 'Buddy'}
-          workspaceId={context.workspaceId}
+          buddyId={view.buddyId}
+          buddyName={directory.buddyNames[view.buddyId] ?? 'Buddy'}
+          workspaceId={workspaceId}
         />
       );
     case 'home':
-      return <ChannelsHome context={context} />;
+      return <ChannelsHome s={s} />;
     case 'landing':
-      return <LandingScreen context={context} />;
+      return (
+        <MobilePage title="Home" subtitle={directory.workspaceName}>
+          <ChannelLanding
+            workspaceId={workspaceId}
+            directory={directory}
+            inbox={s.inbox.data}
+            generalChannelId={s.generalChannelId}
+            frame="mobile"
+          />
+        </MobilePage>
+      );
     case 'threads':
-      return (
-        <ThreadsScreen
-          key={context.workspaceId}
-          workspaceId={context.workspaceId}
-          directory={context.directory}
-        />
-      );
+      return <ThreadsScreen key={workspaceId} workspaceId={workspaceId} directory={directory} />;
     case 'channel':
-      return (
-        <ChannelScreen key={screen.channelId} channelId={screen.channelId} context={context} />
-      );
+      return <ChannelScreen key={view.channelId} channelId={view.channelId} s={s} />;
     case 'thread':
-      return (
-        <ThreadScreen
-          key={screen.rootId}
-          channelId={screen.channelId}
-          rootId={screen.rootId}
-          linkedPostId={screen.linkedPostId}
-          context={context}
-        />
-      );
+      return <ThreadScreen key={view.rootId} {...view} s={s} />;
     case 'task':
       return (
-        <TaskScreen
-          key={screen.taskId}
-          channelId={screen.channelId}
-          taskId={screen.taskId}
-          context={context}
+        <TaskPage
+          key={view.taskId}
+          taskId={view.taskId}
+          channelId={view.channelId}
+          workspaceId={workspaceId}
+          directory={directory}
+          submit="button"
         />
       );
     case 'dm':
-      return (
-        <DmScreen
-          key={screen.conversationId}
-          conversationId={screen.conversationId}
-          context={context}
-        />
-      );
+      return <DmScreen key={view.conversationId} conversationId={view.conversationId} s={s} />;
   }
 }
 
 // Both Buddy DMs and Builder setup chats use the channel screen, preserving Back.
-function DmScreen({ conversationId, context }: { conversationId: string; context: ScreenContext }) {
+function DmScreen({ conversationId, s }: { conversationId: string; s: Screen }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const row = useAtomValue(rowFamily(conversationId));
-  const buddy = rowBuddy(row);
   const back = new URLSearchParams(location.search);
   back.delete('dm');
   const backSearch = back.size ? `?${back}` : '';
-  if (row === null) return <ChannelLoader label="Opening DM…" />;
-  if (row.kind.t === 'builder')
-    return (
-      <ChannelBuilder
-        conversationId={conversationId}
-        buddyNames={context.directory.buddyNames}
-        tasks={context.directory.taskById}
-        frame="mobile"
-        backTo={`${location.pathname}${backSearch}`}
-        composeShell={(composer) => (
-          <MobileChannelComposeFrame title="Buddy Builder">{composer}</MobileChannelComposeFrame>
-        )}
-      />
-    );
-  if (buddy === null)
-    return (
-      <Navigate
-        replace
-        to={`/chat/${encodeURIComponent(conversationId)}`}
-        state={mobileConversationRouteState({ ...location, search: backSearch })}
-      />
-    );
-  const member = context.directory.activeMembers.find((entry) => entry.id === buddy.buddyId);
-  const name = member?.name ?? 'Buddy';
   return (
-    <ChannelDm
+    <ChannelDmRoute
       conversationId={conversationId}
-      buddyId={buddy.buddyId}
-      buddyName={name}
-      buddyRole={member?.role ?? 'Direct message'}
-      buddyNames={context.directory.buddyNames}
-      tasks={context.directory.taskById}
+      available
+      directory={s.directory}
       frame="mobile"
-      linkPath={channelLinkPath(context.workspaceId, { kind: 'dm', conversationId })}
       backTo={`${location.pathname}${backSearch}`}
       onConversation={(next) => {
         back.set('dm', next);
         void navigate(`${location.pathname}?${back}`, { replace: true });
       }}
-      composeShell={(composer) => (
-        <MobileChannelComposeFrame title={name}>{composer}</MobileChannelComposeFrame>
+      composeShell={(composer, title) => (
+        <MobileChannelComposeFrame title={title}>{composer}</MobileChannelComposeFrame>
       )}
+      other={
+        <Navigate
+          replace
+          to={`/chat/${encodeURIComponent(conversationId)}`}
+          state={mobileConversationRouteState({ ...location, search: backSearch })}
+        />
+      }
     />
   );
 }
 
-/** The screen's channel as the inbox lists it; a channel the inbox has not listed yet reads as unknown. */
-function listedEntry(context: ScreenContext, channelId: string): ChannelUnread | null {
-  return context.listed.find((entry) => entry.channel.id === channelId) ?? null;
-}
-
 const LOADING_HEADING: ChannelHeading = { mark: '#', name: 'channel', about: '' };
+
+// A Home list row's label: its mark, then its name.
+const label = (mark: ReactNode, name: string) => (
+  <>
+    <span className="mobile-channels-row__hash" aria-hidden="true">
+      {mark}
+    </span>
+    <span className="mobile-channels-row__name ui-truncate">{name}</span>
+  </>
+);
 
 // ── Home ────────────────────────────────────────────────────────────────────
 
-function LandingScreen({ context }: { context: ScreenContext }) {
-  const { workspaceId, directory, inbox } = context;
-  const general = context.listed.find(
-    (entry) => entry.channel.kind.type === 'public' && entry.channel.kind.name === 'general'
-  );
-  return (
-    <MobilePage title="Home" subtitle={directory.workspaceName}>
-      <ChannelLanding
-        workspaceId={workspaceId}
-        directory={directory}
-        inbox={inbox}
-        generalChannelId={general?.channel.id ?? null}
-        frame="mobile"
-      />
-    </MobilePage>
-  );
-}
-
-function ChannelsHome({ context }: { context: ScreenContext }) {
+function ChannelsHome({ s }: { s: Screen }) {
   const overview = useBuddyOverview();
   const workspaces = overviewWorkspaces(overview.data, useAtomValue(buddyWorkspaceActivityAtom));
   const [switching, setSwitching] = useState(false);
   const [creating, setCreating] = useState(false);
-  const { workspaceId, directory, inbox } = context;
-  const rail = useAtomValue(channelRailFamily(workspaceId));
-  const row = (entry: ChannelUnread) => {
-    const heading = channelHeading(entry.channel.kind, directory.buddyNames);
-    const requests = channelRequestCount(inbox, entry.channel.id);
-    return (
-      <HighlightRow
-        key={entry.channel.id}
-        buttonsRight={<ChannelStar channelId={entry.channel.id} name={heading.name} />}
-      >
-        <Link
-          className="mobile-channels-row ui-row"
-          data-unread={channelUnreadAttr(entry.unread)}
-          to={channelsHref(workspaceId, { kind: 'channel', channelId: entry.channel.id })}
-        >
-          <span className="mobile-channels-row__hash" aria-hidden="true">
-            {heading.mark}
-          </span>
-          <span className="mobile-channels-row__name ui-truncate">{heading.name}</span>
-          {requests > 0 && (
-            <span
-              className="mobile-channels-row__badge"
-              role="img"
-              aria-label={`${requests} requests waiting on you`}
-            >
-              {requests}
-            </span>
-          )}
-        </Link>
-      </HighlightRow>
-    );
-  };
-  // The workspace name IS the switcher, as on desktop's rail (owner, 2026-10-12: the separate
-  // "Switch" pill and "Channels and Buddies" subtitle crowded the header).
+  const { workspaceId, directory } = s;
+  const inbox = s.inbox.data;
+  const href = (view: Parameters<typeof channelsHref>[1]) => channelsHref(workspaceId, view);
+  // The workspace name IS the switcher, as on desktop's rail (owner, 2026-10-12).
   return (
     <MobilePage
       className="mobile-channels-home"
@@ -330,42 +216,56 @@ function ChannelsHome({ context }: { context: ScreenContext }) {
               className="mobile-channels-row ui-row mobile-channels-row--add"
               to={NEW_WORKSPACE_PATH}
             >
-              <span className="mobile-channels-row__hash" aria-hidden="true">
-                +
-              </span>
-              <span className="mobile-channels-row__name ui-truncate">New workspace</span>
+              {label('+', 'New workspace')}
             </Link>
           </li>
         </ul>
       )}
       <ul className="mobile-channels-list">
         <li>
-          <Link
-            className="mobile-channels-row ui-row"
-            to={channelsHref(workspaceId, { kind: 'landing' })}
-          >
-            <span className="mobile-channels-row__hash" aria-hidden="true">
-              ⌂
-            </span>
-            <span className="mobile-channels-row__name ui-truncate">Home</span>
+          <Link className="mobile-channels-row ui-row" to={href({ kind: 'landing' })}>
+            {label('⌂', 'Home')}
           </Link>
         </li>
         <li>
           <Link
             className="mobile-channels-row ui-row"
             data-unread={channelUnreadAttr(inbox?.unreadThreads)}
-            to={channelsHref(workspaceId, { kind: 'threads' })}
+            to={href({ kind: 'threads' })}
           >
-            <span className="mobile-channels-row__hash" aria-hidden="true">
-              ≡
-            </span>
-            <span className="mobile-channels-row__name ui-truncate">Threads</span>
+            {label('≡', 'Threads')}
           </Link>
         </li>
       </ul>
       <MobileSection title="Channels">
         <ul className="mobile-channels-list">
-          {rail.channels.map(row)}
+          {s.rail.channels.map((entry) => {
+            const heading = channelHeading(entry.channel.kind, directory.buddyNames);
+            const requests = channelRequestCount(inbox, entry.channel.id);
+            return (
+              <HighlightRow
+                key={entry.channel.id}
+                buttonsRight={<ChannelStar channelId={entry.channel.id} name={heading.name} />}
+              >
+                <Link
+                  className="mobile-channels-row ui-row"
+                  data-unread={channelUnreadAttr(entry.unread)}
+                  to={href({ kind: 'channel', channelId: entry.channel.id })}
+                >
+                  {label(heading.mark, heading.name)}
+                  {requests > 0 && (
+                    <span
+                      className="mobile-channels-row__badge"
+                      role="img"
+                      aria-label={`${requests} requests waiting on you`}
+                    >
+                      {requests}
+                    </span>
+                  )}
+                </Link>
+              </HighlightRow>
+            );
+          })}
           <li>
             {creating ? (
               <NewChannelForm
@@ -373,7 +273,7 @@ function ChannelsHome({ context }: { context: ScreenContext }) {
                 onCancel={() => setCreating(false)}
                 onCreated={() => {
                   setCreating(false);
-                  void context.refetchInbox();
+                  void s.inbox.refetch();
                 }}
               />
             ) : (
@@ -382,17 +282,14 @@ function ChannelsHome({ context }: { context: ScreenContext }) {
                 className="mobile-channels-row ui-row mobile-channels-row--add"
                 onClick={() => setCreating(true)}
               >
-                <span className="mobile-channels-row__hash" aria-hidden="true">
-                  +
-                </span>
-                <span className="mobile-channels-row__name ui-truncate">Add channel</span>
+                {label('+', 'Add channel')}
               </button>
             )}
           </li>
         </ul>
         {inbox === null && <MobileEmptyPanel>Loading channels…</MobileEmptyPanel>}
       </MobileSection>
-      <ArchivedChannels workspaceId={workspaceId} channels={context.archived} />
+      <ArchivedChannels workspaceId={workspaceId} channels={s.archived} />
       <MobileSection title="Buddies" meta="Tap to message · ☀ to wake">
         <BuddySection members={directory.activeMembers} workspaceId={workspaceId} />
       </MobileSection>
@@ -410,32 +307,22 @@ function BuddySection({
   workspaceId: string;
 }) {
   const openDm = useChannelsDm();
-  const buddyRail = useAtomValue(buddyRailFamily(members));
-  const newBuddy = useNewBuddy(openDm, workspaceId);
-  const [teamCreator, setTeamCreator] = useState(false);
-  const creating = useAtomValue(listField('builders')).find((entry) => !entry.done);
+  const { state, creating, roster, start, dialog } = useBuddyCreation(openDm, workspaceId, members);
   return (
     <ul className="mobile-channels-list">
-      {teamCreator && (
-        <li>
-          <WorkspaceTeamDialog workspaceId={workspaceId} onClose={() => setTeamCreator(false)} />
-        </li>
-      )}
+      {dialog && <li>{dialog}</li>}
       <li>
         <button
           type="button"
           className="mobile-channels-row ui-row mobile-channels-row--add"
-          disabled={newBuddy.state.kind === 'pending'}
-          onClick={() => (members.length === 0 ? setTeamCreator(true) : newBuddy.start())}
+          disabled={state.kind === 'pending'}
+          onClick={start}
         >
-          <span className="mobile-channels-row__hash" aria-hidden="true">
-            +
-          </span>
-          <span className="mobile-channels-row__name ui-truncate">New Buddy</span>
+          {label('+', 'New Buddy')}
         </button>
-        {newBuddy.state.kind === 'failed' && (
+        {state.kind === 'failed' && (
           <p className="mobile-channel__error" role="alert">
-            {newBuddy.state.message}
+            {state.message}
           </p>
         )}
       </li>
@@ -459,22 +346,22 @@ function BuddySection({
           </button>
         </li>
       )}
-      {buddyRail.map((member) => (
+      {roster.map((member) => (
         <BuddyRow key={member.id} member={member} />
       ))}
     </ul>
   );
 }
 
-// Slack's DM row: tapping the Buddy opens the conversation (its one ongoing
-// DM, history kept). Wake is a visible button, since touch has no hover. Its progress dots and
-// the done check replace the icon in the same 44px slot: a sibling there shifted the row.
+// Slack's DM row: tapping the Buddy opens its one ongoing DM (inside Channels, so Back returns
+// here). Wake is a visible button, since touch has no hover; its progress dots and the done
+// check replace the icon in the same 44px slot (a sibling there shifted the row).
 function BuddyRow({ member }: { member: Buddy }) {
-  // The DM opens inside Channels; Back returns here, not to the Buddies tab.
   const openDm = useChannelsDm();
   const location = useLocation();
   const direct = useBuddyDirectActions(member.id);
   const { action } = direct;
+  const wake = `Wake ${member.name}: catch up on the channels and act`;
   return (
     <HighlightRow
       buttonsRight={
@@ -484,7 +371,7 @@ function BuddyRow({ member }: { member: Buddy }) {
               <button
                 type="button"
                 className="mobile-channels-wake ui-muted"
-                aria-label={`Wake ${member.name}: catch up on the channels and act`}
+                aria-label={wake}
                 disabled={action.kind === 'pending'}
                 onClick={direct.wake}
               >
@@ -532,25 +419,21 @@ function BuddyRow({ member }: { member: Buddy }) {
   );
 }
 
-// ── Channel ─────────────────────────────────────────────────────────────────
+// ── Channel and thread ──────────────────────────────────────────────────────
 
-function ChannelScreen({ channelId, context }: { channelId: string; context: ScreenContext }) {
-  const { workspaceId, directory } = context;
-  const entry = listedEntry(context, channelId);
+function ChannelScreen({ channelId, s }: { channelId: string; s: Screen }) {
+  const { workspaceId, directory } = s;
+  const navigate = useNavigate();
+  const entry = s.find(channelId);
   const heading = entry
     ? channelHeading(entry.channel.kind, directory.buddyNames)
     : LOADING_HEADING;
-  const feed = useChannelFeed(channelFeed(channelId));
-  const responding = useChannelResponding(channelId, directory.buddyNames);
-  const posts = useWithOutbox(channelId, null, feed.posts);
-  const rows = useMemo(() => channelRows(posts ?? []), [posts]);
-  const follow = useFollowBottom(rows.length, posts, null);
-  useMarkRead(
-    { kind: 'channel', channelId },
+  const { feed, responding, posts, rows, follow, onPosted, older } = useChannelView(
+    channelId,
     entry !== null && entry.unread > 0,
-    newestServedId(feed.posts)
+    directory.buddyNames
   );
-  const rowContext: RowContext = {
+  const context: RowContext = {
     directory,
     place: {
       kind: 'channel',
@@ -562,7 +445,6 @@ function ChannelScreen({ channelId, context }: { channelId: string; context: Scr
     linkedPostId: null,
   };
   const title = `${heading.mark} ${heading.name}`;
-  const navigate = useNavigate();
   return (
     <div className="mobile-channel ui-stack">
       <ScreenHeader
@@ -589,11 +471,7 @@ function ChannelScreen({ channelId, context }: { channelId: string; context: Scr
         }}
       />
       <div className="mobile-channel__scroll" ref={follow.scrollRef} onScroll={follow.onScroll}>
-        {(feed.latest.kind === 'failed' || feed.latest.kind === 'stale') && (
-          <p className="mobile-channel__error" role="alert">
-            Posts could not refresh: {feed.latest.error.message}
-          </p>
-        )}
+        <RefreshError state={feed.latest} what="Posts" className="mobile-channel__error" />
         {renderFeed(feedPhase(feed.latest.kind, posts), {
           loading: () => <ChannelLoader label={`Loading ${title}…`} />,
           failed: () => null,
@@ -602,22 +480,17 @@ function ChannelScreen({ channelId, context }: { channelId: string; context: Scr
           ),
           posts: () => (
             <>
-              <ChannelHistory
-                edge={feed.edge}
-                scrollRef={follow.scrollRef}
-                onReach={() => void feed.loadOlder(follow.hold)}
-              />
+              <ChannelHistory {...older} />
               <ol className="mobile-channel__posts">
                 {rows.map((row) => (
-                  <Row key={row.key} row={row} context={rowContext} />
+                  <Row key={row.key} row={row} context={context} />
                 ))}
               </ol>
             </>
           ),
         })}
       </div>
-      {entry && isGroupDm(entry.channel.kind) && <GroupDmNotice />}
-      {!entry?.channel.archivedAt && !(entry && isGroupDm(entry.channel.kind)) && (
+      <ChannelCompose channel={entry?.channel}>
         <ChannelComposerMobile
           title={title}
           channelId={channelId}
@@ -625,64 +498,32 @@ function ChannelScreen({ channelId, context }: { channelId: string; context: Scr
           placeholder={`Message ${heading.mark}${heading.name}`}
           references={directory.references}
           submit="button"
-          onPosted={() => {
-            follow.pin();
-            void feed.latest.refetch();
-          }}
+          onPosted={onPosted}
         />
-      )}
+      </ChannelCompose>
     </div>
   );
 }
 
-// ── Task ────────────────────────────────────────────────────────────────────
-
-function TaskScreen({
-  channelId,
-  taskId,
-  context,
-}: {
-  channelId: string;
-  taskId: string;
-  context: ScreenContext;
-}) {
-  return (
-    <TaskPage
-      key={taskId}
-      taskId={taskId}
-      channelId={channelId}
-      workspaceId={context.workspaceId}
-      directory={context.directory}
-      submit="button"
-    />
-  );
-}
-
-// ── Thread ──────────────────────────────────────────────────────────────────
-
-function ThreadScreen({
-  channelId,
-  rootId,
-  linkedPostId,
-  context,
-}: {
+function ThreadScreen(props: {
   channelId: string;
   rootId: string;
   linkedPostId: string | null;
-  context: ScreenContext;
+  s: Screen;
 }) {
-  const { workspaceId, directory } = context;
-  const entry = listedEntry(context, channelId);
+  const { channelId, rootId, linkedPostId, s } = props;
+  const { workspaceId, directory } = s;
+  const entry = s.find(channelId);
   const heading = entry
     ? channelHeading(entry.channel.kind, directory.buddyNames)
     : LOADING_HEADING;
-  const { thread, root, replying, replyRows, follow, onPosted } = useThreadView(
+  const { thread, root, replying, replyRows, follow, onPosted, older } = useThreadView(
     channelId,
     rootId,
     linkedPostId,
     directory.buddyNames
   );
-  const rowContext: RowContext = { directory, place: { kind: 'thread' }, linkedPostId };
+  const context: RowContext = { directory, place: { kind: 'thread' }, linkedPostId };
   return (
     <div className="mobile-channel ui-stack">
       <ScreenHeader
@@ -696,38 +537,25 @@ function ThreadScreen({
         }}
       />
       <div className="mobile-channel__scroll" ref={follow.scrollRef} onScroll={follow.onScroll}>
-        {(thread.latest.kind === 'failed' || thread.latest.kind === 'stale') && (
-          <p className="mobile-channel__error" role="alert">
-            Thread could not refresh: {thread.latest.error.message}
-          </p>
-        )}
+        <RefreshError state={thread.latest} what="Thread" className="mobile-channel__error" />
         {thread.latest.kind === 'loading' && <ChannelLoader label="Loading thread…" />}
         {root && (
-          <ol className="mobile-channel__posts">
-            <Row row={{ kind: 'lead', key: root.id, post: root }} context={rowContext} />
-          </ol>
-        )}
-        {root && <div className="mobile-channel-divider ui-row ui-muted">Replies</div>}
-        {root && (
-          <ChannelHistory
-            edge={thread.edge}
-            scrollRef={follow.scrollRef}
-            onReach={() => void thread.loadOlder(follow.hold)}
-          />
+          <>
+            <ol className="mobile-channel__posts">
+              <Row row={{ kind: 'lead', key: root.id, post: root }} context={context} />
+            </ol>
+            <div className="mobile-channel-divider ui-row ui-muted">Replies</div>
+            <ChannelHistory {...older} />
+          </>
         )}
         <ol className="mobile-channel__posts">
           {replyRows.map((row) => (
-            <Row key={row.key} row={row} context={rowContext} />
+            <Row key={row.key} row={row} context={context} />
           ))}
         </ol>
-        {replying !== undefined && (
-          <p className="mobile-channel__replying">
-            <TypingDots /> {replying}
-          </p>
-        )}
+        {replying !== undefined && <MobileReplying text={replying} />}
       </div>
-      {entry && isGroupDm(entry.channel.kind) && <GroupDmNotice />}
-      {!entry?.channel.archivedAt && !(entry && isGroupDm(entry.channel.kind)) && (
+      <ChannelCompose channel={entry?.channel}>
         <ChannelComposerMobile
           title={`Thread in ${heading.mark} ${heading.name}`}
           channelId={channelId}
@@ -737,7 +565,7 @@ function ThreadScreen({
           submit="button"
           onPosted={onPosted}
         />
-      )}
+      </ChannelCompose>
     </div>
   );
 }

@@ -2,7 +2,6 @@ import { mentionsABuddy } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { buddyRailFamily, channelRailFamily } from '../../atoms/channel-rail';
 import { listField, rowFamily } from '../../atoms/conversations';
 import { openSetupAt } from '../../atoms/ui';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
@@ -12,14 +11,23 @@ import { Chat } from '../Chat';
 import { AppSettingsDropdown } from './AppSettingsDropdown';
 import { BuddyRailRow, CreatingBuddyRailRow } from './BuddyRailRow';
 import { BuddySigil } from './BuddySigil';
-import { useNewBuddy } from './buddy-direct-actions';
-import { ArchivedChannels, ChannelHeaderControls, useArchivedChannels } from './ChannelArchive';
+import { ArchivedChannels, ChannelHeaderControls } from './ChannelArchive';
 import type { OpenDm } from './ChannelAuthor';
 import { ChannelComposer } from './ChannelComposer';
-import { ChannelBuilder, ChannelDm } from './ChannelDm';
+import { ChannelDmRoute } from './ChannelDm';
 import { ChannelLanding } from './ChannelLanding';
 import { ChannelHistory, ChannelLoader } from './ChannelLoader';
-import { LeadRow, Replying, type RowContext, renderRow, renderRows } from './ChannelRows';
+import {
+  ChannelCompose,
+  LeadRow,
+  RefreshError,
+  Replying,
+  type RowContext,
+  renderRow,
+  renderRows,
+  useBuddyCreation,
+  useWorkspaceChannels,
+} from './ChannelRows';
 import { ChannelSearch } from './ChannelSearch';
 import { ChannelStar } from './ChannelStar';
 import { ChannelWorkers } from './ChannelWorkers';
@@ -28,68 +36,71 @@ import {
   type ChannelHeading,
   type WorkspaceDirectory,
   arrivalOf,
-  channelFeed,
   channelHeading,
   channelRequestCount,
-  channelRows,
   channelUnreadAttr,
   feedPhase,
   firstUnreadPostId,
-  isGroupDm,
-  newestServedId,
   renderFeed,
   unreadThreadIds,
-  useChannelFeed,
-  useChannelResponding,
-  useFollowBottom,
-  useMarkRead,
+  useChannelView,
   useThreadView,
-  useWarmChannelPosts,
-  useWithOutbox,
   useWorkspaceDirectory,
-  useWorkspaceInbox,
 } from './channel-data';
 import { channelLinkPath } from './channel-link';
 import { plainChannelText } from './channel-text';
 import { type ChannelsView, channelsHref, channelsView } from './channels-view';
-import { GroupDmNotice } from './GroupDmNotice';
 import { HighlightRow } from './HighlightRow';
 import { NewChannelForm } from './NewChannelForm';
 import { TaskFilter } from './TaskFilter';
 import { TaskPage } from './TaskPage';
 import { ThreadResize, useThreadPaneStyle } from './ThreadResize';
 import { ThreadsPane } from './ThreadsPane';
-import type { Channel, ChannelUnread, Inbox } from './types';
+import type { ChannelUnread } from './types';
 import { initials } from './ui-contract';
-import { WorkspaceTeamDialog } from './WorkspaceTeamForm';
 import { NEW_WORKSPACE_PATH } from './workspace-home';
 import './ChannelBrowser.css';
 
 const NO_THREADS: ReadonlySet<string> = new Set();
 
-function ThreadPane({
-  entry,
-  heading,
-  rootId,
-  context,
-  onClose,
-}: {
+type Follow = ReturnType<typeof useChannelView>['follow'];
+
+// The scrolling transcript both panes share (scroll-activity tint included).
+function Scroller({ follow, children }: { follow: Follow; children: ReactNode }) {
+  const activity = useScrollActivity();
+  return (
+    <div
+      className="channel-browser-scroll ui-stack ui-scroll-quiet"
+      data-scrolling={activity['data-scrolling']}
+      ref={follow.scrollRef}
+      onScroll={(event) => {
+        follow.onScroll(event);
+        activity.onScroll();
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+function ThreadPane(props: {
   entry: ChannelUnread;
   heading: ChannelHeading;
   rootId: string;
   context: RowContext;
   onClose(): void;
 }) {
+  const { entry, heading, rootId, context } = props;
   const channelId = entry.channel.id;
   const style = useThreadPaneStyle();
   const paneId = useId();
   const paneRef = useRef<HTMLElement>(null);
-  const scrollActivity = useScrollActivity();
-  const { thread, root, replying, replyRows, follow, onPosted } = useThreadView(
+  const { linkedPostId, directory } = context;
+  const { thread, root, replying, replyRows, follow, onPosted, older } = useThreadView(
     channelId,
     rootId,
-    context.linkedPostId,
-    context.directory.buddyNames
+    linkedPostId,
+    directory.buddyNames
   );
   return (
     <aside
@@ -114,42 +125,29 @@ function ThreadPane({
             path={channelLinkPath(context.workspaceId, { kind: 'thread', channelId, rootId })}
             label="Copy link to thread"
           />
-          <button type="button" onClick={onClose} aria-label="Close thread" title="Close thread">
+          <button
+            type="button"
+            onClick={props.onClose}
+            aria-label="Close thread"
+            title="Close thread"
+          >
             ✕
           </button>
         </div>
       </header>
-      <div
-        className="channel-browser-scroll ui-stack ui-scroll-quiet"
-        data-scrolling={scrollActivity['data-scrolling']}
-        ref={follow.scrollRef}
-        onScroll={(event) => {
-          follow.onScroll(event);
-          scrollActivity.onScroll();
-        }}
-      >
-        {(thread.latest.kind === 'failed' || thread.latest.kind === 'stale') && (
-          <p className="channel-browser-error" role="alert">
-            Thread could not refresh: {thread.latest.error.message}
-          </p>
-        )}
+      <Scroller follow={follow}>
+        <RefreshError state={thread.latest} what="Thread" className="channel-browser-error" />
         {thread.latest.kind === 'loading' && <ChannelLoader label="Loading thread…" />}
         {root && (
-          <ol className="channel-browser-messages channel-thread-root">
-            <LeadRow post={root} context={context} />
-          </ol>
-        )}
-        {root && (
-          <div className="channel-thread-divider ui-muted ui-row">
-            <span>Replies</span>
-          </div>
-        )}
-        {root && (
-          <ChannelHistory
-            edge={thread.edge}
-            scrollRef={follow.scrollRef}
-            onReach={() => void thread.loadOlder(follow.hold)}
-          />
+          <>
+            <ol className="channel-browser-messages channel-thread-root">
+              <LeadRow post={root} context={context} />
+            </ol>
+            <div className="channel-thread-divider ui-muted ui-row">
+              <span>Replies</span>
+            </div>
+            <ChannelHistory {...older} />
+          </>
         )}
         <ol className="channel-browser-messages">
           {replyRows.map((row) => renderRow(row, context))}
@@ -159,65 +157,55 @@ function ThreadPane({
             <Replying text={replying} />
           </div>
         )}
-      </div>
-      {isGroupDm(entry.channel.kind) && <GroupDmNotice />}
-      {!entry.channel.archivedAt && !isGroupDm(entry.channel.kind) && (
+      </Scroller>
+      <ChannelCompose channel={entry.channel}>
         <ChannelComposer
           key={rootId}
           channelId={channelId}
           rootId={rootId}
           placeholder={root ? `Reply to ${plainChannelText(root.body).slice(0, 40)}…` : 'Reply…'}
-          references={context.directory.references}
+          references={directory.references}
           submit="enter"
           autoFocus
           onPosted={onPosted}
         />
-      )}
+      </ChannelCompose>
     </aside>
   );
 }
 
 function ChannelPane({
   entry,
-  workspaceId,
-  directory,
-  availableConversationIds,
+  base,
   threadId,
-  linkedPostId,
   taskFilter,
   channelNames,
   onThread,
   onTaskFilter,
-  openDm,
 }: {
   entry: ChannelUnread;
-  workspaceId: string;
-  directory: WorkspaceDirectory;
-  availableConversationIds: ReadonlySet<string>;
+  base: Omit<RowContext, 'place'>;
   threadId: string | null;
-  linkedPostId: string | null;
   taskFilter: string | null;
   channelNames: ReadonlyMap<string, string>;
   onThread: (rootId: string | null) => void;
   onTaskFilter: (taskId: string | null) => void;
-  openDm: OpenDm;
 }) {
+  const { workspaceId, directory } = base;
   const channelId = entry.channel.id;
   const heading = channelHeading(entry.channel.kind, directory.buddyNames);
-  const feed = useChannelFeed(channelFeed(channelId));
-  const respondingByRoot = useChannelResponding(channelId, directory.buddyNames);
-  const posts = useWithOutbox(channelId, null, feed.posts);
-  const rows = useMemo(() => channelRows(posts ?? []), [posts]);
-  const follow = useFollowBottom(rows.length, posts, null);
-  const scrollActivity = useScrollActivity();
+  const title = `${heading.mark}${heading.name}`;
+  const { feed, responding, posts, rows, follow, onPosted, older } = useChannelView(
+    channelId,
+    entry.unread > 0,
+    directory.buddyNames
+  );
   // What was unread when the owner arrived; this visit's read marks never move it.
   const [arrival] = useState(() => arrivalOf(entry));
   const [opened, setOpened] = useState<ReadonlySet<string>>(NO_THREADS);
-  useMarkRead({ kind: 'channel', channelId }, entry.unread > 0, newestServedId(feed.posts));
   const unreadThreads = useMemo(() => {
-    const unread = new Set(unreadThreadIds(feed.threads, arrival));
-    for (const rootId of opened) unread.delete(rootId);
-    if (threadId !== null) unread.delete(threadId);
+    const unread = unreadThreadIds(feed.threads, arrival);
+    for (const rootId of [...opened, threadId]) if (rootId !== null) unread.delete(rootId);
     return unread;
   }, [feed.threads, arrival, opened, threadId]);
   const firstUnread = useMemo(
@@ -228,24 +216,13 @@ function ChannelPane({
     if (rootId !== null) setOpened((was) => new Set([...was, rootId]));
     onThread(rootId);
   };
-  const base = { workspaceId, directory, availableConversationIds, linkedPostId, openDm };
-  const channelContext: RowContext = {
+  const context: RowContext = {
     ...base,
-    place: {
-      kind: 'channel',
-      openThread,
-      responding: respondingByRoot,
-      threads: feed.threads,
-      unreadThreads,
-    },
+    place: { kind: 'channel', openThread, responding, threads: feed.threads, unreadThreads },
   };
-  const threadContext: RowContext = { ...base, place: { kind: 'thread' } };
   return (
     <div className="channel-browser-panes" data-thread={threadId ? 'open' : undefined}>
-      <section
-        className="channel-browser-pane ui-stack"
-        aria-label={`${heading.mark}${heading.name}`}
-      >
+      <section className="channel-browser-pane ui-stack" aria-label={title}>
         <header className="channel-browser-pane-header ui-row" data-channel-header>
           <div className="channel-browser-pane-title">
             <h2>
@@ -275,48 +252,7 @@ function ChannelPane({
             />
           </div>
         </header>
-        {taskFilter === null ? (
-          <div
-            className="channel-browser-scroll ui-stack ui-scroll-quiet"
-            data-scrolling={scrollActivity['data-scrolling']}
-            ref={follow.scrollRef}
-            onScroll={(event) => {
-              follow.onScroll(event);
-              scrollActivity.onScroll();
-            }}
-          >
-            {(feed.latest.kind === 'failed' || feed.latest.kind === 'stale') && (
-              <p className="channel-browser-error" role="alert">
-                Posts could not refresh: {feed.latest.error.message}
-              </p>
-            )}
-            {renderFeed(feedPhase(feed.latest.kind, posts), {
-              loading: () => <ChannelLoader label={`Loading ${heading.mark}${heading.name}…`} />,
-              failed: () => null,
-              empty: () => (
-                <div className="channel-browser-empty ui-muted ui-row">
-                  <strong>
-                    {heading.mark}
-                    {heading.name}
-                  </strong>
-                  <span>No posts yet. Say hello, or @mention a Buddy to ask it something.</span>
-                </div>
-              ),
-              posts: () => (
-                <>
-                  <ChannelHistory
-                    edge={feed.edge}
-                    scrollRef={follow.scrollRef}
-                    onReach={() => void feed.loadOlder(follow.hold)}
-                  />
-                  <ol className="channel-browser-messages">
-                    {renderRows(rows, channelContext, firstUnread)}
-                  </ol>
-                </>
-              ),
-            })}
-          </div>
-        ) : (
+        {taskFilter !== null ? (
           <TaskPage
             key={taskFilter}
             taskId={taskFilter}
@@ -325,22 +261,47 @@ function ChannelPane({
             directory={directory}
             submit="enter"
           />
-        )}
-        {taskFilter === null && isGroupDm(entry.channel.kind) && <GroupDmNotice />}
-        {taskFilter === null && !entry.channel.archivedAt && !isGroupDm(entry.channel.kind) && (
-          <ChannelComposer
-            channelId={channelId}
-            rootId={null}
-            placeholder={`Message ${heading.mark}${heading.name}`}
-            references={directory.references}
-            submit="enter"
-            onPosted={(result) => {
-              follow.pin();
-              void feed.latest.refetch();
-              // Mentioning a Buddy opens the thread its reply (or why not) will land in.
-              if (mentionsABuddy(result.post.body)) openThread(result.post.id);
-            }}
-          />
+        ) : (
+          <>
+            <Scroller follow={follow}>
+              <RefreshError state={feed.latest} what="Posts" className="channel-browser-error" />
+              {renderFeed(feedPhase(feed.latest.kind, posts), {
+                loading: () => <ChannelLoader label={`Loading ${title}…`} />,
+                failed: () => null,
+                empty: () => (
+                  <div className="channel-browser-empty ui-muted ui-row">
+                    <strong>
+                      {heading.mark}
+                      {heading.name}
+                    </strong>
+                    <span>No posts yet. Say hello, or @mention a Buddy to ask it something.</span>
+                  </div>
+                ),
+                posts: () => (
+                  <>
+                    <ChannelHistory {...older} />
+                    <ol className="channel-browser-messages">
+                      {renderRows(rows, context, firstUnread)}
+                    </ol>
+                  </>
+                ),
+              })}
+            </Scroller>
+            <ChannelCompose channel={entry.channel}>
+              <ChannelComposer
+                channelId={channelId}
+                rootId={null}
+                placeholder={`Message ${title}`}
+                references={directory.references}
+                submit="enter"
+                onPosted={(result) => {
+                  onPosted();
+                  // Mentioning a Buddy opens the thread its reply (or why not) will land in.
+                  if (mentionsABuddy(result.post.body)) openThread(result.post.id);
+                }}
+              />
+            </ChannelCompose>
+          </>
         )}
       </section>
       {threadId && (
@@ -349,7 +310,7 @@ function ChannelPane({
           entry={entry}
           heading={heading}
           rootId={threadId}
-          context={threadContext}
+          context={{ ...base, place: { kind: 'thread' } }}
           onClose={() => onThread(null)}
         />
       )}
@@ -357,60 +318,8 @@ function ChannelPane({
   );
 }
 
-// Buddy DMs and Builder setup chats both stay beside the workspace rail.
-function DmPane({
-  conversationId,
-  available,
-  workspaceId,
-  directory,
-  onConversation,
-}: {
-  conversationId: string;
-  available: boolean;
-  workspaceId: string;
-  directory: WorkspaceDirectory;
-  onConversation: OpenDm;
-}) {
-  const row = useAtomValue(rowFamily(conversationId));
-  const buddy = rowBuddy(row);
-  if (!available || row === null) return <ChannelLoader label="Opening DM…" />;
-  if (row.kind.t === 'builder')
-    return (
-      <ChannelBuilder
-        conversationId={conversationId}
-        buddyNames={directory.buddyNames}
-        tasks={directory.taskById}
-        frame="desktop"
-        backTo={null}
-        composeShell={(composer) => composer}
-      />
-    );
-  if (buddy === null)
-    return (
-      <section className="channel-browser-dm" aria-label="Direct message">
-        <Chat id={conversationId} />
-      </section>
-    );
-  const member = directory.activeMembers.find((entry) => entry.id === buddy.buddyId);
-  return (
-    <ChannelDm
-      conversationId={conversationId}
-      buddyId={buddy.buddyId}
-      buddyName={member?.name ?? 'Buddy'}
-      buddyRole={member?.role ?? 'Direct message'}
-      buddyNames={directory.buddyNames}
-      tasks={directory.taskById}
-      frame="desktop"
-      linkPath={channelLinkPath(workspaceId, { kind: 'dm', conversationId })}
-      backTo={null}
-      onConversation={onConversation}
-      composeShell={(composer) => composer}
-    />
-  );
-}
-
-// Workspace switcher: the name at the top left is a button; its menu lists
-// every workspace with channels plus the workspace activity page.
+// Workspace switcher: the name at the top left opens a menu of every workspace with channels,
+// the workspace activity page and New workspace.
 function WorkspaceSwitcher({
   workspaceId,
   workspaceName,
@@ -424,12 +333,8 @@ function WorkspaceSwitcher({
   useEffect(() => {
     if (!open) return;
     const close = (event: MouseEvent | KeyboardEvent) => {
-      if (
-        event instanceof KeyboardEvent
-          ? event.key === 'Escape'
-          : !rootRef.current?.contains(event.target as Node)
-      )
-        setOpen(false);
+      const outside = !rootRef.current?.contains(event.target as Node);
+      if (event instanceof KeyboardEvent ? event.key === 'Escape' : outside) setOpen(false);
     };
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', close);
@@ -438,6 +343,11 @@ function WorkspaceSwitcher({
       document.removeEventListener('keydown', close);
     };
   }, [open]);
+  const item = (to: string, className: string, label: string) => (
+    <Link role="menuitem" className={className} to={to} onClick={() => setOpen(false)}>
+      {label}
+    </Link>
+  );
   return (
     <div className="channel-browser-switcher" ref={rootRef}>
       <button
@@ -477,114 +387,48 @@ function WorkspaceSwitcher({
               </li>
             ))}
           </ul>
-          <Link
-            role="menuitem"
-            className="channel-browser-switcher-activity"
-            to={`/buddies/workspaces/${encodeURIComponent(workspaceId)}`}
-            onClick={() => setOpen(false)}
-          >
-            Workspace activity
-          </Link>
-          <Link
-            role="menuitem"
-            className="channel-browser-switcher-new"
-            to={NEW_WORKSPACE_PATH}
-            onClick={() => setOpen(false)}
-          >
-            + New workspace
-          </Link>
+          {item(
+            `/buddies/workspaces/${encodeURIComponent(workspaceId)}`,
+            'channel-browser-switcher-activity',
+            'Workspace activity'
+          )}
+          {item(NEW_WORKSPACE_PATH, 'channel-browser-switcher-new', '+ New workspace')}
         </div>
       )}
     </div>
   );
 }
 
-// The red count is only what waits on the owner: requests in a DM.
-function RequestsBadge({ count }: { count: number }) {
-  return count === 0 ? null : (
-    <span
-      className="channel-browser-badge"
-      role="img"
-      aria-label={`${count} requests waiting on you`}
-    >
-      {count}
+const railLabel = (mark: string, name: string) => (
+  <>
+    <span className="channel-browser-hash ui-muted" aria-hidden="true">
+      {mark}
     </span>
-  );
-}
+    <span className="channel-browser-channel-name ui-truncate">{name}</span>
+  </>
+);
 
-function RailChannel({
-  entry,
-  heading,
-  requests,
-  current,
-  onSelect,
-}: {
-  entry: ChannelUnread;
-  heading: ChannelHeading;
-  requests: number;
-  current: boolean;
-  onSelect(): void;
-}) {
-  return (
-    <HighlightRow
-      current={current}
-      buttonsRight={<ChannelStar channelId={entry.channel.id} name={heading.name} />}
-    >
-      <button
-        type="button"
-        data-unread={channelUnreadAttr(entry.unread)}
-        aria-current={current ? 'page' : undefined}
-        onClick={onSelect}
-        title={heading.about}
-      >
-        <span className="channel-browser-hash ui-muted" aria-hidden="true">
-          {heading.mark}
-        </span>
-        <span className="channel-browser-channel-name ui-truncate">{heading.name}</span>
-        <RequestsBadge count={requests} />
-      </button>
-    </HighlightRow>
-  );
-}
+const addButton = (label: string, onClick: () => void, disabled = false) => (
+  <button
+    type="button"
+    className="channel-browser-rail-add ui-muted"
+    onClick={onClick}
+    disabled={disabled}
+    title={label}
+    aria-label={label}
+  >
+    +
+  </button>
+);
 
-// The workspace Home (ChannelLanding), with the archived channels the rail does not list below it.
-function ChannelHomePane({
-  workspaceId,
-  directory,
-  archived,
-  inbox,
-  generalChannelId,
-}: {
-  workspaceId: string;
-  directory: WorkspaceDirectory;
-  archived: readonly Channel[];
-  inbox: Inbox | null;
-  generalChannelId: string | null;
-}) {
-  return (
-    <section className="channel-browser-pane ui-stack" aria-label="Home">
-      <div className="channel-browser-scroll ui-stack">
-        <ChannelLanding
-          workspaceId={workspaceId}
-          directory={directory}
-          inbox={inbox}
-          generalChannelId={generalChannelId}
-          frame="desktop"
-        />
-        <ArchivedChannels workspaceId={workspaceId} channels={archived} />
-      </div>
-    </section>
-  );
-}
+// Desktop's main pane per view. A channel, thread or Task filter all render the channel pane
+// (desktop shows a thread beside its channel); Home is the scrollable channel directory.
+const channelKinds: ReadonlySet<ChannelsView['kind']> = new Set(['channel', 'thread', 'task']);
 
-// Full-screen Slack layout. Mounted OUTSIDE the app shell (see App.tsx): the
-// channel rail replaces the conversations sidebar instead of nesting beside
-// it. Selection lives in the URL (?channel=, ?task=, ?thread=, ?post=, ?dm=, ?view=threads) so
-// reload and Back keep the reader where they were, and any of it can be shared
-// as a permalink (channel-link.ts). Selecting anything drops `post`: the
-// highlight belongs to the link that was opened, not to later navigation.
-// `?channel=` names a public channel or a DM channel; `?dm=` is the owner's
-// ongoing chat with a Buddy (a conversation, not a channel).
+// Full-screen Slack layout, mounted OUTSIDE the app shell (App.tsx): the channel rail replaces the
+// conversations sidebar. Selection lives in the URL (channels-view.ts) so reload, Back and
+// permalinks keep the reader's place; selecting anything drops `post` (the highlight belongs to
+// the link that was opened). `?dm=` is the owner's ongoing chat with a Buddy, not a channel.
 export function ChannelBrowser({
   workspaceId,
   directory,
@@ -594,26 +438,11 @@ export function ChannelBrowser({
   directory: WorkspaceDirectory;
   availableConversationIds: ReadonlySet<string>;
 }) {
-  const inbox = useWorkspaceInbox(workspaceId);
-  const archived = useArchivedChannels(workspaceId);
-  const rail = useAtomValue(channelRailFamily(workspaceId));
-  const buddyRail = useAtomValue(buddyRailFamily(directory.activeMembers));
-  useWarmChannelPosts(rail.channels);
+  const { inbox, archived, rail, find, generalChannelId } = useWorkspaceChannels(workspaceId);
   const [params, setParams] = useSearchParams();
   const [creating, setCreating] = useState(false);
   const railScroll = useScrollActivity();
-  // The Home composer posts to #general; a workspace without one gets no composer.
-  const generalChannelId =
-    rail.channels.find(
-      (entry) => entry.channel.kind.type === 'public' && entry.channel.kind.name === 'general'
-    )?.channel.id ?? null;
-  const listed = [
-    ...rail.channels,
-    ...rail.direct,
-    ...(archived.data ?? []).map((channel) => ({ channel, unread: 0 })),
-  ];
-  const selected =
-    listed.find((entry) => entry.channel.id === params.get('channel')) ?? rail.channels[0] ?? null;
+  const selected = find(params.get('channel')) ?? rail.channels[0] ?? null;
   const select = (next: { channel: string; thread: string | null; task?: string | null }) =>
     setParams({
       channel: next.channel,
@@ -624,9 +453,9 @@ export function ChannelBrowser({
   const channelNames = useMemo(
     () =>
       new Map(
-        (inbox.data?.channels ?? []).map((entry) => {
-          const heading = channelHeading(entry.channel.kind, directory.buddyNames);
-          return [entry.channel.id, `${heading.mark}${heading.name}`] as const;
+        (inbox.data?.channels ?? []).map(({ channel }) => {
+          const heading = channelHeading(channel.kind, directory.buddyNames);
+          return [channel.id, `${heading.mark}${heading.name}`] as const;
         })
       ),
     [inbox.data, directory.buddyNames]
@@ -634,31 +463,22 @@ export function ChannelBrowser({
   // One URL grammar for both shells (channels-view.ts). An open DM, a Buddy's workers or the
   // Threads view replaces the channel in the main pane; picking a channel closes it.
   const view = channelsView(params.toString());
-  const workers = view.kind === 'workers' ? view.buddyId : null;
   const dm = view.kind === 'dm' ? view.conversationId : null;
   const openDm: OpenDm = (conversationId) => setParams({ dm: conversationId });
-  const dmConversation = useAtomValue(rowFamily(dm ?? ''));
-  const dmBuddyId = rowBuddy(dmConversation)?.buddyId;
-  const newBuddy = useNewBuddy(openDm, workspaceId);
-  const [teamCreator, setTeamCreator] = useState(false);
-  // The newest unfinished Buddy Builder chat, surfaced in the rail as "Creating buddy".
-  const creatingBuddy = useAtomValue(listField('builders')).find((entry) => !entry.done);
-  const railRow = (entry: ChannelUnread) => (
-    <RailChannel
-      key={entry.channel.id}
-      entry={entry}
-      heading={channelHeading(entry.channel.kind, directory.buddyNames)}
-      requests={channelRequestCount(inbox.data, entry.channel.id)}
-      current={channelKinds.has(view.kind) && selected?.channel.id === entry.channel.id}
-      onSelect={() => select({ channel: entry.channel.id, thread: null })}
-    />
-  );
+  const dmBuddyId = rowBuddy(useAtomValue(rowFamily(dm ?? '')))?.buddyId;
+  const current = view.kind === 'workers' ? view.buddyId : dmBuddyId;
+  const buddies = useBuddyCreation(openDm, workspaceId, directory.activeMembers);
+  const base = {
+    workspaceId,
+    directory,
+    availableConversationIds,
+    linkedPostId: params.get('post'),
+    openDm,
+  };
   return (
     // biome-ignore lint/a11y/useSemanticElements: a labelled group of content, not a form control set; <fieldset> brings form borders and padding.
     <div className="channel-browser" role="group" aria-label="Channels">
-      {teamCreator && (
-        <WorkspaceTeamDialog workspaceId={workspaceId} onClose={() => setTeamCreator(false)} />
-      )}
+      {buddies.dialog}
       <nav className="channel-browser-rail ui-stack">
         <header className="channel-browser-rail-header ui-stack">
           <div className="channel-browser-rail-header-row ui-row">
@@ -675,10 +495,7 @@ export function ChannelBrowser({
                 onClick={() => setParams({ view: 'home' })}
                 title="Pinned projects, recent threads and what needs you"
               >
-                <span className="channel-browser-hash ui-muted" aria-hidden="true">
-                  ⌂
-                </span>
-                <span className="channel-browser-channel-name ui-truncate">Home</span>
+                {railLabel('⌂', 'Home')}
               </button>
             </li>
             <li>
@@ -689,10 +506,7 @@ export function ChannelBrowser({
                 onClick={() => setParams({ view: 'threads' })}
                 title="Threads you started or replied in"
               >
-                <span className="channel-browser-hash ui-muted" aria-hidden="true">
-                  ≡
-                </span>
-                <span className="channel-browser-channel-name ui-truncate">Threads</span>
+                {railLabel('≡', 'Threads')}
               </button>
             </li>
           </ul>
@@ -704,15 +518,7 @@ export function ChannelBrowser({
             >
               Channels
             </Link>
-            <button
-              type="button"
-              className="channel-browser-rail-add ui-muted"
-              onClick={() => setCreating(true)}
-              title="New channel"
-              aria-label="New channel"
-            >
-              +
-            </button>
+            {addButton('New channel', () => setCreating(true))}
           </div>
           {creating && (
             <NewChannelForm
@@ -726,52 +532,73 @@ export function ChannelBrowser({
               }}
             />
           )}
-          {(inbox.kind === 'failed' || inbox.kind === 'stale') && (
-            <p role="alert">Channels could not refresh: {inbox.error.message}</p>
-          )}
+          <RefreshError state={inbox} what="Channels" />
           {inbox.data && rail.channels.length === 0 ? (
             <p className="channel-browser-rail-empty ui-muted">No channels yet.</p>
           ) : (
-            <ul className="channel-browser-channels">{rail.channels.map(railRow)}</ul>
+            <ul className="channel-browser-channels">
+              {rail.channels.map((entry) => {
+                const heading = channelHeading(entry.channel.kind, directory.buddyNames);
+                const requests = channelRequestCount(inbox.data, entry.channel.id);
+                const here =
+                  channelKinds.has(view.kind) && selected?.channel.id === entry.channel.id;
+                return (
+                  <HighlightRow
+                    key={entry.channel.id}
+                    current={here}
+                    buttonsRight={<ChannelStar channelId={entry.channel.id} name={heading.name} />}
+                  >
+                    <button
+                      type="button"
+                      data-unread={channelUnreadAttr(entry.unread)}
+                      aria-current={here ? 'page' : undefined}
+                      onClick={() => select({ channel: entry.channel.id, thread: null })}
+                      title={heading.about}
+                    >
+                      {railLabel(heading.mark, heading.name)}
+                      {/* The red count is only what waits on the owner: requests in a DM. */}
+                      {requests > 0 && (
+                        <span
+                          className="channel-browser-badge"
+                          role="img"
+                          aria-label={`${requests} requests waiting on you`}
+                        >
+                          {requests}
+                        </span>
+                      )}
+                    </button>
+                  </HighlightRow>
+                );
+              })}
+            </ul>
           )}
           <div className="channel-browser-rail-section-row ui-row">
             <h3 className="channel-browser-rail-section ui-muted">Buddies</h3>
-            <button
-              type="button"
-              className="channel-browser-rail-add ui-muted"
-              onClick={() =>
-                directory.activeMembers.length === 0 ? setTeamCreator(true) : newBuddy.start()
-              }
-              disabled={newBuddy.state.kind === 'pending'}
-              title="New Buddy"
-              aria-label="New Buddy"
-            >
-              +
-            </button>
+            {addButton('New Buddy', buddies.start, buddies.state.kind === 'pending')}
           </div>
-          {newBuddy.state.kind === 'failed' && (
+          {buddies.state.kind === 'failed' && (
             <p className="channel-browser-rail-empty ui-muted" role="alert">
-              {newBuddy.state.message}
+              {buddies.state.message}
             </p>
           )}
-          {directory.activeMembers.length === 0 && !creatingBuddy ? (
+          {directory.activeMembers.length === 0 && !buddies.creating ? (
             <p className="channel-browser-rail-empty ui-muted">No Buddies yet.</p>
           ) : (
             <ul className="channel-browser-buddies">
-              {creatingBuddy && (
+              {buddies.creating && (
                 <CreatingBuddyRailRow
-                  conversationId={creatingBuddy.id}
+                  conversationId={buddies.creating.id}
                   openDm={openDm}
-                  current={dm === creatingBuddy.id}
+                  current={dm === buddies.creating.id}
                 />
               )}
-              {buddyRail.map((member) => (
+              {buddies.roster.map((member) => (
                 <BuddyRailRow
                   key={member.id}
                   member={member}
                   workspaceId={workspaceId}
                   openDm={openDm}
-                  current={member.id === (workers ?? dmBuddyId)}
+                  current={member.id === current}
                 />
               ))}
             </ul>
@@ -787,135 +614,111 @@ export function ChannelBrowser({
           Connect mobile
         </button>
       </nav>
-      <main className="channel-browser-main">
-        {mainPane(view, {
-          home: () => (
-            <ChannelHomePane
-              workspaceId={workspaceId}
-              directory={directory}
-              archived={archived.data ?? []}
-              inbox={inbox.data}
-              generalChannelId={generalChannelId}
-            />
-          ),
-          workers: (buddyId) => (
-            <ChannelWorkers
-              buddyId={buddyId}
-              buddyName={directory.buddyNames[buddyId] ?? 'Buddy'}
-              workspaceId={workspaceId}
-            />
-          ),
-          dm: (conversationId) => (
-            <DmPane
-              key={conversationId}
-              conversationId={conversationId}
-              available={availableConversationIds.has(conversationId)}
-              workspaceId={workspaceId}
-              directory={directory}
-              onConversation={openDm}
-            />
-          ),
-          threads: () => (
-            <ThreadsPane
-              key={workspaceId}
-              workspaceId={workspaceId}
-              directory={directory}
-              availableConversationIds={availableConversationIds}
-              openDm={openDm}
-            />
-          ),
-          task: (taskId, channelId) => (
-            <TaskPage
-              key={taskId}
-              taskId={taskId}
-              channelId={channelId}
-              workspaceId={workspaceId}
-              directory={directory}
-              submit="enter"
-            />
-          ),
-          channel: () =>
-            selected ? (
-              <ChannelPane
-                key={selected.channel.id}
-                entry={selected}
-                workspaceId={workspaceId}
-                directory={directory}
-                availableConversationIds={availableConversationIds}
-                threadId={params.get('thread')}
-                linkedPostId={params.get('post')}
-                taskFilter={params.get('task')}
-                channelNames={channelNames}
-                onThread={(thread) =>
-                  select({ channel: selected.channel.id, thread, task: params.get('task') })
-                }
-                onTaskFilter={(task) =>
-                  select({ channel: selected.channel.id, thread: params.get('thread'), task })
-                }
-                openDm={openDm}
-              />
-            ) : (
-              <div className="channel-browser-empty ui-muted ui-row">
-                <strong>{inbox.data ? 'No channels yet' : 'Loading channels…'}</strong>
-                {inbox.data && (
-                  <button
-                    type="button"
-                    className="channel-browser-empty-action"
-                    onClick={() => setCreating(true)}
-                  >
-                    Create the first channel
-                  </button>
-                )}
-              </div>
-            ),
-        })}
-      </main>
+      <main className="channel-browser-main">{mainPane()}</main>
     </div>
   );
-}
 
-// Desktop's main pane per view. A channel, thread or Task filter all render the channel pane
-// (desktop shows a thread beside its channel); Home is the scrollable channel directory.
-const channelKinds: ReadonlySet<ChannelsView['kind']> = new Set(['channel', 'thread', 'task']);
-
-type MainPanes = {
-  home(): ReactNode;
-  workers(buddyId: string): ReactNode;
-  dm(conversationId: string): ReactNode;
-  threads(): ReactNode;
-  channel(): ReactNode;
-  task(taskId: string, channelId: string): ReactNode;
-};
-
-function mainPane(view: ChannelsView, panes: MainPanes): ReactNode {
-  switch (view.kind) {
-    case 'home':
-    case 'landing':
-      return panes.home();
-    case 'workers':
-      return panes.workers(view.buddyId);
-    case 'dm':
-      return panes.dm(view.conversationId);
-    case 'threads':
-      return panes.threads();
-    case 'task':
-      return panes.task(view.taskId, view.channelId);
-    case 'channel':
-    case 'thread':
-      return panes.channel();
+  function mainPane(): ReactNode {
+    switch (view.kind) {
+      case 'home':
+      case 'landing':
+        // The workspace Home, with the archived channels the rail does not list below it.
+        return (
+          <section className="channel-browser-pane ui-stack" aria-label="Home">
+            <div className="channel-browser-scroll ui-stack">
+              <ChannelLanding
+                workspaceId={workspaceId}
+                directory={directory}
+                inbox={inbox.data}
+                generalChannelId={generalChannelId}
+                frame="desktop"
+              />
+              <ArchivedChannels workspaceId={workspaceId} channels={archived} />
+            </div>
+          </section>
+        );
+      case 'workers':
+        return (
+          <ChannelWorkers
+            buddyId={view.buddyId}
+            buddyName={directory.buddyNames[view.buddyId] ?? 'Buddy'}
+            workspaceId={workspaceId}
+          />
+        );
+      case 'dm':
+        return (
+          <ChannelDmRoute
+            key={view.conversationId}
+            conversationId={view.conversationId}
+            available={availableConversationIds.has(view.conversationId)}
+            directory={directory}
+            frame="desktop"
+            backTo={null}
+            onConversation={openDm}
+            composeShell={(composer) => composer}
+            other={
+              <section className="channel-browser-dm" aria-label="Direct message">
+                <Chat id={view.conversationId} />
+              </section>
+            }
+          />
+        );
+      case 'threads':
+        return <ThreadsPane key={workspaceId} {...base} />;
+      case 'task':
+        return (
+          <TaskPage
+            key={view.taskId}
+            taskId={view.taskId}
+            channelId={view.channelId}
+            workspaceId={workspaceId}
+            directory={directory}
+            submit="enter"
+          />
+        );
+      case 'channel':
+      case 'thread':
+        return selected ? (
+          <ChannelPane
+            key={selected.channel.id}
+            entry={selected}
+            base={base}
+            threadId={params.get('thread')}
+            taskFilter={params.get('task')}
+            channelNames={channelNames}
+            onThread={(thread) =>
+              select({ channel: selected.channel.id, thread, task: params.get('task') })
+            }
+            onTaskFilter={(task) =>
+              select({ channel: selected.channel.id, thread: params.get('thread'), task })
+            }
+          />
+        ) : (
+          <div className="channel-browser-empty ui-muted ui-row">
+            <strong>{inbox.data ? 'No channels yet' : 'Loading channels…'}</strong>
+            {inbox.data && (
+              <button
+                type="button"
+                className="channel-browser-empty-action"
+                onClick={() => setCreating(true)}
+              >
+                Create the first channel
+              </button>
+            )}
+          </div>
+        );
+    }
   }
 }
 
 // The desktop route: the full-screen Slack surface for one workspace.
 export function WorkspaceSlack() {
   const { workspaceId = '' } = useParams();
-  const availableConversationIds = useAtomValue(listField('idSet'));
-  const directory = useWorkspaceDirectory(workspaceId);
   return (
     <ChannelBrowser
       workspaceId={workspaceId}
-      directory={directory}
-      availableConversationIds={availableConversationIds}
+      directory={useWorkspaceDirectory(workspaceId)}
+      availableConversationIds={useAtomValue(listField('idSet'))}
     />
   );
 }

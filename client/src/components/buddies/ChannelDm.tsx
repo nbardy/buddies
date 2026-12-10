@@ -1,13 +1,6 @@
 import type { ConversationConfig, ConversationDetail } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
-import {
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   interruptAndSend,
@@ -31,30 +24,35 @@ import { useConversationDraft } from '../../hooks/useConversationDraft';
 import { uploadFilesWithDrainRetry } from '../../hooks/usePendingAttachments';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { useProviderCatalog } from '../../hooks/useProviderCatalog';
+import { rowBuddy } from '../../utils/conversation-row';
 import { ConfigOverlay } from '../../views/config/ConfigOverlay';
 import { modelSummary } from '../../views/config/config-options';
 import { buddyWrite, errorText } from './api';
 import { BuddyAbout } from './BuddyAboutCard';
 import { BuddySigil } from './BuddySigil';
-import type { ComposerSubmit } from './ChannelComposer';
+import type { OpenDm } from './ChannelAuthor';
+import { AttachButton, ComposerHint, type ComposerSubmit, useAutosize } from './ChannelComposer';
 import { ChannelHistory, ChannelLoader } from './ChannelLoader';
 import { ChannelMarkdown, TypingDots } from './ChannelMarkdown';
 import { CopyLinkButton } from './CopyLinkButton';
-import { type OlderEdge, clockTime, useFollowBottom } from './channel-data';
+import {
+  type OlderEdge,
+  type WorkspaceDirectory,
+  clockTime,
+  useFollowBottom,
+} from './channel-data';
 import { type DmRow, dmRows, lastOwnerText, startFailureText, tailRows } from './channel-dm';
-import { type ChannelTask, mediaMarkdown } from './channel-text';
+import { channelLinkPath } from './channel-link';
+import { mediaMarkdown } from './channel-text';
 import { HarnessPicker } from './HarnessPicker';
 import { ReplyStatus } from './ReplyStatus';
 import './ChannelComposer.css';
 import './ChannelDm.css';
 
-// A Buddy DM inside Channels (493c1c7), drawn as a thread: sigil, name, time and ChannelMarkdown
-// for both sides, and a channel-style composer. It is still the Buddy's ongoing owner
-// conversation. "New chat" starts the next generation without a handoff; earlier generations
-// stay above a divider, and a link to an earlier one offers "Latest". A failed turn offers
-// a retry: resend in this chat, or start a new chat on another harness.
+// A Buddy DM inside Channels (493c1c7), drawn as a thread with a channel-style composer. It is
+// still the Buddy's ongoing owner conversation: "New chat" starts the next generation, earlier
+// ones stay above a divider, and a failed turn offers a retry here or on another harness.
 // Desktop and phone differ only in class names (the channel pane vs the phone channel screen).
-
 export type DmFrame = 'desktop' | 'mobile';
 
 // Pattern: table-driven (docs/patterns.md#table-driven)
@@ -94,66 +92,91 @@ const FRAMES = {
     note: 'mobile-channel__replying',
   },
 } as const;
-type Frame = (typeof FRAMES)[DmFrame];
 
-// Fix guard: an open drew every generation's whole history and fetched each earlier one after the
-// chain (2026-10-05: 3 chats, 331 rows, ~3,300 nodes, 0.7-1.2 s of long tasks per open). The open
-// chat draws its newest DM_ROW_WINDOW rows and reveals more on scroll-up, the way a channel pages;
-// earlier chats load only on "Show earlier chats". Guard: channel-dm.test.tsx.
+// Fix guard: an open drew every generation's whole history (2026-10-05: 331 rows, 0.7-1.2 s of
+// long tasks per open). The open chat draws its newest DM_ROW_WINDOW rows and reveals more on
+// scroll-up; earlier chats load only on "Show earlier chats". Guard: channel-dm.test.tsx.
 const DM_ROW_WINDOW = 40;
 const MORE_ROWS: OlderEdge = { kind: 'more' };
 
 /** GET /api/buddies/:buddyId/direct/chain: live DM generations, oldest first. */
 export type DirectChain = { buddyId: string; generations: string[] };
-
 export const directChainUrl = (buddyId: string) =>
   `/api/buddies/${encodeURIComponent(buddyId)}/direct/chain`;
 
-/**
- * Start the DM's next generation. Earlier rows remain visible until the new row arrives;
- * ChannelDm then marks them done so the sidebar lists only the current chat.
- */
-export async function startNewDirectChat(
+// Fix guard: marking the visible DM done before its replacement arrived collapsed the channel
+// while creation was pending (channel-dm.test.tsx); ChannelDm hides older ones once it arrives.
+export const startNewDirectChat = async (
   buddyId: string,
   input: { config: ConversationConfig; message?: string }
-): Promise<string> {
-  const { conversationId } = await buddyWrite('direct.new', { buddyId }, input);
-  // Fix guard: marking the visible DM done before its replacement arrives collapses the
-  // channel while creation is pending (channel-dm.test.tsx).
-  // Keep earlier generations available; the chain view already groups them as one DM.
-  return conversationId;
-}
+) => (await buddyWrite('direct.new', { buddyId }, input)).conversationId;
 
 // The header's model pick is the Buddy's default: new @mention seats start from the profile
 // (channels.ts profileConfig), so a pick that only changed this DM would be forgotten there.
-const profileOf = (config: ConversationConfig) => ({
-  provider: config.provider,
-  model: config.model.mode === 'explicit' ? config.model.modelId : null,
-  reasoningEffort: config.reasoning.mode === 'explicit' ? config.reasoning.effort : null,
-});
-const saveBuddyDefault = (buddyId: string, config: ConversationConfig) =>
-  buddyWrite('buddy.update', { buddyId }, profileOf(config));
+const saveBuddyDefault = (buddyId: string, { provider, model, reasoning }: ConversationConfig) =>
+  buddyWrite(
+    'buddy.update',
+    { buddyId },
+    {
+      provider,
+      model: model.mode === 'explicit' ? model.modelId : null,
+      reasoningEffort: reasoning.mode === 'explicit' ? reasoning.effort : null,
+    }
+  );
 
-// Pattern: fix-guards (docs/patterns.md#fix-guards)
-// Fix guard: Builder was explicitly routed to the legacy chat on desktop and phone.
-// Share DM history and composition without giving setup chats a Buddy's chain or defaults.
-// Guard: channel-dm.test.tsx, Builder stays in Channels on both shells.
-export function ChannelBuilder({
+type Buddy = { buddyId: string; name: string; role: string; linkPath: string };
+
+/** Buddy DMs and Builder setup chats both open inside Channels, on either shell. */
+export function ChannelDmRoute(props: {
+  conversationId: string;
+  /** Whether the client holds the conversation (desktop waits for it). */
+  available: boolean;
+  directory: WorkspaceDirectory;
+  frame: DmFrame;
+  /** The phone's Back; the desktop pane has the rail instead. */
+  backTo: string | null;
+  onConversation: OpenDm;
+  /** The phone wraps the composer in its fullscreen frame. */
+  composeShell(composer: ReactNode, title: string): ReactNode;
+  /** A conversation that is neither a DM nor a Builder chat. */
+  other: ReactNode;
+}) {
+  const { conversationId, directory } = props;
+  const row = useAtomValue(rowFamily(conversationId));
+  const buddy = rowBuddy(row);
+  if (!props.available || row === null) return <ChannelLoader label="Opening DM…" />;
+  // Pattern: fix-guards (docs/patterns.md#fix-guards)
+  // Builder was routed to the legacy chat on both shells. It shares DM history and composition
+  // without a Buddy's chain or defaults (`buddy: null`). Guard: channel-dm.test.tsx.
+  if (row.kind.t === 'builder') return <ChannelDm {...props} buddy={null} />;
+  if (buddy === null) return props.other;
+  const member = directory.activeMembers.find((entry) => entry.id === buddy.buddyId);
+  const linkPath = channelLinkPath(directory.workspaceId, { kind: 'dm', conversationId });
+  return (
+    <ChannelDm
+      {...props}
+      buddy={{
+        buddyId: buddy.buddyId,
+        name: member?.name ?? 'Buddy',
+        role: member?.role ?? 'Direct message',
+        linkPath,
+      }}
+    />
+  );
+}
+
+function ChannelDm({
   conversationId,
-  buddyNames,
-  tasks,
+  directory,
   frame,
   backTo,
+  onConversation,
   composeShell,
-}: {
-  conversationId: string;
-  buddyNames: Readonly<Record<string, string>>;
-  tasks: ReadonlyMap<string, ChannelTask>;
-  frame: DmFrame;
-  backTo: string | null;
-  composeShell(composer: ReactNode): ReactNode;
-}) {
+  buddy,
+}: Parameters<typeof ChannelDmRoute>[0] & { buddy: Buddy | null }) {
   const f = FRAMES[frame];
+  const mobile = frame === 'mobile';
+  const name = buddy?.name ?? 'Buddy Builder';
   const row = useAtomValue(rowFamily(conversationId));
   const transcript = useAtomValue(transcriptFamily(conversationId));
   const groups = useAtomValue(groupsFamily(conversationId));
@@ -162,215 +185,43 @@ export function ChannelBuilder({
   const { catalog } = useProviderCatalog();
   const [modelOpen, setModelOpen] = useState(false);
   const [limit, setLimit] = useState(DM_ROW_WINDOW);
-  const follow = useFollowBottom(
-    messagesOf(transcript).length + queueOf(transcript).length + limit,
-    groups,
-    null
-  );
-  const detail = detailOf(transcript);
-  const config = detail?.config.config ?? null;
-  const running = row !== null && row.run !== 'idle';
-  const modelControl = (
-    <button
-      type="button"
-      className="channel-dm-model channel-inline-action ui-truncate"
-      aria-label="Buddy Builder model"
-      aria-haspopup="dialog"
-      aria-expanded={modelOpen}
-      disabled={config === null}
-      onClick={() => setModelOpen(true)}
-    >
-      Model: {config ? modelSummary(config, catalog) : 'Loading'} ▾
-    </button>
-  );
-  return (
-    <section className={f.pane} aria-label="Buddy Builder conversation">
-      <header className={f.header} style={frame === 'mobile' ? { flexWrap: 'wrap' } : undefined}>
-        {backTo !== null && (
-          <Link className="mobile-channel-header__back" to={backTo} aria-label="Back">
-            ‹
-          </Link>
-        )}
-        <div className={f.heading} style={frame === 'mobile' ? { flex: 1 } : undefined}>
-          {frame === 'desktop' ? <h2>Buddy Builder</h2> : <h1>Buddy Builder</h1>}
-        </div>
-        {frame === 'mobile' ? (
-          <div className="mobile-channel-header__dm-actions ui-row">{modelControl}</div>
-        ) : (
-          modelControl
-        )}
-      </header>
-      {modelOpen && (
-        <ConfigOverlay
-          presentation={frame === 'mobile' ? 'sheet' : 'popover'}
-          value={config}
-          onClose={() => setModelOpen(false)}
-          picker={{
-            disabled: command?.state.tag === 'sent',
-            providerDisabled: (row?.messageCount ?? 0) > 0,
-            defaults: 'inline',
-            providerFilter: (id) =>
-              catalog?.providers.some((p) => p.id === id && p.supportsRequiredMcp) ?? false,
-          }}
-          onChange={(next) => {
-            if (detail)
-              setConversationConfig({
-                conversationId,
-                expectedRevision: detail.config.revision,
-                patch: { kind: 'replace', config: next },
-              });
-          }}
-          notes={
-            command?.state.tag === 'rejected'
-              ? [{ tone: 'error', text: command.state.message }]
-              : []
-          }
-        />
-      )}
-      <div className={f.scroll} ref={follow.scrollRef} onScroll={follow.onScroll}>
-        {bodies.error && (
-          <p className={f.error} role="alert">
-            {bodies.error}
-          </p>
-        )}
-        <div className="channel-dm-timeline" ref={follow.contentRef}>
-          <DmGeneration
-            conversationId={conversationId}
-            previousId={null}
-            frame={f}
-            buddyName="Buddy Builder"
-            buddyNames={buddyNames}
-            tasks={tasks}
-            limit={limit}
-            scrollRef={follow.scrollRef}
-            onReachTop={() => {
-              follow.hold();
-              setLimit((n) => n + DM_ROW_WINDOW);
-            }}
-            top={null}
-          />
-        </div>
-      </div>
-      {composeShell(
-        <DmComposer
-          conversationId={conversationId}
-          placeholder="Describe the Buddy or team you need"
-          submit={frame === 'desktop' ? 'enter' : 'button'}
-          ready={row !== null}
-          running={running}
-          onSent={follow.pin}
-        />
-      )}
-    </section>
-  );
-}
-
-export function ChannelDm({
-  conversationId,
-  buddyId,
-  buddyName,
-  buddyRole,
-  buddyNames,
-  tasks,
-  frame,
-  linkPath,
-  backTo,
-  onConversation,
-  composeShell,
-}: {
-  conversationId: string;
-  buddyId: string;
-  buddyName: string;
-  buddyRole: string;
-  buddyNames: Readonly<Record<string, string>>;
-  tasks: ReadonlyMap<string, ChannelTask>;
-  frame: DmFrame;
-  linkPath: string;
-  /** The phone's Back; the desktop pane has the rail instead. */
-  backTo: string | null;
-  onConversation(nextId: string): void;
-  /** The phone wraps the composer in its fullscreen frame. */
-  composeShell(composer: ReactNode): ReactNode;
-}) {
-  const f = FRAMES[frame];
-  const row = useAtomValue(rowFamily(conversationId));
-  const transcript = useAtomValue(transcriptFamily(conversationId));
-  const configCommand = useAtomValue(commandFor(conversationId)).config;
-  const bodies = useConversationBodies(conversationId);
-  const { catalog } = useProviderCatalog();
-  const buddyHarness = (providerId: string) =>
-    catalog?.providers.some((p) => p.id === providerId && p.supportsRequiredMcp) ?? false;
-  const [modelOpen, setModelOpen] = useState(false);
+  const [earlierShown, setEarlierShown] = useState(false);
   // A pick on another harness cannot change this chat (a started session keeps its provider), so
   // it waits here until "New convo" confirms it.
   const [harnessDraft, setHarnessDraft] = useState<ConversationConfig | null>(null);
   const [defaultError, setDefaultError] = useState<string | null>(null);
-  const groups = useAtomValue(groupsFamily(conversationId));
-  const chain = usePolledFetch<DirectChain>(directChainUrl(buddyId), 15_000);
-  const running = row !== null && row.run !== 'idle';
-  const queue = queueOf(transcript);
   const messages = messagesOf(transcript);
-  const [limit, setLimit] = useState(DM_ROW_WINDOW);
-  const [earlierShown, setEarlierShown] = useState(false);
+  const queue = queueOf(transcript);
   // `limit` is in the count so a revealed page restores the held scroll position (hold()).
   const follow = useFollowBottom(messages.length + queue.length + limit, groups, null);
+  const chain = usePolledFetch<DirectChain>(buddy && directChainUrl(buddy.buddyId), 15_000);
   const generations = chain.data?.generations ?? [conversationId];
   const latest = generations.at(-1) ?? conversationId;
   useEffect(() => {
-    // Fix guard: wait for the new row before hiding older sidebar generations.
-    // Marking them during the POST collapsed the DM while the new row was still pending.
+    // Fix guard: wait for the new row before hiding older sidebar generations; marking them
+    // during the POST collapsed the DM while the new row was still pending.
     if (row === null || latest !== conversationId || chain.data === null) return;
-    for (const id of chain.data.generations.slice(0, -1)) {
+    for (const id of chain.data.generations.slice(0, -1))
       if (readConversation(id)?.done === false) setConversationDone(id, true);
-    }
   }, [row, latest, conversationId, chain.data]);
   // An earlier generation shows alone, with a way to the latest. The latest shows alone too until
   // "Show earlier chats" mounts (and so loads) the ones before it.
   const timeline = latest === conversationId ? generations : [conversationId];
   const firstShown = earlierShown ? 0 : timeline.length - 1;
-  const earlierButton =
-    firstShown > 0 ? (
-      <button type="button" className="channel-inline-action" onClick={() => setEarlierShown(true)}>
-        Show {firstShown} earlier {firstShown === 1 ? 'chat' : 'chats'}
-      </button>
-    ) : null;
-  const newChat = async (input: { config: ConversationConfig; message?: string }) => {
+  const detail = detailOf(transcript);
+  const config = detail?.config.config ?? null;
+  const summary = config ? modelSummary(config, catalog) : null;
+  const saving = command?.state.tag === 'sent';
+  const retryText = lastOwnerText(messages);
+  const newChat = async (
+    buddyId: string,
+    input: { config: ConversationConfig; message?: string }
+  ) => {
     const next = await startNewDirectChat(buddyId, input);
     await chain.refetch();
     follow.pin();
     onConversation(next);
   };
-  const detail = detailOf(transcript);
-  const config = detail?.config.config ?? null;
-  const configSaving = configCommand?.state.tag === 'sent';
-  const configError = configCommand?.state.tag === 'rejected' ? configCommand.state.message : null;
-  const refreshContextControl =
-    latest === conversationId && messages.length + queue.length > 0 && config !== null ? (
-      <button
-        type="button"
-        className="channel-inline-action"
-        title={`Start a fresh chat with ${buddyName} to save token cost. Saved Buddy memories carry forward; this chat remains above it.`}
-        onClick={() => void newChat({ config })}
-      >
-        Refresh context
-      </button>
-    ) : null;
-  const shownConfig = harnessDraft ?? config;
-  const modelControl = (
-    <button
-      type="button"
-      className="channel-dm-model channel-inline-action ui-truncate"
-      title="Set the default model for this DM and every @mention of this Buddy"
-      aria-label={`Default model for ${buddyName}: ${config ? modelSummary(config, catalog) : 'loading'}`}
-      aria-haspopup="dialog"
-      aria-expanded={modelOpen}
-      disabled={config === null}
-      onClick={() => setModelOpen(true)}
-    >
-      Model: {config ? modelSummary(config, catalog) : 'Loading'}
-      {configSaving ? ' …' : ''} ▾
-    </button>
-  );
   const closeModel = () => {
     setModelOpen(false);
     setHarnessDraft(null);
@@ -379,93 +230,123 @@ export function ChannelDm({
   const pickModel = (next: ConversationConfig) => {
     if (!detail || config === null) return;
     setDefaultError(null);
-    if (next.provider !== config.provider) {
-      setHarnessDraft(next);
-      return;
-    }
-    setHarnessDraft(null);
-    setConversationConfig({
-      conversationId,
-      expectedRevision: detail.config.revision,
-      patch: { kind: 'replace', config: next },
-    });
-    saveBuddyDefault(buddyId, next).catch((cause: unknown) => setDefaultError(errorText(cause)));
+    const otherHarness = buddy !== null && next.provider !== config.provider;
+    setHarnessDraft(otherHarness ? next : null);
+    if (otherHarness) return;
+    const patch = { kind: 'replace', config: next } as const;
+    setConversationConfig({ conversationId, expectedRevision: detail.config.revision, patch });
+    if (buddy)
+      saveBuddyDefault(buddy.buddyId, next).catch((cause: unknown) =>
+        setDefaultError(errorText(cause))
+      );
   };
-  const startConvoOnDraft = () => {
-    if (harnessDraft === null) return;
-    const next = harnessDraft;
-    saveBuddyDefault(buddyId, next)
-      .then(() => newChat({ config: next }))
-      .then(closeModel, (cause: unknown) => setDefaultError(errorText(cause)));
-  };
+  const note = (tone: 'info' | 'error', text: string | null | false) =>
+    text ? [{ tone, text }] : [];
+  const link = buddy && (
+    <CopyLinkButton className={f.link} path={buddy.linkPath} label="Copy link to DM" />
+  );
+  const actions = (
+    <>
+      {buddy && latest === conversationId && messages.length + queue.length > 0 && config && (
+        <button
+          type="button"
+          className="channel-inline-action"
+          title={`Start a fresh chat with ${name} to save token cost. Saved Buddy memories carry forward; this chat remains above it.`}
+          onClick={() => void newChat(buddy.buddyId, { config })}
+        >
+          Refresh context
+        </button>
+      )}
+      <button
+        type="button"
+        className="channel-dm-model channel-inline-action ui-truncate"
+        title={
+          buddy ? 'Set the default model for this DM and every @mention of this Buddy' : undefined
+        }
+        aria-label={
+          buddy ? `Default model for ${name}: ${summary ?? 'loading'}` : 'Buddy Builder model'
+        }
+        aria-haspopup="dialog"
+        aria-expanded={modelOpen}
+        disabled={config === null}
+        onClick={() => setModelOpen(true)}
+      >
+        Model: {summary ?? 'Loading'}
+        {saving && buddy ? ' …' : ''} ▾
+      </button>
+    </>
+  );
   return (
-    <section className={f.pane} aria-label={`Direct message with ${buddyName}`}>
-      <header className={f.header} style={frame === 'mobile' ? { flexWrap: 'wrap' } : undefined}>
+    <section
+      className={f.pane}
+      aria-label={buddy ? `Direct message with ${name}` : 'Buddy Builder conversation'}
+    >
+      <header className={f.header} style={mobile ? { flexWrap: 'wrap' } : undefined}>
         {backTo !== null && (
           <Link className="mobile-channel-header__back" to={backTo} aria-label="Back">
             ‹
           </Link>
         )}
-        <div className={f.heading} style={frame === 'mobile' ? { flex: 1 } : undefined}>
-          {frame === 'desktop' ? <h2>{buddyName}</h2> : <h1>{buddyName}</h1>}
+        <div className={f.heading} style={mobile ? { flex: 1 } : undefined}>
+          {mobile ? <h1>{name}</h1> : <h2>{name}</h2>}
         </div>
-        <BuddyAbout
-          buddyId={buddyId}
-          name={buddyName}
-          role={buddyRole}
-          facts={config ? [modelSummary(config, catalog)] : []}
-        />
-        {frame === 'mobile' && (
-          <CopyLinkButton className={f.link} path={linkPath} label="Copy link to DM" />
+        {buddy && (
+          <BuddyAbout
+            buddyId={buddy.buddyId}
+            name={name}
+            role={buddy.role}
+            facts={summary ? [summary] : []}
+          />
         )}
-        {frame === 'mobile' ? (
-          <div className="mobile-channel-header__dm-actions ui-row">
-            {refreshContextControl}
-            {modelControl}
-          </div>
+        {mobile && link}
+        {mobile ? (
+          <div className="mobile-channel-header__dm-actions ui-row">{actions}</div>
         ) : (
-          <>
-            {refreshContextControl}
-            {modelControl}
-            <CopyLinkButton className={f.link} path={linkPath} label="Copy link to DM" />
-          </>
+          actions
         )}
+        {!mobile && link}
       </header>
       {modelOpen && (
         <ConfigOverlay
-          presentation={frame === 'mobile' ? 'sheet' : 'popover'}
-          value={shownConfig}
+          presentation={mobile ? 'sheet' : 'popover'}
+          value={harnessDraft ?? config}
           onClose={closeModel}
           onChange={pickModel}
           holdOpen={harnessDraft !== null}
           picker={{
-            disabled: configSaving,
+            disabled: saving,
+            // A setup chat cannot change harness once it has started.
+            providerDisabled: buddy ? undefined : (row?.messageCount ?? 0) > 0,
             defaults: 'inline',
-            providerFilter: buddyHarness,
+            providerFilter: (id) =>
+              catalog?.providers.some((p) => p.id === id && p.supportsRequiredMcp) ?? false,
           }}
           notes={[
-            {
-              tone: 'info',
-              text: 'This is the default model for this DM and every @mention of this Buddy.',
-            },
-            ...(harnessDraft
-              ? [
-                  {
-                    tone: 'info' as const,
-                    text: 'Changing the harness clears this chat’s context and starts a new convo. Saved Buddy memory persists.',
-                  },
-                ]
-              : []),
-            ...(configSaving ? [{ tone: 'info' as const, text: 'Saving…' }] : []),
-            ...(configError ? [{ tone: 'error' as const, text: configError }] : []),
-            ...(defaultError ? [{ tone: 'error' as const, text: defaultError }] : []),
+            ...note(
+              'info',
+              buddy !== null &&
+                'This is the default model for this DM and every @mention of this Buddy.'
+            ),
+            ...note(
+              'info',
+              harnessDraft !== null &&
+                'Changing the harness clears this chat’s context and starts a new convo. Saved Buddy memory persists.'
+            ),
+            ...note('info', buddy !== null && saving && 'Saving…'),
+            ...note('error', command?.state.tag === 'rejected' && command.state.message),
+            ...note('error', defaultError),
           ]}
           actions={
+            buddy &&
             harnessDraft && (
               <button
                 type="button"
                 className="channel-composer-model-done"
-                onClick={startConvoOnDraft}
+                onClick={() =>
+                  saveBuddyDefault(buddy.buddyId, harnessDraft)
+                    .then(() => newChat(buddy.buddyId, { config: harnessDraft }))
+                    .then(closeModel, (cause: unknown) => setDefaultError(errorText(cause)))
+                }
               >
                 New convo
               </button>
@@ -479,35 +360,37 @@ export function ChannelDm({
             {bodies.error}
           </p>
         )}
-        {row === null ? (
-          <ChannelLoader label="Opening DM…" />
-        ) : (
-          <div className="channel-dm-timeline" ref={follow.contentRef}>
-            {timeline.slice(firstShown).map((id, index) => (
-              <DmGeneration
-                key={id}
-                conversationId={id}
-                previousId={firstShown + index > 0 ? timeline[firstShown + index - 1] : null}
-                frame={f}
-                buddyName={buddyName}
-                buddyNames={buddyNames}
-                tasks={tasks}
-                limit={id === conversationId ? limit : Number.POSITIVE_INFINITY}
-                scrollRef={follow.scrollRef}
-                onReachTop={() => {
-                  follow.hold();
-                  setLimit((current) => current + DM_ROW_WINDOW);
-                }}
-                top={earlierButton}
-                onRetryWithModel={
-                  id === conversationId && lastOwnerText(messages) !== null
-                    ? (next) => newChat({ config: next, message: lastOwnerText(messages)! })
-                    : undefined
-                }
-              />
-            ))}
-          </div>
-        )}
+        <div className="channel-dm-timeline" ref={follow.contentRef}>
+          {timeline.slice(firstShown).map((id, index) => (
+            <DmGeneration
+              key={id}
+              conversationId={id}
+              previousId={firstShown + index > 0 ? timeline[firstShown + index - 1] : null}
+              shared={{ f, name, directory, scrollRef: follow.scrollRef }}
+              limit={id === conversationId ? limit : Number.POSITIVE_INFINITY}
+              onReachTop={() => {
+                follow.hold();
+                setLimit((n) => n + DM_ROW_WINDOW);
+              }}
+              top={
+                firstShown > 0 && (
+                  <button
+                    type="button"
+                    className="channel-inline-action"
+                    onClick={() => setEarlierShown(true)}
+                  >
+                    Show {firstShown} earlier {firstShown === 1 ? 'chat' : 'chats'}
+                  </button>
+                )
+              }
+              onRetryWithModel={
+                buddy && id === conversationId && retryText !== null
+                  ? (next) => newChat(buddy.buddyId, { config: next, message: retryText })
+                  : undefined
+              }
+            />
+          ))}
+        </div>
         {latest !== conversationId && (
           <button
             type="button"
@@ -521,26 +404,30 @@ export function ChannelDm({
       {composeShell(
         <DmComposer
           conversationId={conversationId}
-          placeholder={`Message ${buddyName}`}
-          submit={frame === 'desktop' ? 'enter' : 'button'}
+          placeholder={buddy ? `Message ${name}` : 'Describe the Buddy or team you need'}
+          submit={mobile ? 'button' : 'enter'}
           ready={row !== null}
-          running={running}
+          running={row !== null && row.run !== 'idle'}
           onSent={follow.pin}
-        />
+        />,
+        name
       )}
     </section>
   );
 }
 
+type Shared = {
+  f: (typeof FRAMES)[DmFrame];
+  name: string;
+  directory: WorkspaceDirectory;
+  scrollRef: RefObject<HTMLDivElement | null>;
+};
+
 function DmGeneration({
   conversationId,
   previousId,
-  frame,
-  buddyName,
-  buddyNames,
-  tasks,
+  shared: { f, name, directory, scrollRef },
   limit,
-  scrollRef,
   onReachTop,
   top,
   onRetryWithModel,
@@ -548,13 +435,9 @@ function DmGeneration({
   conversationId: string;
   /** The generation before this one; null for the first, which has no divider. */
   previousId: string | null;
-  frame: Frame;
-  buddyName: string;
-  buddyNames: Readonly<Record<string, string>>;
-  tasks: ReadonlyMap<string, ChannelTask>;
+  shared: Shared;
   /** Rows drawn from the end; Infinity draws every row. */
   limit: number;
-  scrollRef: RefObject<HTMLDivElement | null>;
   onReachTop(): void;
   /** Drawn above the rows once none are held back. */
   top: ReactNode;
@@ -563,11 +446,11 @@ function DmGeneration({
   useConversationBodies(conversationId);
   const groups = useAtomValue(groupsFamily(conversationId));
   const transcript = useAtomValue(transcriptFamily(conversationId));
-  const queue = queueOf(transcript);
-  const { catalog } = useProviderCatalog();
+  const stream = useAtomValue(streamFamily(conversationId));
   const generation = useAtomValue(rowFamily(conversationId));
-  const divider = previousId !== null;
-  const config = detailOf(transcript)?.config.config ?? null;
+  const { catalog } = useProviderCatalog();
+  const detail = detailOf(transcript);
+  const config = detail?.config.config ?? null;
   // The previous generation's detail alone (~1 KB): its config names the divider's harness change
   // without loading that chat's whole history.
   const before = usePolledFetch<ConversationDetail>(
@@ -579,11 +462,12 @@ function DmGeneration({
     config && before && (config.provider !== before.provider || summary(config) !== summary(before))
       ? `${config.provider} · ${summary(config)}`
       : null;
-  const attempt = detailOf(transcript)?.latestAttempt ?? null;
+  const cause = detail?.latestAttempt?.terminalCause;
+  const pending = generation !== null && generation.run !== 'idle';
   const rows = dmRows(
     groups,
-    queue,
-    divider && generation
+    queueOf(transcript),
+    previousId !== null && generation
       ? {
           at: new Date(generation.createdAt),
           label: changedTo
@@ -591,19 +475,87 @@ function DmGeneration({
             : 'Context refreshed · New chat',
         }
       : undefined,
-    config && attempt?.terminalCause === 'spawn_failed'
+    config && cause === 'spawn_failed'
       ? startFailureText(config.provider)
-      : attempt?.terminalCause === 'out_of_tokens'
+      : cause === 'out_of_tokens'
         ? 'This harness is out of tokens. Retry or choose another harness.'
-        : attempt?.terminalCause === 'provider_error'
+        : cause === 'provider_error'
           ? 'The provider could not complete this reply.'
           : undefined,
-    generation !== null && generation.run !== 'idle'
+    pending
   );
   const retryText = lastOwnerText(messagesOf(transcript));
-  const stream = useAtomValue(streamFamily(conversationId));
-  const pending = generation !== null && generation.run !== 'idle';
   const shown = tailRows(rows, limit);
+  const last = rows.at(-1);
+  const markdown = (row: Extract<DmRow, { body: unknown }>) => (
+    <ChannelMarkdown body={row.body} buddyNames={directory.buddyNames} tasks={directory.taskById} />
+  );
+  const view = (row: DmRow) => {
+    switch (row.kind) {
+      case 'day':
+        return (
+          <li key={row.key} className={f.day}>
+            <span>{row.label}</span>
+          </li>
+        );
+      case 'notice':
+        return (
+          <li key={row.key} className="channel-dm-notice">
+            {row.label}
+          </li>
+        );
+      case 'failure':
+        return (
+          <li key={row.key} className={f.continuation}>
+            <div className={f.content}>
+              <ReplyStatus
+                message={row.label}
+                pending={row.retrying}
+                retry={
+                  row === last && retryText !== null
+                    ? () => queueMessage(conversationId, retryText)
+                    : undefined
+                }
+              >
+                {row === last && config && onRetryWithModel && (
+                  <HarnessPicker
+                    label="Retry with model…"
+                    note="Choose another harness to retry your last message in a new chat. Saved Buddy memory carries forward."
+                    confirm="Retry"
+                    seed={null}
+                    excluded={config.provider}
+                    buddy
+                    placement="above"
+                    onConfirm={onRetryWithModel}
+                  />
+                )}
+              </ReplyStatus>
+            </div>
+          </li>
+        );
+      case 'lead': {
+        const author = row.author === 'buddy' ? name : 'You';
+        return (
+          <li key={row.key} className={f.lead}>
+            <BuddySigil className={f.avatar} name={author} />
+            <div className={f.content}>
+              <div className={f.meta}>
+                <span className={f.author}>{author}</span>
+                <time dateTime={row.at}>{clockTime(row.at)}</time>
+              </div>
+              {markdown(row)}
+            </div>
+          </li>
+        );
+      }
+      case 'continuation':
+        return (
+          <li key={row.key} className={f.continuation}>
+            <div className={f.content}>{markdown(row)}</div>
+          </li>
+        );
+    }
+  };
   return (
     <>
       {shown.length < rows.length ? (
@@ -617,129 +569,26 @@ function DmGeneration({
       ) : (
         top
       )}
-      {rows.length === 0 && !divider ? (
-        <p className={frame.note}>Send a message to start the conversation.</p>
+      {rows.length === 0 && previousId === null ? (
+        <p className={f.note}>Send a message to start the conversation.</p>
       ) : (
-        <ol className={frame.list}>
-          {shown.map((row) => (
-            <DmRowView
-              key={row.key}
-              row={row}
-              retry={
-                row.kind === 'failure' && row === rows.at(-1) && retryText !== null
-                  ? () => queueMessage(conversationId, retryText)
-                  : undefined
-              }
-              recovery={
-                row === rows.at(-1) && config && onRetryWithModel ? (
-                  <HarnessPicker
-                    label="Retry with model…"
-                    note="Choose another harness to retry your last message in a new chat. Saved Buddy memory carries forward."
-                    confirm="Retry"
-                    seed={null}
-                    excluded={config.provider}
-                    buddy
-                    placement="above"
-                    onConfirm={onRetryWithModel}
-                  />
-                ) : null
-              }
-              frame={frame}
-              name={
-                (row.kind === 'lead' || row.kind === 'continuation') && row.author === 'buddy'
-                  ? buddyName
-                  : 'You'
-              }
-              buddyNames={buddyNames}
-              tasks={tasks}
-            />
-          ))}
-        </ol>
+        <ol className={f.list}>{shown.map(view)}</ol>
       )}
       {pending &&
         stream.length === 0 &&
         !rows.some((row) => row.kind === 'failure' && row.retrying) && (
-          <p className={frame.note}>
+          <p className={f.note}>
             <TypingDots />
-            <span>{buddyName} is replying…</span>
+            <span>{name} is replying…</span>
           </p>
         )}
     </>
   );
 }
 
-function DmRowView({
-  row,
-  retry,
-  recovery,
-  frame,
-  name,
-  buddyNames,
-  tasks,
-}: {
-  row: DmRow;
-  retry?: () => Promise<unknown>;
-  recovery: ReactNode;
-  frame: Frame;
-  name: string;
-  buddyNames: Readonly<Record<string, string>>;
-  tasks: ReadonlyMap<string, ChannelTask>;
-}) {
-  switch (row.kind) {
-    case 'day':
-      return (
-        <li className={frame.day}>
-          <span>{row.label}</span>
-        </li>
-      );
-    case 'notice':
-      return <li className="channel-dm-notice">{row.label}</li>;
-    case 'failure':
-      return (
-        <li className={frame.continuation}>
-          <div className={frame.content}>
-            <ReplyStatus message={row.label} pending={row.retrying} retry={retry}>
-              {recovery}
-            </ReplyStatus>
-          </div>
-        </li>
-      );
-    case 'lead':
-      return (
-        <li className={frame.lead}>
-          <BuddySigil className={frame.avatar} name={name} />
-          <div className={frame.content}>
-            <div className={frame.meta}>
-              <span className={frame.author}>{name}</span>
-              <time dateTime={row.at}>{clockTime(row.at)}</time>
-            </div>
-            <ChannelMarkdown body={row.body} buddyNames={buddyNames} tasks={tasks} />
-          </div>
-        </li>
-      );
-    case 'continuation':
-      return (
-        <li className={frame.continuation}>
-          <div className={frame.content}>
-            <ChannelMarkdown body={row.body} buddyNames={buddyNames} tasks={tasks} />
-          </div>
-        </li>
-      );
-  }
-}
-
-const MAX_TEXTAREA_HEIGHT = 240;
-
 // The thread's chat box, sending into the DM conversation instead of posting to a channel. Same
 // field, attach and Send; attachments land as the image markdown a post uses.
-function DmComposer({
-  conversationId,
-  placeholder,
-  submit,
-  ready,
-  running,
-  onSent,
-}: {
+function DmComposer(props: {
   conversationId: string;
   placeholder: string;
   submit: ComposerSubmit;
@@ -747,26 +596,20 @@ function DmComposer({
   running: boolean;
   onSent(): void;
 }) {
+  const { conversationId, placeholder, running } = props;
   const [text, setText] = useState('');
   const [uploading, setUploading] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const draft = useConversationDraft({
     conversationId,
     textareaRef,
     controlled: true,
     autoFocus: false,
-    maxHeight: MAX_TEXTAREA_HEIGHT,
+    maxHeight: 240,
     onDraftLoaded: setText,
   });
-  // biome-ignore lint/correctness/useExhaustiveDependencies: text is the re-measure trigger
-  useLayoutEffect(() => {
-    const node = textareaRef.current;
-    if (!node) return;
-    node.style.height = 'auto';
-    node.style.height = `${Math.min(node.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
-  }, [text]);
+  useAutosize(textareaRef, text);
   const change = (next: string) => {
     setText(next);
     draft.setDraft(next);
@@ -783,19 +626,22 @@ function DmComposer({
       .catch((cause: unknown) => setProblem(errorText(cause)))
       .finally(() => setUploading((count) => count - 1));
   };
-  const send = (mode: 'queue' | 'interrupt' = 'queue') => {
+  const blocked = !props.ready || uploading > 0 || text.trim().length === 0;
+  const send = (mode: 'queue' | 'interrupt') => {
+    if (blocked) return;
     const body = text.trim();
-    if (!body || uploading > 0 || !ready) return;
     draft.clear();
     setText('');
     setProblem(null);
-    onSent();
-    const action = mode === 'interrupt' ? interruptAndSend : queueMessage;
-    action(conversationId, body).catch((cause: unknown) => {
-      setProblem(errorText(cause));
-      change(body);
-    });
+    props.onSent();
+    (mode === 'interrupt' ? interruptAndSend : queueMessage)(conversationId, body).catch(
+      (cause: unknown) => {
+        setProblem(errorText(cause));
+        change(body);
+      }
+    );
   };
+  const enter = props.submit === 'enter';
   return (
     <div className="channel-composer">
       <div className="channel-composer-field">
@@ -813,16 +659,15 @@ function DmComposer({
             upload(files);
           }}
           onKeyDown={(event) => {
-            if (submit !== 'enter') return;
-            if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey)
-              return;
+            const { nativeEvent, ctrlKey, metaKey, altKey, shiftKey, key } = event;
+            if (!enter || nativeEvent.isComposing || ctrlKey || metaKey || altKey) return;
             // Preserve Shift+Enter for multiline drafts; queueing must not consume it.
             // Guard: channel-dm.test.tsx and the read-only DM keyboard browser check.
-            if (event.key === 'Tab' && event.shiftKey) {
-              if (!text.trim() || !ready || uploading > 0) return;
+            if (key === 'Tab' && shiftKey) {
+              if (blocked) return;
               event.preventDefault();
               send('queue');
-            } else if (event.key === 'Enter' && !event.shiftKey) {
+            } else if (key === 'Enter' && !shiftKey) {
               event.preventDefault();
               send(running ? 'interrupt' : 'queue');
             }
@@ -830,44 +675,21 @@ function DmComposer({
         />
       </div>
       <div className="channel-composer-bar ui-row">
-        <button
-          type="button"
-          className="channel-composer-attach"
-          onClick={() => fileInputRef.current?.click()}
-          title="Attach images or video"
-          aria-label="Attach images or video"
-        >
-          +
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
+        <AttachButton
+          label="Attach images or video"
           accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime"
-          multiple
-          hidden
-          onChange={(event) => {
-            upload([...(event.target.files ?? [])]);
-            event.target.value = '';
-          }}
+          onFiles={upload}
         />
-        <span className="channel-composer-hint ui-truncate ui-muted">
-          {problem ? (
-            <span className="channel-composer-problem" role="alert">
-              {problem}
-            </span>
-          ) : uploading > 0 ? (
-            'Uploading…'
-          ) : null}
-        </span>
+        <ComposerHint problem={problem} uploading={uploading} />
         {running && (
           <button
             type="button"
             className="channel-inline-action"
             onClick={() => send('queue')}
-            disabled={!ready || uploading > 0 || text.trim().length === 0}
+            disabled={blocked}
             title="Send after the current reply finishes"
           >
-            {submit === 'enter' ? 'Queue · Shift+Tab' : 'Queue'}
+            {enter ? 'Queue · Shift+Tab' : 'Queue'}
           </button>
         )}
         <button
@@ -875,9 +697,9 @@ function DmComposer({
           className="channel-composer-send"
           onClick={() => send(running ? 'interrupt' : 'queue')}
           title={running ? 'Interrupt the current reply and send this message' : 'Send message'}
-          disabled={!ready || uploading > 0 || text.trim().length === 0}
+          disabled={blocked}
         >
-          {running ? (submit === 'enter' ? 'Interrupt · Enter' : 'Interrupt') : 'Send'}
+          {running ? (enter ? 'Interrupt · Enter' : 'Interrupt') : 'Send'}
         </button>
       </div>
     </div>

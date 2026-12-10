@@ -1,9 +1,14 @@
 import type { ConversationDetail } from '@unleashd/shared';
+import { useAtomValue } from 'jotai';
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { buddyRailFamily, channelRailFamily } from '../../atoms/channel-rail';
+import { listField } from '../../atoms/conversations';
+import { type PolledState, usePolledFetch } from '../../hooks/usePolledFetch';
 import { ActionTooltip } from './ActionTooltip';
 import { AuthorAvatar } from './BuddySigil';
+import { useNewBuddy } from './buddy-direct-actions';
+import { useArchivedChannels } from './ChannelArchive';
 import { ChannelAuthor, type OpenDm } from './ChannelAuthor';
 import { TypingDots } from './ChannelMarkdown';
 import { ChannelPostContent, EditedMark } from './ChannelPostContent';
@@ -14,16 +19,104 @@ import {
   type WorkspaceDirectory,
   authorName,
   clockTime,
+  isGroupDm,
   postPurposeLabel,
   postPurposeTag,
+  useWarmChannelPosts,
+  useWorkspaceInbox,
 } from './channel-data';
 import { channelLinkPath, postLink } from './channel-link';
-import type { Post, ThreadStat } from './types';
+import { GroupDmNotice } from './GroupDmNotice';
+import type { Buddy, Channel, ChannelUnread, Post, ThreadStat } from './types';
+import { WorkspaceTeamDialog } from './WorkspaceTeamForm';
 
-// The desktop transcript's rows, shared by the channel, thread, Task filter and Threads panes.
-// Where a row renders decides what its thread affordance does:
-// D = Channel(open a thread, show who is replying) ⊕ Thread(already inside one)
-//   ⊕ Task(the Task filter: posts from any channel, each linked into its own) ⊕ Card.
+// ── Shared by both shells (G3: mobile may import components/buddies/) ───────────────────────────
+
+/**
+ * One workspace's channels as both shells list them: the inbox, archived channels, the
+ * starred-first rail, and everything a channel route may open (public, DMs, then archived).
+ */
+export function useWorkspaceChannels(workspaceId: string) {
+  const inbox = useWorkspaceInbox(workspaceId);
+  const archived = useArchivedChannels(workspaceId).data ?? [];
+  const rail = useAtomValue(channelRailFamily(workspaceId));
+  useWarmChannelPosts(rail.channels);
+  const listed: ChannelUnread[] = [
+    ...rail.channels,
+    ...rail.direct,
+    ...archived.map((channel) => ({ channel, unread: 0 })),
+  ];
+  // The Home composer posts to #general; a workspace without one gets no composer.
+  const general = rail.channels.find(
+    ({ channel }) => channel.kind.type === 'public' && channel.kind.name === 'general'
+  );
+  const find = (id: string | null) => listed.find((entry) => entry.channel.id === id) ?? null;
+  return { inbox, archived, rail, find, generalChannelId: general?.channel.id ?? null };
+}
+
+/** The rail's New Buddy (a Builder chat; the team dialog when there are no Buddies yet). */
+export function useBuddyCreation(openDm: OpenDm, workspaceId: string, members: readonly Buddy[]) {
+  const newBuddy = useNewBuddy(openDm, workspaceId);
+  const [team, setTeam] = useState(false);
+  // The newest unfinished Buddy Builder chat, surfaced in the rail as "Creating buddy".
+  const creating = useAtomValue(listField('builders')).find((entry) => !entry.done);
+  const roster = useAtomValue(buddyRailFamily(members));
+  return {
+    state: newBuddy.state,
+    creating,
+    roster,
+    start: () => (members.length === 0 ? setTeam(true) : newBuddy.start()),
+    dialog: team && (
+      <WorkspaceTeamDialog workspaceId={workspaceId} onClose={() => setTeam(false)} />
+    ),
+  };
+}
+
+export function RefreshError(props: {
+  state: PolledState<unknown>;
+  what: string;
+  className?: string;
+}) {
+  const { state } = props;
+  return state.kind === 'failed' || state.kind === 'stale' ? (
+    <p className={props.className} role="alert">
+      {props.what} could not refresh: {state.error.message}
+    </p>
+  ) : null;
+}
+
+/** A group DM is read-only; an archived channel takes no posts; anything else gets `children`. */
+export function ChannelCompose({ channel, children }: { channel?: Channel; children: ReactNode }) {
+  if (channel && isGroupDm(channel.kind)) return <GroupDmNotice />;
+  return channel?.archivedAt ? null : children;
+}
+
+/** The data attributes every transcript row carries, in both shells. */
+// Only a Threads card tints this visit's new replies (`place.unread`).
+export const postAttrs = (post: Post, { linkedPostId, place }: AttrContext) => ({
+  'data-purpose': postPurposeTag(post),
+  'data-post-id': post.id,
+  'data-linked': post.id === linkedPostId ? 'true' : undefined,
+  'data-unread': place.kind === 'card' && place.unread?.has(post.id) ? 'true' : undefined,
+});
+type AttrContext = {
+  linkedPostId: string | null;
+  place: { kind: string; unread?: ReadonlySet<string> };
+};
+
+export function PostPurpose({ post, className }: { post: Post; className: string }) {
+  const label = postPurposeLabel(post);
+  return label === null ? null : (
+    <span className={className} data-purpose={postPurposeTag(post)}>
+      {label}
+    </span>
+  );
+}
+
+// ── Desktop rows: the channel, thread, Task filter and Threads panes ────────────────────────────
+
+// Where a row renders decides its thread affordance: D = Channel(open a thread, who is replying)
+// ⊕ Thread(already inside one) ⊕ Task(posts from any channel, linked to their own) ⊕ Card.
 export type RowPlace =
   | {
       kind: 'channel';
@@ -47,9 +140,8 @@ export type RowContext = {
   place: RowPlace;
 };
 
-// Instance label: which conversation, of possibly several running as the same
-// Buddy, wrote the post. A link only when the client still holds the thread
-// (AGENTS.md: "open this conversation" affordances are availability-checked).
+// Which conversation, of several running as one Buddy, wrote the post. A link only when the
+// client still holds the thread (AGENTS.md: open affordances are availability-checked).
 function InstanceTag({
   conversationId,
   available,
@@ -74,14 +166,13 @@ function InstanceTag({
     const modelName = model.mode === 'explicit' ? model.modelId : resolved?.modelId;
     const effort = reasoning.mode === 'explicit' ? reasoning.effort : resolved?.reasoningEffort;
     const observed = detail.data?.latestTurn.observedModel;
-    const facts = [
+    text = [
       'Conversation settings',
       `Harness · ${provider}`,
       `Model · ${modelName ?? 'Provider default'}${model.mode === 'default' && modelName ? ' (default)' : ''}`,
       `Effort · ${reasoning.mode === 'disabled' ? 'Disabled' : (effort ?? 'Provider default')}${reasoning.mode === 'default' && effort ? ' (default)' : ''}`,
-    ];
-    if (observed && observed !== modelName) facts.push(`Latest reported model · ${observed}`);
-    text = facts.join('\n');
+      ...(observed && observed !== modelName ? [`Latest reported model · ${observed}`] : []),
+    ].join('\n');
   }
   const trigger = {
     className: 'channel-browser-instance ui-muted',
@@ -105,66 +196,34 @@ function InstanceTag({
   );
 }
 
-function PostPurpose({ post }: { post: Post }) {
-  const label = postPurposeLabel(post);
-  return label === null ? null : (
-    <span className="channel-browser-purpose" data-purpose={postPurposeTag(post)}>
-      {label}
-    </span>
-  );
-}
-
-// In the Task filter a row may come from any channel: name it, linked to the
-// post in its own channel (the permalink opens the thread when it is a reply).
-function PostChannel({ post, context }: { post: Post; context: RowContext }) {
-  switch (context.place.kind) {
-    case 'channel':
-    case 'thread':
-    case 'card':
-      return null;
-    case 'task':
-      return (
+// The Task filter names each post's channel, linked to the post in its own channel; a reply also
+// sent to the channel names the thread it belongs to.
+function PostMeta({ post, context }: { post: Post; context: RowContext }) {
+  const { place } = context;
+  const broadcast = post.broadcast && post.rootId !== undefined;
+  return (
+    <>
+      {broadcast && place.kind === 'task' && (
+        <span className="channel-browser-instance ui-muted">replied to a thread</span>
+      )}
+      {broadcast && place.kind === 'channel' && (
+        <button
+          type="button"
+          className="channel-browser-instance channel-browser-broadcast ui-muted"
+          onClick={() => place.openThread(post.rootId as string)}
+        >
+          replied to a thread
+        </button>
+      )}
+      {place.kind === 'task' && (
         <Link
           className="channel-browser-instance ui-muted"
           to={channelLinkPath(context.workspaceId, postLink(post))}
         >
-          {context.place.channelNames.get(post.channelId) ?? 'another channel'}
+          {place.channelNames.get(post.channelId) ?? 'another channel'}
         </Link>
-      );
-  }
-}
-
-// A reply also sent to the channel ("Also send to #channel") names the thread it belongs to.
-function BroadcastOrigin({ post, context }: { post: Post; context: RowContext }) {
-  const rootId = post.rootId;
-  if (!post.broadcast || rootId === undefined) return null;
-  switch (context.place.kind) {
-    case 'thread':
-    case 'card':
-      return null;
-    case 'task':
-      return <span className="channel-browser-instance ui-muted">replied to a thread</span>;
-    case 'channel': {
-      const place = context.place;
-      return (
-        <button
-          type="button"
-          className="channel-browser-instance channel-browser-broadcast ui-muted"
-          onClick={() => place.openThread(rootId)}
-        >
-          replied to a thread
-        </button>
-      );
-    }
-  }
-}
-
-function PostMeta({ post, context }: { post: Post; context: RowContext }) {
-  return (
-    <>
-      <BroadcastOrigin post={post} context={context} />
-      <PostChannel post={post} context={context} />
-      <PostPurpose post={post} />
+      )}
+      <PostPurpose post={post} className="channel-browser-purpose" />
     </>
   );
 }
@@ -178,101 +237,47 @@ export function Replying({ text }: { text: string }) {
   );
 }
 
-// "N replies · Last reply 10:42" under a thread root in the channel, bold with
-// a dot while it has replies the owner has not read, plus the live replying
-// indicator. The T11 migration dropped the count (the API had none); T22.
-function ThreadSummary({ post, context }: { post: Post; context: RowContext }) {
-  switch (context.place.kind) {
-    case 'thread':
-    case 'task':
-    case 'card':
-      return null;
-    case 'channel': {
-      const place = context.place;
-      const replying = place.responding.get(post.id);
-      const stat = place.threads.get(post.id);
-      if (stat === undefined && replying === undefined) return null;
-      const unread = place.unreadThreads.has(post.id);
-      return (
-        <div className="channel-browser-thread-summary ui-row">
-          {stat === undefined ? (
-            <button type="button" onClick={() => place.openThread(post.id)}>
-              <strong>Open thread</strong>
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-unread={unread || undefined}
-              onClick={() => place.openThread(post.id)}
-            >
-              {unread && (
-                <span
-                  className="channel-browser-thread-unread"
-                  role="img"
-                  aria-label="New replies"
-                />
-              )}
-              <strong>
-                {stat.replies} {stat.replies === 1 ? 'reply' : 'replies'}
-              </strong>
-              <span>Last reply {clockTime(stat.lastReplyAt)}</span>
-            </button>
-          )}
-          {replying !== undefined && <Replying text={replying} />}
-        </div>
-      );
-    }
-  }
-}
-
-function ReplyIcon() {
+// "N replies · Last reply 10:42" under a channel root, bold with a dot while it has unread
+// replies, plus the live replying indicator (T22).
+function ThreadSummary({ post, context: { place } }: { post: Post; context: RowContext }) {
+  if (place.kind !== 'channel') return null;
+  const replying = place.responding.get(post.id);
+  const stat = place.threads.get(post.id);
+  if (stat === undefined && replying === undefined) return null;
+  const unread = place.unreadThreads.has(post.id);
   return (
-    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-      <path
-        d="M2.5 4.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7l-3 2.5v-2.5h0a2 2 0 0 1-1.5-2z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-      />
-    </svg>
+    <div className="channel-browser-thread-summary ui-row">
+      {stat === undefined ? (
+        <button type="button" onClick={() => place.openThread(post.id)}>
+          <strong>Open thread</strong>
+        </button>
+      ) : (
+        <button
+          type="button"
+          data-unread={unread || undefined}
+          onClick={() => place.openThread(post.id)}
+        >
+          {unread && (
+            <span className="channel-browser-thread-unread" role="img" aria-label="New replies" />
+          )}
+          <strong>
+            {stat.replies} {stat.replies === 1 ? 'reply' : 'replies'}
+          </strong>
+          <span>Last reply {clockTime(stat.lastReplyAt)}</span>
+        </button>
+      )}
+      {replying !== undefined && <Replying text={replying} />}
+    </div>
   );
 }
 
-function ReplyAction({ post, context }: { post: Post; context: RowContext }) {
-  switch (context.place.kind) {
-    case 'thread':
-    case 'task':
-    case 'card':
-      return null;
-    case 'channel': {
-      const place = context.place;
-      return (
-        <button
-          type="button"
-          className="channel-browser-message-action"
-          onClick={() => place.openThread(post.rootId ?? post.id)}
-          title="Reply in thread"
-          aria-label="Reply in thread"
-        >
-          <ReplyIcon />
-        </button>
-      );
-    }
-  }
-}
-
-// Slack's hover toolbar: a small floating group pinned to the message's
-// top-right corner, straddling its top edge so it never covers the text.
+// Slack's hover toolbar, pinned to the message's top-right corner, straddling its top edge.
 function MessageActions({
   post,
   context,
   hostRef,
-}: {
-  post: Post;
-  context: RowContext;
-  hostRef: (element: HTMLElement | null) => void;
-}) {
+}: RowProps & { hostRef(el: HTMLElement | null): void }) {
+  const { place } = context;
   return (
     <div
       className="channel-browser-message-actions"
@@ -281,7 +286,25 @@ function MessageActions({
       ref={hostRef}
     >
       <ConversationEye post={post} className="channel-browser-message-action" linkState={null} />
-      <ReplyAction post={post} context={context} />
+      {place.kind === 'channel' && (
+        <button
+          type="button"
+          className="channel-browser-message-action"
+          onClick={() => place.openThread(post.rootId ?? post.id)}
+          title="Reply in thread"
+          aria-label="Reply in thread"
+        >
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <path
+              d="M2.5 4.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7l-3 2.5v-2.5h0a2 2 0 0 1-1.5-2z"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      )}
       <CopyLinkButton
         className="channel-browser-message-action"
         path={channelLinkPath(context.workspaceId, postLink(post))}
@@ -291,73 +314,65 @@ function MessageActions({
   );
 }
 
-function PostBody({
+type RowProps = { post: Post; context: RowContext };
+
+function PostRow({
   post,
   context,
-  toolsHost,
-}: {
-  post: Post;
-  context: RowContext;
-  toolsHost: HTMLElement | null;
-}) {
-  return <ChannelPostContent post={post} directory={context.directory} toolsHost={toolsHost} />;
-}
-
-function rowUnread(post: Post, context: RowContext): 'true' | undefined {
-  switch (context.place.kind) {
-    case 'card':
-      return context.place.unread.has(post.id) ? 'true' : undefined;
-    case 'channel':
-    case 'thread':
-    case 'task':
-      return undefined;
-  }
-}
-
-export function LeadRow({
-  post,
-  context,
+  lead,
   children,
-}: {
-  post: Post;
-  context: RowContext;
-  children?: ReactNode;
-}) {
+}: RowProps & { lead: boolean; children?: ReactNode }) {
   const [toolsHost, setToolsHost] = useState<HTMLElement | null>(null);
+  const time = (className?: string) => (
+    <time
+      className={className}
+      dateTime={post.createdAt}
+      title={new Date(post.createdAt).toLocaleString()}
+    >
+      {clockTime(post.createdAt)}
+    </time>
+  );
+  const { buddyNames } = context.directory;
   return (
     <li
-      className="channel-browser-message channel-browser-message--lead"
-      data-purpose={postPurposeTag(post)}
-      data-post-id={post.id}
-      data-linked={post.id === context.linkedPostId ? 'true' : undefined}
-      data-unread={rowUnread(post, context)}
+      className={`channel-browser-message channel-browser-message--${lead ? 'lead' : 'continuation'}`}
+      {...postAttrs(post, context)}
     >
-      <AuthorAvatar
-        author={post.author}
-        className="channel-browser-avatar"
-        name={authorName(post.author, context.directory.buddyNames)}
-      />
+      {lead ? (
+        <AuthorAvatar
+          author={post.author}
+          className="channel-browser-avatar"
+          name={authorName(post.author, buddyNames)}
+        />
+      ) : (
+        time('channel-browser-gutter-time ui-muted')
+      )}
       <div className="channel-browser-message-content">
-        <div className="channel-browser-message-heading">
-          <ChannelAuthor
-            className="channel-browser-author"
-            author={post.author}
-            buddyNames={context.directory.buddyNames}
-            openDm={context.openDm}
-          />
-          {post.conversationId && (
-            <InstanceTag
-              conversationId={post.conversationId}
-              available={context.availableConversationIds.has(post.conversationId)}
+        {lead ? (
+          <div className="channel-browser-message-heading">
+            <ChannelAuthor
+              className="channel-browser-author"
+              author={post.author}
+              buddyNames={buddyNames}
+              openDm={context.openDm}
             />
-          )}
-          <time dateTime={post.createdAt} title={new Date(post.createdAt).toLocaleString()}>
-            {clockTime(post.createdAt)}
-          </time>
-          <EditedMark post={post} />
-          <PostMeta post={post} context={context} />
-        </div>
-        <PostBody post={post} context={context} toolsHost={toolsHost} />
+            {post.conversationId && (
+              <InstanceTag
+                conversationId={post.conversationId}
+                available={context.availableConversationIds.has(post.conversationId)}
+              />
+            )}
+            {time()}
+            <EditedMark post={post} />
+            <PostMeta post={post} context={context} />
+          </div>
+        ) : (
+          <span className="channel-browser-inline-meta">
+            <EditedMark post={post} />
+            <PostMeta post={post} context={context} />
+          </span>
+        )}
+        <ChannelPostContent post={post} directory={context.directory} toolsHost={toolsHost} />
         <ThreadSummary post={post} context={context} />
         {children}
       </div>
@@ -366,76 +381,35 @@ export function LeadRow({
   );
 }
 
-function ContinuationRow({ post, context }: { post: Post; context: RowContext }) {
-  const [toolsHost, setToolsHost] = useState<HTMLElement | null>(null);
-  return (
-    <li
-      className="channel-browser-message channel-browser-message--continuation"
-      data-purpose={postPurposeTag(post)}
-      data-post-id={post.id}
-      data-linked={post.id === context.linkedPostId ? 'true' : undefined}
-      data-unread={rowUnread(post, context)}
-    >
-      <time
-        className="channel-browser-gutter-time ui-muted"
-        dateTime={post.createdAt}
-        title={new Date(post.createdAt).toLocaleString()}
-      >
-        {clockTime(post.createdAt)}
-      </time>
-      <div className="channel-browser-message-content">
-        <span className="channel-browser-inline-meta">
-          <EditedMark post={post} />
-          <PostMeta post={post} context={context} />
-        </span>
-        <PostBody post={post} context={context} toolsHost={toolsHost} />
-        <ThreadSummary post={post} context={context} />
-      </div>
-      <MessageActions post={post} context={context} hostRef={setToolsHost} />
-    </li>
-  );
-}
+export const LeadRow = (props: RowProps & { children?: ReactNode }) => <PostRow {...props} lead />;
 
-function DayRow({ label }: { label: string }) {
-  return (
-    <li className="channel-browser-day ui-row" aria-label={label}>
-      <span>{label}</span>
-    </li>
-  );
-}
-
-// Slack's "New messages" line, above the first post the owner had not read
-// when they opened the channel (T22). The day divider's rule, in red.
-function NewMessagesRow() {
-  return (
-    <li
-      className="channel-browser-day channel-browser-new-messages ui-row"
-      aria-label="New messages"
-    >
-      <span>New messages</span>
-    </li>
-  );
-}
-
-export function renderRows(
-  rows: readonly ChannelRow[],
-  context: RowContext,
-  firstUnread: string | null
-) {
-  return rows.flatMap((row) =>
-    row.kind !== 'day' && row.post.id === firstUnread
-      ? [<NewMessagesRow key="new-messages" />, renderRow(row, context)]
-      : [renderRow(row, context)]
-  );
-}
+// Slack's "New messages" line above the first post unread on arrival (T22): the day rule, in red.
+const dayRow = (key: string, label: string, extra = '') => (
+  <li key={key} className={`channel-browser-day${extra} ui-row`} aria-label={label}>
+    <span>{label}</span>
+  </li>
+);
 
 export function renderRow(row: ChannelRow, context: RowContext) {
   switch (row.kind) {
     case 'day':
-      return <DayRow key={row.key} label={row.label} />;
+      return dayRow(row.key, row.label);
     case 'lead':
-      return <LeadRow key={row.key} post={row.post} context={context} />;
     case 'continuation':
-      return <ContinuationRow key={row.key} post={row.post} context={context} />;
+      return <PostRow key={row.key} post={row.post} context={context} lead={row.kind === 'lead'} />;
   }
 }
+
+export const renderRows = (
+  rows: readonly ChannelRow[],
+  context: RowContext,
+  firstUnread: string | null
+) =>
+  rows.flatMap((row) =>
+    row.kind !== 'day' && row.post.id === firstUnread
+      ? [
+          dayRow('new-messages', 'New messages', ' channel-browser-new-messages'),
+          renderRow(row, context),
+        ]
+      : [renderRow(row, context)]
+  );
