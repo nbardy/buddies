@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { buddyWrite, postToBuddyDm } from './api';
 import { actorName } from './BuddyTaskComments';
+import { inboxUrl } from './channel-data';
 import type {
   Actor,
   ChannelPage,
@@ -12,9 +13,6 @@ import type {
   ThreadStat,
 } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
-
-export const inboxUrl = (workspaceId: string): string =>
-  `/api/buddies/workspaces/${encodeURIComponent(workspaceId)}/inbox`;
 
 const channelPostsUrl = (channelId: string): string =>
   `/api/buddies/channels/${encodeURIComponent(channelId)}/posts?limit=50`;
@@ -42,32 +40,62 @@ const REQUEST_LABEL: { [K in Post['request']['state']]: string | null } = {
   failed: 'Failed',
 };
 
-function AnswerForm({ request, refresh }: { request: Post; refresh: () => Promise<void> }) {
+const Failed = ({ error }: { error: Error }) => (
+  <p className="buddy-panel__error" role="alert">
+    {error.message}
+  </p>
+);
+
+/**
+ * One textarea, its submit button and the write's error: the answer, reply, DM and
+ * post-as-Buddy forms. `before`/`after` are the extra fields on either side of the text;
+ * the text clears once `send` succeeds.
+ */
+function DraftForm({
+  text,
+  placeholder,
+  rows = 3,
+  submit,
+  send,
+  refresh,
+  ready = true,
+  label,
+  before,
+  after,
+}: {
+  text: string;
+  placeholder: string;
+  rows?: number;
+  submit: string;
+  send: (body: string) => Promise<unknown>;
+  refresh: () => Promise<void>;
+  ready?: boolean;
+  label?: string;
+  before?: ReactNode;
+  after?: ReactNode;
+}) {
   const [body, setBody] = useState('');
   const action = useBuddyAction(refresh);
   return (
     <form
       className="buddy-panel__form"
+      aria-label={label}
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run('answer', () =>
-          buddyWrite(
-            'channel.post',
-            { channelId: request.channelId },
-            { body, answers: request.id }
-          )
-        );
+        void action.run('send', () => send(body)).then((ok) => ok && setBody(''));
       }}
     >
+      {before}
       <textarea
-        aria-label="Answer"
-        rows={3}
-        placeholder="Your answer"
+        aria-label={text}
+        rows={rows}
+        placeholder={placeholder}
         value={body}
         onChange={(event) => setBody(event.target.value)}
       />
-      <button type="submit" disabled={action.busy || !body.trim()}>
-        Send answer
+      {after}
+      <button type="submit" disabled={action.busy || !ready || !body.trim()}>
+        {submit}
       </button>
       <ActionError state={action.state} />
     </form>
@@ -75,39 +103,25 @@ function AnswerForm({ request, refresh }: { request: Post; refresh: () => Promis
 }
 
 function SendForm({ buddyId, refresh }: { buddyId: string; refresh: () => Promise<void> }) {
-  const [body, setBody] = useState('');
   const [request, setRequest] = useState(false);
-  const action = useBuddyAction(refresh);
   return (
-    <form
-      className="buddy-panel__form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void action
-          .run('send', () => postToBuddyDm(buddyId, { body, kind: request ? 'request' : 'inform' }))
-          .then((ok) => ok && setBody(''));
-      }}
-    >
-      <textarea
-        aria-label="Message"
-        rows={3}
-        placeholder="Message this Buddy"
-        value={body}
-        onChange={(event) => setBody(event.target.value)}
-      />
-      <label className="buddy-panel__check">
-        <input
-          type="checkbox"
-          checked={request}
-          onChange={(event) => setRequest(event.target.checked)}
-        />
-        Ask for an answer
-      </label>
-      <button type="submit" disabled={action.busy || !body.trim()}>
-        Send
-      </button>
-      <ActionError state={action.state} />
-    </form>
+    <DraftForm
+      text="Message"
+      placeholder="Message this Buddy"
+      submit="Send"
+      refresh={refresh}
+      send={(body) => postToBuddyDm(buddyId, { body, kind: request ? 'request' : 'inform' })}
+      after={
+        <label className="buddy-panel__check">
+          <input
+            type="checkbox"
+            checked={request}
+            onChange={(event) => setRequest(event.target.checked)}
+          />
+          Ask for an answer
+        </label>
+      }
+    />
   );
 }
 
@@ -129,62 +143,47 @@ export function PostAsBuddyForm({
   );
   const [channelId, setChannelId] = useState('');
   const [purpose, setPurpose] = useState('standup');
-  const [body, setBody] = useState('');
-  const action = useBuddyAction(refresh);
   const target = channelId || channels[0]?.id || '';
   if (channels.length === 0) return null;
   return (
-    <form
-      className="buddy-panel__form"
-      aria-label="Post as this Buddy"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void action
-          .run('post', () =>
-            buddyWrite(
-              'channel.post',
-              { channelId: target },
-              {
-                asBuddyId: buddyId,
-                purpose: purpose.trim(),
-                body,
-              }
-            )
-          )
-          .then((ok) => ok && setBody(''));
-      }}
-    >
-      <label>
-        Channel
-        <select value={target} onChange={(event) => setChannelId(event.target.value)}>
-          {channels.map((channel) => (
-            <option key={channel.id} value={channel.id}>
-              #{channel.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Kind
-        <input
-          value={purpose}
-          maxLength={200}
-          placeholder="standup, handoff, announcement, decision"
-          onChange={(event) => setPurpose(event.target.value)}
-        />
-      </label>
-      <textarea
-        aria-label="Post"
-        rows={3}
-        placeholder="Post to the channel as this Buddy"
-        value={body}
-        onChange={(event) => setBody(event.target.value)}
-      />
-      <button type="submit" disabled={action.busy || !purpose.trim() || !body.trim()}>
-        Post as Buddy
-      </button>
-      <ActionError state={action.state} />
-    </form>
+    <DraftForm
+      label="Post as this Buddy"
+      text="Post"
+      placeholder="Post to the channel as this Buddy"
+      submit="Post as Buddy"
+      ready={Boolean(purpose.trim())}
+      refresh={refresh}
+      send={(body) =>
+        buddyWrite(
+          'channel.post',
+          { channelId: target },
+          { asBuddyId: buddyId, purpose: purpose.trim(), body }
+        )
+      }
+      before={
+        <>
+          <label>
+            Channel
+            <select value={target} onChange={(event) => setChannelId(event.target.value)}>
+              {channels.map((channel) => (
+                <option key={channel.id} value={channel.id}>
+                  #{channel.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Kind
+            <input
+              value={purpose}
+              maxLength={200}
+              placeholder="standup, handoff, announcement, decision"
+              onChange={(event) => setPurpose(event.target.value)}
+            />
+          </label>
+        </>
+      }
+    />
   );
 }
 
@@ -216,15 +215,9 @@ function PostBody({ post, names }: { post: Post; names: Readonly<Record<string, 
 /** A DM thread's replies (oldest first) and the owner's reply form; read only while open. */
 function ThreadReplies({ root, names }: { root: Post; names: Readonly<Record<string, string>> }) {
   const page = usePolledFetch<ThreadPage>(threadUrl(root.id), 0);
-  const [body, setBody] = useState('');
-  const action = useBuddyAction(page.refetch);
   return (
     <>
-      {page.kind === 'failed' && (
-        <p className="buddy-panel__error" role="alert">
-          {page.error.message}
-        </p>
-      )}
+      {page.kind === 'failed' && <Failed error={page.error} />}
       {page.data && (
         <ol className="buddy-post-list">
           {[...page.data.posts].reverse().map((reply) => (
@@ -234,33 +227,16 @@ function ThreadReplies({ root, names }: { root: Post; names: Readonly<Record<str
           ))}
         </ol>
       )}
-      <form
-        className="buddy-panel__form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void action
-            .run('reply', () =>
-              buddyWrite(
-                'channel.post',
-                { channelId: root.channelId },
-                { body, replyToId: root.id }
-              )
-            )
-            .then((ok) => ok && setBody(''));
-        }}
-      >
-        <textarea
-          aria-label="Reply"
-          rows={2}
-          placeholder="Reply in thread"
-          value={body}
-          onChange={(event) => setBody(event.target.value)}
-        />
-        <button type="submit" disabled={action.busy || !body.trim()}>
-          Reply
-        </button>
-        <ActionError state={action.state} />
-      </form>
+      <DraftForm
+        text="Reply"
+        rows={2}
+        placeholder="Reply in thread"
+        submit="Reply"
+        refresh={page.refetch}
+        send={(body) =>
+          buddyWrite('channel.post', { channelId: root.channelId }, { body, replyToId: root.id })
+        }
+      />
     </>
   );
 }
@@ -339,7 +315,21 @@ export function BuddyDirectPosts({
       {[...posts].reverse().map((post) => (
         <li key={post.id} data-request={post.request.state}>
           <PostBody post={post} names={names} />
-          {awaitingOwner.has(post.id) && <AnswerForm request={post} refresh={refresh} />}
+          {awaitingOwner.has(post.id) && (
+            <DraftForm
+              text="Answer"
+              placeholder="Your answer"
+              submit="Send answer"
+              refresh={refresh}
+              send={(body) =>
+                buddyWrite(
+                  'channel.post',
+                  { channelId: post.channelId },
+                  { body, answers: post.id }
+                )
+              }
+            />
+          )}
           <DmThread
             root={post}
             stat={threads.find((stat) => stat.rootId === post.id)}
@@ -385,11 +375,7 @@ function DirectChannel({
     case 'loading':
       return <p className="buddy-panel__empty">Loading messages…</p>;
     case 'failed':
-      return (
-        <p className="buddy-panel__error" role="alert">
-          {page.error.message}
-        </p>
-      );
+      return <Failed error={page.error} />;
     case 'ready':
     case 'stale':
       return (
@@ -431,11 +417,7 @@ export function BuddyMessages({
         <h2>Messages</h2>
       </div>
       <SendForm buddyId={buddyId} refresh={inbox.refetch} />
-      {inbox.kind === 'failed' && (
-        <p className="buddy-panel__error" role="alert">
-          {inbox.error.message}
-        </p>
-      )}
+      {inbox.kind === 'failed' && <Failed error={inbox.error} />}
       {(inbox.kind === 'loading' || inbox.kind === 'idle') && (
         <p className="buddy-panel__empty">Loading messages…</p>
       )}

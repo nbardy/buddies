@@ -26,7 +26,8 @@
   position: relative;
   margin-left: auto;
 }
-.buddy-detail-nav__more > summary::-webkit-details-marker {
+.buddy-detail-nav__more > summary::-webkit-details-marker,
+.task-line-menu > summary::-webkit-details-marker {
   display: none;
 }
 .buddy-detail-nav__menu {
@@ -90,7 +91,8 @@
   color: var(--text-secondary);
   font-size: var(--fs-2);
 }
-.buddy-thread-list__running {
+.buddy-thread-list__running,
+.buddy-dm__request {
   color: var(--accent-primary);
 }
 .buddy-thread-list__running::before {
@@ -110,7 +112,8 @@
 }
 .buddy-detail-nav a:focus-visible,
 .buddy-detail-nav summary:focus-visible,
-.buddy-thread-list__row:focus-visible {
+.buddy-thread-list__row:focus-visible,
+.buddy-page :where(button, summary, a):focus-visible {
   outline: 2px solid var(--accent-primary);
   outline-offset: 3px;
 }
@@ -142,14 +145,22 @@
 }
 .buddy-panel__title > span,
 .buddy-panel__hint,
-.buddy-panel__empty {
+.buddy-panel__empty,
+.buddy-page__back {
   color: var(--text-secondary);
   font-size: var(--fs-4);
 }
-.buddy-panel__heading {
-  margin: 12px 0 4px;
+.buddy-panel__heading,
+.buddy-panel__form label,
+.buddy-post-list__meta,
+.buddy-post-list__evidence,
+.buddy-run-list__what > span,
+.buddy-relations {
   color: var(--text-secondary);
   font-size: var(--fs-3);
+}
+.buddy-panel__heading {
+  margin: 12px 0 4px;
   font-weight: 600;
   text-transform: uppercase;
 }
@@ -169,18 +180,21 @@
 .buddy-panel__form label {
   display: grid;
   gap: var(--sp-2);
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
 }
-.buddy-panel__form input,
-.buddy-panel__form select,
-.buddy-panel__form textarea {
+/* Panel fields; a narrow page's other fields share the look at touch size (rule below,
+   which loses to this one inside a panel form on specificity, as before). */
+.buddy-panel__form :is(input, select, textarea),
+.buddy-page--narrow :where(input:not([type="checkbox"]), select, textarea) {
   min-height: 40px;
   padding: var(--sp-4) var(--sp-5);
   border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   background: var(--bg-raised-1);
   color: var(--text-emphasis);
+  font-family: inherit;
+  font-size: var(--fs-6);
+}
+.buddy-panel__form :is(input, select, textarea) {
   font: inherit;
   font-size: var(--fs-6);
 }
@@ -206,7 +220,10 @@
   color: var(--text-primary);
 }
 .buddy-panel__actions,
-.buddy-page-actions {
+.buddy-page-actions,
+.buddy-post-list__meta,
+.buddy-relations,
+.buddy-relations__reports {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -224,31 +241,20 @@
   padding: var(--sp-5) 0;
   border-bottom: 1px solid var(--border-subtle);
 }
-.buddy-post-list__meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-4);
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-}
 .buddy-post-list__meta strong {
   color: var(--text-bright);
 }
-.buddy-post-list__body {
+.buddy-post-list__body,
+.buddy-post-list__evidence {
   margin: 6px 0 0;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.buddy-post-list__body {
+  white-space: pre-wrap;
   line-height: 1.5;
 }
 .buddy-post-list__evidence {
-  margin: 6px 0 0;
   padding-left: var(--sp-7);
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-  overflow-wrap: anywhere;
-}
-.buddy-dm__request {
-  color: var(--accent-primary);
 }
 .buddy-run-list > li {
   display: flex;
@@ -262,24 +268,11 @@
   min-width: 0;
   font-size: var(--fs-4);
 }
-.buddy-run-list__what > span {
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-}
 .buddy-run-list__error {
   overflow-wrap: anywhere;
 }
 .buddy-relations {
-  display: flex;
-  flex-wrap: wrap;
   gap: var(--sp-3) var(--sp-7);
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-}
-.buddy-relations__reports {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-4);
 }
 
 /* Buddy page frame (BuddyPage.tsx), one view on both trees. `--wide` is the
@@ -307,8 +300,6 @@
   text-align: center;
 }
 .buddy-page__hero {
-  display: flex;
-  flex-direction: column;
   gap: var(--sp-3);
 }
 .buddy-page--wide .buddy-page__hero {
@@ -319,9 +310,7 @@
   align-self: flex-start;
   gap: var(--sp-3);
   min-height: 40px;
-  color: var(--text-secondary);
   text-decoration: none;
-  font-size: var(--fs-4);
 }
 .buddy-page__back:hover {
   color: var(--ai-bright);
@@ -361,7 +350,8 @@
 .buddy-page--narrow .buddy-page__avatar {
   display: none;
 }
-.buddy-page__copy {
+.buddy-page__copy,
+.task-line-copy {
   flex: 1;
   min-width: 0;
 }
@@ -376,14 +366,11 @@
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
 }
-.buddy-page__title > span {
+.buddy-page__title > .ui-badge {
   padding: var(--sp-1) var(--sp-2);
   color: var(--ai-bright);
   background: var(--ai-glow);
-  font-size: var(--fs-1);
-  font-weight: 700;
   letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 .buddy-page--narrow .buddy-detail-about > summary {
   min-height: 44px;
@@ -425,16 +412,6 @@
   max-width: 100%;
   min-height: 44px;
   padding: var(--sp-5) var(--sp-6);
-  border: 1px solid var(--border-default);
-  border-radius: var(--ui-radius);
-  background: var(--bg-raised-1);
-  color: var(--text-emphasis);
-  font-family: inherit;
-  font-size: var(--fs-6);
-}
-.buddy-page :where(button, summary, a):focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 3px;
 }
 
 .task-line-title {
@@ -442,18 +419,10 @@
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.task-line {
-  display: flex;
-  align-items: center;
-}
 /* The link is a .ui-choice (inline-flex, centred, min-width 0): only growth and gap differ. */
 .task-line > a.task-line-link[href] {
   flex: 1;
   gap: var(--sp-5);
-}
-.task-line-copy {
-  flex: 1;
-  min-width: 0;
 }
 .task-line-menu {
   position: relative;
@@ -461,11 +430,6 @@
 }
 .task-line-menu > summary {
   list-style: none;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-.task-line-menu > summary::-webkit-details-marker {
-  display: none;
 }
 .task-line-menu .buddy-panel__actions {
   display: grid;
@@ -478,6 +442,5 @@
 }
 [data-device="mobile"] .task-line-status {
   display: block;
-  color: var(--text-muted);
   font-size: var(--fs-2);
 }

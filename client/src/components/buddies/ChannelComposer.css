@@ -24,8 +24,6 @@
 .channel-composer-highlight,
 .channel-composer textarea {
   display: block;
-  width: 100%;
-  min-height: 42px;
   padding: var(--sp-6) var(--sp-7) var(--sp-2);
   border: 0;
   background: transparent;
@@ -41,6 +39,8 @@
 }
 .channel-composer textarea {
   position: relative;
+  width: 100%;
+  min-height: 42px;
   resize: none;
 }
 /* Picked @names are painted on the mirror. The textarea keeps the caret and
@@ -49,10 +49,8 @@
 .channel-composer-highlight {
   position: absolute;
   inset: 0;
-  width: auto;
   overflow: hidden;
   pointer-events: none;
-  min-height: 0;
 }
 .channel-composer-highlight mark {
   border-radius: 3px;
@@ -79,10 +77,13 @@
   gap: var(--sp-5);
   padding: var(--sp-2) var(--sp-4) var(--sp-4);
 }
-.channel-composer-attach {
-  padding: 0; /* the global button padding would crush this icon square */
+.channel-composer-attach,
+.channel-composer-picker-icon {
   display: grid;
   place-items: center;
+}
+.channel-composer-attach {
+  padding: 0; /* the global button padding would crush this icon square */
   width: 26px;
   height: 26px;
   border: 0;
@@ -131,14 +132,22 @@
 .channel-composer-problem {
   color: var(--theme-warning);
 }
-.channel-composer-send {
-  padding: var(--sp-3) var(--sp-7);
+/* The composer's text buttons: Send, the picker's Reset/Done, and inline actions. */
+.channel-composer-send,
+.channel-composer-model-actions button,
+.channel-inline-action {
   border: 0;
   border-radius: 7px;
-  background: var(--accent); /* enabled Send must not equal the composer fill */
-  color: var(--text-on-accent);
+  background: transparent;
+  color: var(--text-secondary);
   font: inherit;
   font-size: var(--fs-4);
+  cursor: pointer;
+}
+.channel-composer-send {
+  padding: var(--sp-3) var(--sp-7);
+  background: var(--accent); /* enabled Send must not equal the composer fill */
+  color: var(--text-on-accent);
   font-weight: 600;
 }
 .channel-composer-send:disabled {
@@ -146,19 +155,36 @@
   color: var(--text-muted);
   cursor: default;
 }
-.channel-composer-picker {
+.channel-composer-model-actions button:disabled,
+.channel-inline-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.channel-inline-action {
+  padding: var(--sp-2) var(--sp-6);
+  border: 1px solid var(--border-subtle);
+}
+.channel-composer-model-actions button {
+  min-height: 32px;
+  padding: var(--sp-3) var(--sp-6);
+  border-radius: var(--ui-radius);
+}
+.channel-composer-picker,
+.channel-composer-model {
   position: absolute;
-  inset: auto 0 calc(100% + 6px);
   z-index: 20;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--elev-3);
+}
+.channel-composer-picker {
+  inset: auto 0 calc(100% + 6px);
   display: grid;
   gap: var(--sp-1);
   max-height: 320px;
   padding: var(--sp-3);
   overflow-y: auto;
-  border: 1px solid var(--border-default);
   border-radius: 10px;
   background: var(--elev-surface-3);
-  box-shadow: var(--elev-3);
   list-style: none;
 }
 /* Home clipped upward suggestions; check-mention-placement.mjs guards below vs channel above. */
@@ -186,8 +212,6 @@
   color: var(--text-bright);
 }
 .channel-composer-picker-icon {
-  display: grid;
-  place-items: center;
   width: 22px;
   height: 22px;
   border-radius: 6px;
@@ -201,7 +225,6 @@
 /* Mention chips: one per Buddy the text mentions. Clicking opens the harness /
    model picker for that Buddy's reply. */
 .channel-composer-mentions {
-  display: flex;
   flex: 1;
   gap: var(--sp-3);
   min-width: 0;
@@ -265,19 +288,15 @@
   --channel-picker-surface: oklch(from var(--elev-surface-3) l calc(c * 0.15) h);
   --channel-picker-ink: color-mix(in srgb, var(--text-bright) 60%, var(--pole-fg-pop));
   --channel-picker-selection: color-mix(in srgb, var(--text-primary) 16%, transparent);
-  position: absolute;
   inset: auto 0 calc(100% + 8px) auto;
   width: min(100%, 420px);
   color: var(--text-bright);
-  z-index: 20;
   gap: var(--sp-3);
   max-height: min(80vh, 600px);
   padding: var(--sp-8);
   overflow: hidden;
-  border: 1px solid var(--border-default);
   border-radius: var(--ui-radius);
   background: var(--channel-picker-surface);
-  box-shadow: var(--elev-3);
 }
 .channel-composer-model-options {
   min-height: 0;
@@ -288,11 +307,15 @@
   gap: var(--sp-5);
   padding-bottom: var(--sp-4);
 }
+.channel-composer-model-title,
+.channel-composer-model-note,
+.channel-composer-model .config-picker__label {
+  color: var(--text-secondary);
+  font-size: var(--fs-2);
+}
 .channel-composer-model-title {
   min-width: 0;
   gap: var(--sp-1);
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
   line-height: 1.4;
 }
 .channel-composer-model-title strong {
@@ -302,8 +325,6 @@
 }
 .channel-composer-model .config-picker__label {
   margin: 10px 0 2px;
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
   font-weight: 500;
   letter-spacing: normal;
   text-transform: none;
@@ -387,8 +408,6 @@
 }
 .channel-composer-model-note {
   margin: 10px 0 0;
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
   line-height: 1.5;
 }
 .channel-composer-model-actions {
@@ -400,16 +419,6 @@
   padding-top: var(--sp-5);
   border-top: 1px solid var(--border-subtle);
 }
-.channel-composer-model-actions button {
-  min-height: 32px;
-  padding: var(--sp-3) var(--sp-6);
-  border: 0;
-  border-radius: var(--ui-radius);
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-4);
-}
 .channel-composer-model-actions .channel-composer-model-done {
   background: var(--text-bright);
   color: var(--bg-base);
@@ -417,21 +426,6 @@
 }
 [data-device="mobile"] .channel-composer-model .ui-choice.ui-choice {
   min-height: 44px;
-}
-.channel-inline-action {
-  padding: var(--sp-2) var(--sp-6);
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--fs-4);
-  cursor: pointer;
-}
-.channel-composer-model-actions button:disabled,
-.channel-inline-action:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 .channel-harness-picker--above {
   margin-top: var(--sp-3);

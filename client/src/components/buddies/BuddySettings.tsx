@@ -199,7 +199,7 @@ function ArchiveBuddy({ buddy }: { buddy: Buddy }) {
         docs and history are kept.
       </p>
       {confirming ? (
-        <div className="buddy-settings-actions">
+        <div className="buddy-settings-actions ui-row">
           <button type="button" disabled={action.busy} onClick={() => setConfirming(false)}>
             Cancel
           </button>

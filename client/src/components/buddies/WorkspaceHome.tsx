@@ -48,7 +48,7 @@ export function WorkspaceHome() {
     <div className="workspace-home">
       <nav className="workspace-home-nav ui-row" aria-label="Pages">
         {DESTINATIONS.map((destination) => (
-          <Link key={destination.to} to={destination.to}>
+          <Link key={destination.to} className="ui-muted" to={destination.to}>
             {destination.label}
           </Link>
         ))}
@@ -59,7 +59,7 @@ export function WorkspaceHome() {
           <div className="landing-aura" aria-hidden="true" />
           <h1>{empty ? 'Start your first workspace' : 'Where do you want to work?'}</h1>
           {empty && (
-            <p className="workspace-home-lede">
+            <p className="workspace-home-lede ui-muted">
               Pick a project folder, say what you are building, and we will staff a team of Buddies
               for it.
             </p>
@@ -69,7 +69,7 @@ export function WorkspaceHome() {
               {!empty && (
                 <button
                   type="button"
-                  className="workspace-home-close"
+                  className="workspace-home-close ui-control ui-muted"
                   aria-label="Close new workspace"
                   onClick={() => setParams({}, { replace: true })}
                 >
@@ -132,7 +132,10 @@ export function WorkspaceHome() {
 /** A tile (recent) and a list row share one markup; CSS lays out each variant. */
 function WorkspaceLink({ row, variant }: { row: WorkspaceHomeRow; variant: 'tile' | 'row' }) {
   return (
-    <Link className={`workspace-home-link workspace-home-${variant}`} to={channelsPath(row.id)}>
+    <Link
+      className={`workspace-home-link landing-card workspace-home-${variant}`}
+      to={channelsPath(row.id)}
+    >
       <WorkspaceEmblem className="workspace-home-icon" name={row.name} />
       <span className="workspace-home-copy ui-stack">
         <span className="workspace-home-name ui-truncate">{row.name}</span>

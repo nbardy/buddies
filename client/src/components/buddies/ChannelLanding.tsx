@@ -265,7 +265,7 @@ function TaskCard({
   const title = <span className="landing-project-title">{task.title}</span>;
   return (
     <li
-      className="landing-project ui-card ui-surface"
+      className="landing-project ui-card ui-surface ui-stack"
       data-status={task.status}
       data-pinned={entry.pinned}
     >
@@ -319,7 +319,7 @@ function ReorderMenu({ title, menu }: { title: string; menu: { earlier(): void; 
         ⋯
       </button>
       {open && (
-        <div className="landing-menu-list ui-surface" role="menu">
+        <div className="landing-menu-list ui-surface ui-stack" role="menu">
           <button type="button" role="menuitem" onClick={run(menu.earlier)}>
             Move earlier
           </button>
@@ -367,10 +367,10 @@ function WaitingOnYou({
         {shown.map((post) => (
           <li key={post.id}>
             <Link className="landing-request" to={channelLinkPath(workspaceId, postLink(post))}>
-              <span className="landing-request-from">
+              <span className="landing-request-from ui-inline-row ui-truncate">
                 {authorName(post.author, directory.buddyNames)}
               </span>
-              <span className="landing-request-body">{excerpt(post.body, 160)}</span>
+              <span className="landing-request-body ui-truncate">{excerpt(post.body, 160)}</span>
             </Link>
           </li>
         ))}

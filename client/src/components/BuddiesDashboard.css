@@ -9,15 +9,11 @@
 .buddies-dashboard--centered {
   display: grid;
   place-items: center;
-}
-
-.buddies-loading,
-.buddies-error {
-  padding: var(--sp-9);
   color: var(--text-secondary);
 }
 
 .buddies-error {
+  padding: var(--sp-9);
   color: var(--danger-bright);
 }
 
@@ -92,17 +88,6 @@
   color: var(--text-muted);
 }
 
-.buddies-directory-search .sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
 .buddies-directory-empty {
   display: block;
   margin: 0 0 16px;
@@ -126,9 +111,7 @@
   min-height: 330px;
   gap: 0;
   padding: 0;
-  overflow: hidden;
   background: var(--bg-card);
-  color: inherit;
   font: inherit;
   text-align: left;
   isolation: isolate;
@@ -330,7 +313,6 @@
 
 .buddy-directory-card--new {
   border: 1px dashed color-mix(in srgb, var(--ai) 55%, var(--border-subtle));
-  background: var(--bg-card);
 }
 
 .buddy-directory-card--new::before {

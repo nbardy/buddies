@@ -80,7 +80,7 @@ export function BuddyPage({
 
   return (
     <div className={frame}>
-      <header className="buddy-page__hero">
+      <header className="buddy-page__hero ui-stack">
         <Link to="/buddies" className="buddy-page__back ui-inline-row" aria-label="Back to Buddies">
           ← Buddies
         </Link>
@@ -92,7 +92,7 @@ export function BuddyPage({
             <div className="buddy-page__copy">
               <div className="buddy-page__title ui-row">
                 <h1>{buddy.name}</h1>
-                <span>{buddy.status}</span>
+                <span className="ui-badge">{buddy.status}</span>
               </div>
               <BuddyAbout
                 buddyId={buddy.id}

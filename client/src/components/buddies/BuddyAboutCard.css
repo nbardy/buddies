@@ -18,7 +18,6 @@
 }
 .buddy-about-card__facts,
 .buddy-about-card__doc-meta {
-  color: var(--text-muted);
   font-size: var(--fs-2);
 }
 .buddy-about-card__facts:empty {

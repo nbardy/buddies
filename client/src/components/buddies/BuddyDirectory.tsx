@@ -37,7 +37,6 @@ export function BuddyDirectory({
         </div>
         <div className="buddies-directory-tools ui-row">
           <label className="buddies-directory-search ui-row ui-card ui-muted">
-            <span className="sr-only">Search buddies</span>
             <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none">
               <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="1.5" />
               <line
@@ -52,6 +51,7 @@ export function BuddyDirectory({
             </svg>
             <input
               type="search"
+              aria-label="Search buddies"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Search buddies…"
@@ -70,7 +70,7 @@ export function BuddyDirectory({
       <div className="buddy-card-grid">
         <button
           type="button"
-          className="buddy-directory-card ui-stack ui-card buddy-directory-card--new"
+          className="buddy-directory-card ui-stack ui-card ui-surface buddy-directory-card--new"
           onClick={onNew}
           disabled={creating}
         >
@@ -93,7 +93,7 @@ export function BuddyDirectory({
             <button
               type="button"
               key={buddy.id}
-              className={`buddy-directory-card ui-stack ui-card buddy-directory-card--${visual}`}
+              className={`buddy-directory-card ui-stack ui-card ui-surface buddy-directory-card--${visual}`}
               onClick={() => onOpen(buddy.id)}
             >
               <span className="buddy-card-visual" aria-hidden="true">

@@ -168,15 +168,12 @@ export function TaskEditForm({
   );
 }
 
-export function TaskDetailBody({
+/** A task card's body in the channel overlay: criteria, subtasks, history and comments. */
+function TaskDetailBody({
   detail,
   names,
   refresh,
-  taskHref,
-  comments = true,
 }: {
-  taskHref?: (taskId: string) => string;
-  comments?: boolean;
   detail: TaskDetail;
   names: Readonly<Record<string, string>>;
   refresh: () => Promise<void>;
@@ -185,7 +182,7 @@ export function TaskDetailBody({
   const todos = byPosition(detail.children);
   return (
     <>
-      <details open={taskHref ? undefined : true}>
+      <details open>
         <summary>Details · done criteria, evidence and settings</summary>
         <p className="buddy-panel__criteria">
           <strong>Done when</strong> {task.doneCriteria}
@@ -204,38 +201,23 @@ export function TaskDetailBody({
       <ul className="buddy-task-list__todos">
         {todos.map((child, index) => (
           <li key={child.id} data-tone={TASK_STATUS[child.status].tone}>
-            <span aria-hidden="true">{TASK_STATUS[child.status].glyph}</span>{' '}
-            {taskHref ? <Link to={taskHref(child.id)}>{child.title}</Link> : child.title}
+            <span aria-hidden="true">{TASK_STATUS[child.status].glyph}</span> {child.title}
             {child.paused ? ' · Paused' : ''}
-            {taskHref ? (
-              <>
-                <span className="ui-muted"> · {TASK_STATUS[child.status].label}</span>
-                <details>
-                  <summary>Manage</summary>
-                  <TaskControls ordered={todos} index={index} refresh={refresh} />
-                </details>
-              </>
-            ) : (
-              <TaskControls ordered={todos} index={index} refresh={refresh} />
-            )}
+            <TaskControls ordered={todos} index={index} refresh={refresh} />
           </li>
         ))}
       </ul>
-      <details open={taskHref ? undefined : true}>
+      <details open>
         <summary>Add subtask</summary>
         <NewTaskForm ownerId={task.ownerId} parentId={task.id} label="todo" refresh={refresh} />
       </details>
-      <details open={taskHref ? undefined : true}>
+      <details open>
         <summary>Execution history · {detail.runs.length} runs</summary>
         <BuddyRunList runs={detail.runs} refresh={refresh} empty="No runs for this task yet." />
       </details>
-      {comments && (
-        <>
-          <h4 className="buddy-panel__heading">Comments</h4>
-          <BuddyTaskCommentForm channelId={detail.channel.id} refresh={refresh} />
-          <BuddyTaskCommentList comments={detail.comments} names={names} />
-        </>
-      )}
+      <h4 className="buddy-panel__heading">Comments</h4>
+      <BuddyTaskCommentForm channelId={detail.channel.id} refresh={refresh} />
+      <BuddyTaskCommentList comments={detail.comments} names={names} />
     </>
   );
 }
@@ -254,11 +236,7 @@ export function BuddyTaskPanel({
     case 'loading':
       return <p className="buddy-panel__empty">Loading comments…</p>;
     case 'failed':
-      return (
-        <p className="buddy-panel__error" role="alert">
-          {detail.error.message}
-        </p>
-      );
+      return <ActionError state={{ kind: 'failed', message: detail.error.message }} />;
     case 'ready':
     case 'stale':
       return <TaskDetailBody detail={detail.data} names={names} refresh={detail.refetch} />;
@@ -282,7 +260,7 @@ export function TaskRows({
       {ordered.map((task, index) => {
         const status = TASK_STATUS[task.status];
         return (
-          <li key={task.id} className="task-line">
+          <li key={task.id} className="task-line ui-row">
             <Link
               className="task-line-link ui-choice"
               to={
@@ -296,7 +274,9 @@ export function TaskRows({
               </span>
               <span className="task-line-copy">
                 <span className="task-line-title">{task.title}</span>
-                <span className="task-line-status">{task.paused ? 'Paused' : status.label}</span>
+                <span className="task-line-status ui-muted">
+                  {task.paused ? 'Paused' : status.label}
+                </span>
               </span>
               <span className="ui-badge">{task.paused ? 'Paused' : status.label}</span>
               <span className="ui-muted" aria-hidden="true">
@@ -304,7 +284,9 @@ export function TaskRows({
               </span>
             </Link>
             <details className="task-line-menu">
-              <summary aria-label={`Actions for ${task.title}`}>•••</summary>
+              <summary className="ui-muted ui-control" aria-label={`Actions for ${task.title}`}>
+                •••
+              </summary>
               <div className="ui-popover ui-popover--end">
                 <TaskControls ordered={ordered} index={index} refresh={refresh} />
               </div>

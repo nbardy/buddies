@@ -106,12 +106,12 @@ export function BuddyWorkspaceActivity() {
       </header>
 
       {(overview.kind === 'loading' || live.kind === 'loading') && (
-        <p className="buddy-workspace-state ui-card">Loading workspace activity…</p>
+        <p className="buddy-workspace-state ui-card ui-muted">Loading workspace activity…</p>
       )}
       {failed && (
         <div className="buddy-workspace-state ui-card buddy-workspace-state--error" role="alert">
           <p>{failed.error.message}</p>
-          <button type="button" onClick={failed.refetch}>
+          <button type="button" className="ui-card ui-control" onClick={failed.refetch}>
             Retry
           </button>
         </div>
@@ -127,10 +127,12 @@ export function BuddyWorkspaceActivity() {
                     {initials(member.name)}
                   </span>
                   <div className="buddy-workspace-identity">
-                    <Link to={`/buddies/${encodeURIComponent(member.id)}`}>{member.name}</Link>
-                    <span>{member.role}</span>
+                    <Link className="ui-truncate" to={`/buddies/${encodeURIComponent(member.id)}`}>
+                      {member.name}
+                    </Link>
+                    <span className="ui-muted">{member.role}</span>
                   </div>
-                  <span className="buddy-workspace-member-count">
+                  <span className="buddy-workspace-member-count ui-muted">
                     {own.length ? `${own.length} active` : 'Idle'}
                   </span>
                 </div>
@@ -146,7 +148,7 @@ export function BuddyWorkspaceActivity() {
                       />
                     ))
                   ) : (
-                    <p className="buddy-workspace-idle">Nothing running.</p>
+                    <p className="buddy-workspace-idle ui-muted">Nothing running.</p>
                   )}
                 </div>
               </article>

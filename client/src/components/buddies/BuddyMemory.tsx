@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { type UsePolledFetchResult, usePolledFetch } from '../../hooks/usePolledFetch';
 import { formatTimeAgo } from '../../utils/time';
@@ -37,6 +37,15 @@ const docUrl = (buddyId: string, kind: DocKind) =>
 type DocAddress = { scope: DocScope['kind']; scopeId?: string; name: string };
 const PORTABLE: DocAddress = { scope: 'buddy', name: '' };
 
+/** One doc on the page: where it lives and how it is introduced. */
+type DocTarget = {
+  buddyId: string;
+  kind: DocKind;
+  address: DocAddress;
+  label: string;
+  hint: string;
+};
+
 /** A stored doc's address. Buddy scope has no id; the others carry theirs. */
 export function addressOf(doc: Doc): DocAddress {
   switch (doc.scope.kind) {
@@ -69,6 +78,20 @@ const PORTABLE_DOC: { [K in PortableKind]: { label: string; hint: string } } = {
 
 const updatedAgo = (doc: Doc) => formatTimeAgo(new Date(doc.updatedAt));
 
+/** An instant as "3m ago", the full local time on hover. */
+const Ago = ({ at, prefix = '' }: { at: string; prefix?: string }) => (
+  <time dateTime={at} title={new Date(at).toLocaleString()}>
+    {prefix}
+    {formatTimeAgo(new Date(at))}
+  </time>
+);
+
+const Alert = ({ children }: { children: ReactNode }) => (
+  <p className="buddy-panel__error" role="alert">
+    {children}
+  </p>
+);
+
 /** A doc's saved revisions, newest first; read only while the disclosure is open. */
 function DocRevisions({ docId }: { docId: string }) {
   const revisions = usePolledFetch<DocRevision[]>(
@@ -80,11 +103,7 @@ function DocRevisions({ docId }: { docId: string }) {
     case 'loading':
       return <p className="buddy-panel__empty">Loading history…</p>;
     case 'failed':
-      return (
-        <p className="buddy-panel__error" role="alert">
-          {revisions.error.message}
-        </p>
-      );
+      return <Alert>{revisions.error.message}</Alert>;
     case 'ready':
     case 'stale':
       return <DocRevisionList revisions={revisions.data} />;
@@ -96,14 +115,9 @@ export function DocRevisionList({ revisions }: { revisions: readonly DocRevision
     <ol className="buddy-memory__history" aria-label="Revision history">
       {[...revisions].reverse().map((revision) => (
         <li key={revision.revision}>
-          <div className="buddy-memory__meta">
+          <div className="buddy-memory__meta ui-inline-row ui-muted">
             <strong>Revision {revision.revision}</strong>
-            <time
-              dateTime={revision.createdAt}
-              title={new Date(revision.createdAt).toLocaleString()}
-            >
-              {formatTimeAgo(new Date(revision.createdAt))}
-            </time>
+            <Ago at={revision.createdAt} />
             <span>{revision.author}</span>
           </div>
           <p className="buddy-memory__reason">{revision.reason}</p>
@@ -153,7 +167,9 @@ function DocReading({ content, hint }: { content: string; hint: string }) {
         <ol className="buddy-memory__timeline">
           {reading.entries.map((entry) => (
             <li key={entry.date}>
-              <time dateTime={entry.date}>{entry.label}</time>
+              <time className="ui-muted" dateTime={entry.date}>
+                {entry.label}
+              </time>
               <Prose body={entry.body} />
             </li>
           ))}
@@ -179,12 +195,7 @@ function BuddyDocEditor({
   refetch,
   onSaved,
   onCancel,
-}: {
-  buddyId: string;
-  kind: DocKind;
-  address: DocAddress;
-  label: string;
-  hint: string;
+}: DocTarget & {
   saved: Doc | null;
   refetch: () => Promise<void>;
   onSaved: (notice: string) => void;
@@ -319,22 +330,9 @@ function useAnchorScroll(anchor: string | undefined, loaded: boolean) {
  * editor, History opens the revision timeline. Mounted with a Buddy key so a
  * switched Buddy cannot inherit a draft.
  */
-function BuddyDoc({
-  buddyId,
-  kind,
-  address,
-  label,
-  hint,
-  anchor,
-}: {
-  buddyId: string;
-  kind: DocKind;
-  address: DocAddress;
-  label: string;
-  hint: string;
-  anchor?: string;
-}) {
-  const doc = usePolledFetch<Doc | null>(readUrl(buddyId, kind, address), 0);
+function BuddyDoc({ anchor, ...target }: DocTarget & { anchor?: string }) {
+  const { label, hint } = target;
+  const doc = usePolledFetch<Doc | null>(readUrl(target.buddyId, target.kind, target.address), 0);
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const loaded = doc.kind === 'ready' || doc.kind === 'stale';
@@ -346,21 +344,16 @@ function BuddyDoc({
       <header className="buddy-memory__head ui-row">
         <h3>{label}</h3>
         {doc.data && (
-          <span className="buddy-memory__meta">
+          <span className="buddy-memory__meta ui-inline-row ui-muted">
             <span>Revision {doc.data.revision}</span>
-            <time
-              dateTime={doc.data.updatedAt}
-              title={new Date(doc.data.updatedAt).toLocaleString()}
-            >
-              updated {updatedAgo(doc.data)}
-            </time>
+            <Ago at={doc.data.updatedAt} prefix="updated " />
             {author && <span>by {author}</span>}
           </span>
         )}
         {loaded && !editing && (
           <button
             type="button"
-            className="buddy-memory__edit"
+            className="buddy-memory__edit ui-card ui-control"
             onClick={() => {
               setNotice(null);
               setEditing(true);
@@ -370,27 +363,15 @@ function BuddyDoc({
           </button>
         )}
       </header>
-      {doc.kind === 'failed' && (
-        <p className="buddy-panel__error" role="alert">
-          {doc.error.message}
-        </p>
-      )}
-      {doc.kind === 'stale' && (
-        <p className="buddy-panel__error" role="alert">
-          Could not refresh: {doc.error.message}
-        </p>
-      )}
+      {doc.kind === 'failed' && <Alert>{doc.error.message}</Alert>}
+      {doc.kind === 'stale' && <Alert>Could not refresh: {doc.error.message}</Alert>}
       {(doc.kind === 'idle' || doc.kind === 'loading') && (
         <p className="buddy-panel__empty">Loading…</p>
       )}
       {loaded &&
         (editing ? (
           <BuddyDocEditor
-            buddyId={buddyId}
-            kind={kind}
-            address={address}
-            label={label}
-            hint={hint}
+            {...target}
             saved={doc.data}
             refetch={doc.refetch}
             onSaved={(text) => {
@@ -408,35 +389,34 @@ function BuddyDoc({
   );
 }
 
-/** One index row: the doc's name, revision and age, linking to its section. */
-function IndexLink({ buddyId, kind, hash }: { buddyId: string; kind: PortableKind; hash: string }) {
-  const doc = usePolledFetch<Doc | null>(readUrl(buddyId, kind, PORTABLE), 0);
+/** One index row, linking to its section. */
+function IndexRow({ anchor, label, meta }: { anchor: string; label: string; meta: ReactNode }) {
+  const { hash } = useLocation();
   return (
     <li>
-      <Link to={`#${kind}`} aria-current={hash === `#${kind}` ? 'location' : undefined}>
-        <span>{PORTABLE_DOC[kind].label}</span>
-        <small className="ui-muted">
-          {doc.data ? `r${doc.data.revision} · ${updatedAgo(doc.data)}` : '—'}
-        </small>
+      <Link to={`#${anchor}`} aria-current={hash === `#${anchor}` ? 'location' : undefined}>
+        <span>{label}</span>
+        <small className="ui-muted">{meta}</small>
       </Link>
     </li>
   );
 }
 
+/** A portable doc's index row: its revision and age. */
+function IndexLink({ buddyId, kind }: { buddyId: string; kind: PortableKind }) {
+  const doc = usePolledFetch<Doc | null>(readUrl(buddyId, kind, PORTABLE), 0);
+  const meta = doc.data ? `r${doc.data.revision} · ${updatedAgo(doc.data)}` : '—';
+  return <IndexRow anchor={kind} label={PORTABLE_DOC[kind].label} meta={meta} />;
+}
+
 function MemoryIndex({ buddyId, shared }: { buddyId: string; shared: readonly Doc[] | null }) {
-  const { hash } = useLocation();
   return (
     <nav className="buddy-memory__index" aria-label="Memory docs">
       <ol>
         {PORTABLE_KINDS.map((kind) => (
-          <IndexLink key={kind} buddyId={buddyId} kind={kind} hash={hash} />
+          <IndexLink key={kind} buddyId={buddyId} kind={kind} />
         ))}
-        <li>
-          <Link to="#shared" aria-current={hash === '#shared' ? 'location' : undefined}>
-            <span>Shared docs</span>
-            <small className="ui-muted">{shared ? shared.length : '—'}</small>
-          </Link>
-        </li>
+        <IndexRow anchor="shared" label="Shared docs" meta={shared ? shared.length : '—'} />
       </ol>
     </nav>
   );
@@ -548,11 +528,7 @@ function SharedDocs({
       <header className="buddy-memory__head ui-row">
         <h3>Shared docs</h3>
       </header>
-      {docs.kind === 'failed' && (
-        <p className="buddy-panel__error" role="alert">
-          {docs.error.message}
-        </p>
-      )}
+      {docs.kind === 'failed' && <Alert>{docs.error.message}</Alert>}
       {docs.data?.length === 0 && <p className="buddy-panel__empty">None yet.</p>}
       {docs.data && docs.data.length > 0 && (
         <div>
@@ -569,6 +545,17 @@ function SharedDocs({
   );
 }
 
+/** A portable doc (soul, working or long-term memory). Key it by Buddy and kind. */
+const PortableDoc = ({ buddyId, kind }: { buddyId: string; kind: PortableKind }) => (
+  <BuddyDoc
+    buddyId={buddyId}
+    kind={kind}
+    address={PORTABLE}
+    {...PORTABLE_DOC[kind]}
+    anchor={kind}
+  />
+);
+
 /**
  * The Buddy's portable docs (soul, working and long-term memory), then its shared docs,
  * behind a compact index. Every doc reads first and keeps its revision history.
@@ -581,15 +568,7 @@ export function BuddyMemory({ buddyId, workspaceId }: { buddyId: string; workspa
       <MemoryIndex buddyId={buddyId} shared={shared.data} />
       <div className="buddy-memory__docs">
         {PORTABLE_KINDS.map((kind) => (
-          <BuddyDoc
-            key={`${buddyId}:${kind}`}
-            buddyId={buddyId}
-            kind={kind}
-            address={PORTABLE}
-            label={PORTABLE_DOC[kind].label}
-            hint={PORTABLE_DOC[kind].hint}
-            anchor={kind}
-          />
+          <PortableDoc key={`${buddyId}:${kind}`} buddyId={buddyId} kind={kind} />
         ))}
         <SharedDocs buddyId={buddyId} workspaceId={workspaceId} docs={shared} />
       </div>
@@ -605,19 +584,10 @@ export function BuddyMemoryDoc({
   buddyId: string;
   kind: 'working' | 'long_term';
 }) {
-  const { label, hint } = PORTABLE_DOC[kind];
   return (
-    <section className="buddy-memory buddy-memory--single" aria-label={label}>
+    <section className="buddy-memory buddy-memory--single" aria-label={PORTABLE_DOC[kind].label}>
       <div className="buddy-memory__docs">
-        <BuddyDoc
-          key={`${buddyId}:${kind}`}
-          buddyId={buddyId}
-          kind={kind}
-          address={PORTABLE}
-          label={label}
-          hint={hint}
-          anchor={kind}
-        />
+        <PortableDoc key={`${buddyId}:${kind}`} buddyId={buddyId} kind={kind} />
       </div>
     </section>
   );

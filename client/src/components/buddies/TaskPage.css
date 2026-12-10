@@ -7,10 +7,10 @@
   min-height: 0;
   overflow: hidden;
 }
+/* .ui-scroll-quiet owns the overflow. */
 .task-page-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
 }
 .task-page-column {
   width: 100%;

@@ -8,11 +8,7 @@ import { createBuddyViaBuilder } from './buddies/create-buddy-builder';
 import './BuddiesDashboard.css';
 
 function Centered({ children }: { children: string }) {
-  return (
-    <div className="buddies-dashboard buddies-dashboard--centered">
-      <div className="buddies-loading">{children}</div>
-    </div>
-  );
+  return <div className="buddies-dashboard buddies-dashboard--centered">{children}</div>;
 }
 
 function Directory() {

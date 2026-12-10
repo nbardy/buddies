@@ -21,8 +21,7 @@ const MEMORY_DOCS = [
 ] as const;
 type MemoryDoc = (typeof MEMORY_DOCS)[number];
 
-/** The disclosure: (i) summary + card. Outside click and Escape close it. */
-export function BuddyAbout(props: {
+type AboutProps = {
   buddyId: string;
   name: string;
   role: string;
@@ -30,7 +29,10 @@ export function BuddyAbout(props: {
   facts: readonly string[];
   /** Extra rows under the role (the Buddy page's reporting line). */
   children?: ReactNode;
-}) {
+};
+
+/** The disclosure: (i) summary + card. Outside click and Escape close it. */
+export function BuddyAbout(props: AboutProps) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -67,19 +69,7 @@ export function BuddyAbout(props: {
   );
 }
 
-export function BuddyAboutCard({
-  buddyId,
-  name,
-  role,
-  facts,
-  children,
-}: {
-  buddyId: string;
-  name: string;
-  role: string;
-  facts: readonly string[];
-  children?: ReactNode;
-}) {
+function BuddyAboutCard({ buddyId, name, role, facts, children }: AboutProps) {
   const memory = buddyTabPath(buddyId, 'memory');
   return (
     <section className="ui-popover buddy-about-card" aria-label={`About ${name}`}>
@@ -87,7 +77,7 @@ export function BuddyAboutCard({
         <BuddySigil className="buddy-about-card__sigil" name={name} />
         <div className="ui-stack" style={{ minWidth: 0 }}>
           <strong className="ui-truncate">{name}</strong>
-          <span className="buddy-about-card__facts ui-truncate">{facts.join(' · ')}</span>
+          <span className="buddy-about-card__facts ui-truncate ui-muted">{facts.join(' · ')}</span>
         </div>
       </div>
       <p className="buddy-about-card__role">{role}</p>
@@ -107,79 +97,47 @@ export function BuddyAboutCard({
   );
 }
 
-/** One doc read, canonicalised: a never-written doc answers null (revision 0). */
-type MemoryView =
-  | { kind: 'loading' }
-  | { kind: 'failed'; message: string }
-  | { kind: 'unwritten' }
-  | { kind: 'written'; doc: Doc };
+/** One doc read, as the row shows it. A never-written doc answers null (revision 0). */
+type MemoryLine = { meta?: string; preview: string; tone?: 'muted' | 'alert' };
 
-function memoryView(read: UsePolledFetchResult<Doc | null>): MemoryView {
+function memoryLine(read: UsePolledFetchResult<Doc | null>): MemoryLine {
   switch (read.kind) {
     case 'idle':
     case 'loading':
-      return { kind: 'loading' };
+      return { preview: 'Loading…', tone: 'muted' };
     case 'failed':
-      return { kind: 'failed', message: read.error.message };
+      return { preview: `Could not load: ${read.error.message}`, tone: 'alert' };
     case 'ready':
     case 'stale':
-      return read.data === null ? { kind: 'unwritten' } : { kind: 'written', doc: read.data };
+      return read.data === null
+        ? { preview: 'Not written yet', tone: 'muted' }
+        : {
+            meta: `Rev ${read.data.revision} · ${formatTimeAgo(new Date(read.data.updatedAt))}`,
+            preview: plainPreview(read.data.content) || 'Empty',
+          };
   }
 }
 
 function MemoryRow({ buddyId, doc, to }: { buddyId: string; doc: MemoryDoc; to: string }) {
-  const read = usePolledFetch<Doc | null>(
-    readUrl(buddyId, doc.kind, { scope: 'buddy', name: '' }),
-    0
+  const line = memoryLine(
+    usePolledFetch<Doc | null>(readUrl(buddyId, doc.kind, { scope: 'buddy', name: '' }), 0)
   );
-  const view = memoryView(read);
   return (
     <li>
       <Link className="buddy-about-card__doc ui-stack" to={to}>
         <span className="buddy-about-card__doc-head ui-row">
           <span className="buddy-about-card__doc-label">{doc.label}</span>
-          <MemoryMeta view={view} />
+          {line.meta && <span className="buddy-about-card__doc-meta ui-muted">{line.meta}</span>}
         </span>
-        <MemoryPreview view={view} />
+        <span
+          className={`buddy-about-card__preview${line.tone === 'muted' ? ' ui-muted' : ''}`}
+          role={line.tone === 'alert' ? 'alert' : undefined}
+        >
+          {line.preview}
+        </span>
       </Link>
     </li>
   );
-}
-
-function MemoryMeta({ view }: { view: MemoryView }) {
-  switch (view.kind) {
-    case 'loading':
-    case 'failed':
-    case 'unwritten':
-      return null;
-    case 'written':
-      return (
-        <span className="buddy-about-card__doc-meta">
-          Rev {view.doc.revision} · {formatTimeAgo(new Date(view.doc.updatedAt))}
-        </span>
-      );
-  }
-}
-
-function MemoryPreview({ view }: { view: MemoryView }) {
-  switch (view.kind) {
-    case 'loading':
-      return <span className="buddy-about-card__preview ui-muted">Loading…</span>;
-    case 'failed':
-      return (
-        <span className="buddy-about-card__preview" role="alert">
-          Could not load: {view.message}
-        </span>
-      );
-    case 'unwritten':
-      return <span className="buddy-about-card__preview ui-muted">Not written yet</span>;
-    case 'written':
-      return (
-        <span className="buddy-about-card__preview">
-          {plainPreview(view.doc.content) || 'Empty'}
-        </span>
-      );
-  }
 }
 
 /**

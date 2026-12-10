@@ -596,7 +596,7 @@ export function ChannelComposer(
       <div className="channel-composer-bar ui-row">
         <AttachButton label="Attach files" onFiles={upload} />
         {!editPost && mentions.length > 0 && (
-          <div className="channel-composer-mentions">
+          <div className="channel-composer-mentions ui-row">
             {selections.map(({ buddy, choice }) => (
               <button
                 key={buddy.id}

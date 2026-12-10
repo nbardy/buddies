@@ -37,7 +37,6 @@
 }
 .buddy-memory__index small,
 .buddy-memory__meta {
-  color: var(--text-muted);
   font-size: var(--fs-2);
   font-variant-numeric: tabular-nums;
 }
@@ -66,7 +65,6 @@
   font-weight: 600;
 }
 .buddy-memory__meta {
-  display: inline-flex;
   flex-wrap: wrap;
   gap: var(--sp-3);
 }
@@ -77,8 +75,6 @@
 .buddy-memory__edit {
   margin-left: auto;
   padding: var(--sp-1) var(--sp-5);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--ui-radius);
   background: none;
   color: var(--text-secondary);
   font-size: var(--fs-3);
@@ -102,7 +98,6 @@
 }
 .buddy-memory__timeline time {
   padding-top: var(--sp-1);
-  color: var(--text-muted);
   font-size: var(--fs-2);
   font-weight: 600;
   letter-spacing: 0.04em;

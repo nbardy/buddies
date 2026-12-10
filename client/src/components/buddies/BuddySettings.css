@@ -27,6 +27,5 @@
   cursor: wait;
 }
 .buddy-settings-actions {
-  display: flex;
   gap: var(--sp-4);
 }
