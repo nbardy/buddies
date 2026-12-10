@@ -1,21 +1,600 @@
-//! Conversation manager, ingest watcher bridge, and `/api/conversations/*` routes (owned by Worker R2).
+//! Conversations: the list (records ⋈ ingest sessions), each conversation's turn queue, the
+//! ingest watcher bridge and `/api/conversations/*`. Port of `conversations/runtime.ts`,
+//! `ingest/conversation-list.ts`, `http/conversation-routes.ts` and
+//! `http/turn-diagnostics-routes.ts`.
+//!
+//! Authority: the records store owns identity, config and queued inputs; the ingest store owns
+//! history. In memory there are only caches (the list rows, the session → conversation index)
+//! and live turn state (`Live`), which a restart loses by design.
 
-use crate::config::ServerConfig;
-use crate::error::ApiResult;
-use crate::events::EventBus;
+use crate::buddies_mcp::TurnGrantRole;
+use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
+use crate::error::{ApiError, ApiResult};
+use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
-use axum::Router;
-use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use crate::turns::{self, Harness, McpAccess, Termination, TurnContext, TurnOutcome, TurnSpec};
+use axum::extract::{Path, Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Deref;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use unleashd_ingest::model::{Cwd, Format, Identity, Message, Provider, Root, SessionRow, WorkerRole};
 use unleashd_ingest::records::store::Records;
-use unleashd_ingest::store::Reader as IngestReader;
+use unleashd_ingest::records::validate::parse_ms;
+use unleashd_ingest::records::{
+    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind,
+    ConversationRecord, CreateOutcome, ModelSelection, NewRecord, Provenance, ReasoningSelection,
+    RecordStatus, RecordSummary, ResolvedExecutionConfig, SessionBinding, SessionKey, SetConfig,
+    SetConfigOutcome,
+};
+use unleashd_ingest::store::{Committed, MergePrefix, Reader as IngestReader};
+use unleashd_ingest::watch::{self, IngestEvent};
 
-pub struct ConversationManager {
+const NEW_CONVERSATION: &str = "New conversation";
+const PAGE_DEFAULT_LIMIT: i64 = 500;
+const PAGE_MAX_LIMIT: i64 = 2000;
+const SUBAGENT_LIMIT: usize = 10;
+/// There is no provider catalog in this server yet: `Default` model selections resolve to this
+/// id, and a turn with it passes no model flag, so the CLI picks its own default.
+const DEFAULT_MODEL_ID: &str = "default";
+const CATALOG_REVISION: &str = "unleashd-server";
+
+// ── Wire model ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunState {
+    #[default]
+    Idle,
+    Queued,
+    Running,
+    Streaming,
+}
+
+/// `RowKindSchema`: the list projection of `ConversationKind`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowKind {
+    Chat,
+    Buddy { buddy_id: String, workspace_id: String, background: bool },
+    Builder,
+    Worker { swarm_id: Option<String>, worker_id: Option<String>, role: Option<WorkerRole> },
+}
+
+impl RowKind {
+    fn of(kind: &ConversationKind) -> Self {
+        match kind {
+            ConversationKind::Chat => Self::Chat,
+            ConversationKind::Buddy { context, visibility } => Self::Buddy {
+                buddy_id: context.buddy_id.clone(),
+                workspace_id: context.workspace_id.clone(),
+                background: *visibility == BuddyVisibility::Background,
+            },
+            ConversationKind::Builder => Self::Builder,
+            ConversationKind::Worker { swarm_id, worker_id, role } => {
+                Self::Worker { swarm_id: swarm_id.clone(), worker_id: worker_id.clone(), role: *role }
+            }
+        }
+    }
+}
+
+/// `ConversationRowSchema`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub id: String,
+    pub kind: RowKind,
+    pub parent: Option<String>,
+    pub resumed_from: Option<String>,
+    pub provider: Provider,
+    pub cwd: String,
+    pub label: String,
+    pub created_at: f64,
+    pub activity_at: f64,
+    pub message_count: u32,
+    pub run: RunState,
+    pub done: bool,
+}
+
+/// `encodeRows` (shared/src/conversation.ts): each distinct cwd and Buddy once, rows by index,
+/// default values omitted.
+pub fn encode_rows(rows: &[Row]) -> Value {
+    let mut cwds: Vec<&str> = Vec::new();
+    let mut cwd_index: HashMap<&str, usize> = HashMap::new();
+    let mut buddies: Vec<[&str; 2]> = Vec::new();
+    let mut buddy_index: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut wire = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind = match &row.kind {
+            RowKind::Chat => json!({ "t": "chat" }),
+            RowKind::Builder => json!({ "t": "builder" }),
+            RowKind::Worker { swarm_id, worker_id, role } => json!({
+                "t": "worker", "swarmId": swarm_id, "workerId": worker_id, "role": role.map(|r| r.as_str()),
+            }),
+            RowKind::Buddy { buddy_id, workspace_id, background } => {
+                let key = (buddy_id.as_str(), workspace_id.as_str());
+                let b = *buddy_index.entry(key).or_insert_with(|| {
+                    buddies.push([key.0, key.1]);
+                    buddies.len() - 1
+                });
+                json!({ "t": "buddy", "b": b, "bg": background })
+            }
+        };
+        let cwd = *cwd_index.entry(row.cwd.as_str()).or_insert_with(|| {
+            cwds.push(row.cwd.as_str());
+            cwds.len() - 1
+        });
+        let mut encoded = json!({
+            "id": row.id, "kind": kind, "provider": row.provider.as_str(), "cwd": cwd, "label": row.label,
+            "createdAt": row.created_at, "activityAt": row.activity_at, "messageCount": row.message_count,
+        });
+        if let Some(parent) = &row.parent {
+            encoded["parent"] = json!(parent);
+        }
+        if let Some(from) = &row.resumed_from {
+            encoded["resumedFrom"] = json!(from);
+        }
+        if row.run != RunState::Idle {
+            encoded["run"] = json!(row.run);
+        }
+        if row.done {
+            encoded["done"] = json!(true);
+        }
+        wire.push(encoded);
+    }
+    json!({ "cwds": cwds, "buddies": buddies, "rows": wire })
+}
+
+fn iso(ms: f64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Set `key` only when present: the schemas' `.optional()` rejects an explicit null.
+fn put(obj: &mut Value, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        obj[key] = value;
+    }
+}
+
+/// `nativeBody` (server/src/ingest/content.ts). Receipt parts (`raw_result`) are not decoded here.
+fn body_of(message: &Message) -> Value {
+    if let Some(raw) = message.parts_json.as_deref().and_then(|p| serde_json::from_str::<Vec<Value>>(p).ok()) {
+        let parts: Vec<Value> = raw.iter().filter_map(native_part).collect();
+        if parts.is_empty() {
+            return json!({ "t": "text", "text": "" });
+        }
+        if parts.iter().all(|p| p["t"] == "text") {
+            let text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+            return json!({ "t": "text", "text": text });
+        }
+        return json!({ "t": "parts", "parts": parts });
+    }
+    match &message.tool_call {
+        Some(call) => {
+            let input = call.input.as_deref().map(|i| serde_json::from_str(i).unwrap_or_else(|_| json!(i)));
+            let mut part = json!({ "t": "tool", "name": call.name });
+            put(&mut part, "input", input);
+            json!({ "t": "parts", "parts": [part] })
+        }
+        None => json!({ "t": "text", "text": message.content }),
+    }
+}
+
+fn native_part(part: &Value) -> Option<Value> {
+    match (part["t"].as_str(), part["name"].as_str()) {
+        (Some("text"), _) => part["text"].as_str().map(|text| json!({ "t": "text", "text": text })),
+        (Some("tool"), Some("AskUserQuestion")) if part["input"]["questions"].is_array() => {
+            Some(json!({ "t": "question", "question": part["input"] }))
+        }
+        (Some("tool"), Some(name)) => {
+            let mut tool = json!({ "t": "tool", "name": name });
+            put(&mut tool, "input", part.get("input").cloned());
+            put(&mut tool, "status", part.get("status").filter(|s| s.is_string()).cloned());
+            Some(tool)
+        }
+        _ => None,
+    }
+}
+
+/// `MessageSchema` on the wire.
+fn wire_message(message: &Message) -> Value {
+    let mut out = json!({
+        "role": message.role.as_str(),
+        "body": body_of(message),
+        "timestamp": iso(message.at.unwrap_or(0.0)),
+    });
+    put(&mut out, "completedAt", message.completed_at.map(|c| json!(iso(c))));
+    out
+}
+
+// ── The list join ────────────────────────────────────────────────────────────
+
+fn first_text<'a>(options: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    options.into_iter().flatten().map(str::trim).find(|t| !t.is_empty())
+}
+
+fn prefixes(sessions: &[&SessionRow]) -> Vec<MergePrefix> {
+    sessions
+        .iter()
+        .map(|s| MergePrefix { session_id: s.session_id.clone(), created_at: s.created_at, count: s.message_count })
+        .collect()
+}
+
+/// `listingFor` / `bareRowOf`: one record and its bound sessions (oldest first). `None` = not
+/// listed (deleted, or no cwd anywhere: never guessed).
+fn listing(
+    rec: &RecordSummary,
+    sessions: &[&SessionRow],
+    reader: &IngestReader,
+    conversation_of: &dyn Fn(&str) -> Option<String>,
+) -> Option<Row> {
+    if rec.status == RecordStatus::Deleted {
+        return None;
+    }
+    let cwd = rec.working_directory.clone().or_else(|| sessions.iter().find_map(|s| s.cwd.path().map(str::to_owned)))?;
+    let mut row = bare_row(rec, cwd);
+    if sessions.is_empty() {
+        return Some(row);
+    }
+    let created = row.created_at;
+    let current = rec
+        .current_session
+        .as_ref()
+        .and_then(|key| sessions.iter().find(|s| s.session_id == key.session_id))
+        .or(sessions.last());
+    let titles = [rec.title.as_deref(), current.and_then(|s| s.title.as_deref())];
+    row.label = first_text(titles.into_iter().chain(sessions.iter().map(|s| Some(s.label.as_str()))))
+        .unwrap_or(NEW_CONVERSATION)
+        .to_string();
+    // A discovered record was stamped at import; the transcript's own birth is the truth.
+    if rec.provenance == Provenance::ExternalDiscovered {
+        row.created_at = sessions.iter().map(|s| s.created_at).fold(created, f64::min);
+    }
+    row.activity_at = sessions.iter().map(|s| s.activity_at).fold(row.created_at, f64::max);
+    row.message_count = match sessions {
+        [only] => only.message_count,
+        _ => reader
+            .merged_count(&prefixes(sessions))
+            .unwrap_or_else(|_| sessions.iter().map(|s| s.message_count).sum()),
+    };
+    row.parent = sessions
+        .iter()
+        .find_map(|s| s.parent_session_id.as_deref())
+        .map(|p| conversation_of(p).unwrap_or_else(|| p.to_string()));
+    row.resumed_from = sessions.iter().find_map(|s| s.resumed_from_conversation_id.clone());
+    Some(row)
+}
+
+/// A record with no transcript yet, listed from the record alone (`bareRowOf`).
+fn bare_row(rec: &RecordSummary, cwd: String) -> Row {
+    let created = parse_ms(&rec.created_at).unwrap_or(0) as f64;
+    Row {
+        id: rec.conversation_id.clone(),
+        kind: RowKind::of(&rec.kind),
+        parent: None,
+        resumed_from: None,
+        provider: rec.provider,
+        cwd,
+        label: first_text([rec.title.as_deref()]).unwrap_or(NEW_CONVERSATION).to_string(),
+        created_at: created,
+        activity_at: created,
+        message_count: 0,
+        run: RunState::Idle,
+        done: rec.done,
+    }
+}
+
+/// `summaryOf`: the list's view of a full record.
+fn summary_of(record: &ConversationRecord) -> RecordSummary {
+    let key = |b: &SessionBinding| SessionKey { provider: b.provider, session_id: b.session_id.clone() };
+    RecordSummary {
+        title: record.creation.as_ref().and_then(|c| c.title.clone()),
+        conversation_id: record.conversation_id.clone(),
+        status: record.status,
+        done: record.done,
+        kind: record.kind.clone(),
+        provenance: record.provenance,
+        working_directory: record.working_directory.clone(),
+        provider: record.config.provider,
+        current_session: record.current_session.as_ref().map(key),
+        sessions: record.all_bindings().into_iter().map(key).collect(),
+        config_revision: record.config_revision,
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+    }
+}
+
+fn bound_sessions(summary: &RecordSummary, reader: &IngestReader) -> ApiResult<Vec<SessionRow>> {
+    let mut out = Vec::new();
+    for key in &summary.sessions {
+        if let Some(row) = reader.session(&key.session_id)? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+fn default_visibility(context: &BuddyContext) -> BuddyVisibility {
+    let set = |v: &Option<Option<String>>| matches!(v, Some(Some(s)) if !s.is_empty());
+    if set(&context.automation_run_id) || set(&context.coordination_run_id) || set(&context.delegated_by_buddy_id) {
+        BuddyVisibility::Background
+    } else {
+        BuddyVisibility::Foreground
+    }
+}
+
+fn kind_of_identity(identity: &Identity) -> ConversationKind {
+    match identity {
+        Identity::General => ConversationKind::Chat,
+        Identity::Builder => ConversationKind::Builder,
+        Identity::Worker { swarm_id, worker_id, role } => {
+            ConversationKind::Worker { swarm_id: swarm_id.clone(), worker_id: worker_id.clone(), role: Some(*role) }
+        }
+        Identity::Buddy { context, .. } => match serde_json::from_str::<BuddyContext>(context) {
+            Ok(context) => ConversationKind::Buddy { visibility: default_visibility(&context), context },
+            // The crate checks only the two ids; a context the strict schema rejects is a chat.
+            Err(_) => ConversationKind::Chat,
+        },
+    }
+}
+
+/// A transcript no record claims gets one (`external_discovered`, config-service.ts).
+fn discover(records: &mut Records, session: &SessionRow) -> Option<ConversationRecord> {
+    let working_directory = match &session.cwd {
+        // Only a verified directory is recorded; `Decoded` is a guess (CLAUDE.md).
+        Cwd::Transcript { path } | Cwd::ProjectDir { path } => Some(path.clone()),
+        Cwd::Decoded { .. } | Cwd::Unknown => None,
+    };
+    let model = match &session.observed_model {
+        Some(model_id) => ModelSelection::Explicit { model_id: model_id.clone() },
+        None => ModelSelection::Default,
+    };
+    let input = NewRecord {
+        conversation_id: session.session_id.clone(),
+        kind: kind_of_identity(&session.identity),
+        session_bindings: Vec::new(),
+        current_session: Some(SessionBinding {
+            provider: session.provider,
+            session_id: session.session_id.clone(),
+            buddy_audience_key: None,
+            latest_usage: None,
+        }),
+        working_directory,
+        creation: None,
+        // Unknown effort is disabled: today's default would change a historical resume command.
+        config: ConversationConfig { provider: session.provider, model, reasoning: ReasoningSelection::Disabled },
+        last_resolved_config: None,
+        provenance: Provenance::ExternalDiscovered,
+    };
+    match records.create(input, now_ms()) {
+        Ok(CreateOutcome::Created { record }) => Some(record),
+        Ok(CreateOutcome::Exists { .. }) => None,
+        Err(error) => {
+            tracing::warn!(%error, session = %session.session_id, "discovered session has no valid record");
+            None
+        }
+    }
+}
+
+/// The standard provider roots under `$HOME` (`default_roots` in the ingest crate's napi layer,
+/// which this server does not link).
+fn default_roots() -> Vec<Root> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let at = |format: Format, rel: &str| Root { format, path: home.join(rel).to_string_lossy().into_owned() };
+    let mut roots = vec![
+        at(Format::Claude, ".claude/projects"),
+        at(Format::Codex, ".codex/sessions"),
+        at(Format::Cursor, ".cursor/projects"),
+        at(Format::Gemini, ".gemini/tmp"),
+        at(Format::Agy, ".gemini/antigravity-cli/conversations"),
+        at(Format::Opencode, ".local/share/opencode/storage"),
+        at(Format::Pi, ".pi/agent/sessions"),
+        at(Format::Muse, ".local/share/muse/sessions"),
+    ];
+    if let Ok(sandboxes) = std::fs::read_dir(home.join(".gemini-sandbox")) {
+        for entry in sandboxes.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            let path = entry.path().join(".gemini/tmp").to_string_lossy().into_owned();
+            roots.push(Root { format: Format::Gemini, path });
+        }
+    }
+    roots
+}
+
+// ── Config ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigPatch {
+    Replace { config: ConversationConfig },
+    SetProvider { provider: Provider },
+    SetModel { model: ModelSelection },
+    SetReasoning { reasoning: ReasoningSelection },
+}
+
+fn apply_patch(current: &ConversationConfig, patch: ConfigPatch) -> ConversationConfig {
+    match patch {
+        ConfigPatch::Replace { config } => config,
+        ConfigPatch::SetProvider { provider } => {
+            ConversationConfig { provider, model: ModelSelection::Default, reasoning: ReasoningSelection::Default }
+        }
+        ConfigPatch::SetModel { model } => ConversationConfig { model, ..current.clone() },
+        ConfigPatch::SetReasoning { reasoning } => ConversationConfig { reasoning, ..current.clone() },
+    }
+}
+
+/// Catalog-free resolution: explicit choices verbatim, defaults from the last resolution of the
+/// same provider (provider values pass through verbatim, CLAUDE.md).
+fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) -> ResolvedExecutionConfig {
+    let last = last.filter(|l| l.provider == config.provider);
+    let model_id = match &config.model {
+        ModelSelection::Explicit { model_id } => model_id.clone(),
+        ModelSelection::Default => last.map_or_else(|| DEFAULT_MODEL_ID.to_string(), |l| l.model_id.clone()),
+    };
+    let reasoning_effort = match &config.reasoning {
+        ReasoningSelection::Explicit { effort } => Some(effort.clone()),
+        ReasoningSelection::Disabled => None,
+        ReasoningSelection::Default => last.and_then(|l| l.reasoning_effort.clone()),
+    };
+    ResolvedExecutionConfig { provider: config.provider, model_id, reasoning_effort }
+}
+
+/// `ConversationConfigStateSchema`.
+fn config_state(record: &ConversationRecord) -> Value {
+    json!({
+        "config": record.config,
+        "revision": record.config_revision,
+        "resolution": {
+            "status": "resolved",
+            "catalogRevision": CATALOG_REVISION,
+            "value": resolve(&record.config, record.last_resolved_config.as_ref()),
+        },
+    })
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum CreateKind {
+    Chat,
+    Buddy { context: BuddyContext },
+    Fork { from: String },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateConversation {
+    pub command_id: String,
+    pub conversation_id: String,
+    pub working_directory: String,
+    pub config: ConversationConfig,
+    #[serde(default)]
+    pub initial_message: Option<String>,
+    pub kind: CreateKind,
+}
+
+/// What a handled command answers. `Silent`: no ack (a command without a commandId, or one
+/// whose broadcast patch carries the commandId).
+#[derive(Debug, Clone)]
+pub enum CommandReply {
+    Created(Value),
+    Accepted,
+    Silent,
+}
+
+/// `GeneralCommandErrorSchema` / `ConfigErrorSchema`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+}
+
+impl CommandError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self { code: code.to_string(), message: message.into() }
+    }
+
+    fn not_found(id: &str) -> Self {
+        Self::new("conversation_not_found", format!("Conversation {id} is not open on this server"))
+    }
+}
+
+impl From<ApiError> for CommandError {
+    fn from(error: ApiError) -> Self {
+        Self::new("command_failed", error.to_string())
+    }
+}
+
+type CommandResult = Result<CommandReply, CommandError>;
+
+// ── Runtime ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum QueueStatus {
+    Pending,
+    Sending,
+}
+
+/// `QueuedMessageSchema`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Queued {
+    id: String,
+    content: String,
+    queued_at: String,
+    status: QueueStatus,
+}
+
+/// A conversation's live turn state. `busy` holds from launch until settle; `stop` is taken by
+/// the first Stop, so a stopping turn stays busy until its process is gone.
+#[derive(Default)]
+struct Live {
+    run: RunState,
+    queue: VecDeque<Queued>,
+    busy: bool,
+    stop: Option<oneshot::Sender<()>>,
+    /// `MessagePage.epoch`: moves when ingest REPLACED history instead of appending.
+    epoch: u32,
+}
+
+impl Live {
+    /// Where a promoted or interrupting message goes: after a message already being sent.
+    fn front_slot(&self) -> usize {
+        usize::from(self.queue.front().is_some_and(|q| q.status == QueueStatus::Sending))
+    }
+}
+
+enum PageAt {
+    After(i64),
+    Tail,
+}
+
+/// Recover a poisoned lock: every guarded value here is a cache or a connection whose open
+/// transaction rolled back when the panicking holder unwound.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub struct Core {
     pub config: ServerConfig,
     pub events: Arc<EventBus>,
     pub records: Arc<Mutex<Records>>,
     pub ingest_reader: Arc<Mutex<IngestReader>>,
     pub attempts: Arc<Mutex<rusqlite::Connection>>,
+    live: tokio::sync::Mutex<HashMap<String, Live>>,
+    rows: Mutex<HashMap<String, Row>>,
+    by_session: Arc<Mutex<HashMap<String, String>>>,
+    loaded: AtomicBool,
+    /// Set by `spawn_ingest_watcher`: grants and the MCP address. A process-lifetime cycle
+    /// (AppState → manager → AppState), which is fine for the one manager a server has.
+    app: OnceLock<AppState>,
+    watcher: Mutex<Option<watch::Handle>>,
+}
+
+pub struct ConversationManager(Arc<Core>);
+
+/// Methods live on `Core` with an `Arc<Self>` receiver (a turn task outlives the call).
+impl Deref for ConversationManager {
+    type Target = Arc<Core>;
+    fn deref(&self) -> &Arc<Core> {
+        &self.0
+    }
 }
 
 impl ConversationManager {
@@ -26,37 +605,1010 @@ impl ConversationManager {
         ingest_reader: Arc<Mutex<IngestReader>>,
         attempts: Arc<Mutex<rusqlite::Connection>>,
     ) -> Self {
-        Self { config, events, records, ingest_reader, attempts }
+        Self(Arc::new(Core {
+            config,
+            events,
+            records,
+            ingest_reader,
+            attempts,
+            live: tokio::sync::Mutex::new(HashMap::new()),
+            rows: Mutex::new(HashMap::new()),
+            by_session: Arc::new(Mutex::new(HashMap::new())),
+            loaded: AtomicBool::new(false),
+            app: OnceLock::new(),
+            watcher: Mutex::new(None),
+        }))
+    }
+}
+
+impl Core {
+    /// Both stores on a blocking thread, always locked records-then-ingest.
+    async fn db<T, F>(&self, f: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Records, &IngestReader) -> ApiResult<T> + Send + 'static,
+    {
+        let (records, reader) = (self.records.clone(), self.ingest_reader.clone());
+        tokio::task::spawn_blocking(move || f(&mut locked(&records), &locked(&reader))).await?
     }
 
-    pub async fn create_builder_conversation(
-        &self,
-        _working_directory: Option<String>,
-    ) -> ApiResult<String> {
-        Ok(uuid::Uuid::new_v4().to_string())
+    async fn record(&self, id: &str) -> ApiResult<Option<ConversationRecord>> {
+        let id = id.to_string();
+        self.db(move |records, _| Ok(records.get(&id)?)).await
     }
 
+    fn patch(&self, id: &str, patch: Value) {
+        self.events.broadcast_frame(&ServerFrame::Patch { id: id.to_string(), patch });
+    }
+
+    fn patch_queue(&self, id: &str, live: &Live) {
+        self.patch(id, json!({ "t": "queue", "queue": live.queue }));
+    }
+
+    fn patch_run(&self, id: &str, run: RunState) {
+        self.patch(id, json!({ "t": "run", "run": run }));
+    }
+
+    /// Store rows in the cache and broadcast them with their live run state.
+    async fn publish_rows(&self, mut rows: Vec<Row>) -> Value {
+        {
+            let mut cache = locked(&self.rows);
+            for row in &rows {
+                cache.insert(row.id.clone(), row.clone());
+            }
+        }
+        let live = self.live.lock().await;
+        for row in &mut rows {
+            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+        }
+        drop(live);
+        let encoded = encode_rows(&rows);
+        if !rows.is_empty() {
+            self.events.broadcast_frame(&ServerFrame::Rows(encoded.clone()));
+        }
+        encoded
+    }
+
+    /// Every listed row (for `hello`) and whether startup hydration is still running.
+    pub async fn hello_rows(&self) -> (Value, bool) {
+        let mut rows: Vec<Row> = locked(&self.rows).values().cloned().collect();
+        let live = self.live.lock().await;
+        for row in &mut rows {
+            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+        }
+        (encode_rows(&rows), !self.loaded.load(Ordering::Acquire))
+    }
+
+    // ── ingest bridge ──
+
+    /// Startup hydration: discover unclaimed transcripts, list everything, restore queues.
+    async fn load_all(self: &Arc<Self>) -> ApiResult<()> {
+        let index = self.by_session.clone();
+        let rows = self
+            .db(move |records, reader| {
+                let (_, sessions, _) = reader.list_sessions(0)?;
+                let mut summaries = records.list_summaries()?;
+                let claimed: std::collections::HashSet<&str> =
+                    summaries.iter().flat_map(|s| s.sessions.iter().map(|k| k.session_id.as_str())).collect();
+                let unclaimed: Vec<&SessionRow> =
+                    sessions.iter().filter(|s| !claimed.contains(s.session_id.as_str())).collect();
+                let discovered: Vec<RecordSummary> =
+                    unclaimed.into_iter().filter_map(|s| discover(records, s)).map(|r| summary_of(&r)).collect();
+                summaries.extend(discovered);
+                let by_id: HashMap<&str, &SessionRow> = sessions.iter().map(|s| (s.session_id.as_str(), s)).collect();
+                let mut map = locked(&index);
+                map.clear();
+                for summary in summaries.iter().filter(|s| s.status == RecordStatus::Active) {
+                    for key in &summary.sessions {
+                        map.insert(key.session_id.clone(), summary.conversation_id.clone());
+                    }
+                }
+                let conversation_of = |sid: &str| map.get(sid).cloned();
+                Ok(summaries
+                    .iter()
+                    .filter_map(|summary| {
+                        let bound: Vec<&SessionRow> =
+                            summary.sessions.iter().filter_map(|k| by_id.get(k.session_id.as_str()).copied()).collect();
+                        listing(summary, &bound, reader, &conversation_of)
+                    })
+                    .collect::<Vec<Row>>())
+            })
+            .await?;
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        *locked(&self.rows) = HashMap::new();
+        self.loaded.store(true, Ordering::Release);
+        self.publish_rows(rows).await;
+        self.events.broadcast_frame(&ServerFrame::Ready { conversation_ids: ids });
+        self.restore_queues().await
+    }
+
+    /// Queued inputs survive a restart; one already executing is dropped, never replayed
+    /// (records/store.rs: the August rule).
+    async fn restore_queues(self: &Arc<Self>) -> ApiResult<()> {
+        let inputs = self
+            .db(|records, _| {
+                let mut pending = Vec::new();
+                for id in records.conversations_with_inputs()? {
+                    for input in records.list_inputs(&id)? {
+                        if input.executing_at.is_some() {
+                            records.settle_input(&input.id)?;
+                        } else {
+                            pending.push(input);
+                        }
+                    }
+                }
+                Ok(pending)
+            })
+            .await?;
+        let mut ids = BTreeSet::new();
+        {
+            let mut live = self.live.lock().await;
+            for input in inputs {
+                let content = serde_json::from_str::<Value>(&input.body)
+                    .ok()
+                    .and_then(|b| b["content"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let queued = Queued { id: input.id, content, queued_at: input.queued_at, status: QueueStatus::Pending };
+                live.entry(input.conversation_id.clone()).or_default().queue.push_back(queued);
+                ids.insert(input.conversation_id);
+            }
+        }
+        for id in ids {
+            self.pump(&id).await;
+        }
+        Ok(())
+    }
+
+    async fn on_changes(&self, committed: Committed) -> ApiResult<()> {
+        if !self.loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let index = self.by_session.clone();
+        let (rows, mut gone, rewritten) = self
+            .db(move |records, reader| {
+                let mut touched = BTreeSet::new();
+                let mut rewritten = BTreeSet::new();
+                for sid in &committed.session_ids {
+                    let known = locked(&index).get(sid).cloned();
+                    let id = match known {
+                        Some(id) => Some(id),
+                        None => match reader.session(sid)? {
+                            None => None,
+                            Some(row) => match records.find_by_session(row.provider, sid)? {
+                                Some(record) => (record.status == RecordStatus::Active).then_some(record.conversation_id),
+                                None => discover(records, &row).map(|r| r.conversation_id),
+                            },
+                        },
+                    };
+                    if let Some(id) = id {
+                        if committed.rewritten.contains(sid) {
+                            rewritten.insert(id.clone());
+                        }
+                        locked(&index).insert(sid.clone(), id.clone());
+                        touched.insert(id);
+                    }
+                }
+                for sid in &committed.removed {
+                    if let Some(id) = locked(&index).get(sid).cloned() {
+                        touched.insert(id);
+                    }
+                }
+                let (mut rows, mut gone) = (Vec::new(), Vec::new());
+                for id in touched {
+                    let row = match records.get(&id)? {
+                        Some(record) => {
+                            let summary = summary_of(&record);
+                            let sessions = bound_sessions(&summary, reader)?;
+                            let refs: Vec<&SessionRow> = sessions.iter().collect();
+                            let map = locked(&index);
+                            listing(&summary, &refs, reader, &|sid: &str| map.get(sid).cloned())
+                        }
+                        None => None,
+                    };
+                    match row {
+                        Some(row) => rows.push(row),
+                        None => gone.push(id),
+                    }
+                }
+                Ok((rows, gone, rewritten))
+            })
+            .await?;
+        self.publish_rows(rows).await;
+        if !gone.is_empty() {
+            let mut cache = locked(&self.rows);
+            gone.retain(|id| cache.remove(id).is_some());
+        }
+        if !gone.is_empty() {
+            self.events.broadcast_frame(&ServerFrame::Removed { ids: gone });
+        }
+        if !rewritten.is_empty() {
+            let mut live = self.live.lock().await;
+            for id in &rewritten {
+                live.entry(id.clone()).or_default().epoch += 1;
+            }
+            drop(live);
+            for id in &rewritten {
+                self.patch(id, json!({ "t": "rewritten" }));
+            }
+        }
+        Ok(())
+    }
+
+    // ── reads ──
+
+    async fn page(&self, id: &str, at: PageAt, limit: u32) -> ApiResult<Option<Value>> {
+        let epoch = self.live.lock().await.get(id).map_or(0, |l| l.epoch);
+        let id = id.to_string();
+        self.db(move |records, reader| {
+            let Some(record) = records.get(&id)? else { return Ok(None) };
+            let sessions = bound_sessions(&summary_of(&record), reader)?;
+            let refs: Vec<&SessionRow> = sessions.iter().collect();
+            let prefixes = prefixes(&refs);
+            let after_seq = match at {
+                PageAt::After(after) => after,
+                PageAt::Tail if prefixes.is_empty() => -1,
+                PageAt::Tail => {
+                    let total = reader.merged_page(&prefixes, -1, 0)?.total;
+                    (i64::from(total) - i64::from(limit) - 1).max(-1)
+                }
+            };
+            let (total, messages) = match prefixes.is_empty() {
+                true => (0, Vec::new()),
+                false => {
+                    let page = reader.merged_page(&prefixes, after_seq, limit)?;
+                    (page.total, page.messages.iter().map(wire_message).collect())
+                }
+            };
+            Ok(Some(json!({ "epoch": epoch, "total": total, "afterSeq": after_seq, "messages": messages })))
+        })
+        .await
+    }
+
+    /// `ConversationDetailSchema`.
+    async fn detail(&self, id: &str) -> ApiResult<Option<Value>> {
+        let queue: Vec<Queued> =
+            self.live.lock().await.get(id).map(|l| l.queue.iter().cloned().collect()).unwrap_or_default();
+        let owned = id.to_string();
+        let Some((record, current)) = self
+            .db(move |records, reader| {
+                let Some(record) = records.get(&owned)? else { return Ok(None) };
+                let current = match &record.current_session {
+                    Some(binding) => reader.session(&binding.session_id)?,
+                    None => None,
+                };
+                Ok(Some((record, current)))
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let attempts = self.attempts.clone();
+        let owned = id.to_string();
+        let latest_attempt = tokio::task::spawn_blocking(move || {
+            let rows = unleashd_ingest::attempts::query(&locked(&attempts), Some(&owned), None, None, None, None, 1);
+            rows.ok().and_then(|rows| rows.into_iter().next()).and_then(|row| serde_json::from_str::<Value>(&row).ok())
+        })
+        .await?;
+        let sub_agents: Vec<Value> = current
+            .iter()
+            .flat_map(|row| {
+                let skip = row.sub_agents.len().saturating_sub(SUBAGENT_LIMIT);
+                row.sub_agents.iter().skip(skip).map(move |agent| {
+                    let mut out = json!({
+                        "id": agent.id,
+                        "description": agent.description,
+                        "status": if agent.completed_at.is_some() { "completed" } else { "running" },
+                        "toolUses": agent.tool_uses,
+                        "tokens": 0,
+                        "startedAt": iso(agent.started_at.unwrap_or(row.created_at)),
+                    });
+                    put(&mut out, "currentAction", agent.current_action.clone().map(Value::String));
+                    put(&mut out, "completedAt", agent.completed_at.map(|c| json!(iso(c))));
+                    out
+                })
+            })
+            .collect();
+        Ok(Some(json!({
+            "id": record.conversation_id,
+            "sessionId": record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default(),
+            "config": config_state(&record),
+            "queue": queue,
+            "subAgents": sub_agents,
+            "latestTurn": {
+                "observedModel": current.as_ref().and_then(|row| row.observed_model.clone()),
+                "usage": record.current_session.as_ref().and_then(|s| s.latest_usage.clone()),
+            },
+            "latestAttempt": latest_attempt,
+        })))
+    }
+
+    pub async fn tail_messages(&self, conversation_id: &str, limit: usize) -> ApiResult<Vec<Value>> {
+        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+        let page = self.page(conversation_id, PageAt::Tail, limit).await?;
+        let page = page.ok_or_else(|| ApiError::not_found(format!("conversation {conversation_id} not found")))?;
+        Ok(page["messages"].as_array().cloned().unwrap_or_default())
+    }
+
+    // ── turns ──
+
+    /// Start the next queued message if the conversation is idle.
+    async fn pump(self: &Arc<Self>, id: &str) {
+        let (item, stop) = {
+            let mut live = self.live.lock().await;
+            let Some(l) = live.get_mut(id) else { return };
+            if l.busy {
+                return;
+            }
+            let Some(front) = l.queue.front_mut() else { return };
+            front.status = QueueStatus::Sending;
+            let item = front.clone();
+            let (tx, rx) = oneshot::channel();
+            (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
+            self.patch_queue(id, l);
+            (item, rx)
+        };
+        self.patch_run(id, RunState::Running);
+        self.launch(id.to_string(), item, stop);
+    }
+
+    /// A plain fn, so the spawned task's type does not contain `pump`'s (which calls this).
+    fn launch(self: &Arc<Self>, id: String, item: Queued, stop: oneshot::Receiver<()>) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let (input, at) = (item.id.clone(), now_iso());
+            if let Err(error) = core.db(move |records, _| Ok(records.mark_input_executing(&input, &at)?)).await {
+                tracing::warn!(%error, "mark input executing failed");
+            }
+            core.events.broadcast_frame(&ServerFrame::Message {
+                conversation_id: id.clone(),
+                role: "user".into(),
+                body: json!({ "t": "text", "text": item.content }),
+            });
+            let outcome =
+                core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, None, Some(item.id.clone()), stop).await;
+            tracing::info!(conversation = %id, reason = %outcome.reason, "owner turn settled");
+            let input = item.id.clone();
+            if let Err(error) = core.db(move |records, _| Ok(records.settle_input(&input)?)).await {
+                tracing::warn!(%error, "settle input failed");
+            }
+            core.finish(&id, Some(&item.id)).await;
+            core.pump(&id).await;
+        });
+    }
+
+    async fn finish(&self, id: &str, settled: Option<&str>) {
+        let mut live = self.live.lock().await;
+        if let Some(l) = live.get_mut(id) {
+            (l.busy, l.stop, l.run) = (false, None, RunState::Idle);
+            if let Some(settled) = settled {
+                l.queue.retain(|q| q.id != settled);
+                self.patch_queue(id, l);
+            }
+        }
+        drop(live);
+        self.patch_run(id, RunState::Idle);
+    }
+
+    async fn execute(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: String,
+        max_runtime_ms: u64,
+        bearer: Option<String>,
+        queue_message_id: Option<String>,
+        stop: oneshot::Receiver<()>,
+    ) -> TurnOutcome {
+        let (spec, grant) = match self.prepare(id, prompt, max_runtime_ms, bearer, queue_message_id).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let message = error.to_string();
+                self.events.broadcast_frame(&ServerFrame::Error { message: message.clone() });
+                self.events.broadcast_frame(&ServerFrame::MessageComplete {
+                    conversation_id: id.to_string(),
+                    reason: Some("error".into()),
+                });
+                let reason = Termination::SpawnFailed.as_str().to_string();
+                return TurnOutcome { reason, text: String::new(), session_id: None, error: Some(message) };
+            }
+        };
+        let provider = spec.harness.provider();
+        let ctx = TurnContext {
+            events: self.events.clone(),
+            attempts: self.attempts.clone(),
+            executions_dir: self.config.executions_dir.clone(),
+        };
+        let (core, owner) = (self.clone(), id.to_string());
+        let on_session = move |session_id: &str| core.bind_session(&owner, provider, session_id);
+        let outcome = turns::run_turn(&ctx, spec, stop, &on_session).await;
+        // The grant's token is readable by the agent's shell: revoke it at settle.
+        if let (Some(token), Some(app)) = (grant, self.app.get()) {
+            app.grants.revoke(&token);
+        }
+        if let Some(session_id) = &outcome.session_id {
+            self.bind_session(id, provider, session_id);
+        }
+        outcome
+    }
+
+    async fn prepare(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: String,
+        max_runtime_ms: u64,
+        bearer: Option<String>,
+        queue_message_id: Option<String>,
+    ) -> ApiResult<(TurnSpec, Option<String>)> {
+        let record = self
+            .record(id)
+            .await?
+            .filter(|r| r.status == RecordStatus::Active)
+            .ok_or_else(|| ApiError::not_found(format!("conversation {id} not found")))?;
+        let provider = record.config.provider;
+        let harness = Harness::for_provider(provider)
+            .ok_or_else(|| ApiError::bad_request(format!("{} turns cannot run on this server", provider.as_str())))?;
+        let resolved = resolve(&record.config, record.last_resolved_config.as_ref());
+        let resume_session_id =
+            record.current_session.as_ref().filter(|s| s.provider == provider).map(|s| s.session_id.clone());
+        // Claude and Pi take a caller-chosen id for a new session: bind it before the process
+        // writes a transcript, so the ingest watcher never discovers it as a stranger's.
+        let new_session_id = match (harness, &resume_session_id) {
+            (Harness::Claude | Harness::Pi, None) => {
+                let session_id = uuid::Uuid::new_v4().to_string();
+                self.bind_session(id, provider, &session_id);
+                Some(session_id)
+            }
+            _ => None,
+        };
+        let (mcp, grant) = self.mcp_access(&record, bearer).await;
+        let spec = TurnSpec {
+            execution_id: uuid::Uuid::new_v4().to_string(),
+            conversation_id: id.to_string(),
+            queue_message_id,
+            harness,
+            prompt,
+            cwd: record.working_directory.map_or_else(|| self.config.default_cwd.clone(), PathBuf::from),
+            model: Some(resolved.model_id).filter(|m| m != DEFAULT_MODEL_ID),
+            effort: resolved.reasoning_effort,
+            resume_session_id,
+            new_session_id,
+            mcp,
+            max_runtime: Duration::from_millis(max_runtime_ms),
+        };
+        Ok((spec, grant))
+    }
+
+    /// The loopback MCP endpoint for this turn: the caller's bearer, or a fresh grant for a
+    /// Builder or Buddy conversation (revoked at settle; returned as the second value).
+    async fn mcp_access(&self, record: &ConversationRecord, bearer: Option<String>) -> (Option<McpAccess>, Option<String>) {
+        let Some(app) = self.app.get() else { return (None, None) };
+        let Some(addr) = *app.mcp_addr.read().await else { return (None, None) };
+        let url = format!("http://127.0.0.1:{}/mcp", addr.port());
+        if let Some(bearer) = bearer {
+            return (Some(McpAccess { url, bearer }), None);
+        }
+        let conversation_id = record.conversation_id.clone();
+        let role = match &record.kind {
+            ConversationKind::Builder => TurnGrantRole::Builder { conversation_id },
+            ConversationKind::Buddy { context, .. } => TurnGrantRole::Buddy {
+                buddy_id: context.buddy_id.clone(),
+                workspace_id: context.workspace_id.clone(),
+                conversation_id,
+                run_id: context.automation_run_id.clone().flatten(),
+                subscribes_self: false,
+            },
+            ConversationKind::Chat | ConversationKind::Worker { .. } => return (None, None),
+        };
+        let grant = app.grants.issue(role);
+        (Some(McpAccess { url, bearer: grant.token.clone() }), Some(grant.token))
+    }
+
+    /// Claim a session for a conversation: the index at once (the watcher reads it before
+    /// discovering), the durable binding behind it.
+    fn bind_session(self: &Arc<Self>, id: &str, provider: Provider, session_id: &str) {
+        let previous = locked(&self.by_session).insert(session_id.to_string(), id.to_string());
+        if previous.as_deref() == Some(id) {
+            return;
+        }
+        let binding =
+            SessionBinding { provider, session_id: session_id.to_string(), buddy_audience_key: None, latest_usage: None };
+        let (core, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            let written = core.db(move |records, _| Ok(records.set_current_session(&id, binding, now_ms())?)).await;
+            if let Err(error) = written {
+                tracing::warn!(%error, "binding a turn's session failed");
+            }
+        });
+    }
+
+    // ── the public surface (lib.rs, buddies_*) ──
+
+    pub async fn create_builder_conversation(&self, working_directory: Option<String>) -> ApiResult<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let input = NewRecord {
+            conversation_id: id.clone(),
+            kind: ConversationKind::Builder,
+            session_bindings: Vec::new(),
+            current_session: None,
+            working_directory: Some(
+                working_directory.unwrap_or_else(|| self.config.default_cwd.to_string_lossy().into_owned()),
+            ),
+            creation: None,
+            config: ConversationConfig {
+                provider: Provider::Claude,
+                model: ModelSelection::Default,
+                reasoning: ReasoningSelection::Default,
+            },
+            last_resolved_config: None,
+            provenance: Provenance::User,
+        };
+        let record = self.create_record(input).await?.0;
+        self.publish_record(&record).await;
+        Ok(id)
+    }
+
+    /// Run one Buddy turn now and wait for it. A busy conversation is a conflict, not a queue:
+    /// the runner holds the run's lease and must learn at once.
     pub async fn dispatch_buddy_turn(
-        &self,
-        _conversation_id: &str,
-        _prompt: &str,
-        _max_runtime_ms: u64,
-        _mcp_bearer: Option<String>,
+        self: &Arc<Self>,
+        conversation_id: &str,
+        prompt: &str,
+        max_runtime_ms: u64,
+        mcp_bearer: Option<String>,
     ) -> ApiResult<Value> {
-        Ok(serde_json::json!({ "status": "stub" }))
+        let stop = {
+            let mut live = self.live.lock().await;
+            let l = live.entry(conversation_id.to_string()).or_default();
+            if l.busy {
+                return Err(ApiError::conflict("conversation_busy", format!("{conversation_id} is running a turn")));
+            }
+            let (tx, rx) = oneshot::channel();
+            (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
+            rx
+        };
+        self.patch_run(conversation_id, RunState::Running);
+        let outcome = self.execute(conversation_id, prompt.to_string(), max_runtime_ms, mcp_bearer, None, stop).await;
+        self.finish(conversation_id, None).await;
+        self.pump(conversation_id).await;
+        Ok(serde_json::to_value(&outcome)?)
     }
 
-    pub async fn stop_conversation(&self, _conversation_id: &str) -> ApiResult<bool> {
-        Ok(false)
+    /// Explicit Stop (`user_stop`). false = nothing was running.
+    pub async fn stop_conversation(&self, conversation_id: &str) -> ApiResult<bool> {
+        let mut live = self.live.lock().await;
+        let stop = live.get_mut(conversation_id).and_then(|l| l.stop.take());
+        Ok(stop.is_some_and(|tx| tx.send(()).is_ok()))
     }
 
-    pub async fn tail_messages(&self, _conversation_id: &str, _limit: usize) -> ApiResult<Vec<Value>> {
-        Ok(Vec::new())
+    async fn create_record(&self, input: NewRecord) -> ApiResult<(ConversationRecord, bool)> {
+        self.db(move |records, _| {
+            Ok(match records.create(input, now_ms())? {
+                CreateOutcome::Created { record } => (record, true),
+                CreateOutcome::Exists { current } => (current, false),
+            })
+        })
+        .await
     }
+
+    /// A just-created record has no transcript: its row is the bare row.
+    async fn publish_record(&self, record: &ConversationRecord) -> Value {
+        let row = match (record.status, &record.working_directory) {
+            (RecordStatus::Active, Some(cwd)) => Some(bare_row(&summary_of(record), cwd.clone())),
+            _ => None,
+        };
+        self.publish_rows(row.into_iter().collect()).await
+    }
+
+    pub async fn create_conversation(self: &Arc<Self>, cmd: CreateConversation) -> CommandResult {
+        let existing = self.record(&cmd.conversation_id).await?;
+        if existing.is_none() && !std::path::Path::new(&cmd.working_directory).is_dir() {
+            let message = format!("Working directory does not exist: {}", cmd.working_directory);
+            return Err(CommandError::new("invalid_working_directory", message));
+        }
+        let resumed_from = match &cmd.kind {
+            CreateKind::Fork { from } => Some(from.clone()),
+            CreateKind::Chat | CreateKind::Buddy { .. } => None,
+        };
+        let kind = match cmd.kind {
+            CreateKind::Chat => ConversationKind::Chat,
+            CreateKind::Buddy { context } => ConversationKind::Buddy { visibility: default_visibility(&context), context },
+            // A fork inherits its source's kind; a fork of an unknown conversation is a chat.
+            CreateKind::Fork { from } => self.record(&from).await?.map_or(ConversationKind::Chat, |r| r.kind),
+        };
+        let input = NewRecord {
+            conversation_id: cmd.conversation_id.clone(),
+            kind,
+            session_bindings: Vec::new(),
+            current_session: None,
+            working_directory: Some(cmd.working_directory.clone()),
+            creation: Some(ConversationCreation {
+                command_id: Some(cmd.command_id.clone()),
+                initial_message: cmd.initial_message.clone(),
+                resumed_from_conversation_id: resumed_from,
+                ..ConversationCreation::default()
+            }),
+            config: cmd.config,
+            last_resolved_config: None,
+            provenance: Provenance::User,
+        };
+        let (record, created) = self.create_record(input).await?;
+        let replay = record.creation.as_ref().and_then(|c| c.command_id.as_deref()) == Some(cmd.command_id.as_str());
+        if !created && !replay {
+            let message = format!("Conversation {} already exists", cmd.conversation_id);
+            return Err(CommandError::new("conversation_exists", message));
+        }
+        // Other sockets learn of it from this `rows`; the creator's upsert of it is idempotent.
+        let rows = self.publish_record(&record).await;
+        if let (true, Some(message)) = (created, cmd.initial_message) {
+            self.enqueue(&record.conversation_id, message, cmd.command_id, false).await?;
+        }
+        Ok(CommandReply::Created(rows))
+    }
+
+    pub async fn set_conversation_config(
+        &self,
+        command_id: &str,
+        id: &str,
+        expected_revision: i64,
+        patch: ConfigPatch,
+    ) -> CommandResult {
+        let record = self.record(id).await?.ok_or_else(|| CommandError::not_found(id))?;
+        let next = apply_patch(&record.config, patch);
+        if next.provider != record.config.provider {
+            if self.live.lock().await.get(id).is_some_and(|l| l.busy) {
+                return Err(CommandError::new("conversation_busy", "Wait for the running turn to finish"));
+            }
+            if record.current_session.is_some() {
+                return Err(CommandError::new("provider_locked", "A started conversation keeps its provider"));
+            }
+        }
+        let input = SetConfig {
+            conversation_id: id.to_string(),
+            expected_config_revision: expected_revision,
+            last_resolved_config: resolve(&next, record.last_resolved_config.as_ref()),
+            config: next,
+            provenance: None,
+        };
+        let outcome = self.db(move |records, _| Ok(records.set_config(input, now_ms())?)).await?;
+        match outcome {
+            SetConfigOutcome::Committed { record } => {
+                if let Some(row) = locked(&self.rows).get_mut(id) {
+                    row.provider = record.config.provider;
+                }
+                // The patch carrying this commandId is the requester's acknowledgement.
+                self.patch(id, json!({ "t": "config", "state": config_state(&record), "commandId": command_id }));
+                Ok(CommandReply::Silent)
+            }
+            SetConfigOutcome::RevisionConflict { current } => {
+                // The authoritative state first, then the rejection.
+                self.patch(id, json!({ "t": "config", "state": config_state(&current), "commandId": null }));
+                Err(CommandError::new("revision_conflict", "The configuration changed; review it and retry"))
+            }
+            SetConfigOutcome::Tombstoned { .. } | SetConfigOutcome::Missing => Err(CommandError::not_found(id)),
+        }
+    }
+
+    pub async fn set_conversation_done(&self, id: &str, done: bool) -> CommandResult {
+        let owned = id.to_string();
+        let record = self.db(move |records, _| Ok(records.set_done(&owned, done, now_ms())?)).await?;
+        let record = record.ok_or_else(|| CommandError::not_found(id))?;
+        if let Some(row) = locked(&self.rows).get_mut(id) {
+            row.done = record.done;
+        }
+        self.patch(id, json!({ "t": "done", "done": record.done }));
+        Ok(CommandReply::Silent)
+    }
+
+    pub async fn delete_conversation(&self, id: &str) -> CommandResult {
+        if let Some(mut live) = self.live.lock().await.remove(id)
+            && let Some(stop) = live.stop.take()
+        {
+            let _ = stop.send(());
+        }
+        let owned = id.to_string();
+        let deleted = self
+            .db(move |records, _| {
+                for input in records.list_inputs(&owned)? {
+                    records.settle_input(&input.id)?;
+                }
+                Ok(records.mark_deleted(&owned, now_ms())?)
+            })
+            .await?;
+        let listed = locked(&self.rows).remove(id).is_some();
+        locked(&self.by_session).retain(|_, conversation| conversation != id);
+        if deleted || listed {
+            self.events.broadcast_frame(&ServerFrame::Removed { ids: vec![id.to_string()] });
+        }
+        Ok(CommandReply::Silent)
+    }
+
+    /// `queue_message` / `interrupt_and_send`. The input is durable before it is acknowledged.
+    pub async fn queue_message(self: &Arc<Self>, id: &str, content: String, interrupt: bool) -> CommandResult {
+        self.enqueue(id, content, uuid::Uuid::new_v4().to_string(), interrupt).await?;
+        Ok(CommandReply::Accepted)
+    }
+
+    async fn enqueue(self: &Arc<Self>, id: &str, content: String, input_id: String, interrupt: bool) -> Result<(), CommandError> {
+        let queued = Queued { id: input_id, content, queued_at: now_iso(), status: QueueStatus::Pending };
+        let (cid, qid, at) = (id.to_string(), queued.id.clone(), queued.queued_at.clone());
+        let body = json!({ "content": queued.content }).to_string();
+        let stored = self
+            .db(move |records, _| {
+                let stored = records.put_input(&cid, &qid, &body, &at)?;
+                if stored && interrupt {
+                    records.promote_input(&qid)?;
+                }
+                Ok(stored)
+            })
+            .await?;
+        if !stored {
+            // A missing conversation is a rejection, never an acceptance: the composer emptied.
+            return Err(CommandError::not_found(id));
+        }
+        {
+            let mut live = self.live.lock().await;
+            let l = live.entry(id.to_string()).or_default();
+            if interrupt {
+                let slot = l.front_slot();
+                l.queue.insert(slot, queued);
+                if let Some(stop) = l.stop.take() {
+                    let _ = stop.send(());
+                }
+            } else {
+                l.queue.push_back(queued);
+            }
+            self.patch_queue(id, l);
+        }
+        self.pump(id).await;
+        Ok(())
+    }
+
+    /// Edit the not-yet-sending part of the queue; returns the settled input ids.
+    async fn edit_queue(&self, id: &str, edit: impl FnOnce(&mut Live) -> Vec<String>) -> CommandResult {
+        let settled = {
+            let mut live = self.live.lock().await;
+            let Some(l) = live.get_mut(id) else { return Ok(CommandReply::Silent) };
+            let settled = edit(l);
+            self.patch_queue(id, l);
+            settled
+        };
+        self.db(move |records, _| {
+            for input in settled {
+                records.settle_input(&input)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(CommandReply::Silent)
+    }
+
+    pub async fn cancel_queued_message(&self, id: &str, message_id: &str) -> CommandResult {
+        self.edit_queue(id, |l| {
+            let before = l.queue.len();
+            l.queue.retain(|q| q.id != message_id || q.status == QueueStatus::Sending);
+            if l.queue.len() < before { vec![message_id.to_string()] } else { Vec::new() }
+        })
+        .await
+    }
+
+    pub async fn clear_queue(&self, id: &str) -> CommandResult {
+        self.edit_queue(id, |l| {
+            let (pending, kept): (Vec<Queued>, Vec<Queued>) =
+                l.queue.drain(..).partition(|q| q.status == QueueStatus::Pending);
+            l.queue = kept.into();
+            pending.into_iter().map(|q| q.id).collect()
+        })
+        .await
+    }
+
+    pub async fn promote_queued_message(&self, id: &str, message_id: &str) -> CommandResult {
+        {
+            let mut live = self.live.lock().await;
+            let Some(l) = live.get_mut(id) else { return Ok(CommandReply::Silent) };
+            let found = l.queue.iter().position(|q| q.id == message_id && q.status == QueueStatus::Pending);
+            if let Some(item) = found.and_then(|index| l.queue.remove(index)) {
+                let slot = l.front_slot();
+                l.queue.insert(slot, item);
+                self.patch_queue(id, l);
+            }
+        }
+        let owned = message_id.to_string();
+        self.db(move |records, _| Ok(records.promote_input(&owned)?)).await?;
+        Ok(CommandReply::Silent)
+    }
+}
+
+/// Start ingesting on a background thread and bridge its commits onto the WebSocket.
+pub fn spawn_ingest_watcher(state: AppState) {
+    let core: Arc<Core> = state.conversations.0.clone();
+    let _ = core.app.set(state.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IngestEvent>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+    let (holder, db_path) = (core.clone(), core.config.ingest_db.clone());
+    let spawned = std::thread::Builder::new().name("ingest-start".into()).spawn(move || {
+        // `start` blocks until the initial scan is committed (15–40 s on a first run).
+        let started = watch::start(default_roots(), db_path, move |event| {
+            let _ = tx.send(event);
+        });
+        let result = started.map(|(handle, started)| {
+            tracing::info!(rev = started.rev, missing = ?started.missing_roots, "ingest started");
+            *locked(&holder.watcher) = Some(handle);
+        });
+        let _ = ready_tx.send(result);
+    });
+    if let Err(error) = spawned {
+        tracing::error!(%error, "ingest thread did not start");
+    }
+    tokio::spawn(async move {
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "ingest watcher failed to start"),
+            Err(_) => tracing::error!("ingest start thread exited"),
+        }
+        // Initial-scan commits are covered by the full load below, which reads the store after them.
+        while rx.try_recv().is_ok() {}
+        // Load even without a watcher: records alone list the app's own conversations.
+        if let Err(error) = core.load_all().await {
+            tracing::error!(%error, "conversation list hydration failed");
+        }
+        while let Some(event) = rx.recv().await {
+            match event {
+                IngestEvent::Changes(committed) => {
+                    if let Err(error) = core.on_changes(committed).await {
+                        tracing::warn!(%error, "ingest change could not be listed");
+                    }
+                }
+                IngestEvent::Failed(error) => tracing::warn!(%error, "ingest batch failed"),
+            }
+        }
+    });
+}
+
+// ── HTTP ─────────────────────────────────────────────────────────────────────
+
+/// An absent param takes the default; anything but an integer is `None` (a 400).
+fn int_param(query: &HashMap<String, String>, key: &str, default: i64) -> Option<i64> {
+    query.get(key).map_or(Some(default), |v| v.parse().ok())
+}
+
+async fn detail(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let detail = state.conversations.detail(&id).await?;
+    detail.map(Json).ok_or_else(|| ApiError::not_found("Conversation not found"))
+}
+
+async fn messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let (Some(after), Some(limit)) =
+        (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT))
+    else {
+        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+    };
+    if after < -1 || limit < 1 {
+        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+    }
+    let page = state.conversations.page(&id, PageAt::After(after), limit.min(PAGE_MAX_LIMIT) as u32).await?;
+    page.map(Json).ok_or_else(|| ApiError::not_found("Conversation not found"))
+}
+
+async fn diagnostics(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let limit = query.get("limit").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).map_or(20, |n| n.min(100));
+    let include_events = query.get("includeEvents").map(String::as_str) == Some("true");
+    let attempts = state.attempts.clone();
+    let body = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let db = locked(&attempts);
+        let internal = |e: rusqlite::Error| ApiError::Internal(format!("attempt journal: {e}"));
+        let parse = |rows: Vec<String>| -> Vec<Value> { rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect() };
+        let list = parse(unleashd_ingest::attempts::query(&db, Some(&id), None, None, None, None, limit).map_err(internal)?);
+        let mut body = json!({
+            "serverBootId": turns::boot_id(),
+            "latestAttempt": list.first().cloned().unwrap_or(Value::Null),
+            "attempts": list,
+        });
+        if include_events {
+            let events = unleashd_ingest::attempts::events(&db, None, Some(&id), None, (limit * 10).min(1000));
+            body["recentEvents"] = Value::Array(parse(events.map_err(internal)?));
+        }
+        Ok(body)
+    })
+    .await??;
+    Ok(Json(body))
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        // The client reads `/api/conversations/{id}`; `/detail` is the same projection.
+        .route("/api/conversations/{conversationId}", get(detail))
+        .route("/api/conversations/{conversationId}/detail", get(detail))
+        .route("/api/conversations/{conversationId}/messages", get(messages))
+        .route("/api/conversations/{conversationId}/diagnostics", get(diagnostics))
 }
 
-pub fn spawn_ingest_watcher(_state: AppState) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, kind: RowKind, cwd: &str) -> Row {
+        Row {
+            id: id.into(),
+            kind,
+            parent: None,
+            resumed_from: None,
+            provider: Provider::Claude,
+            cwd: cwd.into(),
+            label: "l".into(),
+            created_at: 1.0,
+            activity_at: 2.0,
+            message_count: 3,
+            run: RunState::Idle,
+            done: false,
+        }
+    }
+
+    #[test]
+    fn encoded_rows_intern_cwds_and_buddies_and_omit_defaults() {
+        let buddy = || RowKind::Buddy { buddy_id: "b1".into(), workspace_id: "w1".into(), background: true };
+        let mut second = row("c2", buddy(), "/a");
+        second.run = RunState::Running;
+        second.done = true;
+        second.parent = Some("c1".into());
+        let encoded = encode_rows(&[row("c1", buddy(), "/a"), second, row("c3", RowKind::Chat, "/b")]);
+        assert_eq!(encoded["cwds"], json!(["/a", "/b"]));
+        assert_eq!(encoded["buddies"], json!([["b1", "w1"]]));
+        let rows = encoded["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["kind"], json!({ "t": "buddy", "b": 0, "bg": true }));
+        assert_eq!(rows[1]["kind"]["b"], json!(0));
+        assert_eq!((rows[2]["cwd"].clone(), rows[2]["provider"].clone()), (json!(1), json!("claude")));
+        assert!(rows[0].get("run").is_none() && rows[0].get("done").is_none() && rows[0].get("parent").is_none());
+        assert_eq!((rows[1]["run"].clone(), rows[1]["done"].clone()), (json!("running"), json!(true)));
+        assert_eq!(rows[1]["parent"], json!("c1"));
+    }
+
+    #[test]
+    fn worker_rows_keep_nullable_fields() {
+        let kind = RowKind::Worker { swarm_id: None, worker_id: Some("w".into()), role: Some(WorkerRole::Review) };
+        let encoded = encode_rows(&[row("c1", kind, "/a")]);
+        assert_eq!(
+            encoded["rows"][0]["kind"],
+            json!({ "t": "worker", "swarmId": null, "workerId": "w", "role": "review" })
+        );
+    }
+
+    #[test]
+    fn native_parts_become_typed_bodies() {
+        let message = |parts: &str| Message {
+            seq: 0,
+            role: unleashd_ingest::model::Role::Assistant,
+            at: Some(0.0),
+            completed_at: None,
+            content: "fallback".into(),
+            tool_call: None,
+            parts_json: Some(parts.into()),
+        };
+        let text = body_of(&message(r#"[{"t":"text","text":"a"},{"t":"text","text":"b"}]"#));
+        assert_eq!(text, json!({ "t": "text", "text": "ab" }));
+        let tool = body_of(&message(r#"[{"t":"text","text":"a"},{"t":"tool","name":"Bash","input":{"c":1}}]"#));
+        assert_eq!(tool["parts"][1], json!({ "t": "tool", "name": "Bash", "input": { "c": 1 } }));
+        let wire = wire_message(&message("[]"));
+        assert!(wire.get("completedAt").is_none(), "an absent completion is omitted, never null");
+    }
+
+    #[test]
+    fn config_patches_and_resolution() {
+        let config = ConversationConfig {
+            provider: Provider::Claude,
+            model: ModelSelection::Explicit { model_id: "opus".into() },
+            reasoning: ReasoningSelection::Explicit { effort: "high".into() },
+        };
+        let switched = apply_patch(&config, ConfigPatch::SetProvider { provider: Provider::Codex });
+        assert_eq!((switched.model.clone(), switched.reasoning.clone()), (ModelSelection::Default, ReasoningSelection::Default));
+        let last = ResolvedExecutionConfig { provider: Provider::Claude, model_id: "opus".into(), reasoning_effort: None };
+        assert_eq!(resolve(&switched, Some(&last)).model_id, DEFAULT_MODEL_ID, "another provider's resolution never leaks");
+        assert_eq!(resolve(&config, None).reasoning_effort.as_deref(), Some("high"));
+    }
+}

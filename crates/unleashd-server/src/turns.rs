@@ -1,10 +1,862 @@
-//! CLI turn execution, streaming event fold, watchdog, and execution journal (owned by Worker R2).
+//! CLI turn execution: one argv per harness, a JSONL event fold, the deadline/stop race, the
+//! execution journal and the attempt journal. Port of `server/src/turns/runner.ts` over the
+//! argv rules of `vendor/agent-cli-tool` (harnesses/*.ts, parsers/*.ts, mode-args.ts).
+//!
+//! Termination is one sum (`Termination`): the deadline ends a turn as `max_runtime_timeout`
+//! and only an explicit stop is `user_stop` (CLAUDE.md, incident 2026-09-10).
 
+use crate::events::{EventBus, ServerFrame};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use unleashd_ingest::model::Provider;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
+    /// `Termination::as_str`: success | error | out_of_tokens | user_stop | max_runtime_timeout
+    /// | spawn_failed | process_exit.
     pub reason: String,
     pub text: String,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    Success,
+    Error,
+    OutOfTokens,
+    UserStop,
+    MaxRuntime,
+    SpawnFailed,
+    ProcessExit,
+}
+
+impl Termination {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+            Self::OutOfTokens => "out_of_tokens",
+            Self::UserStop => "user_stop",
+            Self::MaxRuntime => "max_runtime_timeout",
+            Self::SpawnFailed => "spawn_failed",
+            Self::ProcessExit => "process_exit",
+        }
+    }
+
+    /// `message_complete.reason` on the wire.
+    fn wire_reason(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::OutOfTokens => "out_of_tokens",
+            Self::UserStop | Self::MaxRuntime => "killed",
+            Self::Error | Self::SpawnFailed | Self::ProcessExit => "error",
+        }
+    }
+
+    /// Terminal (state, terminalCause) of the attempt snapshot (`shared/src/turn-attempt.ts`).
+    fn attempt(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Success => ("succeeded", "provider_complete"),
+            Self::Error => ("failed", "provider_error"),
+            Self::OutOfTokens => ("failed", "out_of_tokens"),
+            Self::UserStop => ("cancelled", "user_stop"),
+            Self::MaxRuntime => ("failed", "max_runtime_timeout"),
+            Self::SpawnFailed => ("failed", "spawn_failed"),
+            Self::ProcessExit => ("failed", "process_exit"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Harness {
+    Claude,
+    Codex,
+    Opencode,
+    Pi,
+    Agy,
+}
+
+impl Harness {
+    /// The CLI a conversation's provider runs on. Cursor and Muse have no harness here.
+    pub fn for_provider(provider: Provider) -> Option<Self> {
+        match provider {
+            Provider::Claude => Some(Self::Claude),
+            Provider::Codex => Some(Self::Codex),
+            Provider::Opencode => Some(Self::Opencode),
+            Provider::Pi => Some(Self::Pi),
+            // agent-cli maps `agy` and the gemini aliases onto one harness.
+            Provider::Gemini => Some(Self::Agy),
+            Provider::Cursor | Provider::Muse => None,
+        }
+    }
+
+    pub fn provider(self) -> Provider {
+        match self {
+            Self::Claude => Provider::Claude,
+            Self::Codex => Provider::Codex,
+            Self::Opencode => Provider::Opencode,
+            Self::Pi => Provider::Pi,
+            Self::Agy => Provider::Gemini,
+        }
+    }
+
+    fn binary(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::Pi => "sol-pi",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+/// The loopback Buddy MCP endpoint and the turn's grant token.
+#[derive(Debug, Clone)]
+pub struct McpAccess {
+    pub url: String,
+    pub bearer: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnSpec {
+    pub execution_id: String,
+    pub conversation_id: String,
+    pub queue_message_id: Option<String>,
+    pub harness: Harness,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub resume_session_id: Option<String>,
+    /// A caller-chosen id for a new session (Claude, Pi); ignored when resuming.
+    pub new_session_id: Option<String>,
+    pub mcp: Option<McpAccess>,
+    pub max_runtime: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Written to stdin then closed; `None` = stdin is null.
+    pub stdin: Option<String>,
+}
+
+const MCP_SERVER: &str = "buddies";
+/// The bearer rides the env, never argv: argv is visible to every process (`ps`).
+const MCP_AUTH_ENV: &str = "UNLEASHD_MCP_AUTHORIZATION";
+
+fn strs(values: &[&str]) -> impl Iterator<Item = String> {
+    values.iter().map(|v| (*v).to_string())
+}
+
+/// The argv for one turn (agent-cli `build.ts` + `mode-args.ts`, bypass mode).
+pub fn invocation(spec: &TurnSpec) -> Invocation {
+    let mut args: Vec<String> = Vec::new();
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut stdin = Some(spec.prompt.clone());
+    let flag = |args: &mut Vec<String>, name: &str, value: &Option<String>| {
+        if let Some(value) = value {
+            args.extend([name.to_string(), value.clone()]);
+        }
+    };
+    if let Some(mcp) = &spec.mcp {
+        env.push((MCP_AUTH_ENV.to_string(), format!("Bearer {}", mcp.bearer)));
+    }
+    match spec.harness {
+        Harness::Claude => {
+            args.extend(strs(&["-p", "--verbose", "--output-format", "stream-json"]));
+            args.extend(strs(&["--include-partial-messages", "--dangerously-skip-permissions"]));
+            flag(&mut args, "--model", &spec.model);
+            flag(&mut args, "--effort", &spec.effort);
+            flag(&mut args, "--resume", &spec.resume_session_id);
+            if spec.resume_session_id.is_none() {
+                flag(&mut args, "--session-id", &spec.new_session_id);
+            }
+            if let Some(mcp) = &spec.mcp {
+                // Claude expands `${VAR}` inside an inline --mcp-config (harnesses/claude.ts).
+                let config = json!({ "mcpServers": { MCP_SERVER: {
+                    "type": "http",
+                    "url": mcp.url,
+                    "headers": { "Authorization": format!("${{{MCP_AUTH_ENV}}}") },
+                }}});
+                args.extend(strs(&["--strict-mcp-config", "--mcp-config"]));
+                args.push(config.to_string());
+            }
+        }
+        Harness::Codex => {
+            args.push("exec".into());
+            // Resume changes the subcommand: `exec resume <id> …` (harnesses/codex.ts).
+            if let Some(id) = &spec.resume_session_id {
+                args.extend(["resume".to_string(), id.clone()]);
+            }
+            args.extend(strs(&["--json", "--skip-git-repo-check"]));
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            flag(&mut args, "-m", &spec.model);
+            let effort = spec.effort.as_ref().map(|e| format!("model_reasoning_effort={e}"));
+            flag(&mut args, "-c", &effort);
+            if spec.resume_session_id.is_none() {
+                args.extend(["-C".to_string(), spec.cwd.to_string_lossy().into_owned()]);
+            }
+            if let Some(mcp) = &spec.mcp {
+                // JSON string quoting is valid TOML basic-string quoting for these values.
+                let url = serde_json::to_string(&mcp.url).unwrap_or_default();
+                for setting in [
+                    format!("mcp_servers.{MCP_SERVER}.url={url}"),
+                    format!("mcp_servers.{MCP_SERVER}.enabled=true"),
+                    format!("mcp_servers.{MCP_SERVER}.env_http_headers={{ \"Authorization\" = \"{MCP_AUTH_ENV}\" }}"),
+                ] {
+                    args.extend(["-c".to_string(), setting]);
+                }
+            }
+            args.push("-".into());
+        }
+        Harness::Opencode => {
+            args.extend(strs(&["run", "--format", "json", "--auto"]));
+            let model = spec.model.as_ref().map(|m| match m.strip_prefix("openai/") {
+                Some(rest) => format!("opencode/{rest}"),
+                None => m.clone(),
+            });
+            flag(&mut args, "-m", &model);
+            if let Some(id) = spec.resume_session_id.as_ref().filter(|id| id.starts_with("ses_")) {
+                args.extend(["--session".to_string(), id.clone(), "--continue".to_string()]);
+            }
+            args.push(spec.prompt.clone());
+            stdin = None;
+        }
+        Harness::Pi => {
+            args.extend(strs(&["--mode", "json"]));
+            flag(&mut args, "--model", &spec.model);
+            flag(&mut args, "--thinking", &spec.effort);
+            flag(&mut args, "--session", &spec.resume_session_id);
+            if spec.resume_session_id.is_none() {
+                flag(&mut args, "--session-id", &spec.new_session_id);
+            }
+        }
+        Harness::Agy => {
+            // Print mode: agent-cli streams agy only through its Node ACP driver, which this
+            // server does not ship. Stdout lines that are not JSON are the reply text.
+            args.push(format!("--print={}", spec.prompt));
+            stdin = None;
+        }
+    }
+    Invocation { program: spec.harness.binary().to_string(), args, env, stdin }
+}
+
+/// One normalized event of a harness stream (agent-cli `UnifiedAgentEvent`, the subset a turn uses).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliEvent {
+    Session(String),
+    Text(String),
+    Tool { name: String, input: Value },
+    Complete,
+    Failed { message: String, out_of_tokens: bool },
+}
+
+/// The running fold of one turn's stdout.
+#[derive(Debug)]
+pub struct Fold {
+    harness: Harness,
+    pending_tool: Option<(String, String)>,
+    pi_streamed: bool,
+    pi_failure: Option<String>,
+    pub text: String,
+    pub session_id: Option<String>,
+    /// `None` = the stream never said how the turn ended.
+    pub completion: Option<Result<(), (String, bool)>>,
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn failed(message: impl Into<String>) -> CliEvent {
+    let message = message.into();
+    let lower = message.to_lowercase();
+    let out_of_tokens = lower.contains("prompt is too long") || lower.contains("context_length_exceeded");
+    CliEvent::Failed { message, out_of_tokens }
+}
+
+impl Fold {
+    pub fn new(harness: Harness) -> Self {
+        Self {
+            harness,
+            pending_tool: None,
+            pi_streamed: false,
+            pi_failure: None,
+            text: String::new(),
+            session_id: None,
+            completion: None,
+        }
+    }
+
+    /// Parse one stdout line and fold it; returns the events to publish.
+    pub fn line(&mut self, line: &str) -> Vec<CliEvent> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        let events = match serde_json::from_str::<Value>(line) {
+            Ok(v) if v.is_object() => self.parse(&v),
+            _ if self.harness == Harness::Agy => vec![CliEvent::Text(format!("{line}\n"))],
+            _ => Vec::new(),
+        };
+        for event in &events {
+            match event {
+                CliEvent::Session(id) => self.session_id = Some(id.clone()),
+                CliEvent::Text(t) => self.text.push_str(t),
+                CliEvent::Tool { .. } => {}
+                CliEvent::Complete => self.completion = Some(Ok(())),
+                CliEvent::Failed { message, out_of_tokens } => {
+                    self.completion = Some(Err((message.clone(), *out_of_tokens)));
+                }
+            }
+        }
+        events
+    }
+
+    fn parse(&mut self, v: &Value) -> Vec<CliEvent> {
+        let mut out = Vec::new();
+        // agent-cli session.ts: each harness names its session id under one of these keys.
+        let session = match self.harness {
+            Harness::Codex => s(v, "thread_id"),
+            Harness::Opencode => s(v, "sessionID").or_else(|| v.get("part").and_then(|p| s(p, "sessionID"))),
+            _ => s(v, "session_id").or_else(|| s(v, "sessionId")),
+        };
+        if let Some(id) = session.filter(|id| self.session_id.as_deref() != Some(*id)) {
+            out.push(CliEvent::Session(id.to_string()));
+        }
+        match self.harness {
+            Harness::Claude => self.claude(v, &mut out),
+            Harness::Codex => codex(v, &mut out),
+            Harness::Opencode => opencode(v, &mut out),
+            Harness::Pi => self.pi(v, &mut out),
+            Harness::Agy => agy(v, &mut out),
+        }
+        out
+    }
+
+    fn claude(&mut self, v: &Value, out: &mut Vec<CliEvent>) {
+        match s(v, "type") {
+            Some("stream_event") => {
+                let event = &v["event"];
+                match s(event, "type") {
+                    Some("content_block_delta") => {
+                        let delta = &event["delta"];
+                        match s(delta, "type") {
+                            Some("text_delta") => {
+                                if let Some(t) = s(delta, "text").filter(|t| !t.is_empty()) {
+                                    out.push(CliEvent::Text(t.to_string()));
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some((_, json)) = &mut self.pending_tool {
+                                    json.push_str(s(delta, "partial_json").unwrap_or(""));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_start") if s(&event["content_block"], "type") == Some("tool_use") => {
+                        let name = s(&event["content_block"], "name").unwrap_or("tool").to_string();
+                        self.pending_tool = Some((name, String::new()));
+                    }
+                    Some("content_block_stop") => {
+                        if let Some((name, json)) = self.pending_tool.take() {
+                            let input = serde_json::from_str(&json).unwrap_or_else(|_| json!({}));
+                            out.push(CliEvent::Tool { name, input });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Claude 2.1.282 reports a 429 as subtype "success" with is_error true (parsers/claude.ts).
+            Some("result") => {
+                if s(v, "subtype") != Some("success") || v["is_error"] == json!(true) {
+                    out.push(failed(s(v, "result").unwrap_or("Claude returned an error")));
+                } else {
+                    out.push(CliEvent::Complete);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pi(&mut self, v: &Value, out: &mut Vec<CliEvent>) {
+        match s(v, "type") {
+            Some("message_start") => self.pi_streamed = false,
+            Some("message_update") => {
+                let delta = &v["assistantMessageEvent"];
+                if s(delta, "type") == Some("text_delta")
+                    && let Some(t) = s(delta, "delta")
+                {
+                    self.pi_streamed = true;
+                    out.push(CliEvent::Text(t.to_string()));
+                }
+            }
+            Some("tool_execution_start") => out.push(CliEvent::Tool {
+                name: s(v, "toolName").unwrap_or("tool").to_string(),
+                input: v.get("args").cloned().unwrap_or_else(|| json!({})),
+            }),
+            Some("message_end") if s(&v["message"], "role") == Some("assistant") => {
+                let message = &v["message"];
+                if !self.pi_streamed {
+                    for part in message["content"].as_array().into_iter().flatten() {
+                        if s(part, "type") == Some("text")
+                            && let Some(t) = s(part, "text")
+                        {
+                            out.push(CliEvent::Text(t.to_string()));
+                        }
+                    }
+                }
+                self.pi_failure = (s(message, "stopReason") == Some("error"))
+                    .then(|| s(message, "errorMessage").unwrap_or("Pi provider failed").to_string());
+            }
+            // SoL-Pi may compact and run again after agent_end; only agent_settled ends the turn.
+            Some("agent_settled") => out.push(match self.pi_failure.take() {
+                Some(message) => failed(message),
+                None => CliEvent::Complete,
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn codex(v: &Value, out: &mut Vec<CliEvent>) {
+    match s(v, "type") {
+        Some("turn.completed") => out.push(CliEvent::Complete),
+        Some("turn.failed") => {
+            let error = &v["error"];
+            let message = error.as_str().or_else(|| s(error, "message")).map(str::to_string);
+            out.push(failed(message.unwrap_or_else(|| error.to_string())));
+        }
+        Some("item.completed") => {
+            let item = &v["item"];
+            match s(item, "type") {
+                Some("agent_message") => {
+                    if let Some(t) = s(item, "text").filter(|t| !t.is_empty()) {
+                        out.push(CliEvent::Text(t.to_string()));
+                    }
+                }
+                Some("command_execution") => out.push(CliEvent::Tool {
+                    name: "shell".into(),
+                    input: json!({ "command": s(item, "command").unwrap_or(""), "exit_code": item["exit_code"] }),
+                }),
+                Some("file_change") => out.push(CliEvent::Tool {
+                    name: "file_change".into(),
+                    input: json!({ "changes": item.get("changes").cloned().unwrap_or_else(|| json!([])) }),
+                }),
+                Some("mcp_tool_call") => {
+                    let name = match (s(item, "server"), s(item, "tool")) {
+                        (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
+                        _ => s(item, "name").unwrap_or("mcp_tool").to_string(),
+                    };
+                    let input = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    out.push(CliEvent::Tool { name, input });
+                }
+                _ => {}
+            }
+        }
+        // A top-level `error` is a retry notice (agent-cli failureEvents(.., false)): not terminal.
+        _ => {}
+    }
+}
+
+fn opencode(v: &Value, out: &mut Vec<CliEvent>) {
+    let part = &v["part"];
+    let kind = s(v, "type").or_else(|| s(part, "type")).map(|t| t.replace('-', "_"));
+    match kind.as_deref() {
+        Some("text") => {
+            if let Some(t) = s(part, "text").or_else(|| s(v, "text")).filter(|t| !t.is_empty()) {
+                out.push(CliEvent::Text(t.to_string()));
+            }
+        }
+        Some("tool_use" | "tool") => out.push(CliEvent::Tool {
+            name: s(part, "tool").unwrap_or("tool").to_string(),
+            input: part["state"].get("input").cloned().unwrap_or_else(|| json!({})),
+        }),
+        Some("step_finish") if s(part, "reason") != Some("tool_calls") => out.push(CliEvent::Complete),
+        Some("error") => {
+            let error = &v["error"];
+            let message = s(error, "message").or_else(|| s(&error["data"], "message"));
+            out.push(failed(message.unwrap_or("OpenCode error")));
+        }
+        _ => {}
+    }
+}
+
+fn agy(v: &Value, out: &mut Vec<CliEvent>) {
+    match s(v, "event") {
+        Some("acp_update") => {
+            let update = &v["update"];
+            if s(update, "sessionUpdate") == Some("agent_message_chunk")
+                && let Some(t) = s(&update["content"], "text")
+            {
+                out.push(CliEvent::Text(t.to_string()));
+            }
+        }
+        Some("result") => {
+            let result = &v["result"];
+            out.push(match s(result, "status") {
+                Some("SUCCESS") => CliEvent::Complete,
+                _ => failed(s(result, "error").unwrap_or("Antigravity turn failed")),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// What a turn needs from the server: where to publish, journal and record.
+#[derive(Clone)]
+pub struct TurnContext {
+    pub events: Arc<EventBus>,
+    pub attempts: Arc<Mutex<rusqlite::Connection>>,
+    pub executions_dir: PathBuf,
+}
+
+/// One id per server process (`originServerBootId` of every attempt it starts).
+pub fn boot_id() -> &'static str {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The attempt journal for one turn: snapshot + event, committed together by `attempts::append`.
+struct Attempt<'a> {
+    ctx: &'a TurnContext,
+    spec: &'a TurnSpec,
+    created_at: String,
+    stamps: Map<String, Value>,
+}
+
+impl Attempt<'_> {
+    fn record(&mut self, state: &str, cause: Option<&str>, session: Option<&str>) {
+        let now = now_iso();
+        self.stamps.insert(state.to_string(), Value::String(now.clone()));
+        let mut snapshot = json!({
+            "attemptId": self.spec.execution_id,
+            "conversationId": self.spec.conversation_id,
+            "originServerBootId": boot_id(),
+            "state": state,
+            "stateTimestamps": self.stamps,
+            "createdAt": self.created_at,
+            "updatedAt": now,
+        });
+        let optional = [
+            ("queueMessageId", self.spec.queue_message_id.as_deref()),
+            ("providerSessionId", session),
+            ("startedAt", self.stamps.get("running").and_then(Value::as_str)),
+            ("terminalCause", cause),
+            ("terminalAt", cause.map(|_| now.as_str())),
+        ];
+        for (key, value) in optional {
+            if let Some(value) = value {
+                snapshot[key] = Value::String(value.to_string());
+            }
+        }
+        let event = json!({
+            "eventId": uuid::Uuid::new_v4().to_string(),
+            "attemptId": self.spec.execution_id,
+            "conversationId": self.spec.conversation_id,
+            "timestamp": now,
+            "type": "state",
+            "state": state,
+            "terminalCause": cause,
+        });
+        // Short single-row writes; the attempt store is diagnostics, so a failure is logged only.
+        let written = self.ctx.attempts.lock().map_err(|e| e.to_string()).and_then(|mut db| {
+            unleashd_ingest::attempts::append(&mut db, Some(&snapshot.to_string()), &event.to_string())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = written {
+            tracing::warn!(%error, attempt = %self.spec.execution_id, "attempt journal write failed");
+        }
+    }
+}
+
+fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming: &mut bool) {
+    let frame = match event {
+        CliEvent::Text(text) => {
+            if !*streaming {
+                *streaming = true;
+                ctx.events.broadcast_frame(&ServerFrame::Patch {
+                    id: conversation_id.to_string(),
+                    patch: json!({ "t": "run", "run": "streaming" }),
+                });
+            }
+            ServerFrame::Chunk { conversation_id: conversation_id.to_string(), text: text.clone() }
+        }
+        CliEvent::Tool { name, input } => ServerFrame::Message {
+            conversation_id: conversation_id.to_string(),
+            role: "assistant".into(),
+            body: json!({ "t": "parts", "parts": [{ "t": "tool", "name": name, "input": input }] }),
+        },
+        CliEvent::Session(id) => ServerFrame::Patch {
+            id: conversation_id.to_string(),
+            patch: json!({ "t": "session", "sessionId": id }),
+        },
+        CliEvent::Complete | CliEvent::Failed { .. } => return,
+    };
+    ctx.events.broadcast_frame(&frame);
+}
+
+/// Called with each provider session id the stream announces.
+pub type OnSession<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// Read lines as bytes: a provider's invalid UTF-8 must not end the read and stall its pipe.
+async fn pump(stdout: impl AsyncRead + Unpin, fold: &mut Fold, ctx: &TurnContext, conversation_id: &str, on_session: OnSession<'_>) {
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    let mut streaming = false;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                for event in fold.line(&String::from_utf8_lossy(&buf)) {
+                    if let CliEvent::Session(id) = &event {
+                        on_session(id);
+                    }
+                    publish(ctx, conversation_id, &event, &mut streaming);
+                }
+            }
+        }
+    }
+}
+
+enum Ended {
+    Exited,
+    Deadline,
+    Stopped,
+}
+
+const STDERR_TAIL: usize = 4096;
+
+/// Run one turn to its end. `stop` firing is the explicit Stop; dropping its sender is not.
+pub async fn run_turn(
+    ctx: &TurnContext,
+    spec: TurnSpec,
+    stop: oneshot::Receiver<()>,
+    on_session: OnSession<'_>,
+) -> TurnOutcome {
+    let mut attempt = Attempt { ctx, spec: &spec, created_at: now_iso(), stamps: Map::new() };
+    attempt.record("starting", None, None);
+    let call = invocation(&spec);
+    let mut command = Command::new(&call.program);
+    command
+        .args(&call.args)
+        .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(&spec.cwd)
+        .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let message = format!("{} failed to start: {error}", call.program);
+            return settle(ctx, &spec, &mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
+        }
+    };
+    if let (Some(mut pipe), Some(prompt)) = (child.stdin.take(), call.stdin) {
+        tokio::spawn(async move {
+            let _ = pipe.write_all(prompt.as_bytes()).await;
+            let _ = pipe.shutdown().await;
+        });
+    }
+    let stderr = child.stderr.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all).await;
+            let start = all.len().saturating_sub(STDERR_TAIL);
+            String::from_utf8_lossy(&all[start..]).trim().to_string()
+        })
+    });
+    let journal = ctx.executions_dir.join(format!("{}.json", spec.execution_id));
+    let entry = json!({
+        "executionId": spec.execution_id,
+        "conversationId": spec.conversation_id,
+        "harness": spec.harness,
+        "pid": child.id(),
+        "cwd": spec.cwd,
+        "program": call.program,
+        "args": call.args,
+        "startedAt": now_iso(),
+        "maxRuntimeMs": spec.max_runtime.as_millis() as u64,
+    });
+    if let Err(error) = tokio::fs::write(&journal, entry.to_string()).await {
+        tracing::warn!(%error, path = %journal.display(), "execution journal write failed");
+    }
+    attempt.record("running", None, None);
+
+    let mut fold = Fold::new(spec.harness);
+    let stdout = child.stdout.take();
+    let stopped = async move {
+        // A dropped sender (the owner went away) is not a Stop: wait for the deadline instead.
+        if stop.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let ended = match stdout {
+        None => Ended::Exited,
+        Some(stdout) => tokio::select! {
+            read = tokio::time::timeout(spec.max_runtime, pump(stdout, &mut fold, ctx, &spec.conversation_id, on_session)) => {
+                match read { Ok(()) => Ended::Exited, Err(_) => Ended::Deadline }
+            }
+            () = stopped => Ended::Stopped,
+        },
+    };
+    if !matches!(ended, Ended::Exited) {
+        let _ = child.start_kill();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok);
+    let stderr_tail = match stderr {
+        Some(task) => tokio::time::timeout(Duration::from_secs(2), task).await.ok().and_then(Result::ok),
+        None => None,
+    }
+    .unwrap_or_default();
+    let (termination, error) = match ended {
+        Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", spec.max_runtime.as_millis()))),
+        Ended::Stopped => (Termination::UserStop, None),
+        Ended::Exited => match fold.completion.clone() {
+            Some(Ok(())) => (Termination::Success, None),
+            Some(Err((message, true))) => (Termination::OutOfTokens, Some(message)),
+            Some(Err((message, false))) => (Termination::Error, Some(message)),
+            // agy print mode has no completion event: a clean exit is the end of its reply.
+            None if spec.harness == Harness::Agy && status.is_some_and(|s| s.success()) => (Termination::Success, None),
+            None => {
+                let code = status.and_then(|s| s.code()).map_or("signal".to_string(), |c| c.to_string());
+                (Termination::ProcessExit, Some(format!("{} exited ({code}) without completing: {stderr_tail}", call.program)))
+            }
+        },
+    };
+    // The journal names a LIVE process for adoption; a settled turn has none.
+    let _ = tokio::fs::remove_file(&journal).await;
+    settle(ctx, &spec, &mut attempt, termination, fold, error)
+}
+
+fn settle(
+    ctx: &TurnContext,
+    spec: &TurnSpec,
+    attempt: &mut Attempt<'_>,
+    termination: Termination,
+    fold: Fold,
+    error: Option<String>,
+) -> TurnOutcome {
+    let (state, cause) = termination.attempt();
+    attempt.record(state, Some(cause), fold.session_id.as_deref());
+    if let Some(message) = &error {
+        ctx.events.broadcast_frame(&ServerFrame::Error { message: message.clone() });
+    }
+    ctx.events.broadcast_frame(&ServerFrame::MessageComplete {
+        conversation_id: spec.conversation_id.clone(),
+        reason: Some(termination.wire_reason().to_string()),
+    });
+    TurnOutcome { reason: termination.as_str().to_string(), text: fold.text, session_id: fold.session_id, error }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(harness: Harness) -> TurnSpec {
+        TurnSpec {
+            execution_id: "ex1".into(),
+            conversation_id: "c1".into(),
+            queue_message_id: None,
+            harness,
+            prompt: "hi".into(),
+            cwd: PathBuf::from("/tmp"),
+            model: Some("m1".into()),
+            effort: Some("high".into()),
+            resume_session_id: Some("s1".into()),
+            new_session_id: Some("new".into()),
+            mcp: Some(McpAccess { url: "http://127.0.0.1:9/mcp".into(), bearer: "tok".into() }),
+            max_runtime: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn claude_argv_keeps_the_bearer_out_of_argv() {
+        let call = invocation(&spec(Harness::Claude));
+        assert_eq!(call.program, "claude");
+        assert!(call.args.windows(2).any(|w| w == ["--resume", "s1"]));
+        assert!(call.args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(!call.args.contains(&"--session-id".to_string()), "a resumed turn names no new session");
+        assert!(!call.args.iter().any(|a| a.contains("tok")));
+        assert!(call.args.iter().any(|a| a.contains("${UNLEASHD_MCP_AUTHORIZATION}")));
+        assert_eq!(call.env, vec![(MCP_AUTH_ENV.to_string(), "Bearer tok".to_string())]);
+        assert_eq!(call.stdin.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn codex_resume_is_a_subcommand_and_omits_cwd() {
+        let call = invocation(&spec(Harness::Codex));
+        assert_eq!(&call.args[..3], ["exec", "resume", "s1"]);
+        assert!(!call.args.contains(&"-C".to_string()));
+        assert_eq!(call.args.last().map(String::as_str), Some("-"));
+        assert!(call.args.contains(&"mcp_servers.buddies.url=\"http://127.0.0.1:9/mcp\"".to_string()));
+    }
+
+    #[test]
+    fn claude_stream_folds_text_tool_and_result() {
+        let mut fold = Fold::new(Harness::Claude);
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"sess-1"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#,
+            r#"{"type":"result","subtype":"success","session_id":"sess-1"}"#,
+        ];
+        let events: Vec<CliEvent> = lines.iter().flat_map(|l| fold.line(l)).collect();
+        assert_eq!(events[0], CliEvent::Session("sess-1".into()));
+        assert!(events.contains(&CliEvent::Tool { name: "Bash".into(), input: json!({"command": "ls"}) }));
+        assert_eq!(fold.text, "Hello");
+        assert_eq!(fold.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(fold.completion, Some(Ok(())));
+        // The session id is announced once, not on every line that repeats it.
+        assert_eq!(events.iter().filter(|e| matches!(e, CliEvent::Session(_))).count(), 1);
+    }
+
+    #[test]
+    fn claude_error_result_with_success_subtype_fails() {
+        let mut fold = Fold::new(Harness::Claude);
+        fold.line(r#"{"type":"result","subtype":"success","is_error":true,"result":"429 limit"}"#);
+        assert_eq!(fold.completion, Some(Err(("429 limit".into(), false))));
+    }
+
+    #[test]
+    fn codex_stream_folds_thread_message_and_completion() {
+        let mut fold = Fold::new(Harness::Codex);
+        fold.line(r#"{"type":"thread.started","thread_id":"th-9"}"#);
+        fold.line(r#"{"type":"error","message":"reconnecting"}"#);
+        assert_eq!(fold.completion, None, "a codex `error` is a retry notice, not the end");
+        fold.line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#);
+        fold.line(r#"{"type":"turn.completed","usage":{}}"#);
+        assert_eq!((fold.session_id.as_deref(), fold.text.as_str()), (Some("th-9"), "done"));
+        assert_eq!(fold.completion, Some(Ok(())));
+    }
+
+    #[test]
+    fn terminations_never_conflate_deadline_and_stop() {
+        assert_eq!(Termination::MaxRuntime.as_str(), "max_runtime_timeout");
+        assert_eq!(Termination::MaxRuntime.attempt().1, "max_runtime_timeout");
+        assert_eq!(Termination::UserStop.attempt(), ("cancelled", "user_stop"));
+    }
 }
