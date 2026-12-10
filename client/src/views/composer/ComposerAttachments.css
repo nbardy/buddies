@@ -31,8 +31,7 @@
   position: absolute;
   z-index: 6;
   bottom: 100%;
-  left: 8px;
-  right: 8px;
+  inset-inline: 8px;
   background: var(--elev-surface-4);
   border: 1px solid var(--border-default);
   box-shadow: var(--elev-4);
@@ -153,7 +152,6 @@
   color: inherit;
   font-size: var(--fs-6);
   line-height: 1;
-  cursor: pointer;
 }
 
 .pending-file-remove:hover {

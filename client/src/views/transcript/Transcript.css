@@ -49,11 +49,13 @@
   color: var(--text-bright);
 }
 
-.message-content > :first-child {
+.message-content > :first-child,
+.message-content > .chat-activity > .chat-activity-history > :first-child {
   margin-top: 0;
 }
 
-.message-content > :last-child {
+.message-content > :last-child,
+.message-content > .chat-activity > .chat-activity-history > :last-child {
   margin-bottom: 0;
 }
 
@@ -195,14 +197,6 @@
 
 .message-content > .chat-activity + * {
   margin-top: 2px;
-}
-
-.message-content > .chat-activity > .chat-activity-history > :first-child {
-  margin-top: 0;
-}
-
-.message-content > .chat-activity > .chat-activity-history > :last-child {
-  margin-bottom: 0;
 }
 
 /* Inline code */
@@ -424,7 +418,6 @@
 }
 
 .message-content a:hover {
-  text-decoration: underline;
   text-decoration-color: var(--ai-bright);
   color: var(--ai-bright);
 }

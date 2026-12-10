@@ -151,7 +151,6 @@
   background: var(--bg-tertiary);
   color: var(--text-primary);
   font-size: var(--fs-2);
-  cursor: pointer;
   opacity: 0;
   transition: background 0.2s;
 }
@@ -223,7 +222,6 @@
   padding: var(--sp-1) var(--sp-5);
   background: transparent;
   color: var(--text-secondary);
-  cursor: pointer;
 }
 
 .conversation-row__card-label {

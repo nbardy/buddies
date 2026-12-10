@@ -6,7 +6,6 @@
   position: fixed;
   z-index: 1000;
   isolation: isolate;
-  box-sizing: border-box;
   overflow: hidden;
   overscroll-behavior: none;
   background: var(--pane-center);

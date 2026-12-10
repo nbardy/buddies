@@ -14,7 +14,6 @@
   border: 0;
   gap: var(--sp-4);
   padding: var(--sp-4) var(--sp-6);
-  cursor: pointer;
   user-select: none;
   background: transparent;
   color: inherit;

@@ -1,6 +1,5 @@
 .threads-list {
   gap: var(--sp-6);
-  margin: 0;
   padding: var(--sp-6) var(--sp-5);
   list-style: none;
 }
@@ -8,13 +7,13 @@
   --threads-inset: var(--sp-9);
 }
 .threads-header {
-  flex-wrap: nowrap;
   gap: var(--sp-5);
   min-width: 0;
   padding: var(--sp-6) var(--threads-inset) 0;
 }
 .threads-header .threads-head,
 .threads-header .threads-fold,
+.threads-mobile .mobile-ui-page__aside .threads-fold,
 [data-device="mobile"] .threads-open {
   padding: 0;
 }
@@ -92,9 +91,6 @@
   display: flex;
   align-items: center;
   min-height: 28px;
-}
-.threads-mobile .mobile-ui-page__aside .threads-fold {
-  padding: 0;
 }
 .threads-participants {
   margin: var(--sp-2) 0 var(--sp-3);

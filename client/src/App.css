@@ -81,7 +81,8 @@ body {
   letter-spacing: 0.5px;
 }
 
-.provider-badge.provider-claude {
+.provider-badge.provider-claude,
+.provider-badge.provider-worker {
   background: color-mix(in srgb, var(--primary) 20%, transparent);
   color: var(--primary);
 }
@@ -99,11 +100,6 @@ body {
 .provider-badge.provider-gemini {
   background: color-mix(in oklch, var(--user), transparent 75%);
   color: var(--user-bright);
-}
-
-.provider-badge.provider-worker {
-  background: color-mix(in srgb, var(--primary) 20%, transparent);
-  color: var(--primary);
 }
 /* Full-screen modal overlays (UsagePanel, ColorPalettePicker): dim layer, panel header. */
 .usage-overlay,
@@ -123,7 +119,6 @@ body {
 }
 .usage-panel-header h2,
 .palette-picker-header h2 {
-  margin: 0;
   color: var(--text-primary);
   font-size: var(--fs-7);
   font-weight: 600;
@@ -193,7 +188,6 @@ body {
   border-radius: var(--ui-radius);
   background: var(--bg-elevated);
   color: var(--text-emphasis);
-  cursor: pointer;
 }
 
 .restart-recovery__actions button:first-child {

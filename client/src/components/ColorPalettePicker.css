@@ -219,7 +219,6 @@
 }
 
 .section-title {
-  margin: 0;
   font-size: var(--fs-3);
   font-weight: 600;
   color: var(--text-emphasis);
@@ -228,7 +227,6 @@
 }
 
 .section-subtitle {
-  margin: 0;
   font-size: var(--fs-1);
 }
 
@@ -610,7 +608,6 @@
   border-radius: var(--ui-radius);
   font-size: var(--fs-5);
   font-weight: 500;
-  cursor: pointer;
   transition: all 0.15s;
 }
 

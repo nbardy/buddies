@@ -57,7 +57,6 @@
   border-radius: var(--ui-radius);
   font-size: var(--fs-5);
   line-height: 1;
-  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: transform 100ms ease, opacity 120ms ease;
 }

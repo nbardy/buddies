@@ -13,7 +13,6 @@
   font: inherit;
   font-size: var(--fs-3);
   line-height: 20px;
-  cursor: pointer;
   text-align: left;
 }
 .chat-activity-toggle:hover {

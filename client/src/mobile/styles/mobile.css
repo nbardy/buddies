@@ -190,7 +190,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   color: var(--text-primary);
   font-size: var(--fs-5);
   font-weight: 600;
-  cursor: pointer;
   box-shadow: var(--elev-1);
 }
 
@@ -234,8 +233,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   align-items: baseline;
   gap: var(--sp-4);
   margin: 22px 0 2px;
-  padding-bottom: 0;
-  border-bottom: 0;
   font-size: var(--fs-2);
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -280,9 +277,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 .mobile-buddies__grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0;
-  margin: 0;
-  padding: 0;
   list-style: none;
 }
 
@@ -321,7 +315,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   place-items: center;
   border-radius: var(--ui-radius);
   background: var(--bg-raised-2);
-  border: 0;
   color: var(--text-secondary);
   font-size: var(--fs-1);
   font-weight: 700;

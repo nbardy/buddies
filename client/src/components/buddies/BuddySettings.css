@@ -18,7 +18,6 @@
   border-radius: var(--ui-radius);
   background: var(--bg-secondary);
   color: var(--text-primary);
-  cursor: pointer;
 }
 .buddy-settings .buddy-settings-delete {
   color: var(--danger);

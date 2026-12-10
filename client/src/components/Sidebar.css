@@ -166,7 +166,6 @@
   border-top: 1px solid var(--border-emphasis);
   background: transparent;
   font: 500 var(--fs-3) / 1 var(--font-mono);
-  cursor: pointer;
 }
 
 .sidebar-connect-mobile:hover {
@@ -188,7 +187,6 @@
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 
 .folder-group-name-button:hover,
@@ -209,11 +207,9 @@
   padding: var(--sp-3) var(--sp-6);
   background: transparent;
   border: none;
-  border-top: none;
   font: 600 10px / 1 var(--font-mono);
   letter-spacing: 0.04em;
   text-transform: lowercase;
-  cursor: pointer;
   transition: color 0.15s, background 0.15s;
 }
 
@@ -223,15 +219,6 @@
 }
 
 /* Indentation carries hierarchy without stacked panels or colored rails. */
-.buddy-subgroup,
-.sidebar-buddy-project {
-  border: none;
-}
-
-.sidebar-buddy-project {
-  margin-left: 0;
-}
-
 .buddy-subgroup {
   margin-left: 18px;
 }
@@ -271,7 +258,6 @@
   padding: 0;
   border: 0;
   background: transparent;
-  cursor: pointer;
 }
 
 .sidebar-project-chevron {
@@ -368,7 +354,6 @@
   border-radius: var(--ui-radius);
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
 }
 
 .sidebar-buddy-actions button:hover {
@@ -454,10 +439,6 @@ a.sidebar-buddy-wake-done {
    Grouped View — folder sections with collapsible headers
    ============================================================================= */
 
-.sidebar-section {
-  margin-bottom: 0;
-}
-
 .sidebar-section + .sidebar-section {
   margin-top: var(--sp-5);
 }
@@ -479,9 +460,7 @@ a.sidebar-buddy-wake-done {
   gap: var(--sp-3);
   padding: var(--sp-2) var(--sp-6);
   min-height: 28px;
-  box-sizing: border-box;
   font: 500 11px / 20px var(--font-mono);
-  margin: 0;
   background: transparent;
   border: none;
   transition: background 0.15s;
@@ -551,9 +530,6 @@ a.sidebar-buddy-wake-done {
 
 .folder-group-count {
   font-size: var(--fs-1);
-  background: transparent;
-  padding: 0;
-  border-radius: 0;
   flex: 0 0 24px;
   margin-left: auto;
   text-align: right;
@@ -605,8 +581,6 @@ a.sidebar-buddy-wake-done {
 
 .folder-group-add-btn--section {
   opacity: 1;
-  border: none;
-  color: var(--text-secondary);
   background: transparent;
 }
 

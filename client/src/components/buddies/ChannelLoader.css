@@ -40,9 +40,6 @@
   from {
     opacity: 0;
   }
-  to {
-    opacity: 1;
-  }
 }
 
 /* The same flame, compact, at the top of a feed while older posts load. */
@@ -73,7 +70,6 @@
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  cursor: pointer;
 }
 
 .channel-history-failed button:hover {

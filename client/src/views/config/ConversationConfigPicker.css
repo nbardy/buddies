@@ -210,8 +210,7 @@
   min-height: 40px;
   flex-direction: column;
   gap: 0;
-  padding-top: var(--sp-2);
-  padding-bottom: var(--sp-2);
+  padding-block: var(--sp-2);
 }
 .config-picker__default-hint {
   display: block;

@@ -50,7 +50,6 @@
 }
 
 .buddies-directory-header p {
-  margin: 0;
   color: var(--text-secondary);
   font-size: var(--fs-3);
 }
@@ -132,7 +131,6 @@
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
   isolation: isolate;
   box-shadow: var(--elev-1);
   transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;

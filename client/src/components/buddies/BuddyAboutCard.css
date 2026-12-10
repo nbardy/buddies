@@ -29,7 +29,6 @@
 }
 .buddy-about-card__docs {
   margin: var(--sp-3) calc(-1 * var(--sp-4)) 0;
-  padding: 0;
   list-style: none;
 }
 .buddy-about-card__doc {
@@ -71,9 +70,8 @@
 [data-device="mobile"] .buddy-about-card {
   position: fixed;
   top: auto;
-  right: var(--sp-6);
+  inset-inline: var(--sp-6);
   margin-top: var(--sp-2);
-  left: var(--sp-6);
   width: auto;
   max-width: none;
   font-size: var(--fs-5);

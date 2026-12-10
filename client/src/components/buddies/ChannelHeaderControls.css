@@ -22,9 +22,7 @@
   cursor: pointer;
   list-style: none;
 }
-.channel-header-settings summary::-webkit-details-marker {
-  display: none;
-}
+.channel-header-settings summary::-webkit-details-marker,
 .channel-header-info__text {
   display: none;
 }

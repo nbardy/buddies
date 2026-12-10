@@ -47,15 +47,13 @@
   list-style-type: decimal;
 }
 
-.channel-markdown li + li,
-.channel-markdown li > ul,
-.channel-markdown li > ol {
+.channel-markdown li + li {
   margin-top: 2px;
 }
 
 .channel-markdown li > ul,
 .channel-markdown li > ol {
-  margin-bottom: 0;
+  margin: 2px 0 0;
 }
 
 /* GFM `- [ ]` items: the checkbox is the marker. */
@@ -226,7 +224,8 @@ video.channel-media {
   text-overflow: ellipsis;
 }
 
-.channel-markdown button.channel-task-chip:hover {
+.channel-markdown button.channel-task-chip:hover,
+.channel-markdown .channel-task-block:hover {
   border-color: var(--border-emphasis);
   cursor: pointer;
 }
@@ -284,13 +283,7 @@ video.channel-media {
   max-width: 420px;
   margin: 6px 0;
   color: var(--text-primary);
-  font-family: inherit;
   text-align: left;
-}
-
-.channel-markdown .channel-task-block:hover {
-  border-color: var(--border-emphasis);
-  cursor: pointer;
 }
 
 /* A Task click: the Task over the channel, not a trip to the Work tab (493c1c7). */
@@ -425,12 +418,6 @@ video.channel-media {
 }
 .channel-file-scroll li + li {
   margin-top: 0.25em;
-}
-.channel-file-scroll .channel-markdown > :first-child {
-  margin-top: 0;
-}
-.channel-file-scroll .channel-markdown > :last-child {
-  margin-bottom: 0;
 }
 
 .channel-file-header a,

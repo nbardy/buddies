@@ -35,7 +35,6 @@
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  cursor: pointer;
 }
 
 .buddy-created-card__info {
@@ -76,7 +75,6 @@
   background: transparent;
   color: var(--text-muted);
   font-size: var(--fs-7);
-  cursor: pointer;
 }
 
 .buddy-created-card__snapshot,

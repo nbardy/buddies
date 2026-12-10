@@ -35,7 +35,6 @@
 }
 
 .buddy-workspace-heading-row h1 {
-  margin: 0;
   color: var(--text-emphasis);
   font-size: var(--fs-8);
   line-height: 1.2;
@@ -177,8 +176,7 @@ a.buddy-workspace-job:hover {
 
 .buddy-workspace-idle,
 .buddy-workspace-state {
-  margin: 0;
-  padding: var(--sp-6) var(--sp-6);
+  padding: var(--sp-6);
   color: var(--text-muted);
   font-size: var(--fs-3);
 }
@@ -193,7 +191,6 @@ a.buddy-workspace-job:hover {
   border-radius: var(--ui-radius);
   background: transparent;
   color: var(--text-primary);
-  cursor: pointer;
 }
 
 [data-device="mobile"] .buddy-workspace-page {

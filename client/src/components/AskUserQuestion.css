@@ -46,9 +46,7 @@
   gap: var(--sp-1);
   padding: var(--sp-5) var(--sp-6);
   background: var(--bg-secondary);
-  cursor: pointer;
   text-align: left;
-  font-family: inherit;
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 

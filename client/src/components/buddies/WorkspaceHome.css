@@ -29,7 +29,6 @@
 }
 .workspace-home-lede {
   max-width: 560px;
-  margin: 0;
   color: var(--text-muted);
   font-size: var(--fs-5);
   line-height: 1.55;
@@ -76,8 +75,6 @@
 .workspace-home-list {
   /* The rewrite dropped this reset and exposed bullets beside every card.
      Guard: tools/check-workspace-navigation.mjs and workspace-home screenshots. */
-  margin: 0;
-  padding: 0;
   list-style: none;
   gap: var(--sp-7);
 }

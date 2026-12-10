@@ -9,7 +9,6 @@
  */
 
 .mobile-ui-page {
-  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -17,7 +16,7 @@
   overflow-x: clip;
 }
 
-.mobile-ui-page *,
+/* The global `*` border-box reset skips pseudo-elements. */
 .mobile-ui-page *::before,
 .mobile-ui-page *::after {
   box-sizing: border-box;
@@ -37,7 +36,6 @@
 }
 
 .mobile-ui-page__title {
-  margin: 0;
   color: var(--text-bright);
   font-size: var(--fs-9);
   font-weight: 600;
@@ -64,8 +62,6 @@
   grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-5);
   min-width: 0;
-  margin: 0;
-  padding: 0;
   list-style: none;
 }
 
@@ -164,8 +160,6 @@
   place-items: center;
   min-width: 40px;
   min-height: 40px;
-  border: none;
-  background: transparent;
   color: var(--text-primary);
   font: inherit;
   font-size: var(--fs-6);
@@ -199,7 +193,6 @@
   font-size: var(--fs-3);
   font-weight: 600;
   white-space: nowrap;
-  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -302,7 +295,6 @@
   flex: 1;
   min-width: 0;
   width: 100%;
-  box-sizing: border-box;
   min-height: 52px;
   max-height: 112px;
   padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
@@ -342,20 +334,12 @@
   padding: 0;
   border: none;
   border-radius: var(--ui-radius);
-  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: transform 100ms ease, opacity 120ms ease;
 }
 
 .mobile-composer__btn:active {
   transform: scale(0.92);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mobile-ui-header-action,
-  .mobile-composer__btn {
-    transition: none;
-  }
 }
 
 .mobile-composer__error {
@@ -452,6 +436,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .mobile-ui-header-action,
+  .mobile-composer__btn {
+    transition: none;
+  }
+
   .mobile-chat__typing-dot,
   .mobile-composer__typing-dot {
     animation: none;
@@ -551,7 +540,6 @@
   font-size: var(--fs-4);
   text-align: left;
   text-decoration: none;
-  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -565,7 +553,6 @@
 }
 
 .mobile-muted {
-  margin: 0;
   font-size: var(--fs-3);
   line-height: 1.45;
 }

@@ -122,7 +122,6 @@
   /* User (messages, active nav) */
   --user: var(--theme-user);
   --user-bright: color-mix(in oklch, var(--theme-user) 75%, var(--pole-fg-pop));
-  --user-glow: color-mix(in srgb, var(--theme-user) 22%, transparent);
 
   /* AI (assistant messages) */
   --ai: var(--theme-ai);
@@ -132,13 +131,11 @@
 
   /* Primary (send button, focus glows) */
   --primary: var(--theme-primary);
-  --primary-dim: color-mix(in oklch, var(--theme-primary) 35%, var(--theme-bg-canvas));
   --primary-bright: color-mix(in oklch, var(--theme-primary) 75%, var(--pole-fg-pop));
   --primary-glow: color-mix(in srgb, var(--theme-primary) 22%, transparent);
 
   /* Success (completed states) */
   --success: var(--theme-success);
-  --success-dim: color-mix(in oklch, var(--theme-success) 35%, var(--theme-bg-canvas));
   --success-bright: color-mix(in oklch, var(--theme-success) 75%, var(--pole-fg-pop));
   --success-glow: color-mix(in srgb, var(--theme-success) 22%, transparent);
 
@@ -165,7 +162,6 @@
      Named roles pointing to accent families.
      ========================================= */
   --accent-primary: var(--primary);
-  --accent-primary-hover: var(--primary-bright);
   /* Bare --accent is the mobile tree's shorthand for the primary accent. It was
      referenced by ~15 mobile rules (focus rings, the unread "New" badge) but
      never defined, so those rules silently resolved to transparent/inherited —
@@ -184,7 +180,6 @@
      Tint of semantic accent into base background.
      ========================================= */
   --bg-user-message: color-mix(in oklch, var(--accent-user) 8%, var(--bg-content));
-  --bg-assistant-message: color-mix(in oklch, var(--accent-assistant) 8%, var(--bg-content));
   --bg-error-message: color-mix(in oklch, var(--accent-error) 8%, var(--bg-content));
 
   /* =========================================
@@ -243,13 +238,11 @@ samp {
 }
 
 body {
-  margin: 0;
   min-width: 320px;
   min-height: 100vh;
 }
 
 .client-error-fallback {
-  box-sizing: border-box;
   min-height: 100vh;
   max-width: 560px;
   margin: 0 auto;
@@ -257,11 +250,6 @@ body {
   align-items: flex-start;
   justify-content: center;
   gap: var(--sp-6);
-}
-
-.client-error-fallback h1,
-.client-error-fallback p {
-  margin: 0;
 }
 
 .client-error-fallback h1 {

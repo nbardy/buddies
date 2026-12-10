@@ -73,8 +73,7 @@
   content: "";
   position: absolute;
   top: -10px;
-  left: 0;
-  right: 0;
+  inset-inline: 0;
   height: 10px;
 }
 
@@ -84,7 +83,6 @@
    the app canvas. So rank the card by size and weight and keep every line on
    a passing colour; do not reach for the dim tokens on a raised surface. */
 .ctx-breakdown__headline {
-  margin: 0;
   color: var(--text-bright);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -140,7 +138,6 @@
 .ctx-breakdown__legend {
   list-style: none;
   margin: 8px 0 0;
-  padding: 0;
   display: grid;
   gap: var(--sp-1);
 }

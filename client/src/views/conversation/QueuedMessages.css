@@ -41,8 +41,6 @@
 
 .queued-messages-list {
   list-style: none;
-  margin: 0;
-  padding: 0;
   gap: var(--sp-3);
 }
 
@@ -138,8 +136,6 @@
 .queue-disclosure__list {
   display: grid;
   gap: var(--sp-4);
-  margin: 0;
-  padding: 0;
   list-style: none;
 }
 

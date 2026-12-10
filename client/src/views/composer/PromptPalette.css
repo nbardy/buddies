@@ -19,7 +19,6 @@
   color: var(--text-emphasis);
   font-size: var(--fs-6);
   outline: none;
-  box-sizing: border-box;
 }
 
 .prompt-palette-input::placeholder {
@@ -57,7 +56,6 @@
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 
 .prompt-palette-item:hover,

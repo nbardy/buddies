@@ -91,7 +91,6 @@
   color: var(--text-secondary);
   font-size: var(--fs-6);
   line-height: 1;
-  cursor: pointer;
 }
 .channel-composer-attach:hover {
   color: var(--text-bright);
@@ -141,7 +140,6 @@
   font: inherit;
   font-size: var(--fs-4);
   font-weight: 600;
-  cursor: pointer;
 }
 .channel-composer-send:disabled {
   background: color-mix(in srgb, var(--text-emphasis) 8%, transparent);
@@ -155,7 +153,6 @@
   display: grid;
   gap: var(--sp-1);
   max-height: 320px;
-  margin: 0;
   padding: var(--sp-3);
   overflow-y: auto;
   border: 1px solid var(--border-default);
@@ -183,7 +180,6 @@
   font: inherit;
   font-size: var(--fs-5);
   text-align: left;
-  cursor: pointer;
 }
 .channel-composer-picker button[data-selected] {
   background: color-mix(in srgb, var(--theme-user) 24%, transparent);
@@ -272,8 +268,6 @@
   position: absolute;
   inset: auto 0 calc(100% + 8px) auto;
   width: min(100%, 420px);
-  box-sizing: border-box;
-  margin: 0;
   color: var(--text-bright);
   z-index: 20;
   gap: var(--sp-3);
@@ -329,7 +323,6 @@
   border-radius: var(--ui-radius);
 }
 .channel-composer-model .ui-choice.ui-choice {
-  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   min-height: 36px;
@@ -416,10 +409,8 @@
   color: var(--text-secondary);
   font: inherit;
   font-size: var(--fs-4);
-  cursor: pointer;
 }
 .channel-composer-model-actions .channel-composer-model-done {
-  border-color: transparent;
   background: var(--text-bright);
   color: var(--bg-base);
   font-weight: 600;

@@ -57,7 +57,6 @@
   border-radius: 8px;
 }
 .channel-browser-workspace h1 {
-  margin: 0;
   overflow: hidden;
   font-size: var(--fs-7);
   font-weight: 700;
@@ -138,14 +137,12 @@
   color: var(--text-primary);
 }
 .channel-browser-rail-section {
-  margin: 0;
   padding: 0 var(--sp-4);
   font: 600 11px / 1.6 var(--font-mono);
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 .channel-browser-rail-empty {
-  margin: 0;
   padding: var(--sp-2) var(--sp-4);
   font-size: var(--fs-4);
 }
@@ -154,8 +151,6 @@
 .channel-browser-buddies {
   display: grid;
   gap: var(--sp-1);
-  margin: 0;
-  padding: 0;
   list-style: none;
 }
 .channel-browser-channels button,
@@ -194,10 +189,6 @@
 }
 .channel-browser-channels button[aria-current="page"] .channel-browser-hash {
   color: inherit;
-}
-.channel-browser-channel-name {
-  flex: 1;
-  min-width: 0;
 }
 /* Owner unread (Slack): new → bold and bright, read → dimmed. */
 .channel-browser-channels button[data-unread="new"] {
@@ -320,7 +311,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
-  margin: 0;
   padding: var(--sp-4);
   list-style: none;
 }
@@ -365,7 +355,6 @@
 .channel-browser-pane-title h2 {
   display: flex;
   gap: var(--sp-2);
-  margin: 0;
   color: var(--text-bright);
   font-size: var(--fs-6);
   font-weight: 700;
@@ -410,7 +399,10 @@
   list-style: none;
 }
 /* The thread pane starts at the top; only a channel anchors to the bottom. */
-.channel-thread-root, .channel-thread-root ~ .channel-browser-messages { margin-top: 0; }
+.channel-thread-root,
+.channel-thread-root ~ .channel-browser-messages {
+  margin-top: 0;
+}
 .channel-browser-day {
   position: sticky;
   top: 0;
@@ -447,6 +439,7 @@
   color: var(--danger-bright);
 }
 .channel-browser-message {
+  position: relative;
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr);
   column-gap: var(--sp-6);
@@ -458,8 +451,7 @@
 }
 .channel-browser-message--lead {
   margin-top: 10px;
-  padding-top: var(--sp-3);
-  padding-bottom: var(--sp-2);
+  padding-block: var(--sp-3) var(--sp-2);
 }
 .channel-browser-avatar {
   /* Generated per-Buddy sigil (BuddySigil.tsx), seeded by the Buddy name. */
@@ -496,8 +488,7 @@
   line-height: 1.4;
 }
 .channel-browser-message--continuation {
-  padding-top: var(--sp-2);
-  padding-bottom: var(--sp-2);
+  padding-block: var(--sp-2);
 }
 .channel-browser-inline-meta:empty {
   /* An empty inline-flex still opened a ~22px line above every continuation's text. */
@@ -548,6 +539,7 @@ a.channel-browser-instance:hover {
 }
 /* ── Rail: section header with add, Buddies, new-channel form ──────── */
 /* Wake, worker count and star share the row's right-side action group. */
+.channel-browser-channel-name,
 .channel-browser-pane-title,
 .channel-browser-buddy-link {
   flex: 1;
@@ -586,7 +578,6 @@ a.channel-browser-instance:hover {
   border-radius: 6px;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
 }
 .channel-browser-buddy-actions button:hover {
   background: color-mix(in srgb, var(--text-emphasis) 10%, var(--bg-sidebar));
@@ -668,7 +659,6 @@ a.channel-browser-buddy-done {
   outline: none;
 }
 .channel-browser-new-channel-problem {
-  margin: 0;
   color: var(--theme-warning);
   font-size: var(--fs-3);
 }
@@ -686,7 +676,6 @@ a.channel-browser-buddy-done {
   color: var(--text-secondary);
   font: inherit;
   font-size: var(--fs-4);
-  cursor: pointer;
 }
 .channel-browser-new-channel-actions button[type="submit"] {
   border-color: transparent;
@@ -713,9 +702,6 @@ a.channel-browser-buddy-done {
   min-width: 0;
   min-height: 0;
 }
-.channel-browser-message {
-  position: relative;
-}
 /* Slack's hover toolbar: icon buttons at the message's top-right, straddling its top edge over the gap. */
 .channel-browser-message-actions {
   position: absolute;
@@ -736,9 +722,18 @@ a.channel-browser-buddy-done {
   visibility: visible;
 }
 /* Edit/react are portaled into the hover toolbar (toolsHost): one toolbar, no box of their own. */
-.channel-browser-message-actions .channel-post-tools { position: static; display: contents; }
-.channel-browser-message-actions .channel-post-tools button { height: 24px; min-height: 24px; }
-.channel-browser-message-actions .channel-browser-message-action { width: 28px; height: 24px; }
+.channel-browser-message-actions .channel-post-tools {
+  position: static;
+  display: contents;
+}
+.channel-browser-message-actions .channel-post-tools button {
+  height: 24px;
+  min-height: 24px;
+}
+/* Width is the base action's 28px; only the height shrinks inside the toolbar. */
+.channel-browser-message-actions .channel-browser-message-action {
+  height: 24px;
+}
 .channel-browser-message-action,
 .channel-browser-header-action {
   display: grid;
@@ -797,7 +792,6 @@ a.channel-browser-buddy-done {
   color: var(--text-muted);
   font: inherit;
   font-size: var(--fs-4);
-  cursor: pointer;
 }
 .channel-browser-thread-summary button strong {
   color: var(--theme-user);
@@ -860,7 +854,6 @@ a.channel-browser-buddy-done {
   border-bottom: 1px solid var(--border-subtle);
 }
 .channel-thread-header h2 {
-  margin: 0;
   color: var(--text-bright);
   font-size: var(--fs-post);
   font-weight: 700;
@@ -875,8 +868,7 @@ a.channel-browser-buddy-done {
   height: 28px;
 }
 .channel-thread .channel-browser-message {
-  padding-right: var(--sp-7);
-  padding-left: var(--sp-7);
+  padding-inline: var(--sp-7);
 }
 .channel-thread-divider {
   gap: var(--sp-5);
@@ -894,7 +886,6 @@ a.channel-browser-buddy-done {
 }
 /* DM text starts after message padding + avatar + gap; the narrower thread offset misaligned it. */
 .channel-dm-replying {
-  margin: 0;
   padding: var(--sp-4) var(--sp-9) var(--sp-4) calc(var(--sp-9) * 2 + var(--sp-6) * 2);
 }
 /* Composer placement (the composer's own look is ChannelComposer.css). */

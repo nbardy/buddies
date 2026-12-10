@@ -160,7 +160,6 @@
   background: var(--bg-raised-2);
   font: inherit;
   font-size: var(--fs-5);
-  cursor: pointer;
 }
 
 /* A side list whose scrollbar is a thin rounded translucent pill, shown only while it

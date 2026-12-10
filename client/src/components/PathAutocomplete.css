@@ -21,7 +21,6 @@
   color: var(--text-emphasis);
   font-size: var(--fs-3);
   font-family: var(--font-mono);
-  box-sizing: border-box;
   transition: border-color 0.2s;
 }
 
@@ -36,10 +35,6 @@
 
 /* Invalid path state - red border */
 .path-input-invalid {
-  border-color: var(--danger) !important;
-}
-
-.path-input-invalid:focus {
   border-color: var(--danger) !important;
 }
 
