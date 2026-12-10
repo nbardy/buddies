@@ -68,9 +68,17 @@ impl ServerConfig {
             (true, None)
         };
 
+        let dev_default_port = if env::var("NODE_ENV").ok().as_deref() == Some("development") {
+            env::var("UNLEASHD_DEV_API_PORT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(7499)
+        } else {
+            3001
+        };
         let port = port
             .or_else(|| env::var("PORT").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(3001);
+            .unwrap_or(dev_default_port);
         let host = host
             .or_else(|| env::var("HOST").ok())
             .unwrap_or_else(|| "127.0.0.1".to_string());

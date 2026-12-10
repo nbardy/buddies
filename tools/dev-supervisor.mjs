@@ -412,7 +412,11 @@ async function runServices(services, boot, recordBackend = () => {}) {
       let readyRecorded = false;
       running.backend = startBackend({
         repositoryRoot,
-        env: { NODE_ENV: 'development', UNLEASHD_BOOT_ID: boot.bootId },
+        env: {
+          NODE_ENV: 'development',
+          PORT: String(process.env.PORT ?? DEV_API_PORT),
+          UNLEASHD_BOOT_ID: boot.bootId,
+        },
         // UNLEASHD_CPU_PROF=1: a .cpuprofile per backend process, written at its exit.
         nodeArgs:
           process.env.UNLEASHD_CPU_PROF === '1'
