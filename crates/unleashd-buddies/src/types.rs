@@ -8,7 +8,8 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 macro_rules! str_enum {
     ($name:ident { $($v:ident = $s:literal),+ $(,)? }) => {
         #[cfg_attr(feature = "node", napi_derive::napi(string_enum = "snake_case"))]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name { $($v),+ }
         impl $name {
             pub fn as_str(self) -> &'static str { match self { $(Self::$v => $s),+ } }
@@ -48,7 +49,8 @@ str_enum!(Op { ReadDoc = "read_doc", WriteDoc = "write_doc", Post = "post", Read
 /// Who acts. Stored as NULL (post author / channel creator) or the key `'owner'` (events, read
 /// cursors, channel members).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Actor {
     Owner,
     Buddy { id: String },
@@ -82,7 +84,8 @@ impl Actor {
 
 /// Whose resource an operation touches (the `target` of `authorize`).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Subject {
     Owner,
     Buddy { id: String },
@@ -92,7 +95,8 @@ pub enum Subject {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Decision {
     Allowed,
     Denied { reason: String },
@@ -101,7 +105,8 @@ pub enum Decision {
 // Pattern: sum-types (docs/patterns.md#sum-types) — kinds are enums; handlers match exhaustively.
 /// What a channel is. Columns: `kind` plus (name, purpose) | member_key | task_id.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "type", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ChannelKind {
     Public {
         name: String,
@@ -130,7 +135,8 @@ pub fn members_of(member_key: &str) -> Vec<Actor> {
 
 /// Where a post goes. A direct or task channel is found, or created on first use.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ChannelRef {
     Id { id: String },
     Direct { members: Vec<Actor> },
@@ -142,7 +148,8 @@ pub enum ChannelRef {
 
 /// A post's request lifecycle. Column `request` NULL is `None`; `Answered` names the answer post.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "state", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RequestState {
     None,
     Awaiting,
@@ -157,7 +164,8 @@ pub enum RequestState {
 /// conversation a schedule fire, `fire_slot`), `post` (a request the Buddy owes) and `deliver` (a
 /// post in a thread a conversation subscribes to, or a request-addressed message).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RunInput {
     Chat {
         turn_id: String,
@@ -217,7 +225,8 @@ impl RequestEndpoint {
 
 /// How a run ended, reported by the runner.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Outcome {
     Complete { text: String },
     Failed { code: String, error: String },
@@ -235,8 +244,10 @@ pub struct RunConfig {
     /// Absent: the provider's default model, resolved by the host when the run is claimed and
     /// written back onto the run (`record_run_model`), so the run says which model answered
     /// (owner decision J, 2026-10-06). A "default" chip pick could not ride a run before this.
+    #[serde(default)]
     pub model: Option<String>,
     /// Absent: the provider's default effort.
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
 }
 
@@ -244,7 +255,8 @@ pub struct RunConfig {
 /// Memory kinds (soul, working, long_term) are always Buddy-scoped: one per Buddy, read by every
 /// turn kind and the owner's Memory tab. Only shared docs may be Workspace-scoped.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum DocScope {
     Buddy,
     Workspace { workspace_id: String },
@@ -269,10 +281,13 @@ impl DocScope {
 // ---- rows -------------------------------------------------------------------------------------
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Workspace {
     /// Registered folders, oldest first. Optional on the wire for older servers.
+    #[serde(default)]
     pub folders: Option<Vec<String>>,
+    #[serde(default)]
     pub repository_identity: Option<String>,
     pub id: String,
     pub name: String,
@@ -281,7 +296,8 @@ pub struct Workspace {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Buddy {
     pub id: String,
     pub workspace_id: String,
@@ -289,28 +305,37 @@ pub struct Buddy {
     pub name: String,
     pub role: String,
     pub status: BuddyStatus,
+    #[serde(default)]
     pub manager_id: Option<String>,
+    #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub soul_path: Option<String>,
     pub max_active_runs: i64,
     pub created_at: String,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
     pub workspace_id: String,
     pub owner_id: String,
+    #[serde(default)]
     pub parent_id: Option<String>,
     pub title: String,
     pub done_criteria: String,
     pub status: TaskStatus,
     pub paused: bool,
     pub epoch: i64,
+    #[serde(default)]
     pub next_action: Option<String>,
+    #[serde(default)]
     pub blocked_reason: Option<String>,
     pub evidence: Vec<String>,
     pub position: i64,
@@ -327,7 +352,8 @@ pub struct Task {
 // The full list was 1.7 MB for 896 tasks (~1 MB done_criteria/evidence), polled every 15 s and
 // napi-converted on the main thread. Guard: task_summaries_omit_free_text_and_match_full_list.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
     pub task: Task,
     pub channel: Channel,
@@ -336,16 +362,20 @@ pub struct TaskDetail {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskSummary {
     pub id: String,
     pub workspace_id: String,
     pub owner_id: String,
+    #[serde(default)]
     pub parent_id: Option<String>,
     pub title: String,
     pub status: TaskStatus,
     pub paused: bool,
+    #[serde(default)]
     pub next_action: Option<String>,
+    #[serde(default)]
     pub blocked_reason: Option<String>,
     pub position: i64,
     pub pin: i64,
@@ -358,7 +388,8 @@ pub struct TaskSummary {
 /// candidate set BEFORE paging and can only narrow it: readability is checked separately.
 /// Empty `channels`/`from` = no filter (the lists are alternatives, ORed within a filter).
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
     pub text: String,
     /// Channel ids or public channel names (a leading `#` is ignored).
@@ -366,10 +397,13 @@ pub struct SearchQuery {
     /// Buddy ids, or `owner`.
     pub from: Vec<String>,
     /// Inclusive lower bound: `YYYY-MM-DD` or an RFC 3339 timestamp.
+    #[serde(default)]
     pub after: Option<String>,
     /// Exclusive upper bound, same formats.
+    #[serde(default)]
     pub before: Option<String>,
     /// A thread's root post id: the root and its replies.
+    #[serde(default)]
     pub in_thread: Option<String>,
 }
 
@@ -381,8 +415,10 @@ impl SearchQuery {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Channel {
+    #[serde(default)]
     pub archived_at: Option<String>,
     pub id: String,
     pub workspace_id: String,
@@ -393,7 +429,8 @@ pub struct Channel {
 
 /// Owner-facing projection of the latest attempt for one launched request.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerLaunch {
     pub name: String,
     pub purpose: String,
@@ -402,41 +439,61 @@ pub struct WorkerLaunch {
     pub root_id: String,
     pub workspace_id: String,
     pub status: RunStatus,
+    #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
     pub error_code: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
     pub config: Option<RunConfig>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PostWrite {
+    #[serde(default)]
     pub receipt: Option<Post>,
+    #[serde(default)]
     pub launch_parent_id: Option<String>,
     pub post: Post,
     pub created: bool,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Post {
+    #[serde(default)]
     pub worker_parent_run_id: Option<String>,
+    #[serde(default)]
     pub worker_statuses: Option<Vec<RunStatus>>,
+    #[serde(default)]
     pub return_thread_id: Option<String>,
+    #[serde(default)]
     pub return_channel_id: Option<String>,
+    #[serde(default)]
     pub edit_revision: Option<i64>,
+    #[serde(default)]
     pub edited_at: Option<String>,
+    #[serde(default)]
     pub reactions: Option<Vec<PostReaction>>,
     pub id: String,
     pub channel_id: String,
     pub author: Actor,
+    #[serde(default)]
     pub root_id: Option<String>,
+    #[serde(default)]
     pub reply_to_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
     pub purpose: Option<String>,
     pub body: String,
     pub evidence: Vec<String>,
     pub request: RequestState,
+    #[serde(default)]
     pub conversation_id: Option<String>,
     pub created_at: String,
     /// The post's ordered id (UUIDv7): threads, pages and read cursors order by it.
@@ -461,7 +518,8 @@ impl Post {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Doc {
     pub id: String,
     pub buddy_id: String,
@@ -475,7 +533,8 @@ pub struct Doc {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocRevision {
     pub doc_id: String,
     pub revision: i64,
@@ -488,24 +547,29 @@ pub struct DocRevision {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: String,
     pub buddy_id: String,
     pub workspace_id: String,
+    #[serde(default)]
     pub task_id: Option<String>,
     pub name: String,
     pub cron: String,
     pub timezone: String,
     pub prompt: String,
     pub enabled: bool,
+    #[serde(default)]
     pub next_run_at: Option<String>,
+    #[serde(default)]
     pub archived_at: Option<String>,
     pub created_at: String,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: String,
     pub input_key: String,
@@ -513,29 +577,44 @@ pub struct Run {
     pub input: RunInput,
     pub buddy_id: String,
     pub workspace_id: String,
+    #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
     pub task_epoch: Option<i64>,
+    #[serde(default)]
     pub after_run_id: Option<String>,
     pub status: RunStatus,
+    #[serde(default)]
     pub deadline: Option<String>,
+    #[serde(default)]
     pub lease_expires_at: Option<String>,
+    #[serde(default)]
     pub outcome: Option<String>,
+    #[serde(default)]
     pub error_code: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
     pub ready_at: String,
     pub created_at: String,
+    #[serde(default)]
     pub started_at: Option<String>,
+    #[serde(default)]
     pub ended_at: Option<String>,
     /// Absent: the run executes on its buddy's profile.
+    #[serde(default)]
     pub config: Option<RunConfig>,
     /// A chat run's input (the owner's message, JSON the host wrote) while it can still be
     /// requeued. The schema refuses a queued chat run without it (Pattern: durable-intake).
+    #[serde(default)]
     pub body: Option<String>,
     /// When the holder was about to spawn (`mark_executing`). Absent: nothing ran yet, so a dead
     /// holder's run goes back to the queue instead of being replayed or reported lost.
+    #[serde(default)]
     pub executing_at: Option<String>,
     /// A delivery's newest shown post, fixed by its first compose (deliveries.rs).
+    #[serde(default)]
     pub through_ord: Option<String>,
     /// Decided at enqueue; see `Admission`.
     pub admission: Admission,
@@ -545,7 +624,7 @@ pub struct Run {
 /// read; it is never stored.
 // Pattern: sum-types (docs/patterns.md#sum-types)
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RunWaiting {
     NotBefore { at: String },
@@ -557,30 +636,43 @@ pub enum RunWaiting {
 
 /// The bounded list projection. Full execution state and outcomes stay on `get_run`.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunRow {
     pub id: String,
     pub status: RunStatus,
     pub input: RunInput,
+    #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
     pub requester: Option<Actor>,
+    #[serde(default)]
     pub started_at: Option<String>,
+    #[serde(default)]
     pub ended_at: Option<String>,
+    #[serde(default)]
     pub waiting: Option<RunWaiting>,
     /// The thread the run worked in, so a reader can open or resume it.
+    #[serde(default)]
     pub conversation_id: Option<String>,
     /// What happened to a run that did not complete (e.g. `lease_expired`: the host or holder died mid-run and the claim gate ended it).
+    #[serde(default)]
     pub error_code: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
     /// What the run is FOR: the `purpose` of its post, when the reader may read that post's channel.
+    #[serde(default)]
     pub purpose: Option<String>,
+    #[serde(default)]
     pub task_title: Option<String>,
 }
 
 /// A queued or running delivery: "X is replying…" for a channel (deliveries.rs `responding`).
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Responding {
+    #[serde(default)]
     pub waiting: Option<RunWaiting>,
     pub buddy_id: String,
     pub thread_root_id: String,
@@ -588,6 +680,7 @@ pub struct Responding {
     pub running: bool,
     /// The seat the delivery runs (or is bound to run) in; none for an unbound mention. The host
     /// asks its live turn there what can reach it (channels.ts `reachOf`, task_01a11af2).
+    #[serde(default)]
     pub conversation_id: Option<String>,
     /// It carries the owner's explicit pick (model, effort, provider): it is never steered into a
     /// live turn and runs as its own (deliveries.rs `take_steering`).
@@ -595,33 +688,41 @@ pub struct Responding {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Claim {
     pub run: Run,
     pub lease_token: String,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Event {
     pub seq: i64,
     pub at: String,
     pub actor: String,
     pub workspace_id: String,
+    #[serde(default)]
     pub buddy_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
     pub op: String,
     pub payload: String,
+    #[serde(default)]
     pub idem_key: Option<String>,
+    #[serde(default)]
     pub result_ref: Option<String>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Conversation {
     pub id: String,
     pub buddy_id: String,
     pub workspace_id: String,
+    #[serde(default)]
     pub task_id: Option<String>,
     pub created_at: String,
 }
@@ -630,31 +731,39 @@ pub struct Conversation {
 
 /// A Buddy a post wakes. `config`: the owner's mention-chip pick, which the delivery turn runs on.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Mention {
     pub buddy_id: String,
+    #[serde(default)]
     pub config: Option<RunConfig>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PostInput {
     /// `Request` needs a direct channel: the other members owe the answer.
     pub kind: PostKind,
     pub body: String,
+    #[serde(default)]
     pub purpose: Option<String>,
     pub evidence: Vec<String>,
     /// A reply in a thread: the post it responds to, in the same channel. Absent = a new top-level post.
+    #[serde(default)]
     pub reply_to_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
     /// The conversation the post was written from: provenance, and in a direct channel (or any
     /// thread it follows) the conversation later posts by others there are delivered to.
+    #[serde(default)]
     pub from_conversation_id: Option<String>,
     /// The Buddies this post wakes (its @mentions; the Buddies of a DM the owner wrote in), each a
     /// `deliver` run written in the post's own transaction (deliveries.rs `wake`).
     pub mentions: Vec<Mention>,
     /// A `Request` only: its recipients' runs execute with this instead of their profile (a
     /// worker). Every recipient must be the author or report to it (`EnqueueRun`).
+    #[serde(default)]
     pub run_config: Option<RunConfig>,
     /// A reply that also appears in the channel feed and its unread count. Invalid without `reply_to_id`.
     pub broadcast: bool,
@@ -662,19 +771,22 @@ pub struct PostInput {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnswerInput {
     pub request_id: String,
     pub body: String,
     pub evidence: Vec<String>,
     /// The conversation that answered: provenance, and it subscribes to the request's thread.
+    #[serde(default)]
     pub from_conversation_id: Option<String>,
     pub key: String,
 }
 
 /// A foreground chat input, with its text: the queued run IS the owner's message.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatEnqueue {
     pub buddy_id: String,
     pub conversation_id: String,
@@ -684,7 +796,8 @@ pub struct ChatEnqueue {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocRef {
     pub buddy_id: String,
     pub scope: DocScope,
@@ -693,7 +806,8 @@ pub struct DocRef {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocWrite {
     pub doc: DocRef,
     pub content: String,
@@ -704,28 +818,40 @@ pub struct DocWrite {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskChanges {
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub done_criteria: Option<String>,
+    #[serde(default)]
     pub status: Option<TaskStatus>,
+    #[serde(default)]
     pub next_action: Option<String>,
+    #[serde(default)]
     pub blocked_reason: Option<String>,
+    #[serde(default)]
     pub evidence: Option<Vec<String>>,
+    #[serde(default)]
     pub paused: Option<bool>,
+    #[serde(default)]
     pub position: Option<i64>,
     /// 0 unpins; N > 0 pins at order N (lower = earlier). Only a top-level task can be pinned.
+    #[serde(default)]
     pub pin: Option<i64>,
+    #[serde(default)]
     pub owner_id: Option<String>,
     /// A move (reparent): absent = unchanged. See `ParentRef` and tasks.rs `checked_move`.
+    #[serde(default)]
     pub parent: Option<ParentRef>,
 }
 
 /// Where a task sits in its tree: `Top` (an initiative, the only kind Home pins) or under a task.
 /// Named, not `Option<String>`, so "top level" and "unchanged" stay distinct (as `ManagerRef`).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ParentRef {
     Top,
     Task { id: String },
@@ -733,14 +859,16 @@ pub enum ParentRef {
 
 /// A task write. Every field of `TaskChanges` is a patch: absent = unchanged.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum TaskWrite {
-    Create { owner_id: String, parent_id: Option<String>, title: String, done_criteria: String, key: String },
+    Create { owner_id: String, #[serde(default)] parent_id: Option<String>, title: String, done_criteria: String, key: String },
     Update { task_id: String, base_revision: i64, changes: TaskChanges, key: String },
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum TaskQuery {
     Owner { buddy_id: String },
     Workspace { workspace_id: String },
@@ -748,17 +876,22 @@ pub enum TaskQuery {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnqueueInput {
     pub buddy_id: String,
     pub input: RunInput,
+    #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
     pub config: Option<RunConfig>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum RunQuery {
     Buddy {
         buddy_id: String,
@@ -779,7 +912,8 @@ pub enum RunQuery {
 // Runs and schedules answer the same scope question; one tagged contract keeps their NAPI
 // boundary and all generated consumers in sync.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ListScope {
     Buddy { buddy_id: String },
     Task { task_id: String },
@@ -799,14 +933,16 @@ impl ListScope {
 
 /// Keyset position: posts strictly older than this ordered id.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Cursor {
     /// The ordered id of the last post of the previous page.
     pub ord: String,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum PostQuery {
     /// Top-level posts of a channel.
     Channel { channel_id: String },
@@ -815,15 +951,18 @@ pub enum PostQuery {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PostPage {
     pub posts: Vec<Post>,
+    #[serde(default)]
     pub next: Option<Cursor>,
 }
 
 /// A thread root's replies at a glance: the channel row's "3 replies · last reply 2m ago".
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadStat {
     pub root_id: String,
     pub replies: i64,
@@ -835,7 +974,8 @@ pub struct ThreadStat {
 
 /// One Buddy's unfinished top-level tasks: `open` counts every one (blocked included).
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskCount {
     pub buddy_id: String,
     pub open: i64,
@@ -843,18 +983,21 @@ pub struct TaskCount {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChannelUnread {
     pub channel: Channel,
     /// Posts by others after the reader's cursor (all of them when it has none).
     pub unread: i64,
     /// The reader's cursor: the ordered id it has read through. Absent: it never read the channel.
+    #[serde(default)]
     pub last_read_ord: Option<String>,
 }
 
 /// The owner's navigation badges: counts only, never post bodies or channel detail.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OwnerUnread {
     pub workspace_id: String,
     pub requests: i64,
@@ -863,7 +1006,8 @@ pub struct OwnerUnread {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Inbox {
     /// Requests addressed to the actor that still await its answer.
     pub requests: Vec<Post>,
@@ -878,7 +1022,8 @@ pub struct Inbox {
 /// What a followed thread's card shows after its root: the fold (`hidden` replies) then `posts`,
 /// oldest first. D = Unread (the replies after the cursor, at most 20) ⊕ CaughtUp (the last 2).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ThreadTail {
     Unread { hidden: i64, posts: Vec<Post> },
     CaughtUp { hidden: i64, posts: Vec<Post> },
@@ -886,7 +1031,8 @@ pub enum ThreadTail {
 
 /// One card of the Threads view: a thread with at least one reply that the actor follows.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FollowedThread {
     pub channel: Channel,
     pub root: Post,
@@ -898,14 +1044,16 @@ pub struct FollowedThread {
 
 /// Unread threads first, then by newest post. `more`: followed threads beyond `limit`.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FollowedThreads {
     pub threads: Vec<FollowedThread>,
     pub more: bool,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChannelInput {
     pub workspace_id: String,
     pub name: String,
@@ -914,11 +1062,14 @@ pub struct ChannelInput {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScheduleInput {
     /// Absent = create.
+    #[serde(default)]
     pub id: Option<String>,
     pub buddy_id: String,
+    #[serde(default)]
     pub task_id: Option<String>,
     pub name: String,
     pub cron: String,
@@ -929,21 +1080,27 @@ pub struct ScheduleInput {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventInput {
     pub workspace_id: String,
     pub op: String,
     pub payload: String,
+    #[serde(default)]
     pub key: Option<String>,
+    #[serde(default)]
     pub buddy_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationInput {
     pub id: String,
     pub buddy_id: String,
+    #[serde(default)]
     pub task_id: Option<String>,
 }
 
@@ -959,22 +1116,27 @@ pub fn parse_evidence(s: &str) -> Result<Vec<String>> {
 
 /// Who a buddy reports to. `Nobody` makes it a top-level buddy.
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ManagerRef {
     Nobody,
     Buddy { id: String },
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuddyCreate {
     pub workspace_id: String,
     pub slug: String,
     pub name: String,
     pub role: String,
     pub manager: ManagerRef,
+    #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
     pub key: String,
 }
@@ -982,7 +1144,8 @@ pub struct BuddyCreate {
 /// A profile field's new value: a named choice, or back to the server's default (column NULL).
 /// A plain `Option<String>` patch could not say "clear" — absent already means "unchanged".
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Setting {
     Set { value: String },
     Default,
@@ -1000,20 +1163,30 @@ impl Setting {
 
 /// A patch: every absent field is unchanged.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuddyChanges {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
     pub manager: Option<ManagerRef>,
+    #[serde(default)]
     pub provider: Option<Setting>,
+    #[serde(default)]
     pub model: Option<Setting>,
+    #[serde(default)]
     pub reasoning_effort: Option<Setting>,
+    #[serde(default)]
     pub max_active_runs: Option<i64>,
+    #[serde(default)]
     pub status: Option<BuddyStatus>,
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuddyUpdate {
     pub buddy_id: String,
     pub changes: BuddyChanges,
@@ -1021,8 +1194,10 @@ pub struct BuddyUpdate {
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceInput {
+    #[serde(default)]
     pub repository_identity: Option<String>,
     pub name: String,
     pub root_path: String,
@@ -1031,7 +1206,8 @@ pub struct WorkspaceInput {
 /// A thread's unread posts for one Buddy, oldest first: the newest `limit`, and how many older
 /// unread ones were left out.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadUnread {
     pub posts: Vec<Post>,
     pub unshown: i64,
@@ -1040,7 +1216,8 @@ pub struct ThreadUnread {
 /// A request-addressed message still waiting for its conversation (messages.rs `pending`): the
 /// live turn's tool boundary shows it, then settles `run_id` (`acknowledge`).
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddressedMessage {
     pub run_id: String,
     pub to: RequestEndpoint,
@@ -1055,7 +1232,8 @@ str_enum!(SteerBoundary { BuddyTool = "buddy_tool", NativeTool = "native_tool", 
 
 /// What one tool boundary of a live thread turn got (deliveries.rs `take_steering`).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Steering {
     /// The page was taken into the turn: marked read, fencing its queued deliveries.
     Taken { posts: Vec<Post>, unshown: i64 },
@@ -1068,20 +1246,22 @@ pub enum Steering {
 
 /// What a claimed delivery shows (deliveries.rs `compose`).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Delivery {
     /// Posts the conversation has not read, oldest first, across every thread it subscribes to;
     /// `unshown` older ones were left out (they are read with channel_read).
     /// `subscribed`: the conversation the Buddy follows the trigger's thread in, for a delivery
     /// that was queued with none (a mention): the host runs it there, not in a new seat.
-    Posts { posts: Vec<Post>, unshown: i64, subscribed: Option<String> },
+    Posts { posts: Vec<Post>, unshown: i64, #[serde(default)] subscribed: Option<String> },
     /// Everything it would show was read meanwhile: the run settles with no turn.
     Consumed,
 }
 
 /// A run the caller's live turn executes; the claim gate renews it before expiring leases.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunHold {
     pub run_id: String,
     pub lease_token: String,
@@ -1095,7 +1275,8 @@ pub struct RunHold {
 /// host passes TURN_MAX_RUNTIME_MS for chats explicitly, never a default (AGENTS.md).
 /// A zero turn_deadline_ms disables the background cutoff (deadline is NULL), not the lease.
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunBudgets {
     pub lease_ms: i64,
     pub chat_deadline_ms: i64,

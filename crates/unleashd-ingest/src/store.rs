@@ -453,7 +453,8 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRow>> {
 }
 
 /// A session that left the list (its file was deleted, or it became hidden or empty).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Removed {
     pub session_id: String,
     pub source_path: String,
@@ -461,7 +462,8 @@ pub struct Removed {
 }
 
 /// One bound session's settled prefix, for `Reader::merged_count`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MergePrefix {
     pub session_id: String,
     pub created_at: f64,
@@ -469,7 +471,8 @@ pub struct MergePrefix {
 }
 
 /// One page of a conversation's merged settled history (`Reader::merged_page`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MergedPage {
     pub total: u32,
     pub messages: Vec<Message>,
@@ -859,7 +862,8 @@ const SEARCH: &str = "SELECT s.session_id, m.seq, m.role, m.at, m.completed_at, 
   WHERE m.content LIKE ?1 ESCAPE '\\' ORDER BY m.at DESC LIMIT ?2";
 
 /// One deep-search match: the session it belongs to and the message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub session_id: String,
     pub message: Message,
