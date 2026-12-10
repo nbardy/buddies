@@ -193,7 +193,7 @@ echo "==> Gate G8: total client CSS lines must not grow"
 # Ratchet: the lean rewrite takes CSS from 18.4k lines to a ~3.75k budget
 # (lean-scope 06 §3). When a change cuts CSS, lower CSS_LINE_CEILING to the new
 # total in the same commit so the cut cannot silently grow back.
-CSS_LINE_CEILING=13226 # 2026-12-10: -101 net (~250 redundant declarations/rules cut; one-line rules re-expanded to one declaration per line).
+CSS_LINE_CEILING=12839 # 2026-12-10: -387 net (Wave 2 paired TSX+CSS collapse across channels, buddy pages, chat/sidebar/mobile-ui).
 CSS_LINES="$(find client/src -name '*.css' -print0 | xargs -0 cat | wc -l | tr -d ' ')"
 if [ "$CSS_LINES" -gt "$CSS_LINE_CEILING" ]; then
   echo "G8 FAIL: client CSS is $CSS_LINES lines, ceiling $CSS_LINE_CEILING. Reuse a primitive (ui/primitives.css) or cut elsewhere."
