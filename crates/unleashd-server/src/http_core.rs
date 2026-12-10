@@ -13,7 +13,6 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -41,8 +40,6 @@ const HARNESSES: [(&str, &str); 7] = [
     ("muse", "muse"),
     ("pi", "sol-pi"),
 ];
-/// `ProviderSchema.options` order.
-const PROVIDERS: [&str; 7] = ["claude", "codex", "opencode", "gemini", "cursor", "muse", "pi"];
 
 pub fn router(client_dist: Option<PathBuf>) -> Router<AppState> {
     Router::new()
@@ -79,9 +76,7 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> ApiError {
 }
 
 fn iso_millis(epoch_ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms as i64)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    chrono::DateTime::from_timestamp_millis(epoch_ms as i64).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -106,11 +101,7 @@ fn expand_home(input: &str) -> PathBuf {
 
 /// `path.resolve`: absolute against the cwd, `.` and `..` folded lexically.
 fn resolve(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(path)
-    };
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let mut out = PathBuf::new();
     for component in joined.components() {
         match component {
@@ -181,38 +172,8 @@ async fn audit() -> Json<Value> {
     ))
 }
 
-/// The generated catalog module is a JSON array literal; one type source for both servers.
-static CATALOG_SOURCE: &str = include_str!("../../../shared/src/generated/catalog.ts");
-
-fn build_catalog() -> Result<Value, String> {
-    let start = CATALOG_SOURCE.find("= [").ok_or("catalog.ts: no array literal")? + 2;
-    let end = CATALOG_SOURCE.rfind(']').ok_or("catalog.ts: unterminated array")? + 1;
-    let providers: Vec<Value> =
-        serde_json::from_str(&CATALOG_SOURCE[start..end]).map_err(|e| format!("catalog.ts: {e}"))?;
-    let entries: Vec<Value> = PROVIDERS
-        .iter()
-        .filter_map(|id| providers.iter().find(|p| p["id"] == *id))
-        .map(|provider| {
-            let mut entry = provider.clone();
-            if let Some(object) = entry.as_object_mut() {
-                object.remove("aliases");
-                // agent-cli `mcpCapability`: every harness enforces required MCP except OpenCode
-                // (inject only). Keep in step with vendor/agent-cli-tool/src/harnesses/*.ts.
-                let required_mcp = object.get("id").and_then(Value::as_str) != Some("opencode");
-                object.insert("supportsRequiredMcp".to_string(), Value::Bool(required_mcp));
-            }
-            entry
-        })
-        .collect();
-    let serialized = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
-    let digest = Sha256::digest(serialized.as_bytes());
-    let revision: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    Ok(json!({ "revision": revision, "providers": entries }))
-}
-
-async fn provider_catalog() -> ApiResult<Json<Value>> {
-    static CATALOG: OnceLock<Result<Value, String>> = OnceLock::new();
-    CATALOG.get_or_init(build_catalog).clone().map(Json).map_err(ApiError::Internal)
+async fn provider_catalog() -> Json<Value> {
+    Json(crate::catalog::catalog_json_response().clone())
 }
 
 /// `Dependencies` (shared/src/dependencies.ts). ❌ gap: TS probes each agent for a real answer
@@ -327,11 +288,7 @@ struct PathQuery {
 }
 
 /// Up to 20 subdirectories whose names pass `accept`; `None` when `dir` is no readable directory.
-async fn subdirectories(
-    dir: &Path,
-    accept: impl Fn(&str) -> bool,
-    display: impl Fn(&Path) -> String,
-) -> Option<Vec<Value>> {
+async fn subdirectories(dir: &Path, accept: impl Fn(&str) -> bool, display: impl Fn(&Path) -> String) -> Option<Vec<Value>> {
     if !tokio::fs::metadata(dir).await.ok()?.is_dir() {
         return None;
     }
@@ -447,9 +404,7 @@ async fn serve_file(state: &AppState, raw: &str, preview: bool, req: Request) ->
     }
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let pdf_preview = preview && extension == "pdf";
-    let download = path.starts_with(&state.config.uploads_dir)
-        && !MEDIA_EXTENSIONS.contains(&extension.as_str())
-        && !pdf_preview;
+    let download = path.starts_with(&state.config.uploads_dir) && !MEDIA_EXTENSIONS.contains(&extension.as_str()) && !pdf_preview;
     // ServeFile streams, answers Range requests (<video> seeks) and guesses the MIME type.
     let mut response = match ServeFile::new(path).call(req).await {
         Ok(response) => response.map(Body::new),
@@ -514,10 +469,8 @@ async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> ApiR
         }
         let original = field.file_name().unwrap_or("file").to_string();
         let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
-        let sanitized: String = original
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-            .collect();
+        let sanitized: String =
+            original.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
         tokio::fs::create_dir_all(dir).await?;
         let target = dir.join(format!("{}_{sanitized}", chrono::Utc::now().timestamp_millis()));
         let mut file = tokio::fs::File::create(&target).await?;
@@ -701,9 +654,7 @@ fn sessions_in(reader: &IngestReader, since: f64, until: Option<f64>) -> ApiResu
 }
 
 fn totals(sessions: &[SessionUsage]) -> (u64, u64, f64, usize) {
-    sessions.iter().fold((0, 0, 0.0, sessions.len()), |(i, o, c, n), s| {
-        (i + s.input_tokens, o + s.output_tokens, c + s.cost_usd, n)
-    })
+    sessions.iter().fold((0, 0, 0.0, sessions.len()), |(i, o, c, n), s| (i + s.input_tokens, o + s.output_tokens, c + s.cost_usd, n))
 }
 
 /// A rate-limit window as a short label: 300 → "5h", 10080 → "7d", 90 → "90m".
@@ -772,8 +723,8 @@ fn usage_report(reader: &IngestReader, days: i64, now: f64) -> ApiResult<Value> 
     let mut by_cost = sessions.clone();
     by_cost.sort_by(|a, b| b.cost_usd.total_cmp(&a.cost_usd));
     let mut top: Vec<usize> = (0..by_cost.len().min(20)).collect();
-    for provider in PROVIDERS {
-        if let Some(index) = by_cost.iter().position(|s| s.provider == provider) {
+    for provider in crate::catalog::catalog() {
+        if let Some(index) = by_cost.iter().position(|s| s.provider == provider.id) {
             if !top.contains(&index) {
                 top.push(index);
             }
@@ -782,18 +733,13 @@ fn usage_report(reader: &IngestReader, days: i64, now: f64) -> ApiResult<Value> 
     top.sort_unstable();
     let top_sessions: Vec<&SessionUsage> = top.iter().map(|&i| &by_cost[i]).collect();
 
-    let mut rate_limits: Map<String, Value> = PROVIDERS.iter().map(|p| (p.to_string(), json!([]))).collect();
+    let mut rate_limits: Map<String, Value> = crate::catalog::catalog().iter().map(|p| (p.id.clone(), json!([]))).collect();
     rate_limits.insert("codex".to_string(), Value::Array(codex_limits(codex_raw)));
     let claude_5h = claude_tokens_since(reader, now - 5.0 * HOUR_MS)?;
     let claude_week = claude_tokens_since(reader, now - 7.0 * DAY_MS)?;
     if claude_5h + claude_week > 0 {
-        let window = |label: &str, minutes: i64, tokens: u64| {
-            json!({ "label": label, "usedPercent": 0, "windowMinutes": minutes, "resetsAt": null, "tokenCount": tokens })
-        };
-        rate_limits.insert(
-            "claude".to_string(),
-            json!([window("5h window", 300, claude_5h), window("Weekly", 10080, claude_week)]),
-        );
+        let window = |label: &str, minutes: i64, tokens: u64| json!({ "label": label, "usedPercent": 0, "windowMinutes": minutes, "resetsAt": null, "tokenCount": tokens });
+        rate_limits.insert("claude".to_string(), json!([window("5h window", 300, claude_5h), window("Weekly", 10080, claude_week)]));
     }
 
     let (input, output, cost, count) = totals(&sessions);
@@ -818,7 +764,8 @@ async fn usage(State(state): State<AppState>, Query(params): Query<UsageParams>)
     let days = params.days.and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != 0).unwrap_or(30).clamp(1, 365);
     let now = chrono::Utc::now().timestamp_millis() as f64;
     let reader = state.ingest_reader.clone();
-    let report = tokio::task::spawn_blocking(move || -> ApiResult<Value> { usage_report(&*reader.lock().map_err(poisoned)?, days, now) }).await??;
+    let report =
+        tokio::task::spawn_blocking(move || -> ApiResult<Value> { usage_report(&*reader.lock().map_err(poisoned)?, days, now) }).await??;
     Ok(Json(report))
 }
 
@@ -857,8 +804,7 @@ async fn list_errors(State(state): State<AppState>, Query(query): Query<ErrorsQu
     Ok(Json(json!({ "serverBootId": server_boot_id(), "groups": groups })))
 }
 
-const CLIENT_ERROR_SOURCES: [&str; 5] =
-    ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught"];
+const CLIENT_ERROR_SOURCES: [&str; 5] = ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught"];
 const CLIENT_REPORTS_PER_MINUTE: u32 = 20;
 
 /// A crashing page can report in a loop; one window for all clients bounds the journal's growth.
@@ -930,14 +876,8 @@ async fn mobile_pairing(State(state): State<AppState>) -> Response {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let output =
+        tokio::process::Command::new("git").arg("-C").arg(root).args(args).kill_on_drop(true).output().await.map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
@@ -950,9 +890,8 @@ async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// as `pending`.
 async fn upstream_check(root: &Path) -> Value {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let unavailable = |reason: &str, detail: String| {
-        json!({ "kind": "unavailable", "reason": reason, "detail": detail, "checkedAt": checked_at })
-    };
+    let unavailable =
+        |reason: &str, detail: String| json!({ "kind": "unavailable", "reason": reason, "detail": detail, "checkedAt": checked_at });
     if let Err(detail) = git(root, &["rev-parse", "--is-inside-work-tree"]).await {
         return unavailable("not_git_checkout", detail);
     }
@@ -1045,18 +984,6 @@ mod tests {
         for bad in ["", "..", "../x", "a/b", "/abs"] {
             assert!(upload_dir(root, bad).is_err(), "{bad} accepted");
         }
-    }
-
-    #[test]
-    fn catalog_parses_with_required_mcp_flags() {
-        let catalog = build_catalog().unwrap();
-        let providers = catalog["providers"].as_array().unwrap();
-        assert_eq!(providers.len(), PROVIDERS.len());
-        assert_eq!(providers[0]["id"], "claude");
-        assert!(providers.iter().all(|p| p.get("aliases").is_none()));
-        let opencode = providers.iter().find(|p| p["id"] == "opencode").unwrap();
-        assert_eq!(opencode["supportsRequiredMcp"], false);
-        assert_eq!(catalog["revision"].as_str().unwrap().len(), 16);
     }
 
     #[test]

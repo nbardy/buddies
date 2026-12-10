@@ -17,10 +17,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use qrcode::{Color, EcLevel, QrCode};
 use rand::RngCore;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -44,8 +46,7 @@ pub const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 /// Codes nobody scanned: keep the newest few, never an unbounded list.
 const MAX_OUTSTANDING_CODES: usize = 8;
 /// The macOS app bundles its CLI here; it is not on PATH unless the user linked it.
-pub const TAILSCALE_CANDIDATES: [&str; 2] =
-    ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+pub const TAILSCALE_CANDIDATES: [&str; 2] = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_REFRESH: Duration = Duration::from_secs(60);
 
@@ -102,12 +103,7 @@ fn required(token: String) -> AuthPolicy {
 /// invitation to make up another key. With none configured, `UNLEASHD_AUTH_DISABLED=1` opens the
 /// gate; otherwise a key is created (a missing key once meant "open on loopback", which let any
 /// website drive ws://localhost/ws — 2026-10-05).
-pub fn resolve_policy(
-    inline: Option<String>,
-    file: Option<PathBuf>,
-    disabled: bool,
-    default_path: &Path,
-) -> AuthPolicy {
+pub fn resolve_policy(inline: Option<String>, file: Option<PathBuf>, disabled: bool, default_path: &Path) -> AuthPolicy {
     if let Some(token) = inline {
         return required(token);
     }
@@ -115,9 +111,7 @@ pub fn resolve_policy(
         return match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => required(text.trim().to_string()),
             Ok(_) => AuthPolicy::Invalid { error: format!("{} is empty", path.display()) },
-            Err(e) => AuthPolicy::Invalid {
-                error: format!("UNLEASHD_AUTH_TOKEN_FILE could not be read: {e}"),
-            },
+            Err(e) => AuthPolicy::Invalid { error: format!("UNLEASHD_AUTH_TOKEN_FILE could not be read: {e}") },
         };
     }
     if let Ok(text) = std::fs::read_to_string(default_path) {
@@ -158,9 +152,7 @@ fn create_key(path: &Path) -> AuthPolicy {
             Ok(text) => required(text.trim().to_string()),
             Err(e) => AuthPolicy::Invalid { error: format!("{}: {e}", path.display()) },
         },
-        Err(e) => AuthPolicy::Invalid {
-            error: format!("Could not create the access key at {}: {e}", path.display()),
-        },
+        Err(e) => AuthPolicy::Invalid { error: format!("Could not create the access key at {}: {e}", path.display()) },
     }
 }
 
@@ -198,10 +190,17 @@ pub enum Wants {
 pub enum AuthDecision {
     Allow,
     /// Valid `?token=` on a navigation: store it as a cookie and strip the query.
-    Establish { token: String, location: String },
-    Challenge { wants: Wants },
+    Establish {
+        token: String,
+        location: String,
+    },
+    Challenge {
+        wants: Wants,
+    },
     /// The policy is `Invalid`: nothing is admitted until the key is fixed.
-    Refuse { error: String },
+    Refuse {
+        error: String,
+    },
 }
 
 /// The request facts the gate reads. `peer` is the TCP peer.
@@ -217,21 +216,14 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn query_param(uri: &Uri, name: &str) -> Option<String> {
-    form_urlencoded::parse(uri.query()?.as_bytes())
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.into_owned())
+    form_urlencoded::parse(uri.query()?.as_bytes()).find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|part| {
-            let (key, value) = part.split_once('=')?;
-            (key.trim() == name).then(|| pct_decode(value.trim()))
-        })
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key.trim() == name).then(|| pct_decode(value.trim()))
+    })
 }
 
 enum Credential {
@@ -242,9 +234,7 @@ enum Credential {
 }
 
 fn read_credential(req: &GateRequest) -> Credential {
-    if let Some((scheme, rest)) = header_str(req.headers, "authorization")
-        .and_then(|a| a.split_once(char::is_whitespace))
-    {
+    if let Some((scheme, rest)) = header_str(req.headers, "authorization").and_then(|a| a.split_once(char::is_whitespace)) {
         let token = rest.trim();
         if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
             return Credential::Header(token.to_string());
@@ -281,14 +271,9 @@ fn host_of(req: &GateRequest) -> String {
 }
 
 fn is_loopback_hostname(host: &str) -> bool {
-    let hostname = url::Url::parse(&format!("http://{host}"))
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    hostname == "localhost"
-        || hostname.ends_with(".localhost")
-        || hostname == "[::1]"
-        || is_loopback_text(&hostname)
+    let hostname =
+        url::Url::parse(&format!("http://{host}")).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    hostname == "localhost" || hostname.ends_with(".localhost") || hostname == "[::1]" || is_loopback_text(&hostname)
 }
 
 /// No Origin (a navigation, curl) or the page's own origin. `Origin: null` is foreign.
@@ -317,13 +302,8 @@ pub fn classify_request(req: &GateRequest) -> RequestSource {
     if req.headers.contains_key("tailscale-funnel-request") {
         return RequestSource::Remote;
     }
-    let forwarded_locally = header_str(req.headers, "x-forwarded-for")
-        .is_none_or(|chain| chain.split(',').all(is_loopback_text));
-    if forwarded_locally && is_loopback_hostname(&host_of(req)) {
-        RequestSource::Local
-    } else {
-        RequestSource::Remote
-    }
+    let forwarded_locally = header_str(req.headers, "x-forwarded-for").is_none_or(|chain| chain.split(',').all(is_loopback_text));
+    if forwarded_locally && is_loopback_hostname(&host_of(req)) { RequestSource::Local } else { RequestSource::Remote }
 }
 
 fn admitted_without_key(source: &RequestSource, owner: &TailnetOwner) -> bool {
@@ -366,9 +346,7 @@ pub fn decide_auth(policy: &AuthPolicy, req: &GateRequest, owner: &TailnetOwner)
         Credential::Query(token) if token_matches(&token, digest) && is_navigation(req.method) => {
             return AuthDecision::Establish { token, location: location_without_token(req.uri) };
         }
-        Credential::Header(token) | Credential::Cookie(token) | Credential::Query(token)
-            if token_matches(&token, digest) =>
-        {
+        Credential::Header(token) | Credential::Cookie(token) | Credential::Query(token) if token_matches(&token, digest) => {
             return AuthDecision::Allow;
         }
         _ => {}
@@ -377,9 +355,7 @@ pub fn decide_auth(policy: &AuthPolicy, req: &GateRequest, owner: &TailnetOwner)
         return AuthDecision::Allow;
     }
     let accepts_html = header_str(req.headers, "accept").is_some_and(|a| a.contains("text/html"));
-    AuthDecision::Challenge {
-        wants: if is_navigation(req.method) && accepts_html { Wants::Html } else { Wants::Json },
-    }
+    AuthDecision::Challenge { wants: if is_navigation(req.method) && accepts_html { Wants::Html } else { Wants::Json } }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,12 +435,8 @@ impl AuthRuntime {
 
     pub fn describe(&self) -> &'static str {
         match self.policy {
-            AuthPolicy::Required { .. } => {
-                "auth: key required, except this machine's browser and the owner's tailnet devices"
-            }
-            AuthPolicy::Open => {
-                "auth: DISABLED by UNLEASHD_AUTH_DISABLED=1 — every reachable host has full access"
-            }
+            AuthPolicy::Required { .. } => "auth: key required, except this machine's browser and the owner's tailnet devices",
+            AuthPolicy::Open => "auth: DISABLED by UNLEASHD_AUTH_DISABLED=1 — every reachable host has full access",
             AuthPolicy::Invalid { .. } => "auth: key unusable — every gated request is refused",
         }
     }
@@ -501,9 +473,7 @@ impl AuthRuntime {
     /// URL is read from Tailscale itself, never composed from a guess: only a Serve handler on this
     /// node's CURRENT name proxying to `ui_port` counts (the MagicDNS rename of 2026-09-09).
     pub async fn mobile_access(&self, ui_port: u16) -> Value {
-        self.read_mobile_access(ui_port)
-            .await
-            .unwrap_or_else(|message| json!({ "kind": "failed", "message": message }))
+        self.read_mobile_access(ui_port).await.unwrap_or_else(|message| json!({ "kind": "failed", "message": message }))
     }
 
     async fn read_mobile_access(&self, ui_port: u16) -> Result<Value, String> {
@@ -515,7 +485,10 @@ impl AuthRuntime {
         if state != "Running" || host.is_empty() {
             return Ok(json!({ "kind": "tailscale_stopped", "state": state }));
         }
-        let serve = run_json(cli, &["serve", "status", "--json"]).await.map_err(CliError::message)?;
+        let serve = run_json(cli, &["serve", "status", "--json"]).await.map_err(|e| match e {
+            CliError::Missing => "tailscale CLI disappeared".to_string(),
+            CliError::Failed(message) => message,
+        })?;
         let serving = serves_ui(&serve, host, ui_port);
         match &self.policy {
             // Serve connects from loopback, so open auth would publish the app unsigned.
@@ -545,19 +518,30 @@ impl AuthRuntime {
         let mut link = url::Url::parse(ready_url).and_then(|u| u.join(PAIR_PATH)).map_err(|e| e.to_string())?;
         let (code, expires_at) = self.pairing.issue();
         link.query_pairs_mut().append_pair("code", &code);
-        Ok(json!({ "url": link.as_str(), "svg": link_svg(link.as_str()), "expiresAt": expires_at }))
+        Ok(json!({ "url": link.as_str(), "svg": qr_svg(link.as_str())?, "expiresAt": expires_at }))
     }
 }
 
-/// ❌ gap: the TS server renders a real QR code (`qrcode` npm); this crate has no QR dependency
-/// yet, so the SVG shows the one-time link as text. Add `qrcode` to Cargo.toml to close it.
-fn link_svg(link: &str) -> String {
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 80\" width=\"640\" height=\"80\">\
-         <rect width=\"640\" height=\"80\" fill=\"#fff\"/><text x=\"8\" y=\"44\" font-family=\"monospace\" \
-         font-size=\"12\" fill=\"#000\">{}</text></svg>",
-        escape_html(link)
-    )
+/// The QR the phone scans, as the TS server's `QRCode.toString(link, { type: 'svg', margin: 1,
+/// errorCorrectionLevel: 'M' })`: a one-module quiet zone and one `<path>` of dark runs per row,
+/// drawn from the module matrix (the crate's `svg` renderer is not enabled).
+fn qr_svg(link: &str) -> Result<String, String> {
+    let code = QrCode::with_error_correction_level(link.as_bytes(), EcLevel::M).map_err(|e| e.to_string())?;
+    let (width, size) = (code.width(), code.width() + 2);
+    let mut path = String::new();
+    for (y, row) in code.to_colors().chunks(width).enumerate() {
+        let mut x = 0;
+        while x < width {
+            let run = row[x..].iter().take_while(|c| **c == Color::Dark).count();
+            if run > 0 {
+                let _ = write!(path, "M{} {}h{run}v1h-{run}z", x + 1, y + 1);
+            }
+            x += run.max(1);
+        }
+    }
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#fff"/><path fill="#000" d="{path}"/></svg>"##
+    ))
 }
 
 fn serves_ui(serve: &Value, host: &str, ui_port: u16) -> bool {
@@ -566,23 +550,13 @@ fn serves_ui(serve: &Value, host: &str, ui_port: u16) -> bool {
         return false;
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    rest.rsplit_once(':').is_some_and(|(h, port)| {
-        matches!(h, "127.0.0.1" | "localhost" | "[::1]") && port.parse::<u16>().ok() == Some(ui_port)
-    })
+    rest.rsplit_once(':')
+        .is_some_and(|(h, port)| matches!(h, "127.0.0.1" | "localhost" | "[::1]") && port.parse::<u16>().ok() == Some(ui_port))
 }
 
 pub enum CliError {
     Missing,
     Failed(String),
-}
-
-impl CliError {
-    fn message(self) -> String {
-        match self {
-            CliError::Missing => "tailscale CLI disappeared".to_string(),
-            CliError::Failed(message) => message,
-        }
-    }
 }
 
 /// Run a CLI that prints JSON. A non-JSON answer (the app-bundled CLI printing "The Tailscale GUI
@@ -605,9 +579,8 @@ pub async fn run_json(file: &str, args: &[&str]) -> Result<Value, CliError> {
         let detail: String = stderr.trim().chars().take(200).collect();
         return Err(CliError::Failed(format!("{what} exited {}: {detail}", output.status)));
     }
-    serde_json::from_str(if text.is_empty() { "{}" } else { text }).map_err(|_| {
-        CliError::Failed(format!("{what} printed: {}", text.chars().take(200).collect::<String>()))
-    })
+    serde_json::from_str(if text.is_empty() { "{}" } else { text })
+        .map_err(|_| CliError::Failed(format!("{what} printed: {}", text.chars().take(200).collect::<String>())))
 }
 
 /// The first Tailscale CLI that runs, with its `status --json`; `None` when none is installed.
@@ -640,8 +613,9 @@ async fn read_tailnet_owner() -> Result<TailnetOwner, String> {
 fn pct_encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*'
-            | b'\'' | b'(' | b')' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -670,10 +644,7 @@ fn pct_decode(text: &str) -> String {
 /// still withholds it from cross-site fetch, XHR, the WS handshake and cross-site POSTs.
 pub fn session_cookie(token: &str, secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
-    format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}",
-        pct_encode(token)
-    )
+    format!("{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}", pct_encode(token))
 }
 
 fn cleared_cookie() -> String {
@@ -681,9 +652,7 @@ fn cleared_cookie() -> String {
 }
 
 fn is_secure(headers: &HeaderMap) -> bool {
-    header_str(headers, "x-forwarded-proto")
-        .and_then(|p| p.split(',').next())
-        .is_some_and(|p| p.trim() == "https")
+    header_str(headers, "x-forwarded-proto").and_then(|p| p.split(',').next()).is_some_and(|p| p.trim() == "https")
 }
 
 /// Only same-origin paths are honoured, so a crafted `redirectTo` is never an open redirect.
@@ -694,17 +663,17 @@ pub fn safe_redirect_target(value: Option<&str>) -> String {
     }
 }
 
-/// 302 Found, as the TS gate sends (axum's `Redirect::to` is 303).
-fn found(location: &str, cookie: Option<&str>) -> Response {
-    let mut response = StatusCode::FOUND.into_response();
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(location) {
-        headers.insert(header::LOCATION, value);
-    }
-    if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(c).ok()) {
-        headers.insert(header::SET_COOKIE, value);
+fn with_header(mut response: Response, name: header::HeaderName, value: Option<&str>) -> Response {
+    if let Some(value) = value.and_then(|v| HeaderValue::from_str(v).ok()) {
+        response.headers_mut().insert(name, value);
     }
     response
+}
+
+/// 302 Found, as the TS gate sends (axum's `Redirect::to` is 303).
+fn found(location: &str, cookie: Option<&str>) -> Response {
+    let response = with_header(StatusCode::FOUND.into_response(), header::LOCATION, Some(location));
+    with_header(response, header::SET_COOKIE, cookie)
 }
 
 fn refused(error: &str) -> Response {
@@ -715,9 +684,7 @@ fn refused(error: &str) -> Response {
 /// Peer of the connection. Absent ConnectInfo (a router served without
 /// `into_make_service_with_connect_info`) reads as a non-loopback peer: fail closed, never local.
 fn peer_of(req: &Request) -> IpAddr {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |ConnectInfo(addr)| addr.ip())
+    req.extensions().get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |ConnectInfo(addr)| addr.ip())
 }
 
 fn gate_request(req: &Request) -> GateRequest<'_> {
@@ -750,10 +717,7 @@ pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: 
 
 /// Login/logout/pair answer without a credential, so they are mounted outside the gate.
 pub fn public_routes() -> Router<AppState> {
-    Router::new()
-        .route(LOGIN_PATH, get(login_page).post(login_submit))
-        .route(LOGOUT_PATH, get(logout))
-        .route(PAIR_PATH, get(pair))
+    Router::new().route(LOGIN_PATH, get(login_page).post(login_submit)).route(LOGOUT_PATH, get(logout)).route(PAIR_PATH, get(pair))
 }
 
 async fn login_page(State(state): State<AppState>, req: Request) -> Response {
@@ -797,11 +761,8 @@ async fn login_submit(State(state): State<AppState>, headers: HeaderMap, body: B
     }
     let cookie = session_cookie(submitted, is_secure(&headers));
     if wants_json {
-        let mut response = Json(json!({ "ok": true, "redirectTo": redirect_to })).into_response();
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-        }
-        return response;
+        let response = Json(json!({ "ok": true, "redirectTo": redirect_to })).into_response();
+        return with_header(response, header::SET_COOKIE, Some(&cookie));
     }
     found(&redirect_to, Some(&cookie))
 }
@@ -1009,6 +970,27 @@ mod tests {
         assert!(store.redeem(&code));
         assert!(!store.redeem(&code));
         assert!(!store.redeem("never-issued"));
+    }
+
+    #[test]
+    fn qr_svg_paths_redraw_the_module_matrix() {
+        let link = "https://mac.tail1234.ts.net/__auth/pair?code=AbCdEfGhIjKlMnOpQrStUv";
+        let svg = qr_svg(link).unwrap();
+        let code = QrCode::with_error_correction_level(link.as_bytes(), EcLevel::M).unwrap();
+        let size = code.width() + 2;
+        assert!(svg.contains(&format!(r#"viewBox="0 0 {size} {size}""#)));
+        // Replay every `M x y h run` back onto a grid: it must equal the dark modules exactly.
+        let d = svg.split(r#"d=""#).nth(1).unwrap().split('"').next().unwrap();
+        let mut drawn = vec![false; code.width() * code.width()];
+        for cmd in d.split('M').filter(|c| !c.is_empty()) {
+            let (xy, rest) = cmd.split_once('h').unwrap();
+            let (x, y) = xy.split_once(' ').unwrap();
+            let (x, y): (usize, usize) = (x.parse::<usize>().unwrap() - 1, y.parse::<usize>().unwrap() - 1);
+            let run: usize = rest.split('v').next().unwrap().parse().unwrap();
+            (x..x + run).for_each(|cx| drawn[y * code.width() + cx] = true);
+        }
+        let dark: Vec<bool> = code.to_colors().iter().map(|c| *c == Color::Dark).collect();
+        assert_eq!(drawn, dark);
     }
 
     #[test]
