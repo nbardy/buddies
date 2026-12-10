@@ -10,19 +10,23 @@
 //!   sweeps runs, at boot or ever.
 //! - Nothing runs unless `config.execution_enabled` (the copied-store guard).
 //! - Wake-on-write: the loop sleeps on `runner_wake`, Buddy events and the backstop timer.
+//! - An owner's Stop reaches a running turn on the next Buddy change, not the next renewal.
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GateInput, LEASE_RENEW_MS, MemoryReviewTrigger,
-    ReplyGateDecision, RunFacts, TurnPlace, TurnPolicyDecision,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, LEASE_RENEW_MS,
+    MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace,
+    TurnPolicyDecision,
 };
+use crate::catalog;
 use crate::config::{BUDDY_RUN_LEASE_MS, BUDDY_RUNNER_BACKSTOP_MS};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::TurnOutcome;
+use crate::turns::{Ephemeral, McpAccess, TurnOutcome, run_ephemeral_cli_prompt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -31,11 +35,12 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, DocKind, DocRef, DocScope,
-    EventInput, Outcome, Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput, RunQuery,
-    RunStatus, TaskQuery,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef,
+    DocScope, EventInput, Outcome, Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput,
+    RunQuery, RunStatus, Task, TaskQuery, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
+use unleashd_ingest::model::Provider;
 
 /// Turns this process runs at once. The crate caps each Buddy (`max_active_runs`); this bounds the host.
 const MAX_CONCURRENT_TURNS: usize = 16;
@@ -43,6 +48,10 @@ const MAX_CONCURRENT_TURNS: usize = 16;
 const GATE_THREAD_TAIL: i64 = 12;
 /// Replies scanned for a turn's own post (runner.ts `thread(…, 200)`).
 const REPLY_SCAN: i64 = 200;
+/// Memory reviews at once (memory-review.ts `concurrency ?? 2`).
+const MAX_CONCURRENT_REVIEWS: usize = 2;
+/// The tail of a reviewed conversation the reviewer reads (bounded again by `review_transcript`).
+const REVIEW_MESSAGES: usize = 200;
 
 pub fn spawn_runner(state: AppState) {
     if !state.config.execution_enabled {
@@ -51,19 +60,31 @@ pub fn spawn_runner(state: AppState) {
     }
     let runner = Arc::new(Runner {
         state,
-        holds: Mutex::default(),
+        holds: Arc::default(),
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
+        review_slots: Semaphore::new(MAX_CONCURRENT_REVIEWS),
         sessions: Mutex::default(),
         reviews: Mutex::default(),
     });
     tokio::spawn(runner.run_claim_loop());
 }
 
+type Holds = Arc<Mutex<HashMap<String, Hold>>>;
+
+/// A run this process drives: each claim renews its lease first.
+struct Hold {
+    lease_token: String,
+    /// Set once the turn is about to dispatch: what an owner's Stop stops.
+    conversation_id: Option<String>,
+    /// A Stop was delivered; the turn's settle records the run cancelled.
+    stopping: bool,
+}
+
 struct Runner {
     state: AppState,
-    /// run id → lease token of every turn this process drives: each claim renews them first.
-    holds: Mutex<HashMap<String, String>>,
+    holds: Holds,
     slots: Arc<Semaphore>,
+    review_slots: Semaphore,
     /// conversation id → what its provider session was last briefed with (in memory: a restart
     /// re-briefs once, never more).
     sessions: Mutex<HashMap<String, BriefedSession>>,
@@ -115,6 +136,69 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Stop a held run's turn once. Not yet dispatched (the conversation runs nothing): the Stop
+/// stays owed, so the next check delivers it.
+async fn stop_turn(state: &AppState, holds: &Holds, run_id: &str) {
+    let conversation_id = {
+        let mut holds = lock(holds);
+        let Some(hold) = holds.get_mut(run_id).filter(|h| !h.stopping) else { return };
+        let Some(conversation_id) = hold.conversation_id.clone() else { return };
+        hold.stopping = true;
+        conversation_id
+    };
+    let delivered = match state.conversations.stop_conversation(&conversation_id).await {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            tracing::warn!(run = %run_id, %error, "[buddies-runner] could not stop a cancelled turn");
+            false
+        }
+    };
+    if !delivered && let Some(hold) = lock(holds).get_mut(run_id) {
+        hold.stopping = false;
+    }
+}
+
+/// What a briefing and a memory review read about one Buddy (briefing.ts `readBuddyState`).
+struct BuddyState {
+    buddy: Buddy,
+    workspace: Workspace,
+    soul: Option<Doc>,
+    working: Option<Doc>,
+    long_term: Option<Doc>,
+    tasks: Vec<Task>,
+}
+
+/// `Err`: the Buddy cannot take a turn (inactive, or its workspace is gone).
+fn read_buddy_state(s: &Store, buddy_id: &str, workspace_id: &str) -> unleashd_buddies::Result<Result<BuddyState, String>> {
+    let buddy = s.get_buddy(buddy_id)?;
+    if buddy.status != BuddyStatus::Active {
+        return Ok(Err(format!("Buddy is {}; only active Buddies can start conversations", buddy.status.as_str())));
+    }
+    let Some(workspace) = s.list_workspaces()?.into_iter().find(|w| w.id == workspace_id) else {
+        return Ok(Err(format!("Buddy workspace {workspace_id} not found")));
+    };
+    let me = Actor::Buddy { id: buddy.id.clone() };
+    let read = |kind| s.read_doc(&me, DocRef { buddy_id: buddy.id.clone(), scope: DocScope::Buddy, kind, name: String::new() });
+    let (soul, working, long_term) = (read(DocKind::Soul)?, read(DocKind::Working)?, read(DocKind::LongTerm)?);
+    let tasks = s.list_tasks(TaskQuery::Owner { buddy_id: buddy.id.clone() })?;
+    Ok(Ok(BuddyState { buddy, workspace, soul, working, long_term, tasks }))
+}
+
+/// The seat model a gate asks: the run's explicit pick, else the Buddy's profile, else Claude
+/// (the host default for a profile with no provider); the model through the catalog.
+fn seat_model(run: &Run, buddy: &Buddy) -> Result<(Provider, Option<String>), String> {
+    let (provider, model) = match &run.config {
+        Some(config) => (config.provider.as_str(), config.model.as_deref()),
+        None => (buddy.provider.as_deref().unwrap_or("claude"), buddy.model.as_deref()),
+    };
+    let parsed = Provider::parse(provider).ok_or_else(|| format!("unknown provider {provider}"))?;
+    let model = match model {
+        Some(model) => Some(catalog::normalize_model_id(provider, model)),
+        None => catalog::default_model(provider).map(str::to_owned),
+    };
+    Ok((parsed, model))
+}
+
 impl Runner {
     // Pattern: wake-on-write (docs/patterns.md#wake-on-write)
     async fn run_claim_loop(self: Arc<Self>) {
@@ -126,11 +210,12 @@ impl Runner {
             }
             tokio::select! {
                 _ = self.state.runner_wake.notified() => {}
-                event = events.recv() => {
-                    if let Err(RecvError::Closed) = event {
-                        return;
-                    }
-                }
+                event = events.recv() => match event {
+                    Err(RecvError::Closed) => return,
+                    // A Stop is a Buddy change: deliver it now, not at the next renewal (up to 60 s).
+                    Ok(BuddyEvent::Changed) | Err(RecvError::Lagged(_)) => self.stop_cancelled().await,
+                    Ok(_) => {}
+                },
                 _ = tokio::time::sleep(Duration::from_millis(BUDDY_RUNNER_BACKSTOP_MS)) => {}
             }
         }
@@ -151,7 +236,8 @@ impl Runner {
             let held = self.held();
             let claim = self.state.buddies_write(move |s| s.claim_run(policy::run_budgets(), &held)).await?;
             let Some(claim) = claim else { return Ok(()) };
-            lock(&self.holds).insert(claim.run.id.clone(), claim.lease_token.clone());
+            let hold = Hold { lease_token: claim.lease_token.clone(), conversation_id: None, stopping: false };
+            lock(&self.holds).insert(claim.run.id.clone(), hold);
             let me = Arc::clone(self);
             tokio::spawn(async move {
                 me.execute_claimed_run(claim).await;
@@ -164,11 +250,36 @@ impl Runner {
     fn held(&self) -> Vec<RunHold> {
         lock(&self.holds)
             .iter()
-            .map(|(run_id, lease_token)| RunHold { run_id: run_id.clone(), lease_token: lease_token.clone() })
+            .map(|(run_id, hold)| RunHold { run_id: run_id.clone(), lease_token: hold.lease_token.clone() })
             .collect()
     }
 
-    async fn execute_claimed_run(&self, claim: Claim) {
+    /// Stop every dispatched turn whose run the owner asked to cancel.
+    async fn stop_cancelled(&self) {
+        let ids: Vec<String> = lock(&self.holds)
+            .iter()
+            .filter(|(_, hold)| hold.conversation_id.is_some() && !hold.stopping)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let cancelled = self
+            .state
+            .buddies_read(move |s| {
+                Ok(ids.into_iter().filter(|id| s.get_run(id).is_ok_and(|r| r.status == RunStatus::CancelRequested)).collect::<Vec<String>>())
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "[buddies-runner] could not check for cancelled runs");
+                Vec::new()
+            });
+        for run_id in cancelled {
+            stop_turn(&self.state, &self.holds, &run_id).await;
+        }
+    }
+
+    async fn execute_claimed_run(self: &Arc<Self>, claim: Claim) {
         let Claim { run, lease_token } = claim;
         self.responding_changed(&run).await;
         match self.run_turn(&run, &lease_token).await {
@@ -183,10 +294,15 @@ impl Runner {
     }
 
     async fn run_turn(&self, run: &Run, lease_token: &str) -> Result<Turned, Failure> {
-        let facts = {
+        let mut facts = {
             let run = run.clone();
             self.state.buddies_write(move |s| gather(s, &run)).await?
         };
+        if let RunFacts::Delivery { gate, .. } = &mut facts
+            && let Some(ReplyGateDecision::Ask { prompt }) = gate.as_ref()
+        {
+            *gate = Some(self.ask_gate(run, prompt.clone()).await);
+        }
         let (content, owner, place, max_runtime_ms) = match policy::decide(run, facts, chrono::Utc::now()) {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
             TurnPolicyDecision::Turn { prompt, owner, place, max_runtime_ms } => (prompt, owner, place, max_runtime_ms),
@@ -227,7 +343,10 @@ impl Runner {
         // a delivery fences its posts here. A holder that dies after it is never replayed.
         let (id, token) = (run.id.clone(), lease_token.to_string());
         self.state.buddies_write(move |s| s.mark_executing(&id, &token)).await?;
-        let heartbeat = self.spawn_heartbeat(&run.id, lease_token, &conversation_id);
+        if let Some(hold) = lock(&self.holds).get_mut(&run.id) {
+            hold.conversation_id = Some(conversation_id.clone());
+        }
+        let heartbeat = self.spawn_heartbeat(&run.id, lease_token);
         let result = self
             .state
             .conversations
@@ -247,25 +366,20 @@ impl Runner {
     // THE RENEWAL SITE: every LEASE_RENEW_MS while the turn runs, never on provider progress (a
     // silent hour-long think would need an hour-long lease). `lease_lost`: the claim gate already
     // ended the run; the turn continues unowned, never killed. A failed renewal retries next tick.
-    fn spawn_heartbeat(&self, run_id: &str, lease_token: &str, conversation_id: &str) -> JoinHandle<()> {
-        let (state, run_id, lease_token, conversation_id) =
-            (self.state.clone(), run_id.to_string(), lease_token.to_string(), conversation_id.to_string());
+    fn spawn_heartbeat(&self, run_id: &str, lease_token: &str) -> JoinHandle<()> {
+        let (state, holds, run_id, lease_token) =
+            (self.state.clone(), Arc::clone(&self.holds), run_id.to_string(), lease_token.to_string());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(LEASE_RENEW_MS));
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             tick.tick().await; // immediate: the claim just wrote the lease
-            let mut stopping = false;
             loop {
                 tick.tick().await;
                 let (id, token) = (run_id.clone(), lease_token.clone());
                 match state.buddies_write(move |s| s.renew_run(&id, &token, BUDDY_RUN_LEASE_MS as i64)).await {
-                    // The owner's Stop: kill the turn; its settle records the run cancelled.
-                    Ok(run) if run.status == RunStatus::CancelRequested && !stopping => {
-                        stopping = true;
-                        if let Err(error) = state.conversations.stop_conversation(&conversation_id).await {
-                            tracing::warn!(run = %run_id, %error, "[buddies-runner] could not stop a cancelled turn");
-                        }
-                    }
+                    // The owner's Stop, if the change event missed it: kill the turn; its settle
+                    // records the run cancelled.
+                    Ok(run) if run.status == RunStatus::CancelRequested => stop_turn(&state, &holds, &run_id).await,
                     Ok(_) => {}
                     Err(ApiError::Core(CoreError::LeaseLost(_))) => {
                         tracing::error!(run = %run_id, "[buddies-runner] lost its lease: the claim gate ended it; the turn continues unowned");
@@ -277,36 +391,42 @@ impl Runner {
         })
     }
 
-    /// The briefing every turn kind reads (briefing.ts `composeBriefing`).
-    async fn briefing(&self, run: &Run) -> Result<Briefing, String> {
+    async fn buddy_state(&self, run: &Run) -> Result<BuddyState, String> {
         let (buddy_id, workspace_id) = (run.buddy_id.clone(), run.workspace_id.clone());
-        self.state
-            .buddies_read(move |s| {
-                let buddy = s.get_buddy(&buddy_id)?;
-                if buddy.status != BuddyStatus::Active {
-                    return Ok(Err(format!("Buddy is {}; only active Buddies can start conversations", buddy.status.as_str())));
-                }
-                let Some(workspace) = s.list_workspaces()?.into_iter().find(|w| w.id == workspace_id) else {
-                    return Ok(Err(format!("Buddy workspace {workspace_id} not found")));
-                };
-                let me = Actor::Buddy { id: buddy.id.clone() };
-                let read = |kind| s.read_doc(&me, DocRef { buddy_id: buddy.id.clone(), scope: DocScope::Buddy, kind, name: String::new() });
-                let (soul, working, long_term) = (read(DocKind::Soul)?, read(DocKind::Working)?, read(DocKind::LongTerm)?);
-                let tasks = s.list_tasks(TaskQuery::Owner { buddy_id: buddy.id.clone() })?;
-                Ok(policy::assemble_briefing(&BriefingSources {
-                    buddy: &buddy,
-                    workspace: &workspace,
-                    soul: soul.as_ref(),
-                    working: working.as_ref(),
-                    long_term: long_term.as_ref(),
-                    tasks: &tasks,
-                }))
-            })
-            .await
-            .map_err(|error| error.to_string())?
+        self.state.buddies_read(move |s| read_buddy_state(s, &buddy_id, &workspace_id)).await.map_err(|e| e.to_string())?
     }
 
-    async fn finish(&self, run: &Run, lease_token: &str, conversation_id: &str, owner: bool, outcome: Outcome) {
+    /// The briefing every turn kind reads (briefing.ts `composeBriefing`).
+    async fn briefing(&self, run: &Run) -> Result<Briefing, String> {
+        let b = self.buddy_state(run).await?;
+        policy::assemble_briefing(&BriefingSources {
+            buddy: &b.buddy,
+            workspace: &b.workspace,
+            soul: b.soul.as_ref(),
+            working: b.working.as_ref(),
+            long_term: b.long_term.as_ref(),
+            tasks: &b.tasks,
+        })
+    }
+
+    /// The follow-up gate's model question, on the Buddy's seat model (channel-reply-gate.ts).
+    async fn ask_gate(&self, run: &Run, prompt: String) -> ReplyGateDecision {
+        let buddy_id = run.buddy_id.clone();
+        let seat = match self.state.buddies_read(move |s| s.get_buddy(&buddy_id)).await {
+            Ok(buddy) => seat_model(run, &buddy),
+            Err(error) => Err(error.to_string()),
+        };
+        let answer = match seat {
+            Ok((provider, model)) => {
+                let timeout = Duration::from_millis(GATE_TIMEOUT_MS);
+                run_ephemeral_cli_prompt(provider, model, prompt, timeout, Ephemeral::Gate).await.map_err(|e| e.to_string())
+            }
+            Err(error) => Err(error),
+        };
+        policy::gate_verdict(answer.as_deref().map_err(Clone::clone))
+    }
+
+    async fn finish(self: &Arc<Self>, run: &Run, lease_token: &str, conversation_id: &str, owner: bool, outcome: Outcome) {
         match outcome {
             Outcome::Complete { text } => {
                 let (r, c, t) = (run.clone(), conversation_id.to_string(), text.clone());
@@ -318,7 +438,7 @@ impl Runner {
                     Ok(Ending { posted, announce, unreplied: false }) => {
                         self.announce(announce);
                         self.settle(run, lease_token, Outcome::Complete { text }).await;
-                        self.review_memory(run, conversation_id, owner, posted).await;
+                        self.review_memory(run, conversation_id, owner, posted);
                     }
                     Err(error) => self.fail(run, lease_token, error.into()).await,
                 }
@@ -385,35 +505,114 @@ impl Runner {
         }
     }
 
-    /// A settled turn that owes a memory review. No native reviewer harness exists yet, so the
-    /// review it owed is recorded as a `skipped` receipt (memory-review.ts receipt shape), visible
-    /// where reviews are, never dropped silently.
-    async fn review_memory(&self, run: &Run, conversation_id: &str, owner: bool, posted: bool) {
+    /// A settled turn that owes a memory review gets one in the background (bounded by
+    /// `review_slots`), and its receipt is an `event` row (op `memory_review`).
+    fn review_memory(self: &Arc<Self>, run: &Run, conversation_id: &str, owner: bool, posted: bool) {
         let origin = policy::turn_origin(run, owner);
         let Some(review_id) = lock(&self.reviews).review(conversation_id, &run.id, origin, posted) else { return };
-        let receipt = json!({
-            "id": review_id,
-            "buddyId": run.buddy_id,
-            "workspaceId": run.workspace_id,
-            "conversationId": conversation_id,
-            "attemptId": run.id,
-            "status": "skipped",
-            "model": "none",
-            "writes": { "working": 0, "longTerm": 0 },
-            "error": "the native server has no memory reviewer yet",
-            "finishedAt": now_iso(),
+        let (me, run, conversation_id) = (Arc::clone(self), run.clone(), conversation_id.to_string());
+        tokio::spawn(async move {
+            let Ok(_slot) = me.review_slots.acquire().await else { return };
+            let mut receipt = me.memory_review(&review_id, &run, &conversation_id).await;
+            for (key, value) in [
+                ("id", json!(review_id)),
+                ("buddyId", json!(run.buddy_id)),
+                ("workspaceId", json!(run.workspace_id)),
+                ("conversationId", json!(conversation_id)),
+                ("attemptId", json!(run.id)),
+                ("finishedAt", json!(now_iso())),
+            ] {
+                receipt[key] = value;
+            }
+            let input = EventInput {
+                workspace_id: run.workspace_id.clone(),
+                op: "memory_review".into(),
+                payload: receipt.to_string(),
+                key: Some(format!("memory-review:{review_id}")),
+                buddy_id: Some(run.buddy_id.clone()),
+                task_id: None,
+            };
+            let actor = Actor::Buddy { id: run.buddy_id.clone() };
+            if let Err(error) = me.state.buddies_write(move |s| s.append_event(&actor, input)).await {
+                tracing::warn!(run = %run.id, %error, "[memory-review] receipt failed");
+            }
         });
-        let input = EventInput {
-            workspace_id: run.workspace_id.clone(),
-            op: "memory_review".into(),
-            payload: receipt.to_string(),
-            key: Some(format!("memory-review:{review_id}")),
-            buddy_id: Some(run.buddy_id.clone()),
-            task_id: None,
+    }
+
+    /// One review (memory-review.ts `review`): the reviewer ladder over the Buddy's state and the
+    /// turn's transcript. Returns the receipt's status, model and writes. Writes are counted by doc
+    /// revision: the MCP endpoint does not report a reviewer's calls back.
+    async fn memory_review(&self, review_id: &str, run: &Run, conversation_id: &str) -> Value {
+        let skipped = |error: String| json!({ "status": "skipped", "model": "none", "writes": { "working": 0, "longTerm": 0 }, "error": error });
+        let before = match self.buddy_state(run).await {
+            Ok(state) => state,
+            Err(error) => return skipped(error),
         };
-        let actor = Actor::Buddy { id: run.buddy_id.clone() };
-        if let Err(error) = self.state.buddies_write(move |s| s.append_event(&actor, input)).await {
-            tracing::warn!(run = %run.id, %error, "[memory-review] receipt failed");
+        let messages = match self.state.conversations.tail_messages(conversation_id, REVIEW_MESSAGES).await {
+            Ok(messages) => messages,
+            Err(error) => return skipped(format!("the turn's transcript is unreadable: {error}")),
+        };
+        let Some(addr) = *self.state.mcp_addr.read().await else {
+            return skipped("the Buddy MCP endpoint is not listening".into());
+        };
+        let prompt = policy::memory_review_prompt(&ReviewSources {
+            buddy: &before.buddy,
+            soul: before.soul.as_ref(),
+            working: before.working.as_ref(),
+            long_term: before.long_term.as_ref(),
+            tasks: &before.tasks,
+            conversation_id,
+            messages: &messages,
+        });
+        let (url, cwd) = (format!("http://127.0.0.1:{}/mcp", addr.port()), PathBuf::from(&before.workspace.root_path));
+        let mut failures: Vec<String> = Vec::new();
+        let mut answered = None;
+        for (provider, model) in policy::MEMORY_REVIEW_MODELS {
+            // One grant per rung: a killed process can never reach the next rung's tools.
+            let grant = GrantGuard {
+                state: &self.state,
+                grant: self.state.grants.issue(TurnGrantRole::Buddy {
+                    buddy_id: run.buddy_id.clone(),
+                    workspace_id: run.workspace_id.clone(),
+                    conversation_id: format!("memory-review:{review_id}"),
+                    run_id: None,
+                    subscribes_self: true,
+                }),
+            };
+            let scope = Ephemeral::Reviewer { cwd: cwd.clone(), mcp: McpAccess { url: url.clone(), bearer: grant.grant.token.clone() } };
+            let timeout = Duration::from_millis(MEMORY_REVIEW_TIMEOUT_MS);
+            match run_ephemeral_cli_prompt(provider, Some(model.to_string()), prompt.clone(), timeout, scope).await {
+                Ok(_) => {
+                    answered = Some(model);
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%model, %error, "[memory-review] reviewer failed; trying the next rung");
+                    failures.push(format!("{model}: {error}"));
+                }
+            }
+        }
+        let after = self.buddy_state(run).await.ok();
+        let revision = |doc: Option<&Doc>| doc.map_or(0, |d| d.revision);
+        let written = |pick: fn(&BuddyState) -> Option<&Doc>| {
+            after.as_ref().map_or(0, |a| (revision(pick(a)) - revision(pick(&before))).max(0))
+        };
+        let writes = json!({ "working": written(|b| b.working.as_ref()), "longTerm": written(|b| b.long_term.as_ref()) });
+        let first = policy::MEMORY_REVIEW_MODELS[0].1;
+        match answered {
+            Some(model) => {
+                let mut receipt = json!({ "status": "complete", "model": model, "writes": writes });
+                if model != first {
+                    receipt["fallbackFrom"] = json!(first);
+                }
+                receipt
+            }
+            None => json!({
+                "status": "failed",
+                "model": policy::MEMORY_REVIEW_MODELS.last().map_or(first, |m| m.1),
+                "writes": writes,
+                "error": failures.join("; "),
+            }),
         }
     }
 }

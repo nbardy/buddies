@@ -5,10 +5,11 @@
 //! Termination is one sum (`Termination`): the deadline ends a turn as `max_runtime_timeout`
 //! and only an explicit stop is `user_stop` (CLAUDE.md, incident 2026-09-10).
 
+use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -532,7 +533,7 @@ pub fn boot_id() -> &'static str {
     BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -569,24 +570,52 @@ impl Attempt<'_> {
                 snapshot[key] = Value::String(value.to_string());
             }
         }
-        let event = json!({
-            "eventId": uuid::Uuid::new_v4().to_string(),
-            "attemptId": self.spec.execution_id,
-            "conversationId": self.spec.conversation_id,
-            "timestamp": now,
-            "type": "state",
-            "state": state,
-            "terminalCause": cause,
-        });
-        // Short single-row writes; the attempt store is diagnostics, so a failure is logged only.
-        let written = self.ctx.attempts.lock().map_err(|e| e.to_string()).and_then(|mut db| {
-            unleashd_ingest::attempts::append(&mut db, Some(&snapshot.to_string()), &event.to_string())
-                .map_err(|e| e.to_string())
-        });
-        if let Err(error) = written {
-            tracing::warn!(%error, attempt = %self.spec.execution_id, "attempt journal write failed");
-        }
+        let event = attempt_event(&self.spec.execution_id, &self.spec.conversation_id, state, cause, &now);
+        append_attempt(&self.ctx.attempts, &snapshot, &event);
     }
+}
+
+fn attempt_event(attempt_id: &str, conversation_id: &str, state: &str, cause: Option<&str>, now: &str) -> Value {
+    json!({
+        "eventId": uuid::Uuid::new_v4().to_string(),
+        "attemptId": attempt_id,
+        "conversationId": conversation_id,
+        "timestamp": now,
+        "type": "state",
+        "state": state,
+        "terminalCause": cause,
+    })
+}
+
+/// Short single-row writes; the attempt store is diagnostics, so a failure is logged only.
+fn append_attempt(attempts: &Mutex<rusqlite::Connection>, snapshot: &Value, event: &Value) {
+    let mut db = attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(error) = unleashd_ingest::attempts::append(&mut db, Some(&snapshot.to_string()), &event.to_string()) {
+        tracing::warn!(%error, attempt = ?event["attemptId"], "attempt journal write failed");
+    }
+}
+
+/// End an attempt a previous backend left open as `interrupted` / `server_restart` (server.ts
+/// `attemptInterrupted`). An unknown or already terminal attempt is left as it is.
+pub fn interrupt_attempt(attempts: &Mutex<rusqlite::Connection>, attempt_id: &str, conversation_id: &str) {
+    let stored = {
+        let db = attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        unleashd_ingest::attempts::get(&db, attempt_id)
+    };
+    let mut snapshot = match stored.map(|s| s.and_then(|s| serde_json::from_str::<Value>(&s).ok())) {
+        Ok(Some(snapshot)) if snapshot["stateTimestamps"].is_object() => snapshot,
+        Ok(_) => return,
+        Err(error) => return tracing::warn!(%error, attempt = attempt_id, "attempt journal read failed"),
+    };
+    if matches!(snapshot["state"].as_str(), Some("succeeded" | "failed" | "cancelled" | "interrupted")) {
+        return;
+    }
+    let (state, cause, now) = ("interrupted", "server_restart", now_iso());
+    snapshot["stateTimestamps"][state] = json!(now);
+    for (key, value) in [("state", state), ("terminalCause", cause), ("terminalAt", now.as_str()), ("updatedAt", now.as_str())] {
+        snapshot[key] = json!(value);
+    }
+    append_attempt(attempts, &snapshot, &attempt_event(attempt_id, conversation_id, state, Some(cause), &now));
 }
 
 fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming: &mut bool) {
@@ -619,24 +648,26 @@ fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming
 pub type OnSession<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
 /// Read lines as bytes: a provider's invalid UTF-8 must not end the read and stall its pipe.
-async fn pump(stdout: impl AsyncRead + Unpin, fold: &mut Fold, ctx: &TurnContext, conversation_id: &str, on_session: OnSession<'_>) {
+async fn read_lines(stdout: impl AsyncRead + Unpin, mut on_line: impl FnMut(&str)) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
-    let mut streaming = false;
-    loop {
+    while reader.read_until(b'\n', &mut buf).await.is_ok_and(|n| n > 0) {
+        on_line(&String::from_utf8_lossy(&buf));
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                for event in fold.line(&String::from_utf8_lossy(&buf)) {
-                    if let CliEvent::Session(id) = &event {
-                        on_session(id);
-                    }
-                    publish(ctx, conversation_id, &event, &mut streaming);
-                }
-            }
-        }
     }
+}
+
+async fn pump(stdout: impl AsyncRead + Unpin, fold: &mut Fold, ctx: &TurnContext, conversation_id: &str, on_session: OnSession<'_>) {
+    let mut streaming = false;
+    read_lines(stdout, |line| {
+        for event in fold.line(line) {
+            if let CliEvent::Session(id) = &event {
+                on_session(id);
+            }
+            publish(ctx, conversation_id, &event, &mut streaming);
+        }
+    })
+    .await;
 }
 
 enum Ended {
@@ -713,12 +744,22 @@ pub async fn run_turn(
     };
     let ended = match stdout {
         None => Ended::Exited,
-        Some(stdout) => tokio::select! {
-            read = tokio::time::timeout(spec.max_runtime, pump(stdout, &mut fold, ctx, &spec.conversation_id, on_session)) => {
-                match read { Ok(()) => Ended::Exited, Err(_) => Ended::Deadline }
+        Some(stdout) => {
+            let read = pump(stdout, &mut fold, ctx, &spec.conversation_id, on_session);
+            // Fix-guard: a background Buddy run has no stored deadline, so its budget is 0 = no
+            // absolute cutoff (config.rs BUDDY_BACKGROUND_TURN_MS). Passed to `timeout` as-is, a
+            // zero budget ended every background turn at once as max_runtime_timeout.
+            let deadline = async {
+                match spec.max_runtime.is_zero() {
+                    true => Some(read.await),
+                    false => tokio::time::timeout(spec.max_runtime, read).await.ok(),
+                }
+            };
+            tokio::select! {
+                read = deadline => { if read.is_some() { Ended::Exited } else { Ended::Deadline } }
+                () = stopped => Ended::Stopped,
             }
-            () = stopped => Ended::Stopped,
-        },
+        }
     };
     if !matches!(ended, Ended::Exited) {
         let _ = child.start_kill();
@@ -767,6 +808,165 @@ fn settle(
         reason: Some(termination.wire_reason().to_string()),
     });
     TurnOutcome { reason: termination.as_str().to_string(), text: fold.text, session_id: fold.session_id, error }
+}
+
+// ── Execution journals a previous backend left (adoption) ────────────────────
+
+/// A journal in `executions_dir` that `run_turn` wrote and never removed: its backend died while
+/// the turn ran. The process it names may still be running (lifecycle/adopt-executions.ts).
+#[derive(Debug, Clone)]
+pub struct Journal {
+    pub path: PathBuf,
+    pub execution_id: String,
+    pub conversation_id: String,
+    pub pid: Option<u32>,
+    /// The turn's own deadline; `None` = no absolute cutoff.
+    pub deadline: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Every journal in `dir`, in path order. An unreadable one names nothing to adopt: it is deleted.
+pub fn scan_journals(dir: &Path) -> Vec<Journal> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> =
+        entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let entry = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let Some((v, Some(execution_id), Some(conversation_id))) =
+            entry.as_ref().map(|v| (v, s(v, "executionId"), s(v, "conversationId")))
+        else {
+            tracing::warn!(path = %path.display(), "[adopt] discarding an unreadable execution journal");
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let started = s(v, "startedAt").and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let budget = v["maxRuntimeMs"].as_i64().filter(|ms| *ms > 0);
+        out.push(Journal {
+            execution_id: execution_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            pid: v["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0),
+            deadline: started.zip(budget).map(|(at, ms)| at.with_timezone(&chrono::Utc) + chrono::TimeDelta::milliseconds(ms)),
+            path,
+        });
+    }
+    out
+}
+
+/// `kill -<signal> <pid>` (this crate links no libc). True = delivered, so signal "0" is the
+/// liveness probe. Async: never spawn synchronously on the event loop (CLAUDE.md, 2026-10-23).
+pub async fn signal_process(pid: u32, signal: &str) -> bool {
+    Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+// ── Ephemeral one-shot prompts (reply gate, memory reviewer) ─────────────────
+
+/// What a one-shot CLI run may touch. Neither keeps a session: a persisted transcript would be
+/// ingested as a conversation (channel-reply-gate.ts RESTRICTED_FLAGS).
+#[derive(Debug, Clone)]
+pub enum Ephemeral {
+    /// The follow-up gate: no tools and no MCP, in a scratch directory removed afterwards.
+    Gate,
+    /// The memory reviewer: read-only file tools in the Buddy's workspace plus its MCP doc tools.
+    Reviewer { cwd: PathBuf, mcp: McpAccess },
+}
+
+/// Run one prompt through a bare CLI call and return its reply text. Only Claude and Codex have
+/// restricted (read-only, no-persistence) flags; any other provider is refused, never run open.
+pub async fn run_ephemeral_cli_prompt(
+    provider: Provider,
+    model: Option<String>,
+    prompt: String,
+    timeout: Duration,
+    scope: Ephemeral,
+) -> ApiResult<String> {
+    let harness = match Harness::for_provider(provider) {
+        Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
+        _ => return Err(ApiError::bad_request(format!("{} has no restricted one-shot mode", provider.as_str()))),
+    };
+    let scratch = std::env::temp_dir().join(format!("unleashd-ephemeral-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&scratch).await?;
+    let (cwd, mcp, tools) = match scope {
+        Ephemeral::Gate => (scratch.clone(), None, ""),
+        Ephemeral::Reviewer { cwd, mcp } => (cwd, Some(mcp), "Read,Grep,Glob"),
+    };
+    let spec = TurnSpec {
+        execution_id: String::new(),
+        conversation_id: String::new(),
+        queue_message_id: None,
+        harness,
+        prompt,
+        cwd,
+        model,
+        effort: None,
+        resume_session_id: None,
+        new_session_id: None,
+        mcp,
+        max_runtime: timeout,
+    };
+    let mut call = invocation(&spec);
+    match harness {
+        Harness::Claude => {
+            call.args.extend(["--tools".to_string(), tools.to_string()]);
+            call.args.extend(strs(&["--setting-sources", "", "--no-session-persistence"]));
+            // No inline config (the gate) must still not load the user's MCP servers.
+            if !call.args.iter().any(|a| a == "--strict-mcp-config") {
+                call.args.push("--strict-mcp-config".into());
+            }
+        }
+        _ => {
+            call.args.retain(|a| a != "--dangerously-bypass-approvals-and-sandbox");
+            let stdin_marker = call.args.len() - 1; // codex's trailing `-`
+            call.args.splice(
+                stdin_marker..stdin_marker,
+                strs(&["--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"]),
+            );
+        }
+    }
+    let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness)).await;
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    ran.map_err(|_| ApiError::Internal(format!("no answer within {} s", timeout.as_secs())))?
+}
+
+/// The child is killed when this future is dropped (the caller's timeout).
+async fn one_shot(call: Invocation, cwd: &Path, harness: Harness) -> ApiResult<String> {
+    let mut child = Command::new(&call.program)
+        .args(&call.args)
+        .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(cwd)
+        .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| ApiError::Internal(format!("{} failed to start: {error}", call.program)))?;
+    if let (Some(mut pipe), Some(prompt)) = (child.stdin.take(), call.stdin) {
+        tokio::spawn(async move {
+            let _ = pipe.write_all(prompt.as_bytes()).await;
+            let _ = pipe.shutdown().await;
+        });
+    }
+    let mut fold = Fold::new(harness);
+    if let Some(stdout) = child.stdout.take() {
+        read_lines(stdout, |line| {
+            fold.line(line);
+        })
+        .await;
+    }
+    let status = child.wait().await?;
+    match fold.completion {
+        Some(Ok(())) => Ok(fold.text),
+        Some(Err((message, _))) => Err(ApiError::Internal(message)),
+        None => Err(ApiError::Internal(format!("{} exited ({status}) without completing", call.program))),
+    }
 }
 
 #[cfg(test)]

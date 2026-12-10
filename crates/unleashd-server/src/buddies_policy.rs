@@ -6,8 +6,8 @@
 //!   each other (Pattern: lease-heartbeat, docs/patterns.md#lease-heartbeat).
 //! - `decide`: one exhaustive dispatcher over the classified run (`RunFacts`), one handler per kind.
 //! - `assemble_briefing` / `briefed_prompt`: the briefing, re-sent only when its generation changes.
-//! - `should_reply_in_channel`: the thread follow-up gate's deterministic fast path.
-//! - `MemoryReviewTrigger`: which settled turns owe a memory review.
+//! - `should_reply_in_channel` / `gate_verdict`: the thread follow-up gate, fast path and model answer.
+//! - `MemoryReviewTrigger` / `memory_review_prompt`: which settled turns owe a review, and its prompt.
 
 use crate::config::{BUDDY_BACKGROUND_TURN_MS, BUDDY_RUN_LEASE_MS, TURN_MAX_RUNTIME_MS};
 use base64::Engine;
@@ -15,8 +15,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use unleashd_ingest::model::Provider;
 use unleashd_buddies::types::{
     Actor, Buddy, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput,
     RunStatus, Task, TaskStatus, Workspace,
@@ -562,7 +564,34 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
     ReplyGateDecision::Ask { prompt: lines.join("\n") }
 }
 
+/// How long the seat model may take to say `<yes>` or `<no>`.
+pub const GATE_TIMEOUT_MS: u64 = 45_000;
+
+/// The seat model's answer to an `Ask` (channel-reply-gate.ts `parseGateVerdict`). Only a clean
+/// yes opens a seat; a no, anything else, or a failed call keeps the Buddy silent.
+pub fn gate_verdict(answer: Result<&str, String>) -> ReplyGateDecision {
+    let answer = match answer {
+        Ok(text) => text.trim().to_ascii_lowercase(),
+        Err(error) => return ReplyGateDecision::Skip { reason: format!("the follow-up gate failed: {error}") },
+    };
+    match answer.as_str() {
+        "<yes>" | "yes" => ReplyGateDecision::Respond { why: "the seat model said yes" },
+        "<no>" | "no" => ReplyGateDecision::Skip { reason: "the seat model said no".into() },
+        "" => ReplyGateDecision::Skip { reason: "the follow-up gate gave no answer".into() },
+        other => ReplyGateDecision::Skip {
+            reason: format!("the follow-up gate answered neither <yes> nor <no>: {}", other.chars().take(80).collect::<String>()),
+        },
+    }
+}
+
 // ---- memory review (memory-review.ts, turn-policy.ts `reviewsTurn`) ----------------------------
+
+pub const MEMORY_REVIEW_TIMEOUT_MS: u64 = 300_000;
+/// The reviewer ladder (memory-review.ts MEMORY_REVIEW_MODELS), first that answers wins. Only
+/// the harnesses with a restricted one-shot mode here (`turns::run_ephemeral_cli_prompt`).
+pub const MEMORY_REVIEW_MODELS: [(Provider, &str); 2] = [(Provider::Codex, "gpt-6-luna"), (Provider::Claude, "sonnet")];
+const REVIEW_TRANSCRIPT_MAX: usize = 48_000;
+const TOOL_INPUT_MAX: usize = 400;
 
 // Owner-approved curation contract. Read server/test/fixtures/memory-curation/README.md before
 // changing it.
@@ -621,6 +650,102 @@ impl MemoryReviewTrigger {
         let id = format!("{:x}", Sha256::digest(format!("{conversation_id}:{attempt_id}").as_bytes()));
         (due && self.seen.insert(id.clone())).then_some(id)
     }
+}
+
+/// What the reviewer reads: the Buddy, its memory as of the review, its tasks and the turn.
+pub struct ReviewSources<'a> {
+    pub buddy: &'a Buddy,
+    pub soul: Option<&'a Doc>,
+    pub working: Option<&'a Doc>,
+    pub long_term: Option<&'a Doc>,
+    pub tasks: &'a [Task],
+    pub conversation_id: &'a str,
+    /// The turn's wire messages (`MessageSchema`), oldest first.
+    pub messages: &'a [Value],
+}
+
+/// The reviewer's whole prompt: the owner-approved instructions, then the evidence as JSON.
+pub fn memory_review_prompt(src: &ReviewSources) -> String {
+    let ReviewSources { buddy, soul, working, long_term, tasks, conversation_id, messages } = *src;
+    let doc = |d: Option<&Doc>| d.map_or(json!(null), |d| json!({ "revision": d.revision, "content": d.content }));
+    let evidence = json!({
+        "buddy": { "name": buddy.name, "role": buddy.role, "soul": soul.map_or("", |d| d.content.as_str()) },
+        "memory": { "working": doc(working), "longTerm": doc(long_term) },
+        "currentWork": tasks.iter().take(20).map(|t| json!({
+            "id": t.id, "revision": t.revision, "title": t.title, "status": t.status.as_str(), "updatedAt": t.updated_at,
+        })).collect::<Vec<_>>(),
+        "conversationId": conversation_id,
+        "transcript": review_transcript(messages),
+    });
+    format!("{MEMORY_REVIEW_INSTRUCTIONS}\n\nEVIDENCE_JSON:\n{evidence}")
+}
+
+/// Strip the turn's briefing envelope: the reviewer reads the memory docs themselves.
+fn clean_prose(text: &str) -> String {
+    static ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<!-- unleashd:buddy-context-v2.*?<!-- /unleashd:buddy-context-v2 -->").expect("envelope regex")
+    });
+    ENVELOPE.replace_all(text, "").trim().to_string()
+}
+
+fn part_line(part: &Value) -> String {
+    match part["t"].as_str() {
+        Some("text") => clean_prose(part["text"].as_str().unwrap_or("")),
+        Some("tool") => {
+            let input = match &part["input"] {
+                Value::Null => String::new(),
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let over = input.chars().count().saturating_sub(TOOL_INPUT_MAX);
+            let input = match over {
+                0 => input,
+                _ => format!("{}…[truncated {over} chars]", input.chars().take(TOOL_INPUT_MAX).collect::<String>()),
+            };
+            format!("[tool call] {} {input}", part["name"].as_str().unwrap_or("tool")).trim_end().to_string()
+        }
+        Some(kind) => format!("[{kind}] {}", part),
+        None => String::new(),
+    }
+}
+
+/// Bound the transcript, keeping the most recent messages and declaring what was left out
+/// (memory-review.ts `reviewTranscript`).
+pub fn review_transcript(messages: &[Value]) -> Vec<Value> {
+    let (mut remaining, mut omitted, mut truncated) = (REVIEW_TRANSCRIPT_MAX, 0usize, false);
+    let mut selected = Vec::new();
+    for message in messages.iter().rev() {
+        let role = message["role"].as_str().unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        if remaining == 0 {
+            omitted += 1;
+            continue;
+        }
+        let body = &message["body"];
+        let lines: Vec<String> = match body["t"].as_str() {
+            Some("text") => vec![clean_prose(body["text"].as_str().unwrap_or(""))],
+            _ => body["parts"].as_array().into_iter().flatten().map(part_line).collect(),
+        };
+        let clean = lines.into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+        let count = clean.chars().count();
+        truncated |= count > remaining;
+        let content: String = match count > remaining {
+            true => clean.chars().skip(count - remaining).collect(),
+            false => clean,
+        };
+        remaining -= content.chars().count();
+        selected.push(json!({ "role": role, "content": content }));
+    }
+    if omitted > 0 || truncated {
+        selected.push(json!({
+            "role": "user",
+            "content": format!("[Transcript context omitted {omitted} older messages; truncated={truncated}. Do not infer missing evidence.]"),
+        }));
+    }
+    selected.reverse();
+    selected
 }
 
 #[cfg(test)]
@@ -815,6 +940,25 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn gate_opens_only_on_a_clean_yes() {
+        assert!(matches!(gate_verdict(Ok(" <YES>\n")), ReplyGateDecision::Respond { .. }));
+        assert!(matches!(gate_verdict(Ok("<no>")), ReplyGateDecision::Skip { .. }));
+        assert!(matches!(gate_verdict(Ok("yes, because")), ReplyGateDecision::Skip { .. }));
+        assert!(matches!(gate_verdict(Err("timeout".into())), ReplyGateDecision::Skip { .. }));
+    }
+
+    #[test]
+    fn review_transcript_keeps_recent_messages_and_declares_omissions() {
+        let text = |role: &str, text: &str| json!({ "role": role, "body": { "t": "text", "text": text } });
+        let long = "x".repeat(REVIEW_TRANSCRIPT_MAX);
+        let tool = json!({ "role": "assistant", "body": { "t": "parts", "parts": [{ "t": "tool", "name": "Bash", "input": { "c": 1 } }] } });
+        let out = review_transcript(&[text("user", "old"), text("assistant", &long), tool, text("system", "s")]);
+        assert_eq!(out[0]["content"].as_str().map(|c| c.contains("omitted 1 older")), Some(true));
+        assert_eq!(out.last().unwrap()["content"], json!("[tool call] Bash {\"c\":1}"));
+        assert_eq!(out.len(), 3, "system lines are not evidence; the oldest message is omitted");
     }
 
     #[test]

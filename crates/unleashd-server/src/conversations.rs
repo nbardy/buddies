@@ -8,11 +8,12 @@
 //! and live turn state (`Live`), which a restart loses by design.
 
 use crate::buddies_mcp::TurnGrantRole;
+use crate::catalog;
 use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
-use crate::turns::{self, Harness, McpAccess, Termination, TurnContext, TurnOutcome, TurnSpec};
+use crate::turns::{self, Harness, Journal, McpAccess, Termination, TurnContext, TurnOutcome, TurnSpec, now_iso};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -41,9 +42,11 @@ const NEW_CONVERSATION: &str = "New conversation";
 const PAGE_DEFAULT_LIMIT: i64 = 500;
 const PAGE_MAX_LIMIT: i64 = 2000;
 const SUBAGENT_LIMIT: usize = 10;
-/// There is no provider catalog in this server yet: `Default` model selections resolve to this
-/// id, and a turn with it passes no model flag, so the CLI picks its own default.
+/// A `Default` model the catalog cannot name (an unknown provider, an unloaded catalog) resolves
+/// to this id, and a turn with it passes no model flag, so the CLI picks its own default.
 const DEFAULT_MODEL_ID: &str = "default";
+/// How often an adopted turn's process is probed (`kill -0`).
+const ADOPT_POLL: Duration = Duration::from_secs(2);
 const CATALOG_REVISION: &str = "unleashd-server";
 
 // ── Wire model ───────────────────────────────────────────────────────────────
@@ -154,10 +157,6 @@ fn iso(ms: f64) -> String {
     chrono::DateTime::from_timestamp_millis(ms as i64)
         .unwrap_or_default()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn now_ms() -> i64 {
@@ -329,6 +328,10 @@ fn bound_sessions(summary: &RecordSummary, reader: &IngestReader) -> ApiResult<V
     Ok(out)
 }
 
+fn binding(provider: Provider, session_id: &str) -> SessionBinding {
+    SessionBinding { provider, session_id: session_id.to_string(), buddy_audience_key: None, latest_usage: None }
+}
+
 fn default_visibility(context: &BuddyContext) -> BuddyVisibility {
     let set = |v: &Option<Option<String>>| matches!(v, Some(Some(s)) if !s.is_empty());
     if set(&context.automation_run_id) || set(&context.coordination_run_id) || set(&context.delegated_by_buddy_id) {
@@ -353,6 +356,21 @@ fn kind_of_identity(identity: &Identity) -> ConversationKind {
     }
 }
 
+/// A user-made record with no session yet; callers adjust the rest.
+fn new_record(conversation_id: String, kind: ConversationKind, working_directory: Option<String>, config: ConversationConfig) -> NewRecord {
+    NewRecord {
+        conversation_id,
+        kind,
+        session_bindings: Vec::new(),
+        current_session: None,
+        working_directory,
+        creation: None,
+        config,
+        last_resolved_config: None,
+        provenance: Provenance::User,
+    }
+}
+
 /// A transcript no record claims gets one (`external_discovered`, config-service.ts).
 fn discover(records: &mut Records, session: &SessionRow) -> Option<ConversationRecord> {
     let working_directory = match &session.cwd {
@@ -364,22 +382,12 @@ fn discover(records: &mut Records, session: &SessionRow) -> Option<ConversationR
         Some(model_id) => ModelSelection::Explicit { model_id: model_id.clone() },
         None => ModelSelection::Default,
     };
+    // Unknown effort is disabled: today's default would change a historical resume command.
+    let config = ConversationConfig { provider: session.provider, model, reasoning: ReasoningSelection::Disabled };
     let input = NewRecord {
-        conversation_id: session.session_id.clone(),
-        kind: kind_of_identity(&session.identity),
-        session_bindings: Vec::new(),
-        current_session: Some(SessionBinding {
-            provider: session.provider,
-            session_id: session.session_id.clone(),
-            buddy_audience_key: None,
-            latest_usage: None,
-        }),
-        working_directory,
-        creation: None,
-        // Unknown effort is disabled: today's default would change a historical resume command.
-        config: ConversationConfig { provider: session.provider, model, reasoning: ReasoningSelection::Disabled },
-        last_resolved_config: None,
+        current_session: Some(binding(session.provider, &session.session_id)),
         provenance: Provenance::ExternalDiscovered,
+        ..new_record(session.session_id.clone(), kind_of_identity(&session.identity), working_directory, config)
     };
     match records.create(input, now_ms()) {
         Ok(CreateOutcome::Created { record }) => Some(record),
@@ -437,13 +445,18 @@ fn apply_patch(current: &ConversationConfig, patch: ConfigPatch) -> Conversation
     }
 }
 
-/// Catalog-free resolution: explicit choices verbatim, defaults from the last resolution of the
-/// same provider (provider values pass through verbatim, CLAUDE.md).
+/// Explicit models through the catalog's aliases; a `Default` model is the catalog's default,
+/// else the last resolution of the same provider, else `DEFAULT_MODEL_ID`. Effort values pass
+/// through verbatim (CLAUDE.md).
 fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) -> ResolvedExecutionConfig {
     let last = last.filter(|l| l.provider == config.provider);
+    let provider = config.provider.as_str();
     let model_id = match &config.model {
-        ModelSelection::Explicit { model_id } => model_id.clone(),
-        ModelSelection::Default => last.map_or_else(|| DEFAULT_MODEL_ID.to_string(), |l| l.model_id.clone()),
+        ModelSelection::Explicit { model_id } => catalog::normalize_model_id(provider, model_id),
+        ModelSelection::Default => catalog::default_model(provider)
+            .map(str::to_owned)
+            .or_else(|| last.map(|l| l.model_id.clone()))
+            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string()),
     };
     let reasoning_effort = match &config.reasoning {
         ReasoningSelection::Explicit { effort } => Some(effort.clone()),
@@ -649,21 +662,26 @@ impl Core {
         self.patch(id, json!({ "t": "run", "run": run }));
     }
 
+    /// Encode rows with their live run state.
+    async fn encode_live(&self, mut rows: Vec<Row>) -> Value {
+        let live = self.live.lock().await;
+        for row in &mut rows {
+            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+        }
+        encode_rows(&rows)
+    }
+
     /// Store rows in the cache and broadcast them with their live run state.
-    async fn publish_rows(&self, mut rows: Vec<Row>) -> Value {
+    async fn publish_rows(&self, rows: Vec<Row>) -> Value {
         {
             let mut cache = locked(&self.rows);
             for row in &rows {
                 cache.insert(row.id.clone(), row.clone());
             }
         }
-        let live = self.live.lock().await;
-        for row in &mut rows {
-            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
-        }
-        drop(live);
-        let encoded = encode_rows(&rows);
-        if !rows.is_empty() {
+        let empty = rows.is_empty();
+        let encoded = self.encode_live(rows).await;
+        if !empty {
             self.events.broadcast_frame(&ServerFrame::Rows(encoded.clone()));
         }
         encoded
@@ -671,12 +689,8 @@ impl Core {
 
     /// Every listed row (for `hello`) and whether startup hydration is still running.
     pub async fn hello_rows(&self) -> (Value, bool) {
-        let mut rows: Vec<Row> = locked(&self.rows).values().cloned().collect();
-        let live = self.live.lock().await;
-        for row in &mut rows {
-            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
-        }
-        (encode_rows(&rows), !self.loaded.load(Ordering::Acquire))
+        let rows: Vec<Row> = locked(&self.rows).values().cloned().collect();
+        (self.encode_live(rows).await, !self.loaded.load(Ordering::Acquire))
     }
 
     // ── ingest bridge ──
@@ -1109,8 +1123,7 @@ impl Core {
         if previous.as_deref() == Some(id) {
             return;
         }
-        let binding =
-            SessionBinding { provider, session_id: session_id.to_string(), buddy_audience_key: None, latest_usage: None };
+        let binding = binding(provider, session_id);
         let (core, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             let written = core.db(move |records, _| Ok(records.set_current_session(&id, binding, now_ms())?)).await;
@@ -1120,27 +1133,99 @@ impl Core {
         });
     }
 
+    // ── execution adoption (lifecycle/adopt-executions.ts) ──
+
+    /// Boot, before any turn can start (restored queues and the Buddy runner come later): every
+    /// turn a previous backend left running holds its conversation busy until its process exits,
+    /// so no second writer resumes the session (2026-09-30 "already has an active writer"). A dead
+    /// one's attempt ends `interrupted` and its journal goes. A Stop signals an adopted process.
+    /// Its MCP grant and Buddy lease died with the old backend: its tool calls are refused and the
+    /// claim gate ends its run (Pattern: lease-heartbeat), both visibly.
+    fn adopt_executions(self: &Arc<Self>) {
+        let mut by_conversation: HashMap<String, Vec<Journal>> = HashMap::new();
+        for journal in turns::scan_journals(&self.config.executions_dir) {
+            by_conversation.entry(journal.conversation_id.clone()).or_default().push(journal);
+        }
+        if by_conversation.is_empty() {
+            return;
+        }
+        // Uncontended at boot: nothing has touched `live` yet.
+        let Ok(mut live) = self.live.try_lock() else {
+            return tracing::error!("[adopt] turn state is locked at boot; journals left for the next boot");
+        };
+        for (id, journals) in by_conversation {
+            let (tx, rx) = oneshot::channel();
+            let l = live.entry(id.clone()).or_default();
+            (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
+            tokio::spawn(self.clone().watch_adopted(id, journals, rx));
+        }
+    }
+
+    async fn watch_adopted(self: Arc<Self>, id: String, journals: Vec<Journal>, mut stop: oneshot::Receiver<()>) {
+        let mut running = Vec::new();
+        for journal in journals {
+            match journal.pid {
+                Some(pid) if turns::signal_process(pid, "0").await => running.push((pid, journal)),
+                _ => self.retire(journal).await,
+            }
+        }
+        if !running.is_empty() {
+            tracing::info!(conversation = %id, count = running.len(), "[adopt] a previous backend's turn is still running");
+        }
+        let mut stopped = false;
+        while !running.is_empty() {
+            tokio::select! {
+                asked = &mut stop, if !stopped => {
+                    stopped = true;
+                    // A dropped sender is not a Stop; a deleted conversation sends one.
+                    if asked.is_ok() {
+                        for (pid, _) in &running {
+                            turns::signal_process(*pid, "TERM").await;
+                        }
+                    }
+                }
+                () = tokio::time::sleep(ADOPT_POLL) => {}
+            }
+            let now = chrono::Utc::now();
+            let mut still = Vec::new();
+            for (pid, journal) in running {
+                // Past the turn's deadline a pid may have been recycled: released, never signalled.
+                let alive = journal.deadline.is_none_or(|d| now < d) && turns::signal_process(pid, "0").await;
+                if alive {
+                    still.push((pid, journal));
+                } else {
+                    self.retire(journal).await;
+                }
+            }
+            running = still;
+        }
+        self.finish(&id, None).await;
+        self.pump(&id).await;
+    }
+
+    /// An adopted turn is over: its attempt ends interrupted (unless it recorded its own end) and
+    /// its journal goes.
+    async fn retire(&self, journal: Journal) {
+        let attempts = self.attempts.clone();
+        let path = journal.path.clone();
+        let retired = tokio::task::spawn_blocking(move || {
+            turns::interrupt_attempt(&attempts, &journal.execution_id, &journal.conversation_id);
+            std::fs::remove_file(&journal.path)
+        })
+        .await;
+        if !matches!(retired, Ok(Ok(()))) {
+            tracing::warn!(path = %path.display(), "[adopt] could not remove an execution journal");
+        }
+    }
+
     // ── the public surface (lib.rs, buddies_*) ──
 
     pub async fn create_builder_conversation(&self, working_directory: Option<String>) -> ApiResult<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let input = NewRecord {
-            conversation_id: id.clone(),
-            kind: ConversationKind::Builder,
-            session_bindings: Vec::new(),
-            current_session: None,
-            working_directory: Some(
-                working_directory.unwrap_or_else(|| self.config.default_cwd.to_string_lossy().into_owned()),
-            ),
-            creation: None,
-            config: ConversationConfig {
-                provider: Provider::Claude,
-                model: ModelSelection::Default,
-                reasoning: ReasoningSelection::Default,
-            },
-            last_resolved_config: None,
-            provenance: Provenance::User,
-        };
+        let cwd = working_directory.unwrap_or_else(|| self.config.default_cwd.to_string_lossy().into_owned());
+        let config =
+            ConversationConfig { provider: Provider::Claude, model: ModelSelection::Default, reasoning: ReasoningSelection::Default };
+        let input = new_record(id.clone(), ConversationKind::Builder, Some(cwd), config);
         let record = self.create_record(input).await?.0;
         self.publish_record(&record).await;
         Ok(id)
@@ -1215,20 +1300,13 @@ impl Core {
             CreateKind::Fork { from } => self.record(&from).await?.map_or(ConversationKind::Chat, |r| r.kind),
         };
         let input = NewRecord {
-            conversation_id: cmd.conversation_id.clone(),
-            kind,
-            session_bindings: Vec::new(),
-            current_session: None,
-            working_directory: Some(cmd.working_directory.clone()),
             creation: Some(ConversationCreation {
                 command_id: Some(cmd.command_id.clone()),
                 initial_message: cmd.initial_message.clone(),
                 resumed_from_conversation_id: resumed_from,
                 ..ConversationCreation::default()
             }),
-            config: cmd.config,
-            last_resolved_config: None,
-            provenance: Provenance::User,
+            ..new_record(cmd.conversation_id.clone(), kind, Some(cmd.working_directory.clone()), cmd.config)
         };
         let (record, created) = self.create_record(input).await?;
         let replay = record.creation.as_ref().and_then(|c| c.command_id.as_deref()) == Some(cmd.command_id.as_str());
@@ -1421,6 +1499,10 @@ impl Core {
 pub fn spawn_ingest_watcher(state: AppState) {
     let core: Arc<Core> = state.conversations.0.clone();
     let _ = core.app.set(state.clone());
+    // The copied-store guard: a copy never signals or deletes the processes its journals name.
+    if core.config.execution_enabled {
+        core.adopt_executions();
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IngestEvent>();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
     let (holder, db_path) = (core.clone(), core.config.ingest_db.clone());
@@ -1608,7 +1690,8 @@ mod tests {
         let switched = apply_patch(&config, ConfigPatch::SetProvider { provider: Provider::Codex });
         assert_eq!((switched.model.clone(), switched.reasoning.clone()), (ModelSelection::Default, ReasoningSelection::Default));
         let last = ResolvedExecutionConfig { provider: Provider::Claude, model_id: "opus".into(), reasoning_effort: None };
-        assert_eq!(resolve(&switched, Some(&last)).model_id, DEFAULT_MODEL_ID, "another provider's resolution never leaks");
+        let codex_default = catalog::default_model("codex").unwrap_or(DEFAULT_MODEL_ID);
+        assert_eq!(resolve(&switched, Some(&last)).model_id, codex_default, "another provider's resolution never leaks");
         assert_eq!(resolve(&config, None).reasoning_effort.as_deref(), Some("high"));
     }
 }
