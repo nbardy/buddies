@@ -5,11 +5,13 @@
 //! background Buddy runner + static client SPA.
 
 pub mod auth;
+pub mod buddies_channels;
 pub mod buddies_mcp;
 pub mod buddies_mentions;
 pub mod buddies_policy;
 pub mod buddies_routes;
 pub mod buddies_runner;
+pub mod catalog;
 pub mod config;
 pub mod conversations;
 pub mod error;
