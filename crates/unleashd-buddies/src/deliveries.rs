@@ -20,7 +20,7 @@
 //! Buddy's seat when it claims it.
 
 use crate::error::{CoreError, Result};
-use crate::posts::{POST_COLS, post_row};
+use crate::posts::{POST_COLS, hydrate_posts, post_row};
 use crate::runs::{RUN_WITH_ACTIVITY_SQL, WAITING_REASON_SQL, RUN_COLS, cancel_queued, enqueue, run_row};
 use crate::store::{Store, collect, now_iso, require};
 use crate::types::*;
@@ -327,6 +327,7 @@ pub(crate) fn compose(tx: &Transaction, run: &Run, post: &Post) -> Result<Delive
     tx.prepare_cached("UPDATE run SET through_ord = ?2 WHERE id = ?1 AND through_ord IS NULL")?
         .execute(params![run.id, newest.ord])?;
     posts.reverse();
+    hydrate_posts(tx, &mut posts)?;
     let unshown = total - posts.len() as i64;
     let subscribed = match run.conversation_id {
         Some(_) => None,
@@ -434,6 +435,7 @@ fn unread_page(tx: &Transaction, buddy_id: &str, root_id: &str, limit: i64) -> R
     )?;
     let total: i64 = tx.prepare_cached(&format!("SELECT count(*) FROM post p WHERE {unread}"))?.query_row(params![buddy_id, root_id], |r| r.get(0))?;
     posts.reverse();
+    hydrate_posts(tx, &mut posts)?;
     let unshown = total - posts.len() as i64;
     Ok(ThreadUnread { posts, unshown })
 }

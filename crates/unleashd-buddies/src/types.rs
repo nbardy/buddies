@@ -155,9 +155,7 @@ pub enum RequestState {
 ///
 /// Three live kinds (owner decisions H, I; delivery design §3): `chat` (an owner message, or with no
 /// conversation a schedule fire, `fire_slot`), `post` (a request the Buddy owes) and `deliver` (a
-/// post in a thread a conversation subscribes to). `reply`, `failure_notice` and `follow` were
-/// folded into `deliver`; `schedule` is a silent `chat` again. Their ended rows stay `Retired`
-/// history; the schema CHECK refuses a queued one, so it is never claimed.
+/// post in a thread a conversation subscribes to, or a request-addressed message).
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunInput {
@@ -178,15 +176,7 @@ pub enum RunInput {
         post_id: String,
         to: RequestEndpoint,
     },
-    /// A row of a kind folded away by the rebuild. Read-only: never enqueued, claimed or retried.
-    Retired {
-        input_kind: String,
-        input_id: String,
-    },
 }
-
-/// The run kinds a row may still be enqueued as; any other stored kind is history (`Retired`).
-pub const RETIRED_KINDS: [&str; 4] = ["reply", "failure_notice", "follow", "schedule"];
 
 impl RunInput {
     /// The input_key is per recipient for a `Post`: `post:<id>:<buddy>`.
@@ -194,15 +184,14 @@ impl RunInput {
     /// matched the first recipient's run and got no run of its own.
     /// Guard: `a_group_request_starts_one_run_per_recipient` (tests/core.rs).
     /// A delivery is one run per (post, recipient), so a retried post write wakes nobody twice.
-    /// A message is a `deliver` row (the schema's input_kind CHECK cannot be ALTERed) told apart by
-    /// `delivery_scope`, with its own key: one message run per (post, recipient).
+    /// A message is a `deliver` row told apart by `delivery_scope`, with its own key: one message
+    /// run per (post, recipient).
     pub fn columns(&self, buddy_id: &str) -> Result<(&str, &str, String, DeliveryScope)> {
         match self {
             RunInput::Chat { turn_id } => Ok(("chat", turn_id, format!("chat:{turn_id}"), DeliveryScope::Thread)),
             RunInput::Post { post_id } => Ok(("post", post_id, format!("post:{post_id}:{buddy_id}"), DeliveryScope::Thread)),
             RunInput::Deliver { post_id } => Ok(("deliver", post_id, format!("deliver:{post_id}:{buddy_id}"), DeliveryScope::Thread)),
             RunInput::Message { post_id, to } => Ok(("deliver", post_id, format!("message:{post_id}:{buddy_id}"), to.scope())),
-            RunInput::Retired { input_kind, .. } => Err(CoreError::Invalid(format!("a {input_kind} run is history; it cannot be enqueued"))),
         }
     }
     pub fn from_columns(kind: &str, id: String, scope: DeliveryScope) -> Result<RunInput> {
@@ -212,7 +201,6 @@ impl RunInput {
             ("deliver", DeliveryScope::Thread) => Ok(RunInput::Deliver { post_id: id }),
             ("deliver", DeliveryScope::ToWorker) => Ok(RunInput::Message { post_id: id, to: RequestEndpoint::Worker }),
             ("deliver", DeliveryScope::ToParent) => Ok(RunInput::Message { post_id: id, to: RequestEndpoint::Parent }),
-            (retired, DeliveryScope::Thread) if RETIRED_KINDS.contains(&retired) => Ok(RunInput::Retired { input_kind: retired.to_string(), input_id: id }),
             (other, scope) => Err(CoreError::Corrupt(format!("run input_kind {other:?} with delivery_scope {scope:?}"))),
         }
     }
@@ -338,6 +326,15 @@ pub struct Task {
 // Pattern: fix-guards (docs/patterns.md#fix-guards)
 // The full list was 1.7 MB for 896 tasks (~1 MB done_criteria/evidence), polled every 15 s and
 // napi-converted on the main thread. Guard: task_summaries_omit_free_text_and_match_full_list.
+#[cfg_attr(feature = "node", napi_derive::napi(object))]
+#[derive(Debug, Clone)]
+pub struct TaskDetail {
+    pub task: Task,
+    pub channel: Channel,
+    pub children: Vec<Task>,
+    pub comments: Vec<Post>,
+}
+
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone)]
 pub struct TaskSummary {

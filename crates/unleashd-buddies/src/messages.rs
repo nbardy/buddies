@@ -27,7 +27,7 @@
 //! `to_worker` message (`close`): a finished or stopped worker is never revived by a late message.
 
 use crate::error::{CoreError, Result};
-use crate::posts::{NewPost, POST_COLS, get_post, post_row, write_post};
+use crate::posts::{NewPost, get_post, write_post};
 use crate::runs::{RUN_COLS, cancel_queued, enqueue, run_row};
 use crate::store::{collect, now_iso};
 use crate::types::*;
@@ -162,7 +162,7 @@ pub(crate) fn pending(tx: &Transaction, conversation_id: &str) -> Result<Vec<Add
     runs.into_iter()
         .map(|run| match run.input {
             RunInput::Message { post_id, to } => {
-                let post = tx.prepare_cached(&format!("SELECT {POST_COLS} FROM post p WHERE p.id = ?1"))?.query_row([&post_id], post_row)?;
+                let post = get_post(tx, &post_id)?;
                 Ok(AddressedMessage { run_id: run.id, to, post })
             }
             other => Err(CoreError::Corrupt(format!("run {} has delivery_scope but input {other:?}", run.id))),

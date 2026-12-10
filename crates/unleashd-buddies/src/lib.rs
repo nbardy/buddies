@@ -7,7 +7,6 @@ pub mod error;
 mod folder_probe;
 pub mod ids;
 pub mod messages;
-pub mod migrate;
 #[cfg(feature = "node")]
 pub mod node;
 pub mod pool;

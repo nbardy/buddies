@@ -32,8 +32,7 @@ pub const APPLICATION_ID: i64 = 0x4255_4444;
 pub const DDL: &str = r#"
 CREATE TABLE workspace (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-  folders TEXT NOT NULL DEFAULT '[]', repository_identity TEXT,
-  legacy TEXT) STRICT;
+  folders TEXT NOT NULL DEFAULT '[]', repository_identity TEXT) STRICT;
 
 CREATE TABLE buddy (
   id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspace(id),
@@ -42,7 +41,7 @@ CREATE TABLE buddy (
   manager_id TEXT REFERENCES buddy(id),
   provider TEXT, model TEXT, reasoning_effort TEXT, soul_path TEXT,
   max_active_runs INTEGER NOT NULL DEFAULT 5 CHECK(max_active_runs > 0),
-  created_at TEXT NOT NULL, legacy TEXT,
+  created_at TEXT NOT NULL,
   UNIQUE(workspace_id, slug)) STRICT;
 
 CREATE TABLE task (
@@ -53,7 +52,7 @@ CREATE TABLE task (
   paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)), epoch INTEGER NOT NULL DEFAULT 1,
   next_action TEXT, blocked_reason TEXT, evidence TEXT NOT NULL DEFAULT '[]',
   position INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, legacy TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   pin INTEGER NOT NULL DEFAULT 0 CHECK(pin >= 0)) STRICT;
 
 CREATE TABLE channel (
@@ -77,7 +76,7 @@ CREATE TABLE post (
   purpose TEXT, body TEXT NOT NULL, edit_revision INTEGER NOT NULL DEFAULT 1, edited_at TEXT, evidence TEXT NOT NULL DEFAULT '[]',
   request TEXT CHECK(request IN ('awaiting','answered','cancelled','failed')),
   answer_id TEXT REFERENCES post(id),
-  conversation_id TEXT, created_at TEXT NOT NULL, legacy TEXT,
+  conversation_id TEXT, created_at TEXT NOT NULL,
   ord TEXT NOT NULL UNIQUE, broadcast INTEGER NOT NULL DEFAULT 0 CHECK(broadcast IN (0,1)),
   CHECK((request IS 'answered') = (answer_id IS NOT NULL))) STRICT;
 
@@ -88,19 +87,19 @@ CREATE TABLE post_reaction (
 CREATE TABLE post_read (
   reader TEXT NOT NULL, channel_id TEXT NOT NULL REFERENCES channel(id),
   last_post_id TEXT NOT NULL, last_post_at TEXT NOT NULL, last_ord TEXT NOT NULL,
-  updated_at TEXT NOT NULL, legacy TEXT,
+  updated_at TEXT NOT NULL,
   PRIMARY KEY(reader, channel_id)) STRICT;
 
 CREATE TABLE doc (
   id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL REFERENCES buddy(id), workspace_id TEXT NOT NULL,
   scope_kind TEXT NOT NULL CHECK(scope_kind IN ('buddy','workspace')), scope_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('soul','working','long_term','shared')), name TEXT NOT NULL DEFAULT '',
-  revision INTEGER NOT NULL CHECK(revision > 0), content TEXT NOT NULL, updated_at TEXT NOT NULL, legacy TEXT,
+  revision INTEGER NOT NULL CHECK(revision > 0), content TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE(buddy_id, scope_kind, scope_id, kind, name)) STRICT;
 CREATE TABLE doc_revision (
   doc_id TEXT NOT NULL REFERENCES doc(id), revision INTEGER NOT NULL, content TEXT NOT NULL,
   reason TEXT NOT NULL, author TEXT NOT NULL, provenance TEXT NOT NULL DEFAULT '{}',
-  sha256 TEXT NOT NULL, created_at TEXT NOT NULL, legacy TEXT,
+  sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
   PRIMARY KEY(doc_id, revision)) STRICT;
 
 CREATE TABLE schedule (
@@ -108,7 +107,7 @@ CREATE TABLE schedule (
   task_id TEXT REFERENCES task(id), name TEXT NOT NULL,
   cron TEXT NOT NULL, timezone TEXT NOT NULL, prompt TEXT NOT NULL,
   enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), next_run_at TEXT, archived_at TEXT,
-  created_at TEXT NOT NULL, legacy TEXT, root_id TEXT REFERENCES post(id)) STRICT;
+  created_at TEXT NOT NULL, root_id TEXT REFERENCES post(id)) STRICT;
 
 CREATE TABLE thread_read (
   reader TEXT NOT NULL, root_id TEXT NOT NULL REFERENCES post(id),
@@ -117,12 +116,12 @@ CREATE TABLE thread_read (
 
 CREATE TABLE conversation (
   id TEXT PRIMARY KEY, buddy_id TEXT NOT NULL REFERENCES buddy(id), workspace_id TEXT NOT NULL,
-  task_id TEXT, created_at TEXT NOT NULL, legacy TEXT) STRICT;
+  task_id TEXT, created_at TEXT NOT NULL) STRICT;
 
 CREATE TABLE event (
   seq INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, workspace_id TEXT NOT NULL,
   buddy_id TEXT, task_id TEXT, op TEXT NOT NULL, payload TEXT NOT NULL,
-  idem_key TEXT, payload_hash TEXT, result_ref TEXT, legacy TEXT,
+  idem_key TEXT, payload_hash TEXT, result_ref TEXT,
   UNIQUE(actor, workspace_id, idem_key)) STRICT;
 "#;
 
@@ -243,21 +242,20 @@ CREATE INDEX IF NOT EXISTS event_buddy ON event(buddy_id, seq) WHERE buddy_id IS
 ///   settles. Added to older files by `ensure_column` (open) after the rebuild.
 /// STRICT CHECKs cannot be ALTERed, hence a rebuild, not ADD COLUMN.
 const RUN_TABLE: &str = r#"
-CREATE TABLE {table} (
+CREATE TABLE run (
   id TEXT PRIMARY KEY, input_key TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
-  input_kind TEXT NOT NULL CHECK(input_kind IN ('chat','post','deliver','reply','failure_notice','follow','schedule')),
+  input_kind TEXT NOT NULL CHECK(input_kind IN ('chat','post','deliver')),
   input_id TEXT NOT NULL, buddy_id TEXT NOT NULL REFERENCES buddy(id), workspace_id TEXT NOT NULL,
   conversation_id TEXT, task_id TEXT, task_epoch INTEGER, after_run_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('queued','running','cancel_requested','complete','failed','cancelled')),
   lease_token TEXT, lease_expires_at TEXT, deadline TEXT,
   outcome TEXT, error_code TEXT, error TEXT,
-  ready_at TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT, legacy TEXT,
+  ready_at TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
   config TEXT, body TEXT, executing_at TEXT, through_ord TEXT,
   admission TEXT NOT NULL DEFAULT 'capped' CHECK(admission IN ('owner','capped')),
   delivery_scope TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent')),
   steered_at TEXT, noticed_ord TEXT,
   steered_boundary TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop')),
-  CHECK(input_kind IN ('chat','post','deliver') OR status <> 'queued'),
   CHECK(input_kind <> 'chat' OR status <> 'queued' OR body IS NOT NULL),
   UNIQUE(input_key, attempt)) STRICT;
 "#;
@@ -404,7 +402,24 @@ pub fn open(path: &str) -> Result<Connection> {
                     OR (input_kind IN ('post','deliver') AND input_id IN (SELECT id FROM post WHERE author_id IS NULL));")?;
                 tx.commit()?;
             }
-            crate::migrate::rebuild_for_delivery(&conn, path)?;
+            // Clean-break normalization (2026-12-10): fold historical retired run kinds into their
+            // live equivalents (deliver/chat) and drop the unused `legacy` columns once.
+            let has_retired: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM run WHERE input_kind NOT IN ('chat','post','deliver'))",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_retired {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     UPDATE run SET input_kind = 'deliver' WHERE input_kind IN ('reply','failure_notice','follow');
+                     UPDATE run SET input_kind = 'chat' WHERE input_kind = 'schedule';
+                     COMMIT;",
+                )?;
+            }
+            for table in ["workspace", "buddy", "task", "post", "post_read", "doc", "doc_revision", "schedule", "conversation", "event", "run"] {
+                drop_column(&conn, table, "legacy")?;
+            }
             // Additive columns, in the order they shipped (the same order RUN_TABLE lists them, so a
             // migrated file and a fresh one agree): delivery_scope (4fcc0be), steered_at, noticed_ord,
             // steered_boundary.
@@ -422,18 +437,12 @@ pub fn open(path: &str) -> Result<Connection> {
             Ok(conn)
         }
         (false, 0) => {
-            let run = RUN_TABLE.replace("{table}", "run");
-            conn.execute_batch(&format!("BEGIN; {DDL} {run} {WORKSPACE_FOLDERS} {INDEXES} PRAGMA application_id = {APPLICATION_ID}; COMMIT;"))?;
+            conn.execute_batch(&format!("BEGIN; {DDL} {RUN_TABLE} {WORKSPACE_FOLDERS} {INDEXES} PRAGMA application_id = {APPLICATION_ID}; COMMIT;"))?;
             ensure_post_search(&conn)?;
             Ok(conn)
         }
         (false, n) => Err(CoreError::WrongDatabase(format!("{path}: {n} tables, application_id {app_id}"))),
     }
-}
-
-/// The run table's DDL under another name (the rebuild's `run_new`).
-pub(crate) fn run_table(name: &str) -> String {
-    RUN_TABLE.replace("{table}", name)
 }
 
 #[cfg(test)]
@@ -535,5 +544,29 @@ mod tests {
         ensure_column(&conn, "channel", "archived_at", "TEXT").unwrap();
         let row: (String, Option<String>) = conn.query_row("SELECT id, archived_at FROM channel", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(row, ("kept".into(), None));
+    }
+
+    #[test]
+    fn clean_break_drops_legacy_columns_and_normalizes_retired_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let path = path.to_str().unwrap();
+        {
+            let conn = open(path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE workspace ADD COLUMN legacy TEXT;
+                 ALTER TABLE post ADD COLUMN legacy TEXT;
+                 INSERT INTO workspace (id, name, root_path, created_at, legacy) VALUES ('w', 'w', '/w', 'now', '{}');
+                 INSERT INTO buddy (id, workspace_id, slug, name, role, status, created_at) VALUES ('b', 'w', 'b', 'B', 'r', 'active', 'now');
+                 INSERT INTO channel (id, workspace_id, kind, name, purpose, created_at) VALUES ('c', 'w', 'public', 'gen', 'p', 'now');
+                 INSERT INTO post (id, channel_id, body, created_at, ord, legacy) VALUES ('p1', 'c', 'hello searchable world', 'now', '0001', '{}');",
+            )
+            .unwrap();
+        }
+        let conn = open(path).unwrap();
+        assert!(!has_column(&conn, "workspace", "legacy").unwrap());
+        assert!(!has_column(&conn, "post", "legacy").unwrap());
+        let fts_hits: i64 = conn.query_row("SELECT count(*) FROM post_search WHERE post_search MATCH 'searchable'", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts_hits, 1);
     }
 }

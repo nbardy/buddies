@@ -58,6 +58,14 @@ impl Store {
         get_task(&self.conn, id)
     }
 
+    pub fn task_detail(&mut self, actor: &Actor, task_id: &str, comments: i64) -> Result<TaskDetail> {
+        let task = self.get_task(task_id)?;
+        let channel = self.open_channel(actor, ChannelRef::Task { task_id: task.id.clone() })?;
+        let children = self.list_tasks(TaskQuery::Children { parent_id: task.id.clone() })?;
+        let page = self.list_posts(actor, PostQuery::Channel { channel_id: channel.id.clone() }, None, comments)?;
+        Ok(TaskDetail { task, channel, children, comments: page.posts })
+    }
+
     pub fn list_tasks(&self, query: TaskQuery) -> Result<Vec<Task>> {
         let (filter, arg) = match query {
             TaskQuery::Owner { buddy_id } => ("owner_id = ?1 ORDER BY updated_at DESC", buddy_id),

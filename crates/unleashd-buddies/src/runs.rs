@@ -179,7 +179,6 @@ fn admission_of(conn: &Connection, input: &EnqueueInput) -> Result<Admission> {
             true => Ok(Admission::Owner),
             false => Ok(Admission::Capped),
         },
-        (RunInput::Retired { input_kind, .. }, _) => Err(CoreError::Invalid(format!("a {input_kind} run is history; it cannot be enqueued"))),
     }
 }
 
@@ -301,8 +300,6 @@ impl Store {
                 // A chat run with no conversation is a schedule fire (`fire_slot`): a background
                 // turn, so it gets the background budget, never an owner chat's 24 h.
                 (RunInput::Chat { .. }, None) | (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _) => budgets.turn_deadline_ms,
-                // The schema CHECK keeps a retired kind out of the queue.
-                (RunInput::Retired { input_kind, .. }, _) => return Err(CoreError::Corrupt(format!("queued {input_kind} run {id}"))),
             };
             let token = uuid::Uuid::new_v4().to_string();
             // No `executing_at` here: the holder stamps it with `mark_executing` just before its
@@ -351,7 +348,7 @@ impl Store {
             match (&run.input, &run.executing_at) {
                 (RunInput::Deliver { post_id }, None) => deliveries::delivered(tx, &run, &get_post(tx, post_id)?)?,
                 // A message shows only its own post: no thread is marked read (messages.rs).
-                (RunInput::Deliver { .. }, Some(_)) | (RunInput::Chat { .. } | RunInput::Post { .. } | RunInput::Message { .. } | RunInput::Retired { .. }, _) => {}
+                (RunInput::Deliver { .. }, Some(_)) | (RunInput::Chat { .. } | RunInput::Post { .. } | RunInput::Message { .. }, _) => {}
             }
             get_run(tx, run_id)
         })
@@ -434,7 +431,7 @@ impl Store {
                     deliveries::follow_placement(tx, &run, &post, conversation_id)?;
                 }
                 // A message is enqueued with its destination conversation and subscribes nothing.
-                RunInput::Deliver { .. } | RunInput::Message { .. } | RunInput::Chat { .. } | RunInput::Retired { .. } => {}
+                RunInput::Deliver { .. } | RunInput::Message { .. } | RunInput::Chat { .. } => {}
             }
             get_run(tx, run_id)
         })
@@ -551,9 +548,6 @@ impl Store {
                     return Err(CoreError::Invalid(format!("run {run_id} is attempt {}; attempt {latest} of its input exists, retry that one", run.attempt)));
                 }
                 let conversation_id = match (&run.input, &config, &run.config) {
-                    (RunInput::Retired { input_kind, .. }, ..) => {
-                        return Err(CoreError::Invalid(format!("a {input_kind} run is history; its posts are delivered as `deliver` runs now")));
-                    }
                     // Never revived: its request may have closed, and its conversation is fixed.
                     (RunInput::Message { .. }, ..) => {
                         return Err(CoreError::Invalid("a request message is not retried; send a new one to the request".into()));
@@ -903,7 +897,7 @@ fn after_settle(tx: &Transaction, run: &Run, outcome: &Outcome) -> Result<()> {
         (RunInput::Post { post_id } | RunInput::Deliver { post_id }, Outcome::Complete { .. })
         | (RunInput::Deliver { post_id }, Outcome::Failed { .. }) => crate::deliveries::redeliver_unanswered(tx, run, post_id),
         (RunInput::Deliver { .. }, Outcome::Cancelled { .. })
-        | (RunInput::Chat { .. } | RunInput::Message { .. } | RunInput::Retired { .. }, _) => Ok(()),
+        | (RunInput::Chat { .. } | RunInput::Message { .. }, _) => Ok(()),
     }
 }
 

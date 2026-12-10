@@ -430,15 +430,6 @@ export function createRunner(options: {
     post: { job: requestJob, ending: requestEnding, notice: none },
     deliver: { job: deliverJob, ending: deliveryEnding, notice: noticeFailure },
     message: { job: messageJob, ending: none, notice: none },
-    // Only an adopted turn of a row from before the 2026-10-06 rebuild can end here.
-    retired: {
-      job: async (_, input) => ({
-        kind: 'skip',
-        reason: `a ${input.inputKind} run has no completion step`,
-      }),
-      ending: none,
-      notice: none,
-    },
     // Only a schedule fire: an owner's chat has a conversation (`execute`).
     chat: {
       job: async (run) => {

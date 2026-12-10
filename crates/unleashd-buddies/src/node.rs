@@ -187,6 +187,11 @@ impl BuddiesCore {
     }
 
     #[napi]
+    pub async fn task_detail(&self, actor: Actor, task_id: String, comments: i64) -> napi::Result<TaskDetail> {
+        on_writer(&self.store, move |s| s.task_detail(&actor, &task_id, comments)).await
+    }
+
+    #[napi]
     pub async fn list_tasks(&self, query: TaskQuery) -> napi::Result<Vec<Task>> {
         on_reader(&self.store, move |s| s.list_tasks(query)).await
     }

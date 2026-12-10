@@ -49,15 +49,8 @@ export const pick = <T, S extends string>(from: T, keys: S) =>
     Extract<Words<S>, keyof T>
   >;
 type Words<S extends string> = S extends `${infer H} ${infer T}` ? H | Words<T> : S;
-export async function taskDetail(core: BuddiesCore, reader: C.Actor, id: string, comments: number) {
-  const task = await core.getTask(id);
-  const channel = await core.openChannel(reader, { kind: 'task', taskId: task.id });
-  const [children, page] = await Promise.all([
-    core.listTasks({ kind: 'children', parentId: task.id }),
-    core.listPosts(reader, { kind: 'channel', channelId: channel.id }, null, comments),
-  ]);
-  return { task, channel, children, comments: page.posts };
-}
+export const taskDetail = (core: BuddiesCore, reader: C.Actor, id: string, comments: number) =>
+  core.taskDetail(reader, id, comments);
 // Pattern: table-driven (docs/patterns.md#table-driven) — crate error codes (`[code] detail`) by status.
 const STATUS_CODES = {
   400: ['invalid'],

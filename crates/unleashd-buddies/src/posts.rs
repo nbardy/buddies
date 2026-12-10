@@ -18,14 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_f
 use serde_json::json;
 
 pub(crate) const POST_COLS: &str = "p.id, p.channel_id, p.author_id, p.root_id, p.reply_to_id, p.task_id, p.purpose, p.body, p.evidence, \
-    p.request, p.answer_id, p.conversation_id, p.created_at, p.ord, p.broadcast, p.edit_revision, p.edited_at, \
-    (SELECT json_group_array(json_object('emoji', r.emoji, 'actorKey', r.actor)) FROM post_reaction r WHERE r.post_id = p.id),
-    (SELECT parent_id FROM worker_launch WHERE receipt_id = p.id LIMIT 1),
-    (SELECT s.root_id FROM worker_launch w JOIN post s ON s.id=w.receipt_id WHERE w.request_id=CASE WHEN p.request IS NULL THEN p.reply_to_id ELSE p.id END),
-    (SELECT s.channel_id FROM worker_launch w JOIN post s ON s.id=w.receipt_id WHERE w.request_id=CASE WHEN p.request IS NULL THEN p.reply_to_id ELSE p.id END),
-    (SELECT json_group_array((SELECT status FROM run WHERE input_kind='post' AND input_id=w.request_id ORDER BY attempt DESC LIMIT 1))
-     FROM worker_launch w WHERE w.receipt_id = CASE WHEN p.request IS NULL AND p.reply_to_id IS NOT NULL THEN
-       coalesce((SELECT receipt_id FROM worker_launch WHERE request_id=p.reply_to_id),p.id) ELSE p.id END HAVING count(*)>0)";
+    p.request, p.answer_id, p.conversation_id, p.created_at, p.ord, p.broadcast, p.edit_revision, p.edited_at";
 
 /// The channels `actor_param` (an actor key) may read: the owner every one, a buddy the public and
 /// task channels and the direct channels it is a member of. `c` is the channel.
@@ -74,12 +67,10 @@ pub(crate) fn post_row(r: &Row) -> rusqlite::Result<Post> {
         (state, answer) => return Err(corrupt(CoreError::Corrupt(format!("request {state:?} with answer {answer:?}")))),
     };
     Ok(Post {
-        worker_parent_run_id: r.get(18)?,
-        return_thread_id: r.get(19)?,
-        return_channel_id: r.get(20)?,
-        worker_statuses: r.get::<_, Option<String>>(21)?.map(|json| -> Result<Vec<RunStatus>> {
-            serde_json::from_str::<Vec<String>>(&json)?.iter().map(|s| RunStatus::parse(s)).collect()
-        }).transpose().map_err(corrupt)?,
+        worker_parent_run_id: None,
+        return_thread_id: None,
+        return_channel_id: None,
+        worker_statuses: None,
         id: r.get(0)?,
         channel_id: r.get(1)?,
         author: Actor::from_nullable(r.get(2)?),
@@ -96,15 +87,141 @@ pub(crate) fn post_row(r: &Row) -> rusqlite::Result<Post> {
         broadcast: r.get(14)?,
         edit_revision: Some(r.get(15)?),
         edited_at: r.get(16)?,
-        reactions: Some(serde_json::from_str(&r.get::<_, String>(17)?).map_err(|e| corrupt(CoreError::Json(e)))?),
+        reactions: Some(Vec::new()),
     })
 }
 
+/// Batched hydration of reactions and worker-launch metadata for a slice of decoded posts.
+/// Replaces 6 per-row correlated subqueries in `POST_COLS`; ordinary pages with no worker launches
+/// never touch the `run` table.
+pub(crate) fn hydrate_posts(conn: &Connection, posts: &mut [Post]) -> Result<()> {
+    use std::collections::{BTreeSet, HashMap};
+    if posts.is_empty() {
+        return Ok(());
+    }
+    let marks = |n: usize| vec!["?"; n].join(", ");
+    let ids: Vec<&str> = posts.iter().map(|p| p.id.as_str()).collect();
+    let id_args = || ids.iter().map(|id| Value::from((*id).to_string()));
+
+    // 1. Reactions (indexed PK prefix on post_reaction.post_id).
+    let mut reactions: HashMap<String, Vec<PostReaction>> = HashMap::new();
+    {
+        let sql = format!("SELECT post_id, emoji, actor FROM post_reaction WHERE post_id IN ({})", marks(ids.len()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(id_args()), |r| {
+            Ok((r.get::<_, String>(0)?, PostReaction { emoji: r.get(1)?, actor_key: r.get(2)? }))
+        })?;
+        for row in rows {
+            let (pid, rxn) = row?;
+            reactions.entry(pid).or_default().push(rxn);
+        }
+    }
+
+    // 2. Worker-launch receipts (indexed on worker_launch_receipt).
+    let mut receipt_parents: HashMap<String, String> = HashMap::new();
+    {
+        let sql = format!("SELECT receipt_id, parent_id FROM worker_launch WHERE receipt_id IN ({})", marks(ids.len()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(id_args()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (rid, pid) = row?;
+            receipt_parents.entry(rid).or_insert(pid);
+        }
+    }
+
+    // 3. Request → receipt + return thread/channel (PK lookup on worker_launch.request_id).
+    let req_keys: Vec<String> = posts
+        .iter()
+        .filter_map(|p| match p.request {
+            RequestState::None => p.reply_to_id.clone(),
+            _ => Some(p.id.clone()),
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut req_info: HashMap<String, (Option<String>, Option<String>, Option<String>)> = HashMap::new();
+    if !req_keys.is_empty() {
+        let sql = format!(
+            "SELECT w.request_id, w.receipt_id, s.root_id, s.channel_id
+             FROM worker_launch w LEFT JOIN post s ON s.id = w.receipt_id
+             WHERE w.request_id IN ({})",
+            marks(req_keys.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(req_keys.iter().cloned().map(Value::from)), |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        for row in rows {
+            let (req_id, receipt_id, root_id, channel_id) = row?;
+            req_info.insert(req_id, (receipt_id, root_id, channel_id));
+        }
+    }
+
+    // 4. Worker statuses — only queried when at least one post references a receipt.
+    let mut status_receipts: BTreeSet<String> = receipt_parents.keys().cloned().collect();
+    for p in posts.iter() {
+        if matches!(p.request, RequestState::None) {
+            if let Some(reply_to) = &p.reply_to_id {
+                if let Some((Some(rid), _, _)) = req_info.get(reply_to) {
+                    status_receipts.insert(rid.clone());
+                }
+            }
+        }
+    }
+    let mut statuses: HashMap<String, Vec<RunStatus>> = HashMap::new();
+    if !status_receipts.is_empty() {
+        let rids: Vec<String> = status_receipts.into_iter().collect();
+        let sql = format!(
+            "SELECT w.receipt_id, (SELECT status FROM run WHERE input_kind = 'post' AND input_id = w.request_id ORDER BY attempt DESC LIMIT 1)
+             FROM worker_launch w WHERE w.receipt_id IN ({})",
+            marks(rids.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(rids.iter().cloned().map(Value::from)), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<RunStatus>>(1)?))
+        })?;
+        for row in rows {
+            let (rid, st) = row?;
+            if let Some(st) = st {
+                statuses.entry(rid).or_default().push(st);
+            }
+        }
+    }
+
+    for p in posts.iter_mut() {
+        p.reactions = Some(reactions.remove(&p.id).unwrap_or_default());
+        p.worker_parent_run_id = receipt_parents.get(&p.id).cloned();
+        let req_key = match p.request {
+            RequestState::None => p.reply_to_id.as_deref(),
+            _ => Some(p.id.as_str()),
+        };
+        if let Some((_, root_id, channel_id)) = req_key.and_then(|k| req_info.get(k)) {
+            p.return_thread_id = root_id.clone();
+            p.return_channel_id = channel_id.clone();
+        }
+        let eff_receipt = match (&p.request, &p.reply_to_id) {
+            (RequestState::None, Some(reply_to)) => {
+                req_info.get(reply_to).and_then(|(rid, _, _)| rid.as_deref()).unwrap_or(&p.id)
+            }
+            _ => &p.id,
+        };
+        if let Some(st) = statuses.get(eff_receipt) {
+            if !st.is_empty() {
+                p.worker_statuses = Some(st.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn get_post(conn: &Connection, id: &str) -> Result<Post> {
-    conn.prepare_cached(&format!("SELECT {POST_COLS} FROM post p WHERE p.id = ?1"))?
+    let mut post = conn
+        .prepare_cached(&format!("SELECT {POST_COLS} FROM post p WHERE p.id = ?1"))?
         .query_row([id], post_row)
         .optional()?
-        .ok_or_else(|| CoreError::not_found("post", id))
+        .ok_or_else(|| CoreError::not_found("post", id))?;
+    hydrate_posts(conn, std::slice::from_mut(&mut post))?;
+    Ok(post)
 }
 
 const CHANNEL_COLS: &str = "c.id, c.workspace_id, c.kind, c.name, c.purpose, c.member_key, c.task_id, c.created_by, c.created_at, c.archived_at";
@@ -445,7 +562,9 @@ impl Store {
         };
         args.push((limit + 1).into());
         let sql = format!("SELECT {POST_COLS} FROM post p WHERE {filter}{keyset} ORDER BY p.ord DESC LIMIT ?");
-        Ok(keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit))
+        let mut page = keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit);
+        hydrate_posts(&self.conn, &mut page.posts)?;
+        Ok(page)
     }
 
     /// A permalink's page: `post_id` and every newer post of the feed (at most `limit`, oldest
@@ -467,6 +586,7 @@ impl Store {
             self.conn.prepare_cached(&sql)?.query_map(params_from_iter(at(vec![target.ord.clone().into(), limit.into()])), post_row)?,
         )?;
         posts.reverse();
+        hydrate_posts(&self.conn, &mut posts)?;
         let older = format!("SELECT p.ord FROM post p WHERE {filter} AND p.ord < ? ORDER BY p.ord DESC LIMIT 1");
         let next = self
             .conn
@@ -534,7 +654,9 @@ impl Store {
             readable_by("?2"),
             args.len()
         );
-        Ok(keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit))
+        let mut page = keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit);
+        hydrate_posts(&self.conn, &mut page.posts)?;
+        Ok(page)
     }
 
     // Pattern: fix-guards (docs/patterns.md#fix-guards)
@@ -567,7 +689,7 @@ impl Store {
         // 18 owner reads repeated global bodies (3.88 MB, 5.3 s). Scope before decoding.
         // Guard: owner_inbox_requests_are_workspace_local_but_buddy_requests_are_global.
         let request_workspace = matches!(actor, Actor::Owner).then_some(workspace_id);
-        let requests = collect(
+        let mut requests = collect(
             self.conn
                 .prepare_cached(&format!(
                     "SELECT {POST_COLS} FROM channel_member m JOIN channel c ON c.id = m.channel_id
@@ -577,8 +699,9 @@ impl Store {
                 ))?
                 .query_map(params![me, my_buddy, request_workspace], post_row)?,
         )?;
+        hydrate_posts(&self.conn, &mut requests)?;
         // Workspace scope guard: inbox_waiting_on_is_scoped_to_the_workspace (2026-10-06).
-        let waiting_on = collect(
+        let mut waiting_on = collect(
             self.conn
                 .prepare_cached(&format!(
                     "SELECT {POST_COLS} FROM post p JOIN channel c ON c.id = p.channel_id
@@ -586,6 +709,7 @@ impl Store {
                 ))?
                 .query_map(params![my_buddy, workspace_id], post_row)?,
         )?;
+        hydrate_posts(&self.conn, &mut waiting_on)?;
         let channels = collect(
             self.conn
                 .prepare_cached(&format!(
@@ -686,7 +810,9 @@ impl Store {
             readable_by("?2"),
             args.len()
         );
-        Ok(keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit))
+        let mut page = keyset_page(collect(self.conn.prepare_cached(&sql)?.query_map(params_from_iter(args), post_row)?)?, limit);
+        hydrate_posts(&self.conn, &mut page.posts)?;
+        Ok(page)
     }
 
     /// The `from` keys of the Buddies in `workspace_id` called `name` (or slugged it), or the owner
@@ -788,6 +914,7 @@ impl Store {
                 .query_map(params![root_id, shown], post_row)?,
         )?;
         posts.reverse();
+        hydrate_posts(&self.conn, &mut posts)?;
         let hidden = replies - posts.len() as i64;
         let participants = collect(
             self.conn
