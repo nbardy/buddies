@@ -1,7 +1,6 @@
 .usage-panel {
   background: var(--elev-surface-5);
-  border: 1px solid var(--border-default);
-  border-radius: var(--ui-radius);
+  border-color: var(--border-default);
   width: 100%;
   max-width: 520px;
   max-height: 80vh;
@@ -49,26 +48,30 @@
   font-variant-numeric: tabular-nums;
 }
 
-.usage-rate-bar {
-  height: 8px;
+.usage-rate-bar,
+.usage-conv-bar {
   background: var(--border-default);
   border-radius: var(--ui-radius);
   overflow: hidden;
 }
 
-.usage-rate-bar-fill {
+.usage-rate-bar-fill,
+.usage-conv-bar-fill {
   height: 100%;
   border-radius: var(--ui-radius);
+}
+
+.usage-rate-bar {
+  height: 8px;
+}
+
+.usage-rate-bar-fill {
   transition: width 0.4s ease, background 0.3s ease;
 }
 
 .usage-rate-reset {
   font-size: var(--fs-2);
 }
-
-/* =============================================================================
-   Stats row — compact 4-up summary
-   ============================================================================= */
 
 .usage-stats-row {
   display: flex;
@@ -80,15 +83,18 @@
   gap: var(--sp-1);
   padding: var(--sp-4) var(--sp-5);
   background: var(--bg-content);
-  border-radius: var(--ui-radius);
-  border: 1px solid var(--border-default);
+  border-color: var(--border-default);
+}
+
+.usage-token-value,
+.usage-conv-cost {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .usage-token-value {
   font-size: var(--fs-5);
   font-weight: 600;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
 }
 
 .usage-token-label {
@@ -96,10 +102,6 @@
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
-
-/* =============================================================================
-   Range selector
-   ============================================================================= */
 
 .usage-range-row {
   justify-content: space-between;
@@ -129,14 +131,7 @@
   color: var(--text-primary);
 }
 
-/* =============================================================================
-   Daily breakdown
-   ============================================================================= */
-
-.usage-daily-list {
-  gap: var(--sp-1);
-}
-
+.usage-daily-list,
 .usage-daily-row {
   gap: var(--sp-5);
   padding: var(--sp-2) var(--sp-6);
@@ -147,10 +142,16 @@
   background: var(--bg-content);
 }
 
+.usage-daily-date,
+.usage-daily-sessions,
+.usage-session-provider,
+.usage-session-id {
+  flex-shrink: 0;
+}
+
 .usage-daily-date {
   font-size: var(--fs-3);
   width: 40px;
-  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
@@ -158,12 +159,7 @@
   font-size: var(--fs-2);
   width: 24px;
   text-align: right;
-  flex-shrink: 0;
 }
-
-/* =============================================================================
-   Shared
-   ============================================================================= */
 
 .usage-breakdown-header {
   font-size: var(--fs-3);
@@ -175,37 +171,25 @@
 .usage-conv-cost {
   font-size: var(--fs-4);
   font-weight: 500;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .usage-conv-bar {
   flex: 1;
   height: 4px;
-  background: var(--border-default);
-  border-radius: var(--ui-radius);
-  overflow: hidden;
 }
 
 .usage-conv-bar-fill {
-  height: 100%;
   background: var(--ai);
-  border-radius: var(--ui-radius);
   transition: width 0.3s ease;
 }
-
-/* =============================================================================
-   Provider toggle tabs
-   ============================================================================= */
 
 .usage-tab-row {
   display: flex;
   gap: var(--sp-2);
   padding: var(--sp-1);
   background: var(--bg-content);
-  border-radius: var(--ui-radius);
-  border: 1px solid var(--border-default);
+  border-color: var(--border-default);
 }
 
 .usage-tab {
@@ -228,10 +212,6 @@
   box-shadow: var(--elev-1);
 }
 
-/* =============================================================================
-   Session list
-   ============================================================================= */
-
 .usage-session-list {
   gap: var(--sp-1);
 }
@@ -241,7 +221,6 @@
   font-weight: 700;
   width: 16px;
   text-align: center;
-  flex-shrink: 0;
   text-transform: uppercase;
 }
 
@@ -250,7 +229,6 @@
   font-family: var(--font-mono);
   color: var(--text-secondary);
   width: 60px;
-  flex-shrink: 0;
 }
 
 .usage-empty {

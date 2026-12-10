@@ -31,8 +31,6 @@
 /* ---- Scrollable content area (between header and tab bar) ---- */
 /* Panes fill their parent so the composer stays above the tab bar. */
 .mobile-content {
-  display: flex;
-  flex-direction: column;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -78,8 +76,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 
 /* Constrain reading width on tablet-sized "mobile" viewports */
 .mobile-content__inner {
-  display: flex;
-  flex-direction: column;
   flex: 1 0 auto;
   width: 100%;
   min-width: 0;
@@ -184,8 +180,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 .mobile-empty__cta {
   margin-top: 8px;
   padding: var(--sp-5) var(--sp-7);
-  border-radius: var(--ui-radius);
-  border: 1px solid var(--border-subtle);
   background: var(--bg-raised-2);
   color: var(--text-primary);
   font-size: var(--fs-5);
@@ -243,7 +237,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 
 .mobile-buddies__group-heading span {
   color: var(--text-muted);
-  font-size: var(--fs-2);
   font-weight: 400;
 }
 
@@ -257,8 +250,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   min-width: 0;
   height: 36px;
   padding: 0 var(--sp-6);
-  border-radius: var(--ui-radius);
-  border: 1px solid var(--border-subtle);
   background: var(--bg-raised-1);
   color: var(--text-primary);
   font-size: var(--fs-5);
@@ -281,8 +272,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 }
 
 .mobile-buddy-card {
-  display: flex;
-  align-items: center;
   min-height: 72px;
   gap: var(--sp-6);
   padding: var(--sp-6) 0;
@@ -324,8 +313,6 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
 .mobile-buddy-card__identity {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
   gap: var(--sp-2);
 }
 
@@ -346,12 +333,7 @@ body:has(.mobile-shell[data-scroll="page"]) #root {
   font-size: var(--fs-3);
   line-height: 1.5;
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-
-/* ---- BuddyDetailMobile ---- */
 
 .mobile-buddies__group-heading::after {
   content: "";

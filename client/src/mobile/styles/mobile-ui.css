@@ -129,9 +129,7 @@
 /* Fills its parent, never the viewport — see the layout contract comment in
    ConversationView.tsx and the .mobile-content rules in mobile.css. */
 .mobile-chat {
-  display: flex;
   flex: 1;
-  flex-direction: column;
   min-height: 0;
   height: 100%;
   background: var(--pane-center);
@@ -185,8 +183,6 @@
 .mobile-chat__action {
   min-height: 36px;
   padding: 0 var(--sp-6);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--ui-radius);
   background: var(--bg-raised-2);
   color: var(--text-primary);
   font: inherit;
@@ -219,7 +215,6 @@
   align-self: center;
   min-height: 36px;
   padding: var(--sp-3) var(--sp-6);
-  border: 1px solid var(--border-subtle);
   border-radius: 999px;
   background: transparent;
   font-size: var(--fs-3);
@@ -270,8 +265,6 @@
 /* Full-width editor with one action row; tools appear only on request. Raised input:
    level 2 at rest, 3 while focused (elevation, tokens.css). */
 .mobile-composer__box {
-  display: flex;
-  flex-direction: column;
   gap: var(--sp-3);
   min-width: 0;
   padding: var(--sp-4);
@@ -316,17 +309,12 @@
 }
 
 .mobile-composer__actions {
-  display: flex;
-  align-items: center;
   flex: none;
-  width: 100%;
   justify-content: flex-end;
   gap: var(--sp-4);
 }
 
 .mobile-composer__btn {
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
   flex: none;
   width: 44px;
@@ -349,9 +337,6 @@
   white-space: pre-wrap;
 }
 
-/* ---- Attach button + pending files (shared behaviour with desktop Chat.tsx) ---- */
-/* Uses same hook (usePendingAttachments) and same localStorage key / upload path.
-   Visuals are mobile-scaled: horizontal chip strip above the composer box. */
 /* ---- Slim conversation header ---- */
 .mobile-chat__heading {
   flex: 1;
@@ -396,8 +381,6 @@
 
 .mobile-chat__typing,
 .mobile-composer__typing {
-  display: inline-flex;
-  align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-3) var(--sp-6);
 }

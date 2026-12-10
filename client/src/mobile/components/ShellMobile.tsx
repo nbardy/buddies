@@ -68,8 +68,12 @@ export function ShellMobile() {
       data-scroll={fixedPane ? 'pane' : 'page'}
       className="mobile-shell ui-stack"
     >
-      <div className={fixedPane ? 'mobile-content mobile-content--pane' : 'mobile-content'}>
-        <div className="mobile-content__inner">
+      <div
+        className={
+          fixedPane ? 'mobile-content ui-stack mobile-content--pane' : 'mobile-content ui-stack'
+        }
+      >
+        <div className="mobile-content__inner ui-stack">
           <Outlet />
         </div>
       </div>

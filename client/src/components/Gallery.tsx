@@ -406,6 +406,19 @@ export function Gallery({ filter }: GalleryProps = {}) {
     ]
   );
 
+  const doneHeader = (title: string) => (
+    <div className="gallery-done-header ui-row">
+      <button
+        type="button"
+        className="back-to-gallery-btn ui-control"
+        onClick={() => navigate('/chats')}
+      >
+        &#8592; Gallery
+      </button>
+      <h2>{title}</h2>
+    </div>
+  );
+
   if (!hasConversations) {
     return (
       <div className="gallery-view ui-stack">
@@ -419,16 +432,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
   if (isDoneView && doneSessionCount === 0) {
     return (
       <div className="gallery-view ui-stack">
-        <div className="gallery-done-header ui-row">
-          <button
-            type="button"
-            className="back-to-gallery-btn ui-control"
-            onClick={() => navigate('/chats')}
-          >
-            &#8592; Gallery
-          </button>
-          <h2>Done Conversations</h2>
-        </div>
+        {doneHeader('Done Conversations')}
         <div className="empty-state ui-muted">
           No done conversations. Mark conversations as done from the sidebar.
         </div>
@@ -439,16 +443,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
   return (
     <div className="gallery-view ui-stack">
       {isDoneView ? (
-        <div className="gallery-done-header ui-row">
-          <button
-            type="button"
-            className="back-to-gallery-btn ui-control"
-            onClick={() => navigate('/chats')}
-          >
-            &#8592; Gallery
-          </button>
-          <h2>Done Conversations ({doneSessionCount})</h2>
-        </div>
+        doneHeader(`Done Conversations (${doneSessionCount})`)
       ) : (
         <FolderFilter
           folders={folders}

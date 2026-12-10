@@ -1,7 +1,3 @@
-/* =============================================================================
-   Gallery.css - Gallery View Styles (Solarized Dark Theme)
-   ============================================================================= */
-
 .gallery-view {
   flex: 1;
   overflow: hidden;
@@ -17,10 +13,6 @@
   gap: var(--sp-10);
   background: var(--bg-content); /* Tier 1 - content background */
 }
-
-/* =============================================================================
-   Project Section Styles - Grouping conversations by working directory
-   ============================================================================= */
 
 .project-section {
   gap: var(--sp-7);
@@ -125,22 +117,27 @@
   align-content: start;
 }
 
-/* Show more/less button */
-.gallery-show-more-btn {
-  margin-top: 16px;
-  padding: var(--sp-5) var(--sp-8);
+/* Dashed buttons: show more/less, and the worker section toggle */
+.gallery-show-more-btn,
+.worker-sessions-toggle {
   background: transparent;
   border: 1px dashed var(--border-subtle);
   color: var(--text-secondary);
   font-size: var(--fs-4);
   transition: all 0.2s;
-  align-self: center;
 }
 
-.gallery-show-more-btn:hover {
+.gallery-show-more-btn:hover,
+.worker-sessions-toggle:hover {
   background: var(--bg-tertiary);
   border-color: var(--accent-primary);
   color: var(--text-primary);
+}
+
+.gallery-show-more-btn {
+  align-self: center;
+  margin-top: 16px;
+  padding: var(--sp-5) var(--sp-8);
 }
 
 @keyframes pulse {
@@ -152,10 +149,6 @@
     opacity: 0.5;
   }
 }
-
-/* =============================================================================
-   Temporary Sessions Section - Hidden by default, toggle to show
-   ============================================================================= */
 
 .temp-sessions-section,
 .done-sessions-section,
@@ -191,10 +184,6 @@
 :is(.temp-project, .done-project, .worker-project) .project-path {
   color: var(--text-secondary);
 }
-
-/* =============================================================================
-   Done Conversations Section - Hidden by default, toggle to show/restore
-   ============================================================================= */
 
 .done-sessions-toggle:hover {
   background: var(--bg-tertiary);
@@ -234,10 +223,6 @@
   color: var(--text-emphasis);
 }
 
-/* =============================================================================
-   Worker Conversations Section — oompa-spawned conversations (violet accent)
-   ============================================================================= */
-
 .worker-sessions-section {
   margin-top: 16px;
   padding-top: var(--sp-7);
@@ -248,18 +233,11 @@
   gap: var(--sp-5);
   width: 100%;
   padding: var(--sp-6) var(--sp-7);
-  background: transparent;
-  border: 1px dashed var(--border-subtle);
-  color: var(--text-secondary);
-  font-size: var(--fs-4);
-  transition: all 0.2s;
   text-align: left;
 }
 
 .worker-sessions-toggle:hover {
-  background: var(--bg-tertiary);
   border-color: var(--primary);
-  color: var(--text-primary);
 }
 
 .worker-sessions-hint {

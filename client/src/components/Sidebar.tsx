@@ -17,7 +17,7 @@ import { useProviderCatalog } from '../hooks/useProviderCatalog';
 import { useScrollActivity } from '../hooks/useScrollActivity';
 import { shortenHomePath } from '../utils/directories';
 import { getProjectColor } from '../utils/projectColors';
-import { ConversationRow } from '../views/conversation-row/ConversationRow';
+import { ConversationRow, type RowDoneHandler } from '../views/conversation-row/ConversationRow';
 import {
   type DirectoryStart,
   NewConversationForm,
@@ -79,7 +79,9 @@ export function Sidebar() {
 
   const { galleryCollapsedProjects } = useAtomValue(prefsAtom);
 
-  const builderConversations = useAtomValue(listField('builders'));
+  const builderIds = useAtomValue(listField('builders'))
+    .filter((entry) => !entry.done)
+    .map((entry) => entry.id);
   const collapsedSet = useMemo(() => new Set(galleryCollapsedProjects), [galleryCollapsedProjects]);
 
   const [showSearch, setShowSearch] = useState(false);
@@ -102,8 +104,14 @@ export function Sidebar() {
   } = useAtomValue(buddySidebarAtom);
   const ownerUnread = useOwnerUnread().data;
   const runningCountByFolder = useAtomValue(listField('runningByFolder'));
-  const [expandedBuddies, setExpandedBuddies] = useState<Set<string>>(() => new Set());
-  const [expandedDirectories, setExpandedDirectories] = useState<Set<string>>(() => new Set());
+  // Keys are disjoint: `buddy:<ws>:<id>`, a directory path, `__builder__`, `__older__`.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const toggleExpanded = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
   const listScroll = useScrollActivity();
   const navigate = useNavigate();
   const location = useLocation();
@@ -204,7 +212,7 @@ export function Sidebar() {
   const onDone = wsStatus === 'open' ? handleDone : null;
 
   return (
-    <div className="sidebar">
+    <div className="sidebar ui-stack">
       <div className="sidebar-header ui-stack">
         {/* biome-ignore lint/a11y/useSemanticElements: a labelled group of content, not a form control set; <fieldset> brings form borders and padding. */}
         <div className="sidebar-actions" role="group" aria-label="Quick actions">
@@ -296,7 +304,7 @@ export function Sidebar() {
                 <span className="conversation-row__folder ui-truncate">
                   {creation.args.workingDirectory.split('/').filter(Boolean).pop() ?? '/'}
                 </span>
-                <span className="conversation-row__title">
+                <span className="conversation-row__title ui-truncate">
                   {creation.state.tag === 'rejected'
                     ? `Failed: ${creation.state.message}`
                     : `Starting ${creation.args.config.provider}…`}
@@ -339,7 +347,7 @@ export function Sidebar() {
                       className={`folder-group-header ui-control ui-row sidebar-channels-row ${isActive ? 'active' : ''}`}
                     >
                       <Link
-                        className="folder-group-name ui-truncate sidebar-project-link"
+                        className="folder-group-name ui-truncate sidebar-project-link ui-row"
                         to={path}
                         aria-current={isActive ? 'page' : undefined}
                         data-unread={anyUnread(unread) || undefined}
@@ -432,52 +440,19 @@ export function Sidebar() {
                           +
                         </button>
                         <span className="folder-group-count ui-muted">
-                          {builderConversations.filter((entry) => !entry.done).length || ''}
+                          {builderIds.length || ''}
                         </span>
                       </div>
-                      {!collapsedSet.has('__builder__') &&
-                        (() => {
-                          const builderActive = builderConversations.filter((entry) => !entry.done);
-                          if (builderActive.length === 0) return null;
-                          const isBuilderExpanded = expandedDirectories.has('__builder__');
-                          const visibleBuilder = isBuilderExpanded
-                            ? builderActive
-                            : builderActive.slice(0, 3);
-                          const remainingBuilder = builderActive.length - visibleBuilder.length;
-                          return (
-                            <>
-                              {visibleBuilder.map((entry) => (
-                                <ConversationRow
-                                  variant="sidebar"
-                                  key={entry.id}
-                                  id={entry.id}
-                                  active={entry.id === activeConversationId}
-                                  folder="hidden"
-                                  onDone={onDone}
-                                />
-                              ))}
-                              {builderActive.length > 3 && (
-                                <button
-                                  type="button"
-                                  className="show-more-btn ui-muted"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setExpandedDirectories((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has('__builder__')) next.delete('__builder__');
-                                      else next.add('__builder__');
-                                      return next;
-                                    });
-                                  }}
-                                >
-                                  {isBuilderExpanded
-                                    ? 'show less'
-                                    : `show ${remainingBuilder} more`}
-                                </button>
-                              )}
-                            </>
-                          );
-                        })()}
+                      {!collapsedSet.has('__builder__') && (
+                        <SidebarRows
+                          ids={builderIds}
+                          expanded={expanded.has('__builder__')}
+                          onToggle={() => toggleExpanded('__builder__')}
+                          activeId={activeConversationId}
+                          folder="hidden"
+                          onDone={onDone}
+                        />
+                      )}
                     </div>
                   );
                 const project = group.project;
@@ -487,7 +462,7 @@ export function Sidebar() {
                   <div key={project.workspaceId} className="sidebar-buddy-project">
                     <div className="folder-group-header ui-control ui-row sidebar-buddy-project-header sidebar-project-divider">
                       <Link
-                        className="sidebar-project-link"
+                        className="sidebar-project-link ui-row"
                         to={`/buddies/workspaces/${encodeURIComponent(project.workspaceId)}`}
                         title={`Open ${project.name} workspace activity`}
                       >
@@ -496,7 +471,7 @@ export function Sidebar() {
                       </Link>
                       <button
                         type="button"
-                        className="sidebar-project-toggle"
+                        className="sidebar-project-toggle ui-row"
                         aria-label={`${isProjectCollapsed ? 'Expand' : 'Collapse'} ${project.name}`}
                         aria-expanded={!isProjectCollapsed}
                         onClick={() => toggleGalleryCollapsed(projectKey)}
@@ -512,10 +487,7 @@ export function Sidebar() {
                     {!isProjectCollapsed &&
                       project.items.map((item) => {
                         const buddyKey = `buddy:${project.workspaceId}:${item.buddyId}`;
-                        const isExpanded = expandedBuddies.has(buddyKey);
                         const convs = item.conversations;
-                        const visibleConvs = isExpanded ? convs : convs.slice(0, 3);
-                        const remaining = convs.length - visibleConvs.length;
                         const buddyPath = `/buddies/${encodeURIComponent(item.buddyId)}`;
                         const isBuddyActive =
                           location.pathname === buddyPath ||
@@ -554,21 +526,19 @@ export function Sidebar() {
                               <SidebarBuddyActions item={item} />
                             </div>
 
-                            {visibleConvs.length > 0 ? (
-                              visibleConvs.map((entry) => (
-                                <ConversationRow
-                                  variant="sidebar"
-                                  key={entry.id}
-                                  id={entry.id}
-                                  active={entry.id === activeConversationId}
-                                  folder="hidden"
-                                  onDone={onDone}
-                                />
-                              ))
+                            {convs.length > 0 ? (
+                              <SidebarRows
+                                ids={convs.map((entry) => entry.id)}
+                                expanded={expanded.has(buddyKey)}
+                                onToggle={() => toggleExpanded(buddyKey)}
+                                activeId={activeConversationId}
+                                folder="hidden"
+                                onDone={onDone}
+                              />
                             ) : item.pendingCreation ? (
                               <div className="conversation-row conversation-row--sidebar ui-row pending-creation">
                                 <div className="conversation-row__line ui-row">
-                                  <span className="conversation-row__title">
+                                  <span className="conversation-row__title ui-truncate">
                                     {item.pendingCreation.state.tag === 'rejected'
                                       ? `Failed: ${item.pendingCreation.state.message}`
                                       : `Starting ${item.pendingCreation.args.config.provider}…`}
@@ -581,23 +551,6 @@ export function Sidebar() {
                                 No conversations yet
                               </div>
                             ) : null}
-                            {convs.length > 3 && (
-                              <button
-                                type="button"
-                                className="show-more-btn ui-muted"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setExpandedBuddies((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(buddyKey)) next.delete(buddyKey);
-                                    else next.add(buddyKey);
-                                    return next;
-                                  });
-                                }}
-                              >
-                                {isExpanded ? 'show less' : `show ${remaining} more`}
-                              </button>
-                            )}
                           </div>
                         );
                       })}
@@ -606,164 +559,107 @@ export function Sidebar() {
               })}
           </div>
         </div>
-        {
-          <>
-            {recentGroups.length > 0 && (
-              <div className="sidebar-section">
-                {recentGroups.map((group) => {
-                  const isCollapsed = collapsedSet.has(group.directory);
-                  const dirDisplay = shortenHomePath(group.directory);
-                  const projectColor = getProjectColor(group.directory);
-                  const runningCount = runningCountByFolder.get(group.directory) ?? 0;
-                  // Done rows are already out; the group keeps its position.
-                  const activeConvs = group.activeIds;
+        {recentGroups.length > 0 && (
+          <div className="sidebar-section">
+            {recentGroups.map((group) => {
+              const isCollapsed = collapsedSet.has(group.directory);
+              const dirDisplay = shortenHomePath(group.directory);
+              const projectColor = getProjectColor(group.directory);
+              const runningCount = runningCountByFolder.get(group.directory) ?? 0;
+              // Done rows are already out; the group keeps its position.
+              const activeConvs = group.activeIds;
 
-                  return (
-                    <div key={group.directory} className="folder-group">
-                      <div
-                        className="folder-group-header ui-control ui-row sidebar-project-divider"
-                        onClick={() => toggleGalleryCollapsed(group.directory)}
-                        style={{ borderLeftColor: projectColor }}
-                      >
-                        <SidebarFolderIcon />
-                        <span className="folder-group-name ui-truncate" title={group.directory}>
-                          {dirDisplay}
-                        </span>
-                        <span className="sidebar-project-rule" aria-hidden="true" />
-                        <button
-                          type="button"
-                          className="folder-group-add-btn ui-control ui-row"
-                          aria-label={`Search in ${dirDisplay}`}
-                          title={`Search in ${dirDisplay}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSearchFilterDir(group.directory);
-                            setShowSearch(true);
-                          }}
-                        >
-                          <svg
-                            role="img"
-                            aria-hidden="true"
-                            width="10"
-                            height="10"
-                            viewBox="0 0 16 16"
-                            fill="none"
-                          >
-                            <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
-                            <line
-                              x1="11"
-                              y1="11"
-                              x2="14.5"
-                              y2="14.5"
-                              stroke="currentColor"
-                              strokeWidth="2"
-                              strokeLinecap="round"
-                            />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          className="folder-group-add-btn ui-control ui-row"
-                          title={`New conversation in ${dirDisplay}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPicker({ t: 'chosen', path: group.directory });
-                          }}
-                        >
-                          +
-                        </button>
-                        <FolderRunningStatus count={runningCount} />
-                        <span className="folder-group-count ui-muted">
-                          {activeConvs.length || ''}
-                        </span>
-                      </div>
-                      {!isCollapsed &&
-                        (() => {
-                          const isExpanded = expandedDirectories.has(group.directory);
-                          const visibleConvs = isExpanded ? activeConvs : activeConvs.slice(0, 3);
-                          const remaining = activeConvs.length - visibleConvs.length;
-                          return activeConvs.length > 0 ? (
-                            <>
-                              {visibleConvs.map((id) => (
-                                <ConversationRow
-                                  variant="sidebar"
-                                  key={id}
-                                  id={id}
-                                  active={id === activeConversationId}
-                                  folder="hidden"
-                                  onDone={onDone}
-                                />
-                              ))}
-                              {activeConvs.length > 3 && (
-                                <button
-                                  type="button"
-                                  className="show-more-btn ui-muted"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setExpandedDirectories((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has(group.directory)) next.delete(group.directory);
-                                      else next.add(group.directory);
-                                      return next;
-                                    });
-                                  }}
-                                >
-                                  {isExpanded ? 'show less' : `show ${remaining} more`}
-                                </button>
-                              )}
-                            </>
-                          ) : (
-                            <div className="folder-group-all-done ui-muted">
-                              All conversations marked done
-                            </div>
-                          );
-                        })()}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {(() => {
-              const olderActive = olderIds;
-              if (olderActive.length === 0) return null;
-              const isOlderExpanded = expandedDirectories.has('__older__');
-              const visibleOlder = isOlderExpanded ? olderActive : olderActive.slice(0, 3);
-              const remainingOlder = olderActive.length - visibleOlder.length;
               return (
-                <div className="sidebar-section">
-                  <div className="sidebar-section-header ui-muted">Older</div>
-                  {visibleOlder.map((id) => (
-                    <ConversationRow
-                      variant="sidebar"
-                      key={id}
-                      id={id}
-                      active={id === activeConversationId}
-                      folder="badge"
-                      onDone={onDone}
-                    />
-                  ))}
-                  {olderActive.length > 3 && (
+                <div key={group.directory} className="folder-group">
+                  <div
+                    className="folder-group-header ui-control ui-row sidebar-project-divider"
+                    onClick={() => toggleGalleryCollapsed(group.directory)}
+                    style={{ borderLeftColor: projectColor }}
+                  >
+                    <SidebarFolderIcon />
+                    <span className="folder-group-name ui-truncate" title={group.directory}>
+                      {dirDisplay}
+                    </span>
+                    <span className="sidebar-project-rule" aria-hidden="true" />
                     <button
                       type="button"
-                      className="show-more-btn ui-muted"
-                      onClick={() => {
-                        setExpandedDirectories((prev) => {
-                          const next = new Set(prev);
-                          if (next.has('__older__')) next.delete('__older__');
-                          else next.add('__older__');
-                          return next;
-                        });
+                      className="folder-group-add-btn ui-control ui-row"
+                      aria-label={`Search in ${dirDisplay}`}
+                      title={`Search in ${dirDisplay}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSearchFilterDir(group.directory);
+                        setShowSearch(true);
                       }}
                     >
-                      {isOlderExpanded ? 'show less' : `show ${remainingOlder} more`}
+                      <svg
+                        role="img"
+                        aria-hidden="true"
+                        width="10"
+                        height="10"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                      >
+                        <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
+                        <line
+                          x1="11"
+                          y1="11"
+                          x2="14.5"
+                          y2="14.5"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                        />
+                      </svg>
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      className="folder-group-add-btn ui-control ui-row"
+                      title={`New conversation in ${dirDisplay}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPicker({ t: 'chosen', path: group.directory });
+                      }}
+                    >
+                      +
+                    </button>
+                    <FolderRunningStatus count={runningCount} />
+                    <span className="folder-group-count ui-muted">{activeConvs.length || ''}</span>
+                  </div>
+                  {!isCollapsed &&
+                    (activeConvs.length > 0 ? (
+                      <SidebarRows
+                        ids={activeConvs}
+                        expanded={expanded.has(group.directory)}
+                        onToggle={() => toggleExpanded(group.directory)}
+                        activeId={activeConversationId}
+                        folder="hidden"
+                        onDone={onDone}
+                      />
+                    ) : (
+                      <div className="folder-group-all-done ui-muted">
+                        All conversations marked done
+                      </div>
+                    ))}
                 </div>
               );
-            })()}
-          </>
-        }
+            })}
+          </div>
+        )}
+
+        {olderIds.length > 0 && (
+          <div className="sidebar-section">
+            <div className="sidebar-section-header ui-muted">Older</div>
+            <SidebarRows
+              ids={olderIds}
+              expanded={expanded.has('__older__')}
+              onToggle={() => toggleExpanded('__older__')}
+              activeId={activeConversationId}
+              folder="badge"
+              onDone={onDone}
+            />
+          </div>
+        )}
       </div>
       <button
         type="button"
@@ -833,49 +729,89 @@ function SidebarBuddyActions({ item }: { item: BuddySidebarItemData }) {
 }
 
 function BuddyRunningStatus({ item }: { item: BuddySidebarItemData }) {
-  const backgroundPath = buddyTabPath(item.buddyId, 'background');
+  const link = (to: string, count: number, kind: string, hint: string, icon: string) => (
+    <Link
+      to={to}
+      className={`ui-inline-row${count ? ' sidebar-buddy-running-active' : ''}`}
+      aria-label={`${count} ${kind} running for ${item.buddyName}`}
+      title={`${count} ${kind} running${hint}`}
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        aria-hidden="true"
+      >
+        <path d={icon} />
+      </svg>
+      {count}
+    </Link>
+  );
   return (
     <span className="sidebar-buddy-running ui-inline-row ui-muted">
-      <Link
-        to={buddyTabPath(item.buddyId, 'conversations')}
-        className={item.foregroundRunningCount ? 'sidebar-buddy-running-active' : ''}
-        aria-label={`${item.foregroundRunningCount} foreground conversations running for ${item.buddyName}`}
-        title={`${item.foregroundRunningCount} foreground conversations running`}
-      >
-        <svg
-          width="12"
-          height="12"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          aria-hidden="true"
-        >
-          <path d="M4 4h16v12H9l-5 4V4Z" />
-        </svg>
-        {item.foregroundRunningCount}
-      </Link>
+      {link(
+        buddyTabPath(item.buddyId, 'conversations'),
+        item.foregroundRunningCount,
+        'foreground conversations',
+        '',
+        'M4 4h16v12H9l-5 4V4Z'
+      )}
       <span aria-hidden="true">/</span>
-      <Link
-        to={backgroundPath}
-        className={item.backgroundRunningCount ? 'sidebar-buddy-running-active' : ''}
-        aria-label={`${item.backgroundRunningCount} background tasks running for ${item.buddyName}`}
-        title={`${item.backgroundRunningCount} background tasks running · View background conversations`}
-      >
-        <svg
-          width="12"
-          height="12"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          aria-hidden="true"
-        >
-          <path d="M4 16H2V2h14v2M7 7h15v15H7Z" />
-        </svg>
-        {item.backgroundRunningCount}
-      </Link>
+      {link(
+        buddyTabPath(item.buddyId, 'background'),
+        item.backgroundRunningCount,
+        'background tasks',
+        ' · View background conversations',
+        'M4 16H2V2h14v2M7 7h15v15H7Z'
+      )}
     </span>
+  );
+}
+
+// The first three rows of a list, then a show more/less toggle.
+function SidebarRows({
+  ids,
+  expanded,
+  onToggle,
+  activeId,
+  folder,
+  onDone,
+}: {
+  ids: readonly string[];
+  expanded: boolean;
+  onToggle: () => void;
+  activeId: string | null;
+  folder: 'badge' | 'hidden';
+  onDone: RowDoneHandler;
+}) {
+  return (
+    <>
+      {(expanded ? ids : ids.slice(0, 3)).map((id) => (
+        <ConversationRow
+          variant="sidebar"
+          key={id}
+          id={id}
+          active={id === activeId}
+          folder={folder}
+          onDone={onDone}
+        />
+      ))}
+      {ids.length > 3 && (
+        <button
+          type="button"
+          className="show-more-btn ui-muted"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggle();
+          }}
+        >
+          {expanded ? 'show less' : `show ${ids.length - 3} more`}
+        </button>
+      )}
+    </>
   );
 }
 

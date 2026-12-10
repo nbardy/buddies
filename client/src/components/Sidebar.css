@@ -1,7 +1,3 @@
-/* =============================================================================
-   Sidebar.css - Sidebar Styles (Solarized Dark Theme)
-   ============================================================================= */
-
 /* Sidebar uses --bg-base (darkest usable bg) so conversation cards
    on --bg-card visually pop as elevated surfaces. */
 .sidebar {
@@ -10,8 +6,6 @@
   width: 280px;
   background: var(--pane-base);
   border-right: 1px solid var(--border-strong);
-  display: flex;
-  flex-direction: column;
 }
 
 .sidebar-header {
@@ -21,7 +15,6 @@
   padding: var(--sp-4) var(--sp-5);
   border-bottom: 1px solid var(--border-emphasis);
   gap: var(--sp-4);
-  background: transparent;
 }
 
 .sidebar-actions {
@@ -32,18 +25,21 @@
   align-items: center;
 }
 
+.sidebar-search-field,
+.sidebar-new-btn {
+  height: 26px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: 500 11px / 1 var(--font-mono);
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
 /* Universal search field — input-like pill, searches all (chats/buddies) */
 .sidebar-search-field {
   gap: var(--sp-3);
   min-width: 0;
-  height: 26px;
   padding: 0 var(--sp-4);
-  background: transparent;
-  color: var(--text-secondary);
-  font: 500 11px / 1 var(--font-mono);
   letter-spacing: 0.02em;
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
 
 .sidebar-search-field:hover,
@@ -86,13 +82,8 @@
 .sidebar-new-btn {
   justify-content: center;
   gap: var(--sp-2);
-  height: 26px;
   padding: 0 var(--sp-5);
-  background: transparent;
-  color: var(--text-secondary);
-  font: 600 11px / 1 var(--font-mono);
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  font-weight: 600;
 }
 
 .sidebar-new-btn:hover,
@@ -139,8 +130,6 @@
   margin-bottom: 8px;
 }
 
-/* View mode toggle: grouped vs list */
-
 .status-dot.connected {
   background: var(--accent-success);
 }
@@ -180,12 +169,16 @@
   text-align: left;
 }
 
-.folder-group-name-button {
+.folder-group-name-button,
+.sidebar-project-toggle {
   padding: 0;
   border: 0;
   background: transparent;
   color: inherit;
   font: inherit;
+}
+
+.folder-group-name-button {
   text-align: left;
 }
 
@@ -229,8 +222,6 @@
 
 .sidebar-project-link,
 .sidebar-project-toggle {
-  display: flex;
-  align-items: center;
   min-width: 0;
   color: inherit;
   font: inherit;
@@ -255,9 +246,6 @@
 .sidebar-project-toggle {
   flex: 1;
   gap: var(--sp-3);
-  padding: 0;
-  border: 0;
-  background: transparent;
 }
 
 .sidebar-project-chevron {
@@ -266,8 +254,6 @@
   font-size: var(--fs-3);
   text-align: center;
 }
-
-/* Count pushed to far right so it aligns vertically with parent Buddies count */
 
 .folder-group-header--buddy {
   --sidebar-row-hover: color-mix(in srgb, var(--text-emphasis) 5%, transparent);
@@ -330,11 +316,15 @@
 /* DM + Wake: hidden until the row is hovered or focused, then take their
    width after the running counts (the name ellipsizes a little further).
    z-index lifts them above .sidebar-buddy-row-link, the row's click overlay. */
-.sidebar-buddy-actions {
+.sidebar-buddy-actions,
+.sidebar-buddy-wake {
   position: relative;
   z-index: 2;
-  display: none;
   flex: none;
+}
+
+.sidebar-buddy-actions {
+  display: none;
   gap: var(--sp-1);
   margin-left: 4px;
 }
@@ -371,9 +361,6 @@
 }
 
 .sidebar-buddy-wake {
-  position: relative;
-  z-index: 2;
-  flex: none;
   margin-left: 6px;
 }
 
@@ -392,8 +379,6 @@ a.sidebar-buddy-wake-done {
 }
 
 .sidebar-buddy-running a {
-  display: inline-flex;
-  align-items: center;
   gap: var(--sp-1);
   min-height: 24px;
   color: inherit;
@@ -434,10 +419,6 @@ a.sidebar-buddy-wake-done {
 .folder-group-header:focus-within .folder-group-add-btn {
   opacity: 1;
 }
-
-/* =============================================================================
-   Grouped View — folder sections with collapsible headers
-   ============================================================================= */
 
 .sidebar-section + .sidebar-section {
   margin-top: var(--sp-5);

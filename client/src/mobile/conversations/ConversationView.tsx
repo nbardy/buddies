@@ -74,7 +74,7 @@ function CopyThreadButton({ conversation }: { conversation: OpenConversation }) 
   return (
     <button
       type="button"
-      className="mobile-chat__action"
+      className="mobile-chat__action ui-card"
       onClick={copy}
       title={label}
       aria-label={label}
@@ -91,7 +91,7 @@ function ForkButton({ conversation }: { conversation: OpenConversation }) {
   return (
     <button
       type="button"
-      className="mobile-chat__action"
+      className="mobile-chat__action ui-card"
       title="Fork into a new thread (soft handoff — carries the transcript as a draft)"
       onClick={() => {
         const forkedId = forkConversation(conversation);
@@ -256,7 +256,7 @@ export function ConversationView({
       pendingCreation.state.tag === 'rejected' ? pendingCreation.state.message : null;
     const pendingDir = shortenHomePath(workingDirectory);
     return (
-      <div className="mobile-chat">
+      <div className="mobile-chat ui-stack">
         <div className="mobile-chat__header ui-stack">
           <div className="mobile-chat__titlebar ui-row">
             <BackArrow backTo={backTo} onBack={onBack} />
@@ -319,7 +319,7 @@ export function ConversationView({
 
   if (!detailsLoaded || !detail) {
     return (
-      <div className="mobile-chat">
+      <div className="mobile-chat ui-stack">
         <div className="mobile-chat__header ui-stack">
           <div className="mobile-chat__titlebar ui-row">
             <BackArrow backTo={backTo} onBack={onBack} />
@@ -350,7 +350,7 @@ export function ConversationView({
   const hasThreadContext = unifiedSubAgents.length > 0 || !!conversation.resumedFrom;
 
   return (
-    <div className="mobile-chat">
+    <div className="mobile-chat ui-stack">
       <div className="mobile-chat__header ui-stack">
         <div className="mobile-chat__titlebar ui-row">
           <BackArrow backTo={backTo} onBack={onBack} />
@@ -424,7 +424,7 @@ export function ConversationView({
         {firstShownGroup > 0 && (
           <button
             type="button"
-            className="mobile-chat__load-earlier ui-muted"
+            className="mobile-chat__load-earlier ui-card ui-muted"
             onClick={showEarlierGroups}
           >
             Show {Math.min(firstShownGroup, MOBILE_GROUP_PAGE)} earlier ({firstShownGroup} hidden)
@@ -456,7 +456,7 @@ export function ConversationView({
           <div className="mobile-chat__thinking">Thinking…</div>
         )}
         {showTyping && (
-          <div className="mobile-chat__typing" aria-live="polite">
+          <div className="mobile-chat__typing ui-inline-row" aria-live="polite">
             <span className="mobile-chat__typing-dot" />
             <span className="mobile-chat__typing-dot" />
             <span className="mobile-chat__typing-dot" />

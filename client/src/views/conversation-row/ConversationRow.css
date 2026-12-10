@@ -116,9 +116,6 @@
   font-size: var(--fs-3);
   line-height: 1.4;
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .conversation-row__sep {
@@ -264,21 +261,6 @@
 .conversation-row__meta {
   flex: none;
   gap: var(--sp-3);
-}
-
-.conversation-row__badge {
-  padding: var(--sp-1) var(--sp-3);
-  background: var(--bg-raised-2);
-  font-size: var(--fs-1);
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.conversation-row__badge--accent {
-  border-color: transparent;
-  background: var(--accent);
-  color: var(--text-on-accent);
 }
 
 .conversation-row__preview {

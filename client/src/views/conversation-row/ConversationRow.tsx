@@ -160,7 +160,7 @@ function SidebarRow({
             {FOLDER_LABEL[conv.kind.t](facts.folderName)}
           </span>
         )}
-        <span className="conversation-row__title">{conv.label}</span>
+        <span className="conversation-row__title ui-truncate">{conv.label}</span>
         <span className="conversation-row__sep ui-muted" aria-hidden="true">
           —
         </span>
@@ -270,12 +270,8 @@ function ListRow({
           {facts.folderName}
         </span>
         <span className="conversation-row__meta ui-row">
-          {conv.done && <span className="conversation-row__badge ui-card ui-muted">Done</span>}
-          {facts.unread && (
-            <span className="conversation-row__badge conversation-row__badge--accent ui-card">
-              New
-            </span>
-          )}
+          {conv.done && <span className="ui-badge ui-card ui-muted">Done</span>}
+          {facts.unread && <span className="ui-badge ui-badge--accent ui-card">New</span>}
           <span className="conversation-row__time ui-muted">{facts.timeAgo}</span>
           <StatusDot status={facts.status} />
         </span>

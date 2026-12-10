@@ -194,7 +194,7 @@ export function UsagePanel({ onClose }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="usage-panel ui-stack">
+      <div className="usage-panel ui-card ui-stack">
         <div className="usage-panel-header ui-row">
           <h2>Usage</h2>
           <button type="button" className="close-btn ui-control ui-row ui-muted" onClick={onClose}>
@@ -219,7 +219,7 @@ export function UsagePanel({ onClose }: Props) {
           ) : (
             <>
               {/* Provider toggle */}
-              <div className="usage-tab-row">
+              <div className="usage-tab-row ui-card">
                 {(['all', ...providerTabs] as ProviderTab[]).map((t) => (
                   <button
                     key={t}
@@ -242,19 +242,19 @@ export function UsagePanel({ onClose }: Props) {
 
               {/* Token + cost summary */}
               <div className="usage-stats-row">
-                <div className="usage-token-stat ui-stack">
+                <div className="usage-token-stat ui-card ui-stack">
                   <span className="usage-token-value">{formatCost(data.totalCostUsd)}</span>
                   <span className="usage-token-label ui-muted">est. cost ({days}d)</span>
                 </div>
-                <div className="usage-token-stat ui-stack">
+                <div className="usage-token-stat ui-card ui-stack">
                   <span className="usage-token-value">{formatTokens(data.totalInputTokens)}</span>
                   <span className="usage-token-label ui-muted">input</span>
                 </div>
-                <div className="usage-token-stat ui-stack">
+                <div className="usage-token-stat ui-card ui-stack">
                   <span className="usage-token-value">{formatTokens(data.totalOutputTokens)}</span>
                   <span className="usage-token-label ui-muted">output</span>
                 </div>
-                <div className="usage-token-stat ui-stack">
+                <div className="usage-token-stat ui-card ui-stack">
                   <span className="usage-token-value">{data.totalSessions}</span>
                   <span className="usage-token-label ui-muted">sessions</span>
                 </div>

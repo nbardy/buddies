@@ -444,7 +444,7 @@ export function Chat({ id }: { id: string }) {
     <div className={`chat-view ui-stack${isDragActive ? ' drag-active' : ''}`} {...getRootProps()}>
       <input {...getInputProps()} />
       {isDragActive && (
-        <div className="dropzone-overlay ui-row">
+        <div className="dropzone-overlay ui-row ui-card">
           <div className="dropzone-overlay-content ui-stack">
             <span className="dropzone-overlay-icon">&#x1F4CE;</span>
             <span className="dropzone-overlay-text">Drop files here</span>
@@ -538,7 +538,7 @@ export function Chat({ id }: { id: string }) {
           )}
           <button
             type="button"
-            className="fork-thread-btn"
+            className="fork-thread-btn ui-row ui-control ui-muted"
             onClick={handleForkThread}
             title="Fork into a new thread (soft handoff — paste/draft context, not CLI --fork)"
           >
@@ -546,7 +546,7 @@ export function Chat({ id }: { id: string }) {
           </button>
           <button
             type="button"
-            className={`copy-thread-btn${threadCopied ? ' copied' : ''}`}
+            className={`copy-thread-btn ui-row ui-control ui-muted${threadCopied ? ' copied' : ''}`}
             onClick={handleCopyThread}
             title="Copy full thread"
           >
@@ -575,7 +575,7 @@ export function Chat({ id }: { id: string }) {
       </div>
 
       {unifiedSubAgents.length > 0 && (
-        <div className="thread-context">
+        <div className="thread-context ui-stack">
           <SubAgentPanel presentation="tree" subAgents={unifiedSubAgents} />
         </div>
       )}
@@ -673,7 +673,7 @@ export function Chat({ id }: { id: string }) {
           />
         )}
         {currentMessage && (
-          <div className="current-message-indicator ui-row">
+          <div className="current-message-indicator ui-row ui-card">
             <span className="current-message-label">Current message</span>
             <span className="current-message-content ui-truncate">{currentMessage.content}</span>
           </div>
@@ -690,12 +690,12 @@ export function Chat({ id }: { id: string }) {
         />
 
         {submissionError && (
-          <div className="submission-error" role="alert">
+          <div className="submission-error ui-card" role="alert">
             {submissionError}
           </div>
         )}
 
-        <div className="input-wrapper ui-row">
+        <div className="input-wrapper ui-row ui-card">
           <textarea
             ref={textareaRef}
             data-conversation-input="true"
@@ -725,7 +725,7 @@ export function Chat({ id }: { id: string }) {
             </button>
             <button
               type="button"
-              className="save-prompt-btn"
+              className="save-prompt-btn ui-row ui-control"
               onClick={handleSavePrompt}
               title="Save prompt (Ctrl+P to recall)"
               disabled={!hasInput}

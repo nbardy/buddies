@@ -117,7 +117,7 @@ export function EmptyState({ icon = '∅', title, message, actionLabel, onAction
       {title ? <h2 className="mobile-empty__title">{title}</h2> : null}
       <p className="mobile-empty__message">{message}</p>
       {actionLabel && onAction ? (
-        <button type="button" className="mobile-empty__cta" onClick={onAction}>
+        <button type="button" className="mobile-empty__cta ui-card" onClick={onAction}>
           {actionLabel}
         </button>
       ) : null}

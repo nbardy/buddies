@@ -72,8 +72,6 @@
    turn.started, before any provider output. Without this the bubble is a
    blank "Assistant" header for the whole silent phase. */
 .chat-response-working {
-  display: flex;
-  align-items: center;
   gap: var(--sp-4);
   padding: var(--sp-2) 0;
   color: var(--text-secondary);
@@ -96,22 +94,17 @@
   padding-inline: var(--sp-7);
 }
 
-/* System / loop marker messages — use derived --bg-system-message tint */
-.message.system .message-content {
+/* System / loop marker and error messages: a tinted left rule, no box. */
+.message.system .message-content,
+.message.error .message-content {
   background: transparent;
   border: none;
   border-left: 2px solid color-mix(in srgb, var(--warning-dim) 40%, transparent);
   padding: var(--sp-4) 0 var(--sp-4) var(--sp-7);
-  margin-left: 0;
 }
 
-/* Error messages — use derived --bg-error-message tint */
 .message.error .message-content {
-  background: transparent;
-  border: none;
-  border-left: 2px solid color-mix(in srgb, var(--danger-dim) 40%, transparent);
-  padding: var(--sp-4) 0 var(--sp-4) var(--sp-7);
-  margin-left: 0;
+  border-left-color: color-mix(in srgb, var(--danger-dim) 40%, transparent);
 }
 
 .typing-dot {
@@ -143,13 +136,8 @@
   }
 }
 
-/* =============================================================================
-   MARKDOWN STYLING
-   - Supports GitHub Flavored Markdown (GFM): tables, strikethrough, task lists
-   - Uses highlight.js for syntax highlighting (solarized-dark theme)
-   ============================================================================= */
+/* Markdown: GFM tables, strikethrough, task lists; highlight.js for code. */
 
-/* Headings */
 .message-content h1,
 .message-content h2,
 .message-content h3,
@@ -162,31 +150,38 @@
   line-height: 1.3;
 }
 
+.message-content h1,
+.message-content h2 {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 .message-content h1 {
   font-size: 1.5em;
-  border-bottom: 1px solid var(--border-subtle);
   padding-bottom: var(--sp-4);
 }
+
 .message-content h2 {
   font-size: 1.3em;
-  border-bottom: 1px solid var(--border-subtle);
   padding-bottom: var(--sp-3);
 }
+
 .message-content h3 {
   font-size: 1.15em;
 }
+
 .message-content h4 {
   font-size: 1.05em;
 }
+
 .message-content h5 {
   font-size: 1em;
 }
+
 .message-content h6 {
   font-size: 0.95em;
   color: var(--text-secondary);
 }
 
-/* Paragraphs */
 .message-content p {
   margin: 8px 0;
 }
@@ -199,7 +194,6 @@
   margin-top: 2px;
 }
 
-/* Inline code */
 .message-content code {
   background: color-mix(in srgb, var(--queue) 12%, transparent);
   padding: var(--sp-1) var(--sp-3);
@@ -269,7 +263,8 @@
 
 /* CopyButton ships a 14px glyph for the code-block variant; the inline message
    action wants a lighter one. Overrides the SVG's width/height attributes. */
-.message-action-btn svg {
+.message-action-btn svg,
+.message-footer-copy svg {
   width: 12px;
   height: 12px;
 }
@@ -323,7 +318,6 @@
   padding: 0;
 }
 
-/* Tables (GFM) */
 .message-content table {
   border-collapse: collapse;
   width: 100%;
@@ -340,8 +334,6 @@
 
 .message-content th {
   background: var(--bg-panel);
-  color: var(--text-emphasis);
-  font-weight: 600;
 }
 
 .message-content tr:nth-child(even) {
@@ -352,7 +344,6 @@
   background: color-mix(in srgb, var(--bg-content) 50%, transparent);
 }
 
-/* Lists */
 .message-content ul,
 .message-content ol {
   margin: 8px 0;
@@ -372,7 +363,6 @@
   margin: 4px 0;
 }
 
-/* Task lists (GFM) */
 .message-content ul.contains-task-list {
   list-style: none;
   padding-left: 0;
@@ -390,19 +380,11 @@
   cursor: default;
 }
 
-/* Strikethrough (GFM) */
 .message-content del {
   color: var(--text-muted);
   text-decoration: line-through;
 }
 
-/* Strong / Bold */
-.message-content strong {
-  color: var(--text-emphasis);
-  font-weight: 600;
-}
-
-/* Emphasis / Italic */
 .message-content em {
   font-style: italic;
   color: var(--warning);
@@ -422,7 +404,6 @@
   color: var(--ai-bright);
 }
 
-/* Blockquotes */
 .message-content blockquote {
   border-left: 4px solid var(--accent-primary);
   margin: 12px 0;
@@ -435,14 +416,12 @@
   margin: 4px 0;
 }
 
-/* Horizontal rules */
 .message-content hr {
   border: none;
   border-top: 1px solid var(--border-subtle);
   margin: 16px 0;
 }
 
-/* Images */
 .message-content img {
   max-width: 100%;
   height: auto;
@@ -450,20 +429,24 @@
   margin: 8px 0;
 }
 
-/* Definition lists */
 .message-content dl {
   margin: 8px 0;
 }
 
 .message-content dt {
-  font-weight: 600;
-  color: var(--text-emphasis);
   margin-top: 8px;
 }
 
 .message-content dd {
   margin-left: 24px;
+}
+
+.message-content :is(strong, dt, dd, th) {
   color: var(--text-emphasis);
+}
+
+.message-content :is(strong, dt, th) {
+  font-weight: 600;
 }
 
 /* ---- presentation="footer" (touch) ----
@@ -490,11 +473,6 @@
   white-space: nowrap;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-}
-
-.message-footer-copy svg {
-  width: 12px;
-  height: 12px;
 }
 
 .message-footer-copy:active {

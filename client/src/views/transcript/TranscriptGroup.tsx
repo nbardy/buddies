@@ -211,7 +211,7 @@ function AssistantResponseBlock({
       <div className="message-role assistant">Assistant</div>
       <div className="chat-response-parts">
         {showWorking && (
-          <div className="chat-response-working" aria-live="polite">
+          <div className="chat-response-working ui-row" aria-live="polite">
             <span>Thinking…</span>
             <span className="typing-dot" aria-hidden="true" />
             <span className="typing-dot" aria-hidden="true" />

@@ -244,7 +244,7 @@ export function ComposerMobile({
           </div>
         ) : null}
         {composerShowTyping && !composerTurnDiagnostics ? (
-          <div className="mobile-composer__typing" aria-live="polite">
+          <div className="mobile-composer__typing ui-inline-row" aria-live="polite">
             <span className="mobile-composer__typing-dot" />
             <span className="mobile-composer__typing-dot" />
             <span className="mobile-composer__typing-dot" />
@@ -268,8 +268,8 @@ export function ComposerMobile({
         <div
           className={
             disabled
-              ? 'mobile-composer__box mobile-composer__box--disabled'
-              : 'mobile-composer__box'
+              ? 'mobile-composer__box ui-stack mobile-composer__box--disabled'
+              : 'mobile-composer__box ui-stack'
           }
         >
           <textarea
@@ -296,7 +296,7 @@ export function ComposerMobile({
             className="mobile-composer__input"
             aria-label="Message"
           />
-          <div className="mobile-composer__actions">
+          <div className="mobile-composer__actions ui-row">
             <details className="mobile-composer__tools">
               <summary aria-label="Composer tools">+</summary>
               <div
@@ -312,7 +312,7 @@ export function ComposerMobile({
                   type="button"
                   onClick={handleSavePrompt}
                   disabled={disabled || !hasText}
-                  className="mobile-composer__btn mobile-composer__btn--save"
+                  className="mobile-composer__btn ui-inline-row mobile-composer__btn--save"
                   aria-label="Save prompt"
                   title="Save prompt (prompt palette: Ctrl+P)"
                 >
@@ -325,7 +325,7 @@ export function ComposerMobile({
                   type="button"
                   onClick={openPalette}
                   disabled={disabled}
-                  className="mobile-composer__btn mobile-composer__btn--palette"
+                  className="mobile-composer__btn ui-inline-row mobile-composer__btn--palette"
                   aria-label="Open prompt palette"
                   title="Prompt palette (Ctrl+P)"
                 >
@@ -338,7 +338,7 @@ export function ComposerMobile({
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={disabled || isUploading}
-                  className="mobile-composer__btn mobile-composer__btn--attach"
+                  className="mobile-composer__btn ui-inline-row mobile-composer__btn--attach"
                   aria-label="Attach files"
                   title="Attach files"
                 >

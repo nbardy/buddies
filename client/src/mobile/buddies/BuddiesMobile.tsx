@@ -115,7 +115,7 @@ export function BuddiesMobile() {
             placeholder="Search buddies…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            className="mobile-search__input"
+            className="mobile-search__input ui-card"
             aria-label="Search buddies or projects"
             autoComplete="off"
             spellCheck={false}
@@ -136,15 +136,17 @@ export function BuddiesMobile() {
               {group.entries.map((entry) => (
                 <li key={entry.buddy.id}>
                   <Link
-                    className="mobile-buddy-card"
+                    className="mobile-buddy-card ui-row"
                     to={`/buddies/${encodeURIComponent(entry.buddy.id)}`}
                   >
                     <span className="mobile-buddy-card__avatar" aria-hidden="true">
                       {initials(entry.buddy.name)}
                     </span>
-                    <span className="mobile-buddy-card__identity">
+                    <span className="mobile-buddy-card__identity ui-stack">
                       <strong className="mobile-buddy-card__name">{entry.buddy.name}</strong>
-                      <span className="mobile-buddy-card__role">{entry.buddy.role}</span>
+                      <span className="mobile-buddy-card__role ui-truncate">
+                        {entry.buddy.role}
+                      </span>
                       {entry.reports.length > 0 && (
                         <span className="mobile-buddy-card__activity">
                           {entry.reports.length} {entry.reports.length === 1 ? 'report' : 'reports'}

@@ -15,14 +15,18 @@
   box-shadow: var(--elev-5);
 }
 
-.close-btn {
+.close-btn,
+.palette-delete-btn {
   justify-content: center;
-  width: 32px;
-  height: 32px;
   background: transparent;
   border: none;
-  font-size: var(--fs-8);
   transition: all 0.15s;
+}
+
+.close-btn {
+  width: 32px;
+  height: 32px;
+  font-size: var(--fs-8);
 }
 
 .close-btn:hover,
@@ -42,14 +46,14 @@
 
 /* ─── Left: palette list ─── */
 
-.palette-list {
+.palette-list,
+.section-group {
   gap: var(--sp-3);
-  min-width: 200px;
-  overflow-y: auto;
 }
 
-.palette-option-row {
-  gap: var(--sp-1);
+.palette-list {
+  min-width: 200px;
+  overflow-y: auto;
 }
 
 .palette-option-row .palette-option {
@@ -58,14 +62,10 @@
 }
 
 .palette-delete-btn {
-  justify-content: center;
   width: 24px;
   height: 24px;
-  background: transparent;
-  border: none;
   font-size: var(--fs-6);
   opacity: 0;
-  transition: all 0.15s;
   flex-shrink: 0;
 }
 
@@ -97,7 +97,9 @@
 }
 
 /* Mini swatches: show all 8 accents as a strip */
-.palette-swatches {
+.palette-option-row,
+.palette-swatches,
+.strip-swatches {
   display: flex;
   gap: var(--sp-1);
 }
@@ -183,10 +185,6 @@
   gap: var(--sp-6);
 }
 
-.preview-message {
-  gap: var(--sp-2);
-}
-
 .preview-role {
   font-size: var(--fs-2);
   font-weight: 600;
@@ -214,10 +212,6 @@
 
 /* ─── Section groups (accent families, bg, text, etc.) ─── */
 
-.section-group {
-  gap: var(--sp-3);
-}
-
 .section-title {
   font-size: var(--fs-3);
   font-weight: 600;
@@ -232,6 +226,7 @@
 
 /* ─── Accent strips: dim → base → bright → glow per color ─── */
 
+.preview-message,
 .accent-strips {
   gap: var(--sp-2);
 }
@@ -250,8 +245,6 @@
 }
 
 .strip-swatches {
-  display: flex;
-  gap: var(--sp-1);
   flex: 1;
 }
 
@@ -347,11 +340,6 @@
   border-color: var(--accent-primary);
 }
 
-.ai-chat-input:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .ai-chat-input::placeholder {
   color: var(--text-muted);
 }
@@ -377,6 +365,7 @@
   opacity: 0.9;
 }
 
+.ai-chat-input:disabled,
 .ai-submit-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
