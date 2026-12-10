@@ -207,6 +207,6 @@ test('expedition exposes manager actions but never launch', () => {
     asList(action.anyOf)
       .map((v) => ((v as Obj).properties as Obj).do)
       .map((v) => (v as Obj).const),
-    ['propose', 'list', 'status', 'continue', 'stop', 'rewrite']
+    ['propose', 'list', 'status', 'abort', 'continue', 'stop', 'rewrite']
   );
 });
