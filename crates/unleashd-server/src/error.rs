@@ -18,7 +18,7 @@ pub enum ApiError {
     Forbidden(String),
     #[error("{0}")]
     NotFound(String),
-    #[error("{0}")]
+    #[error("{message}")]
     Conflict { code: String, message: String },
     #[error("{0}")]
     Internal(String),
@@ -67,7 +67,7 @@ impl ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),
             },
             Self::Records(e) => match e {
-                RecordsError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
+                RecordsError::Invalid(..) => (StatusCode::BAD_REQUEST, "invalid"),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "records_error"),
             },
             Self::Ingest(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ingest_error"),

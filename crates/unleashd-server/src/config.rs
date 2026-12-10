@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 /// Explicit opt-in for running Buddies against a non-default store (tests only).
 pub const BUDDY_EXECUTION_ENV: &str = "UNLEASHD_BUDDY_EXECUTION";
 
-/// Foreground Buddy turn deadline (never derived from lease).
-pub const TURN_MAX_RUNTIME_MS: u64 = 10 * 60 * 1000;
-/// Background Buddy turn deadline.
-pub const BUDDY_BACKGROUND_TURN_MS: u64 = 10 * 60 * 1000;
+/// Foreground Buddy turn deadline (24h, never derived from lease — see `server/src/constants/timeouts.ts`).
+pub const TURN_MAX_RUNTIME_MS: u64 = 24 * 60 * 60 * 1000;
+/// Background Buddy turn deadline (0 = no absolute cutoff; bridge/idle watchdogs and lease still apply).
+pub const BUDDY_BACKGROUND_TURN_MS: u64 = 0;
 /// 5-minute lease heartbeat — strictly separate from turn deadlines.
 pub const BUDDY_RUN_LEASE_MS: u64 = 5 * 60 * 1000;
-/// Runner backstop poll interval (wake-on-write handles normal traffic).
-pub const BUDDY_RUNNER_BACKSTOP_MS: u64 = 30 * 1000;
+/// Runner backstop poll interval (5s; wake-on-write handles normal traffic).
+pub const BUDDY_RUNNER_BACKSTOP_MS: u64 = 5 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {

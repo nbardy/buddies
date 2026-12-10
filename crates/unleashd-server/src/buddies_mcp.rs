@@ -649,11 +649,19 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
     let (sent, channel, receipt, mentioned) = state
         .buddies_write(move |s| {
             let channel = s.open_channel(&actor, target.clone())?;
+            let (body, resolved_ids) =
+                crate::buddies_mentions::resolve_post_mentions(s, &channel.workspace_id, &body)?;
             // A `{request, to}` message's receipt is its only delivery: it wakes no mention.
             let mentioned = match target {
                 ChannelRef::Request { .. } => Vec::new(),
                 ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => {
-                    crate::buddies_mentions::compute_wakes(&channel, &actor, kind, &body)
+                    crate::buddies_mentions::compute_wakes(
+                        &channel,
+                        &actor,
+                        kind,
+                        &body,
+                        &resolved_ids,
+                    )
                 }
             };
             let mentions = mentioned.iter().map(|id| Mention { buddy_id: id.clone(), config: None }).collect();
