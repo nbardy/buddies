@@ -9,29 +9,14 @@ import { MCP_SERVER_NAME } from './mcp';
 import type { CompletedBuddyTurn, MemoryReviewer } from './memory-review';
 import type { LeaseRenewal, Runner } from './runner';
 
-/**
- * The narrow interface BuddyTurnPolicy (buddies/turn-policy.ts) calls for one Buddy turn.
- * Everything Buddy-specific a turn needs goes through here: the briefing, run admission, the one
- * MCP server (an HTTP spec carrying a fresh per-turn grant), settle, and the post-turn hook.
- */
+/** The narrow interface BuddyTurnPolicy (turn-policy.ts) calls for everything Buddy-specific. */
 export interface BuddyPolicyPort {
-  /** The briefing composed for this context right before its turn (synchronous; see briefing.ts). */
   currentBriefing(context: BuddyContext): ResolvedBuddyConversation;
-  /**
-   * A queued owner message becomes a `chat` run carrying `body` (its text and provenance), named
-   * by the message id. The runner claims it when the Buddy has a slot and hands it to the
-   * conversation; nothing polls. Idempotent per message id.
-   */
+  /** A queued owner message becomes a `chat` run named by the message id (idempotent). */
   queueChat(context: BuddyContext, conversationId: string, turnId: string, body: string): void;
   promoteChat(turnId: string): void;
   cancelChat(turnId: string): void;
-  /**
-   * The MCP servers of one turn: one server, one fresh grant. `owner` is true only for an
-   * owner-authored input (B1); it is the one thing that makes the principal the Owner. A grant
-   * is issued whole, so there is no issue order to keep (T08 had to issue the Buddy grant before
-   * the owner grant because issuing revoked the conversation's earlier grants). `subscribes`:
-   * where the turn's posts subscribe (grants.ts `Subscribes`).
-   */
+  /** One server, one fresh grant. `owner` only for an owner-authored input (B1). */
   mcpServers(turn: {
     context: BuddyContext;
     conversationId: string;
@@ -42,17 +27,12 @@ export interface BuddyPolicyPort {
   builderMcpServers(conversationId: string): TurnTools;
   /** The turn's holder is alive: push its run's lease forward (Pattern: lease-heartbeat). */
   renewLease(runId: string, leaseToken: string): Promise<LeaseRenewal>;
-  /** This turn executes `runId`: every claim passes it to the gate, which renews it first, until the release. */
+  /** This turn executes `runId`: the claim gate renews it first, until the release. */
   hold(runId: string, leaseToken: string): () => void;
-  /**
-   * A run's turn ended, an owner chat's or a runner-owned one: its completion step (none for a
-   * chat), then its settle, which also revokes the run's grants. Resolves once the settle landed
-   * or the run had already ended (lease_lost); rejects on a transient failure.
-   */
+  /** Settle a run (revoking its grants); resolves once landed or already ended (lease_lost). */
   finishRun(runId: string, leaseToken: string, outcome: ExecutionOutcome): Promise<void>;
   revoke(conversationId: string): void;
-  /** After a successful turn: memory review (only for a role that has one: grants.ts
-   * REVIEWS_MEMORY; the turn policy asks only for those). */
+  /** After a successful turn whose role reviews memory (grants.ts REVIEWS_MEMORY). */
   afterTurn(turn: CompletedBuddyTurn): void;
 }
 
@@ -75,45 +55,32 @@ export function createBuddyPolicyPort(deps: {
   spec(grant: TurnGrant): McpServerSpec;
   steering(): SteeringEndpoint;
 }): BuddyPolicyPort {
-  const { runner, grants, briefings } = deps;
-  // A chat's deadline is its run's `deadline`, set at claim from this budget. A chat deadline
-  // shorter than the turn budget (a 600 s claim lease) killed healthy owner chats on 2026-09-10;
-  // refuse to build that. The lease is a separate, short heartbeat since 2026-10-01 and is
-  // deliberately NOT checked here. Guard: buddies-v2.test.ts.
+  const { runner, grants } = deps;
+  // A chat deadline shorter than the turn budget (a 600 s claim lease) killed healthy owner chats
+  // on 2026-09-10. The lease is a separate heartbeat and is NOT checked here. Guard: buddies-v2.
   if (runner.chatDeadlineMs < TURN_MAX_RUNTIME_MS)
     throw new Error(`Buddy chat deadline ${runner.chatDeadlineMs} ms < TURN_MAX_RUNTIME_MS`);
+  // A new turn's grant replaces whatever this conversation still held.
+  const tools = (conversationId: string, grant: TurnGrant, owner = false): TurnTools => {
+    if (owner) grants.promoteToOwner(conversationId);
+    return { servers: { [MCP_SERVER_NAME]: deps.spec(grant) }, grant: grants.record(grant.token) };
+  };
   return {
-    currentBriefing: (context) => briefings.current(context),
-    queueChat: (context, conversationId, turnId, body) =>
-      runner.queueChat(context, conversationId, turnId, body),
+    currentBriefing: (context) => deps.briefings.current(context),
+    queueChat: (...args) => runner.queueChat(...args),
     promoteChat: (turnId) => runner.promoteChat(turnId),
     cancelChat: (turnId) => runner.cancelChat(turnId),
     mcpServers({ context, conversationId, owner, subscribes, hooks }) {
-      // A new turn's grant replaces whatever this conversation still held.
       grants.revokeConversation(conversationId);
-      const grant = grants.issueBuddy({
-        role: 'worker',
-        buddyId: context.buddyId,
-        workspaceId: context.workspaceId,
-        conversationId,
-        runId: context.coordinationRunId ?? null,
-        subscribes,
-        hooks,
-      });
-      if (owner) grants.promoteToOwner(conversationId);
-      return {
-        servers: { [MCP_SERVER_NAME]: deps.spec(grant) },
-        grant: grants.record(grant.token),
-        steering: deps.steering(),
-      };
+      const { buddyId, workspaceId, coordinationRunId } = context;
+      const runId = coordinationRunId ?? null;
+      const issued = { role: 'worker', buddyId, workspaceId, conversationId, runId } as const;
+      const grant = grants.issueBuddy({ ...issued, subscribes, hooks });
+      return { ...tools(conversationId, grant, owner), steering: deps.steering() };
     },
     builderMcpServers(conversationId) {
       grants.revokeConversation(conversationId);
-      const grant = grants.issueBuilder(conversationId);
-      return {
-        servers: { [MCP_SERVER_NAME]: deps.spec(grant) },
-        grant: grants.record(grant.token),
-      };
+      return tools(conversationId, grants.issueBuilder(conversationId));
     },
     renewLease: (runId, leaseToken) => runner.renew(runId, leaseToken),
     hold: (runId, leaseToken) => runner.hold(runId, leaseToken),
