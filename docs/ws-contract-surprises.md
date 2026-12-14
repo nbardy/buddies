@@ -1,5 +1,11 @@
 # WebSocket contract notes
 
+> **Cutover note (2026-12-14).** The server is now the native Rust `unleashd-server`
+> (`crates/unleashd-server`, see [AGENTS.md](../AGENTS.md) code map); the Node implementation named by
+> the `server/src/...` and `server/test/...` paths below was deleted in 1f40427. The reasoning and
+> incident history here still holds; for the code, read the Rust module named in the code map, or
+> recover the old file with `git show 1f40427^:<path>`. Not yet rewritten.
+
 The wire contract is defined in [shared schemas](../shared/src/index.ts).
 [Conversation WebSocket handlers](../server/src/transport/conversation-websocket.ts)
 apply commands; the client's single `handleMessage` dispatcher in

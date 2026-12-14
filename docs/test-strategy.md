@@ -3,7 +3,8 @@
 (Moved out of AGENTS.md to keep startup context small.)
 
 For Buddy memory reviewer prompt/tool changes, use the
-[memory curation benchmark runbook](../server/test/fixtures/memory-curation/README.md).
+memory curation benchmark runbook (`server/test/fixtures/memory-curation/README.md`, deleted with
+the Node server in 1f40427; recover with `git show 1f40427^:server/test/fixtures/memory-curation/README.md`).
 It separates live semantic evaluation from deterministic boundary tests and links
 the fixed cases, historical scores, prompt snapshots and preserved traces.
 
@@ -27,7 +28,7 @@ the fixed cases, historical scores, prompt snapshots and preserved traces.
 
 ### Preserve lifecycle and hydration authority
 
-- `server/src/lifecycle/shutdown.ts` is the only process-lifecycle and mutation
+- (Node era; `server/src/lifecycle/shutdown.ts`, deleted in 1f40427) was the only process-lifecycle and mutation
   admission authority. The dev watcher requests reloads; it never owns, adopts,
   or transfers provider processes.
 - A source reload remains pending and fully available while seeking an idle
@@ -74,32 +75,26 @@ Two gotchas, both already handled by `pnpm test:client`:
 If you want exactly three tests:
 1. `agent-cli-tool` command contract regression (Gemini + Codex resume + stream flags)
 2. `loadAllConversations/pollForChanges` fixture test
-3. `test/api.test.js` create/reconcile path normalization test
+3. `test/api.test.js` create/reconcile path normalization test (deleted in 1f40427; the e2e suite in `test/e2e` replaces it)
 
 ### Server feedback budgets (2026-10-08)
 
-- `pnpm test:server:fast`: seven explicit protocol/configuration/creation/startup/crash-checker
-  files (29 tests). Development feedback only; real backend crash/lease/socket proofs are in full.
-- `pnpm test:server`: every server test file as its own process, from a pool of
-  `os.availableParallelism()` slots (`UNLEASHD_TEST_CONCURRENCY=N`, 1–64). The long integration
-  files run as shards (`SHARDS` in `tools/test-server.mjs`; `server/test/fixtures/shard.ts`
-  registers every N-th top-level test under `UNLEASHD_TEST_SHARD=i/N`), each with a cap on how
-  many run at once. Each process gets a private `TMPDIR` (linked to the shared tsx cache, or
-  every process compiles the server cold) removed when it exits; a unit still running after
-  `UNLEASHD_TEST_UNIT_TIMEOUT_MS` (10 min) is killed and reported. Bare names pick files:
-  `node tools/test-server.mjs expeditions run-lease`. A test in a sharded file must build its own
-  fixture and never depend on an earlier top-level test. `--slow` adds opt-in files (none today).
-- Load lessons (2026-11-02, a shared machine at load 20–90): wall time there is dominated by
-  process start-up and subprocess latency, not CPU. More concurrent shards of one file made it
-  slower and flaky (nine shards of the since-retired oompa-mcp file failed together; three passed), hence the `live` caps.
-  Never write an executable per fixture: macOS assesses each new executable on first exec,
-  serially machine-wide (the retired oompa-mcp file learned this with its stub CLI). Liveness waits
-  are budgets, not measurements; size them for a loaded machine.
-- `pnpm test:server:stress`: the same full coverage with the relay's actual 55 s default and a
-  10 s outage. Normal mode uses a 1.5 s hold only in the no-backend timeout case; successful
-  outage/restart cases retain their 55 s hold. Lease tests use injected lease/heartbeat/idle
-  budgets, real backend SIGSTOP/SIGCONT, and multiple complete lease periods.
-- `TSX_DISABLE_CACHE=1 pnpm test:server[:fast]` measures cold TypeScript transforms. This does
+- `pnpm test:rust`: `cargo test -p unleashd-server`, the native server's own tests. Run it through
+  `agent-build`, never bare, on a shared machine.
+- `pnpm test:server`: every `server/test/*.test.ts` file as its own process, from a pool of
+  `os.availableParallelism()` slots (`UNLEASHD_TEST_CONCURRENCY=N`, 1-64). Three files remain: the
+  expedition host (`expedition`, `expedition-call`) and `rust-server-smoke` (boots the debug
+  binary; skipped when it is not built, so the script builds it first). Each process gets a
+  private `TMPDIR` (linked to the shared tsx cache) removed when it exits; a unit still running
+  after `UNLEASHD_TEST_UNIT_TIMEOUT_MS` (10 min) is killed and reported. Bare names pick files:
+  `node tools/test-server.mjs expedition`; a name that is no file throws. Until 2026-12-14 the
+  runner kept `--fast`, `--slow`, `SHARDS` and `UNLEASHD_TEST_REAL_TIME` for Node-era files; with
+  those files gone `--fast` ran zero tests and exited 0.
+- Load lessons (2026-11-02, a shared machine at load 20-90): wall time there is dominated by
+  process start-up and subprocess latency, not CPU. Never write an executable per fixture: macOS
+  assesses each new executable on first exec, serially machine-wide. Liveness waits are budgets,
+  not measurements; size them for a loaded machine.
+- `TSX_DISABLE_CACHE=1 pnpm test:server` measures cold TypeScript transforms. This does
   not evict OS caches, reinstall dependencies, or force an addon rebuild. `pnpm run bootstrap`
   prepares a worktree first; addons rebuild only when their own input key misses.
 

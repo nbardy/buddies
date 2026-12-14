@@ -18,8 +18,6 @@
     "errors:list": "pnpm exec tsx tools/error-log.ts",
     "probe:expeditions": "node tools/expedition-probes.mjs",
     "token-audit": "pnpm exec tsx tools/token-audit.ts",
-    "perf:audit": "pnpm exec tsx tools/perf-audit.ts",
-    "perf:profile": "pnpm exec tsx tools/perf-profile.ts",
     "local-domain:setup": "sudo bash tools/setup-domain.sh install",
     "local-domain:remove": "sudo bash tools/setup-domain.sh remove",
     "build": "node tools/dev-supervisor.mjs --task build",
@@ -29,10 +27,9 @@
     "typecheck:reference": "node tools/typecheck.mjs --reference",
     "typecheck:cross-check": "node tools/typecheck.mjs --cross-check",
     "check": "node tools/check.mjs",
-    "test": "pnpm typecheck && pnpm test:package && pnpm test:server && pnpm test:client && pnpm test:dev-supervisor && pnpm test:tools && pnpm test:cli && pnpm test:api",
+    "test": "pnpm typecheck && pnpm test:package && pnpm test:rust && pnpm test:server && pnpm test:client && pnpm test:dev-supervisor && pnpm test:tools && pnpm test:cli",
     "test:server": "node tools/ensure-rust-server.mjs && node tools/test-server.mjs",
-    "test:server:fast": "node tools/ensure-rust-server.mjs && node tools/test-server.mjs --fast",
-    "test:server:stress": "UNLEASHD_TEST_REAL_TIME=1 pnpm test:server",
+    "test:rust": "cargo test --manifest-path crates/Cargo.toml -p unleashd-server",
     "test:client": "pnpm exec tsx --tsconfig client/tsconfig.test.json --test client/test/*.test.ts client/test/*.test.tsx",
     "screenshot:mobile": "node tools/screenshot-mobile.mjs",
     "screenshots": "node tools/screenshots.mjs",
@@ -40,7 +37,6 @@
     "test:desktop": "pnpm exec tsx --test desktop/test/*.test.ts && node --test tools/desktop-source.test.mjs tools/desktop-source-git.test.mjs tools/desktop-source-install.test.mjs",
     "test:tools": "node --test tools/ensure-agent-cli.test.mjs tools/typecheck.test.mjs tools/diagnostics.test.mjs tools/preflight.test.mjs tools/lib/pixel-diff.test.mjs tools/ensure-addons.test.mjs tools/agent-build.test.mjs tools/screenshots.test.mjs",
     "test:cli": "pnpm --dir vendor/agent-cli-tool test",
-    "test:api": "node test/api.test.js",
     "test:package": "pnpm build && node test/package-smoke.js",
     "sub:latest": "git submodule update --remote --merge vendor/agent-cli-tool && git -C vendor/agent-cli-tool log --oneline -1",
     "check:catalog": "pnpm --filter @unleashd/shared check:catalog",
@@ -51,9 +47,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
-    "json-schema-to-typescript": "^15.0.4",
+    "express": "^4.18.2",
     "tsrs": "0.23.0-ts7.1.0-beta",
-    "tsx": "^4.23.15"
+    "ws": "^8.14.2"
   },
   "bin": {
     "unleashd": "./bin/unleashd.js",
@@ -64,26 +60,23 @@
     "bin",
     "tools/preflight.mjs",
     "tools/agent-build.mjs",
+    "tools/ensure-rust-server.mjs",
     "vendor/agent-build",
-    "server/dist",
-    "server/relay",
+    "server/src/expedition",
+    "server/src/providers",
+    "crates/target/release/unleashd-server",
     "client/dist"
   ],
   "bundledDependencies": [
     "@nbardy/agent-cli",
-    "@unleashd/buddies-core",
     "@unleashd/shared"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
     "@nbardy/agent-cli": "workspace:0.1.1",
-    "@unleashd/buddies-core": "workspace:0.1.0",
     "@unleashd/shared": "workspace:1.0.0",
-    "compression": "^1.8.1",
-    "express": "^4.18.2",
-    "multer": "^2.0.2",
-    "uuid": "^13.0.0",
-    "ws": "^8.14.2",
-    "zod": "^3.24.0"
+    "ajv": "^8.20.0",
+    "tsx": "^4.23.15",
+    "zod": "^3.24.0",
+    "zod-to-json-schema": "^3.25.2"
   }
 }

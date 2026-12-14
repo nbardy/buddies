@@ -18,7 +18,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBootRecorder, perfDirectory } from './boot-phases.mjs';
+import { createBootRecorder } from './boot-phases.mjs';
 import { ensureClientBuild, watchClientBuild } from './client-build.mjs';
 import { startBackend, startCompiler, startVite } from './dev-runtime.mjs';
 import { LOCAL_DOMAIN_ENV, detectLocalDomain } from './local-domain.mjs';
@@ -67,20 +67,22 @@ function pnpm(...args) {
 export function taskPlan(task, env = process.env) {
   const buildShared = pnpm('--filter', '@unleashd/shared', 'build');
   const buildCli = pnpm('--dir', 'vendor/agent-cli-tool', 'build');
-  // Both napi addons, from the shared build cache when any worktree has built
-  // these exact sources (tools/ensure-addons.mjs; cargo runs only on a miss).
-  // After that the backend runner re-ensures a crate when one of its sources is saved.
-  const ensureAddons = { command: process.execPath, args: ['tools/ensure-addons.mjs'] };
+  // The native server. Debug for dev (the backend runner rebuilds it when a Rust source is saved,
+  // tools/watch-server.mjs); release for `build`, which `pnpm start` and the desktop app run.
+  // The napi addons are not built here: nothing loads them at runtime (they only generate the
+  // committed index.d.ts type files; `pnpm addons` regenerates those).
   const ensureRust = { command: process.execPath, args: ['tools/ensure-rust-server.mjs'] };
+  const ensureRustRelease = {
+    command: process.execPath,
+    args: ['tools/ensure-rust-server.mjs', '--release'],
+  };
   switch (task) {
     case 'build':
       return {
         steps: [
           buildShared,
           buildCli,
-          ensureAddons,
-          ensureRust,
-          pnpm('--filter', '@unleashd/server', 'build'),
+          ensureRustRelease,
           pnpm('--filter', '@unleashd/client', 'build'),
         ],
         services: [],
@@ -88,9 +90,7 @@ export function taskPlan(task, env = process.env) {
     case 'dev-server':
       return {
         steps:
-          env.UNLEASHD_DEV_PREBUILT === '1'
-            ? [ensureAddons, ensureRust]
-            : [buildShared, buildCli, ensureAddons, ensureRust],
+          env.UNLEASHD_DEV_PREBUILT === '1' ? [ensureRust] : [buildShared, buildCli, ensureRust],
         // The client bundle builds beside the backend, never before it (tools/client-build.mjs).
         services: env.UNLEASHD_DEV_PREBUILT === '1' ? ['backend'] : ['client-build', 'backend'],
       };
@@ -98,7 +98,7 @@ export function taskPlan(task, env = process.env) {
       return { steps: [buildShared], services: ['vite'] };
     case 'dev':
       return {
-        steps: [ensureAddons, ensureRust],
+        steps: [ensureRust],
         services: ['compilers', 'client-build', 'backend', 'vite'],
       };
     default:
@@ -268,7 +268,7 @@ function sleep(milliseconds) {
 // process twice, 0.1-0.2 ms apart (measured 2026-10-01). Counting the relay as a second press
 // escalated every single Ctrl+C to SIGKILL of the backend, skipping its graceful shutdown.
 // A repeat inside this window is the relay; a human second press is far slower.
-// Guard: server/test/ctrl-c-adoption.test.ts ("one Ctrl+C ... exits gracefully").
+// Node-era guard server/test/ctrl-c-adoption.test.ts ("one Ctrl+C ... exits gracefully") was deleted in 1f40427.
 const RELAYED_SIGNAL_MS = 250;
 
 /** Press = First ⊕ Relay (the same press, relayed) ⊕ Again (a real second press). */
@@ -417,11 +417,6 @@ async function runServices(services, boot, recordBackend = () => {}) {
           PORT: String(process.env.PORT ?? DEV_API_PORT),
           UNLEASHD_BOOT_ID: boot.bootId,
         },
-        // UNLEASHD_CPU_PROF=1: a .cpuprofile per backend process, written at its exit.
-        nodeArgs:
-          process.env.UNLEASHD_CPU_PROF === '1'
-            ? ['--cpu-prof', `--cpu-prof-dir=${path.join(perfDirectory(), 'profiles')}`]
-            : [],
         onSpawn: recordBackend,
         onReady: () => {
           if (readyRecorded) return;
@@ -456,7 +451,7 @@ export async function runTask({ task, replace }) {
     const boot = createBootRecorder();
     const stepsStartedAt = performance.now();
     const code = await runSteps(plan.steps, runtime.recordChild);
-    boot.phase('addons', performance.now() - stepsStartedAt, { exitCode: code });
+    boot.phase('steps', performance.now() - stepsStartedAt, { exitCode: code });
     if (code !== 0) return code;
     return await runServices(plan.services, boot, runtime.recordBackend);
   } finally {

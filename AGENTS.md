@@ -34,22 +34,26 @@ shared/src/index.ts                → shared exports + WS Zod schemas/types (pr
 shared/src/conversation.ts         → list row / detail / message page / RowPatch (the wire model)
 shared/src/conversation-config.ts   → canonical selection intent, patches, resolution
 shared/src/provider-catalog.ts      → provider identities + catalog schemas
-server/src/server.ts               → application composition and startup
-server/src/conversations/runtime.ts → Conversation: record + queue + runner + kind policy
-server/src/turns/*                 → TurnQueue, TurnRunner (event fold), TurnWatchdog, TurnPolicy
-server/src/conversations/config-{service,records}.ts → durable configuration and revisions
-                                     (records: Rust ConversationRecords store, own SQLite file)
-server/src/transport/conversation-websocket.ts → WS command routing
-server/src/observability/error-journal.ts → durable grouped server/client failures
-server/src/ingest/*                → transcripts + list from the Rust ingest addon; runtimes
-server/src/auth/*                  → shared-secret gate (policy/gate/express)
-server/src/providers/*             → provider registry + catalog service (models from the generated catalog)
-server/src/buddies/*               → Buddy server over the crate: grants, mcp (one HTTP
-                                     endpoint, 13 tools), runner, channels, routes,
-                                     briefing, memory-review, policy-port (T08 seam)
-crates/unleashd-buddies/           → Buddies core (Rust, napi-rs addon): schema,
-                                     authorize, posts/docs/tasks/runs
-crates/unleashd-ingest/            → transcript ingest + conversation records (Rust addon)
+crates/unleashd-server/            → THE server: native Rust binary (axum), the only backend
+  src/lib.rs, main.rs, config.rs   → composition, startup, env/CLI config, copied-store gate
+  src/conversations.rs             → Conversation: record + queue + runner + kind policy, config
+                                     resolution, execution adoption at boot
+  src/turns.rs                     → turn queue/runner (event fold), watchdog, deadlines
+  src/ws.rs, events.rs             → WS command routing and row patches (protocol v3/v4)
+  src/http_core.rs                 → REST routes, error journal, static client, upstream status
+  src/auth.rs                      → shared-secret gate (policy, session cookie, pairing)
+  src/catalog.rs                   → provider catalog (models from the generated catalog)
+  src/buddies_*.rs                 → Buddy server over the crate: routes, mcp (one HTTP
+                                     endpoint), runner, channels, mentions, policy
+server/src/expedition/             → the remaining TypeScript server code: the expedition host
+                                     (one plan child, replay loop, runTurn calls); the Rust Buddy
+                                     tool shells out to `bin/expedition.mjs`
+server/src/{auth,providers}/       → TS leftovers still imported: auth policy/login page used by
+                                     client/vite.config.ts, providers/pricing.ts
+crates/unleashd-buddies/           → Buddies core (Rust library; its napi addon only generates the
+                                     committed index.d.ts that shared/ imports types from):
+                                     schema, authorize, posts/docs/tasks/runs
+crates/unleashd-ingest/            → transcript ingest + conversation records (Rust; same napi note)
 vendor/agent-cli-tool/             → GIT SUBMODULE: canonical request → argv →
                                      process → unified event stream. Thin wrapper;
                                      harness differences live at its edges only.
@@ -57,7 +61,6 @@ client/src/atoms/*                 → jotai atoms, derived views, WS actions
 client/src/components/{Sidebar,Chat,ConversationConfigPicker}.tsx → main desktop UI
 client/src/mobile/*                → mobile view tree (second shell, same core)
 client/src/atoms/ui.ts             → device-local UI prefs + NEW-badge seen indexes
-server/src/expedition/             → one plan child, replay loop, runTurn calls, Buddy manager and owner routes
 shared/src/expedition.ts           → proposal and view types
 client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in both shells
 ```
@@ -92,9 +95,9 @@ client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in
   view's device tweak is a colocated `[data-device="mobile"] .x` rule.
   Gates: `bash tools/check-client-invariants.sh`.
 - One WS bridge (`App.tsx`), one `handleMessage` spine — never a second.
-- Auth gate stays FIRST in the Express chain and the WS stays `noServer` +
-  explicit `upgrade` handler. `new WebSocketServer({ server })` accepts every
-  upgrade before app code runs and republishes the whole command channel.
+- Auth gate stays FIRST in the axum router (layer order in `http_core.rs`) and the WS upgrade
+  goes through the same gate. The Node-era incident: `new WebSocketServer({ server })` accepted every
+  upgrade before app code ran and republished the whole command channel.
   Same for the Vite dev server: Connect middleware never sees `upgrade`, so
   the HMR socket needs its own `prependListener('upgrade')` gate.
 - Provider-bespoke values (effort levels etc.) pass through verbatim as
@@ -138,7 +141,7 @@ client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in
   nothing sweeps runs at boot. Never make the lease the deadline's length again:
   with a 24 h lease, dead holders' runs stayed `running` for up to 9.5 h
   (2026-09-30). Never derive a deadline from the lease, either: that was the
-  09-10 incident. Guard: `server/test/run-lease.test.ts`.
+  09-10 incident. Node-era guard `server/test/run-lease.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
 
 - A new name must buy a new capability (global rule 3). On any surface a Buddy, a leader or the
   owner writes against (an expedition plan file, a tool's input, a config file), the writer
@@ -150,7 +153,7 @@ client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in
   think the design could be simpler?", "let the model write promise code"), down to one import
   (2026-11-11, a82cfba). What survived shows the test: `x.ask` and `x.checkin` do what the language
   cannot (wait on the owner, wake the leader), and `step({...})` exists only because the type
-  checker needs it. The Buddy tool's description (`server/src/expedition/tool.ts`) lists the whole
+  checker needs it. The Buddy tool's description (`server/src/expedition/author.ts` and `crates/unleashd-server/src/buddies_mcp.rs`) lists the whole
   surface and is sent on every Buddy turn: a change that makes it longer states the capability it
   buys.
 - Structural patterns live in `docs/patterns.md` (one store + one index,
@@ -195,7 +198,6 @@ requirements to rebuild omitted machinery.
 | Direct reports: owner-granted staffing, relationships, retirement, threat model | `product/buddies/PLANNING_SUB_BUDDIES.md` |
 | Buddy memory: soul, working and long-term docs, capture (notes are agent_notes files) | `product/buddies/PLANNING_MEMORY.md` |
 | Channels: owner posts, @mention replies, threads, markdown media, Task chips | `product/buddies/CHANNEL_CONVERSATIONS_2026-09-23.md` |
-| Memory reviewer benchmark: rerun, grade, extend, historical evidence (read before changing reviewer prompts/tools) | [Memory curation benchmark](server/test/fixtures/memory-curation/README.md) |
 | New provider integration protocol | `docs/agent_client_spec.md` |
 
 ## Expedition examples
@@ -243,9 +245,10 @@ DISABLED on any backend whose `UNLEASHD_BUDDIES_DB`, `BUDDIES_HOME` or
 `UNLEASHD_DATA_DIR` is set to a non-default path (log: `[buddies] Execution
 disabled`), so a copy serves its data and launches nothing. Set
 `UNLEASHD_BUDDY_EXECUTION=1` only for tests that need Buddies to run on temp
-stores (`run-lease`, `ctrl-c-adoption`); never on a copy of the live stores. The
+stores (the Rust tests); never on a copy of the live stores. The
 incident (2026-09-30: 5 real codex workers from a copied DB) and the gate:
-`server/src/buddies/execution-gate.ts`, guard `server/test/copied-store-guard.test.ts`.
+`ServerConfig::from_env` in `crates/unleashd-server/src/config.rs`, Node-era guard
+`server/test/copied-store-guard.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
 
 ```bash
 pnpm screenshots                              # every client screen × every size
@@ -322,7 +325,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
 - Every server start bootstraps the install's own checkout as the "unleashd"
   Buddy workspace with an #upstream channel, Product Dev and the Upstream
   Release Manager, and fetch-checks upstream `main` every 6 hours
-  (`server/src/upstream/`). The checkout is the MAIN worktree
+  (`upstream_check` in `crates/unleashd-server/src/http_core.rs`). The checkout is the MAIN worktree
   (`git worktree list`), never `--show-toplevel`: servers run from agent
   worktrees against the live ~/.buddies, and each would otherwise register
   its own workspace and hire its own pair. The check only fetches; the merge
@@ -332,7 +335,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   at boot, before the Buddy runner recovers anything (docs/turn-lifecycle.md#execution-adoption).
   Only an explicit Stop kills a turn, so never "fix" a stuck restart by stopping turns in
   `shutdown.ts`, and never delete a journal of a live process: its conversation and run are
-  then orphaned. Guard: `server/test/execution-adoption.test.ts` (real backend SIGKILLed mid-turn).
+  then orphaned. Node-era guard `server/test/execution-adoption.test.ts` (real backend SIGKILLed mid-turn) (deleted with the Node server in 1f40427, not yet ported to Rust).
 - Every SQLite open sets `checkpoint_fullfsync = ON`: macOS `fsync()` skips the drive
   cache, and a hard power-off on 2026-09-30 tore a checkpoint in
   `~/.agent-viewer/observability/turn-attempts.sqlite` ("database disk image is
@@ -342,7 +345,15 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   `corrupt_store_is_quarantined_and_replaced` in `crates/unleashd-ingest/src/attempts.rs`.
   Authoritative stores (records, buddies) are never auto-replaced.
 - Client CSS G8 ratchet runs in `tools/check-client-invariants.sh` (CI).
-- Performance: run `pnpm perf:audit` before hunting a regression. It summarizes `~/.agent-viewer/observability/perf/` (`boot.jsonl` phases per bootId from supervisor + backend, `stalls.jsonl`, and `profiles.jsonl` + `profiles/`: the continuous profiler's 30 s windows that held a busy stall >=500ms, with their top functions, `routes.jsonl` per-minute p50/p90/max) plus data growth and machine load, into `output/perf-audit/<ts>.md`. Check machine load and swap first: 2026-09-25 and 2026-10-23 were both mostly an oversubscribed machine. Capture a profile with `pnpm perf:profile` (gated `POST /api/debug/profile`) or `UNLEASHD_CPU_PROF=1 pnpm dev`. Never add boot work without a boot phase, never spawn synchronously (`execFileSync`/`spawnSync`) on the event loop (2026-10-23: a per-second `ps` per execution held 74% of the main thread; guard `vendor/agent-cli-tool/test/journal-no-sync-spawn.test.ts`), and never label-less timers (wrap with `labelled(name, fn)` from `server/src/observability/event-loop-stall.ts`; the label follows the work's async continuations, so a stall reads `timer x`, `timer x (async)` or `unlabelled`). The V8 profiler has one owner, `observability/cpu-profiler.ts`; never open a second inspector profile. Details: `docs/error-journal.md`.
+- Performance: check machine load and swap first: 2026-09-25 and 2026-10-23 were both mostly an
+  oversubscribed machine. The dev supervisor writes boot phases (`boot.jsonl`) under
+  `~/.agent-viewer/observability/perf/` (`tools/boot-phases.mjs`); never add boot work without a
+  boot phase. Never spawn synchronously (`execFileSync`/`spawnSync`, `std::process` on a tokio
+  worker) on a hot loop (2026-10-23: a per-second `ps` per execution held 74% of the Node main
+  thread; guard `vendor/agent-cli-tool/test/journal-no-sync-spawn.test.ts`). The Node-era tools
+  `pnpm perf:audit`, `pnpm perf:profile`, the event-loop stall monitor and the continuous CPU
+  profiler were deleted with the Node server (1f40427) and have no Rust replacement yet; profile
+  the binary with `sample`/Instruments. Error details: `docs/error-journal.md`.
 - Inspect unresolved operational failures with `pnpm errors:list`; do not read or
   mutate the JSONL journal directly. Its configured location and capture policy
   are documented in `docs/error-journal.md`.
@@ -395,8 +406,8 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   less memory (server test config: 5.0-9.5 s / 700 MB -> 0.9-1.4 s / 490 MB,
   interleaved A/B at load 25-55, 2026-11-10). TS 7 removed
   `moduleResolution: "node"` (node10, error TS5108): CommonJS configs use
-  `bundler`, which kept the emitted `server/dist` and `shared/dist` JS
-  identical. It defaults `types` to `[]`, so a config that needs Node globals
+  `bundler`, which kept the emitted `shared/dist` JS identical
+  (it also kept the Node server's `server/dist`, which no longer exists). It defaults `types` to `[]`, so a config that needs Node globals
   lists `"types": ["node"]`. It has NO JavaScript compiler API (`require
   ('typescript')` exports only the version) and no `bin/tsc` export subpath:
   find the launcher with `tscLauncher()` (`tools/lib/tsc.mjs`). The dev
@@ -413,7 +424,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   editor to it (no `.vscode`, no `tsdk`).
 - A second dev runtime runs beside the live one on other ports:
   `UNLEASHD_DEV_CLIENT_PORT` / `UNLEASHD_DEV_API_PORT` (default 7489/7499,
-  `server/src/dev-ports.ts`). Prove a dev-runtime change with temp stores
+  `server/src/dev-ports.ts`, still read by `client/vite.config.ts`). Prove a dev-runtime change with temp stores
   (`UNLEASHD_DATA_DIR`, `UNLEASHD_BUDDIES_DB`, `BUDDIES_HOME`, which also disable
   Buddy execution) and `UNLEASHD_CHECKOUT_ROOT` at a non-git temp dir, so the
   upstream check never fetches in the main checkout.
@@ -508,7 +519,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   holds its POSIX locks, and on 2026-09-30 it did not: `sqlite3` runs 5.8 s and 0.6 s
   before two SIGBUS deaths of the backend. Inside the backend process, nothing but the
   owning addon may open a store file, not even to read bytes: see
-  `docs/patterns.md#store-descriptor-isolation` (guard `server/test/sqlite-locks.test.ts`).
+  `docs/patterns.md#store-descriptor-isolation` (Node-era guard `server/test/sqlite-locks.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust)).
 - Never run the Buddies package CLI (`bin/buddies.js`, from `~/git/buddies` or a
   package worktree) without `BUDDIES_HOME=<tmpdir>`. It ignores unknown flags —
   `buddies init --db /tmp/x.sqlite` opened the LIVE `~/.buddies/buddies.sqlite`
@@ -517,15 +528,17 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   failed on the new NOT NULL column until the app was vendored and restarted,
   and a v32 build refuses to open a v33 database at all (`CURRENT_SCHEMA_VERSION`
   ceiling). Package tests are safe: they set `BUDDIES_HOME` themselves.
-- The server's Buddies are the crate (`@unleashd/buddies-core`) over the NEW-schema
+- The server's Buddies are the crate (`unleashd-buddies`) over the NEW-schema
   DB: `UNLEASHD_BUDDIES_DB`, default `~/.buddies/buddies-v3.sqlite`. It is never the
   v33 `~/.buddies/buddies.sqlite`; a missing file while the v33 one exists fails every
-  Buddy call with the import command, never an empty DB over it (`buddiesLocation` in
-  `server/src/buddies/core.ts`). A first-time install (neither file) gets an empty DB. `pnpm addons`
-  (also run by `pnpm run bootstrap`, `pnpm dev`, `pnpm build`, `test:server`) makes both
-  addons match their sources from the shared build cache, running cargo only on
-  a miss; `pnpm --dir crates/<c> run build` forces a build. Restart the backend
-  after a Rust change. Deploy sequence: crate README "Deploy".
+  Buddy call with the import command, never an empty DB over it (Node-era `buddiesLocation` in
+  `server/src/buddies/core.ts`; the Rust server opens `buddies-v3.sqlite` in `config.rs`). A first-time install (neither file) gets an empty DB. `pnpm dev` rebuilds and restarts
+  the Rust server by itself when a crate source is saved (`tools/watch-server.mjs`); `pnpm start`
+  and the desktop app run the RELEASE binary, which `pnpm build` makes and `bin/unleashd.js`
+  refreshes when a crate is newer (`tools/ensure-rust-server.mjs`). Set `CARGO_TARGET_DIR` to share
+  one target dir across worktrees. `pnpm addons` (also run by `pnpm run bootstrap`) still builds
+  the napi addons, whose only product is the committed `crates/*/index.d.ts`; nothing loads them
+  at runtime. Deploy sequence: crate README "Deploy".
 - Build cache: a lane that changes no Rust never runs rustc. The key is the
   crate's own inputs only (docs/patterns.md#build-cache), so one-time tools
   live in their own crates (the v33/records import CLIs did, until deleted after the 2026-09-27 swap);
@@ -533,8 +546,8 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   back into an addon crate. Worktree setup is `pnpm run bootstrap`, which initializes
   an empty `vendor/agent-cli-tool` submodule before installing. Never run
   `pnpm setup`: that is a pnpm BUILTIN which edits `~/.zshrc` (it did, 2026-09-26).
-- The Buddy MCP endpoint (`server/src/buddies/mcp.ts`) listens on its OWN loopback
-  port. Never mount it on the gated Express app: a turn's bearer is not the owner
+- The Buddy MCP endpoint (`crates/unleashd-server/src/buddies_mcp.rs`) listens on its OWN loopback
+  port. Never mount it on the gated app router: a turn's bearer is not the owner
   secret, and the owner secret must never reach a turn. Each turn's grant is
   revoked at settle (the token is readable by the agent's shell).
 - Workspace registration keeps folder history and Git-root history plus repo-relative folder
@@ -543,7 +556,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   Ambiguous missing matches fail instead of merging teams. Existing workspaces acquire history on
   their next registration; folders already missing before that cannot be inferred. Turns use the
   newest registered folder that exists. There is no workspace move/fold route or MCP tool.
-  Guards: `server/test/workspace-registration.test.ts`; failed-spawn handling stays in agent-cli.
+  Node-era guard `server/test/workspace-registration.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust); failed-spawn handling stays in agent-cli.
 - Add a dependency from the repo root with a filter (`pnpm add <pkg> --filter @unleashd/server`),
   then run `pnpm install --frozen-lockfile` and `pnpm typecheck`. On 2026-11-10 an install
   during a `pnpm --dir server add ...` session left `client/node_modules/vite` a dangling symlink,
@@ -554,8 +567,8 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   five `node_modules`). So the root `--filter` form is the convention, not the proven fix: the
   frozen install and typecheck after it are what catch a broken tree.
   Chain the push after the checks with `&&`, never `;`.
-- When source is broken, `server/dist/*.js` (and `shared/dist/`) is the oracle
-  for what the code did before it broke — check it before git archaeology.
+- When source is broken, `shared/dist/` (and `crates/target/*/unleashd-server`, the last good
+  binary) is the oracle for what the code did before it broke — check it before git archaeology.
 - The formatter is **biome** (`pnpm format`, `pnpm lint:fix`; config in
   `biome.json` — single quotes, width 100). There is no prettier config, so
   `npx prettier --write` fetches prettier with ITS defaults and reformats
@@ -648,22 +661,21 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   protocol (or none: pre-v3 code) with `PROTOCOL_MISMATCH_CLOSE_CODE` 4426. A
   current tab then shows "The app was updated — reload"; a pre-v3 tab cannot
   reload itself and only shows "disconnected", so reload open tabs after a
-  protocol swap. Guard: `server/test/websocket-lifecycle.test.ts`.
+  protocol swap. Node-era guard `server/test/websocket-lifecycle.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
 - Protocol v3 (T09): `hello`/`rows` carry list rows only (`ConversationRow`,
   ~200 B each); detail (config, queue, sub-agents, latest turn) is
   `GET /api/conversations/:id`; bodies page from
-  `GET /api/conversations/:id/messages?afterSeq=&limit=` (one server function,
-  `conversations/messages.ts`, which T13 re-points at the ingest crate).
+  `GET /api/conversations/:id/messages?afterSeq=&limit=` (one server function in `conversations.rs` over the ingest crate).
   Changes go out as typed `patch` messages — never re-send a conversation. A
   conversation's kind is ONE stored value (`record.kind`: chat | buddy | builder
-  | worker); never derive identity from transcript text. Guards:
-  `server/test/wire-v3.test.ts`.
+  | worker); never derive identity from transcript text. Node-era guard
+  `server/test/wire-v3.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
 - The wire is compressed: WS permessage-deflate (the 2.4 MB `init` goes out
-  as ~180 KB) and `compression` middleware after the auth gate for HTTP.
-  A new streaming route (SSE, chunked `res.write`) must `res.flush()` after
+  as ~180 KB) and tower-http compression after the auth gate for HTTP.
+  A new streaming route (SSE, chunked `res.write`) must flush after
   each write or compression buffers it. Hashed `client/dist/assets/*` are
-  `immutable`; everything else served statically is `no-cache`. Guarded by
-  `server/test/auth.test.ts` and `server/test/static-client-cache.test.ts`.
+  `immutable`; everything else served statically is `no-cache`. Node-era guards
+  `server/test/auth.test.ts` and `server/test/static-client-cache.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
 - Sidebar rows are ONE line. The row is the shared
   `views/conversation-row/ConversationRow` (`variant: 'sidebar' | 'card' |
   'list'` for Sidebar, Gallery and the mobile lists). Its Done button

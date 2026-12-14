@@ -52,8 +52,8 @@ jobs:
 
       - run: pnpm build
 
-      - name: Test the packed artifact and public API
-        run: pnpm test:package && pnpm test:api
+      - name: Test the built artifact (release unleashd-server + client)
+        run: pnpm test:package
 
       - name: Check version and publish
         run: |

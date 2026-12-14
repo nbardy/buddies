@@ -24,6 +24,8 @@ test('the desktop server env runs Buddies on the app-owned stores', () => {
     buddiesHome: path.join(home, 'buddies'),
   });
   assert.equal(env.UNLEASHD_BUDDY_EXECUTION, '1');
+  // The Rust server reads HOST (main.rs); UNLEASHD_HOST was the Node server's and is ignored.
+  assert.equal(env.HOST, '127.0.0.1');
   assert.equal(env.UNLEASHD_DATA_DIR, path.join(home, 'agent-viewer'));
   assert.equal(env.BUDDIES_HOME, path.join(home, 'buddies'));
 });

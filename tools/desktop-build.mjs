@@ -1,21 +1,19 @@
 #!/usr/bin/env node
 /**
  * `pnpm desktop:build` — the Buddies desktop app: an Electrobun shell with bundled CEF
- * (Chromium) around the UNMODIFIED server. Mac (host arch) only for now.
+ * (Chromium) around the native `unleashd-server` binary. Mac (host arch) only for now.
  *
- *   1. pnpm build                       (skip with --skip-build)
- *   2. stage desktop/stage/payload/     the server's runtime tree, mirroring the repo layout
+ *   1. pnpm build                       (skip with --skip-build; builds the RELEASE server binary)
+ *   2. stage desktop/stage/payload/     the server's runtime tree (tools/desktop-runtime.mjs)
  *   3. smoke the payload                bundled node, PATH=/usr/bin:/bin, temp state, spare port
  *   4. electrobun build --env=stable    → desktop/build/…/Buddies.app, desktop/artifacts/*.dmg
  *
- * Payload layout (paths the server resolves relative to its own __dirname):
- *   server/dist + server/node_modules   `pnpm deploy --prod`, hoisted (no symlinks in the .app)
- *   client/dist                         server.ts serves `../../client/dist`
- *   crates/unleashd-ingest/             config-records.ts requires `../../../crates/unleashd-ingest`
- *                                       BY PATH; node_modules/@unleashd/ingest re-exports that
- *                                       copy so the addon loads once (two copies of one napi
- *                                       addon in a process is two stores over one SQLite file)
- *   node/bin/node                       official node tarball, sha256-checked against SHASUMS256
+ * Payload layout:
+ *   server/unleashd-server              the release binary (selectedRuntime's marker file)
+ *   client/dist                         passed to the server as --client-dist
+ *   tools/agent-build.mjs, vendor/      the worker scheduler the app installs on first launch
+ *   node/bin/node                       official node tarball, sha256-checked against SHASUMS256;
+ *                                       runs the helper scripts, not the server
  *
  * Electrobun only builds for its host OS, so Windows needs a Windows runner (see --win).
  */

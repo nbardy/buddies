@@ -90,10 +90,10 @@ test('production desktop publish installs changed build dependencies without an 
       await prepareSource({
         home: ${JSON.stringify(home)}, bundle: ${JSON.stringify(bundle)}, publishOnly: true,
         stage: async (source, target) => {
-          fs.mkdirSync(path.join(target, 'server/dist'), { recursive: true });
-          fs.copyFileSync(path.join(source, 'compiled'), path.join(target, 'server/dist/server.js'));
+          fs.mkdirSync(path.join(target, 'server'), { recursive: true });
+          fs.copyFileSync(path.join(source, 'compiled'), path.join(target, 'server/unleashd-server'));
         },
-        smoke: async target => assert.equal(fs.readFileSync(path.join(target, 'server/dist/server.js'), 'utf8'), 'compiled'),
+        smoke: async target => assert.equal(fs.readFileSync(path.join(target, 'server/unleashd-server'), 'utf8'), 'compiled'),
       });
       assert.equal(process.env.NODE_ENV, 'production');
     `;
@@ -102,7 +102,7 @@ test('production desktop publish installs changed build dependencies without an 
     assert.equal(readSourceStatus(home).kind, 'ready');
     assert.equal(
       fs.readFileSync(
-        path.join(selectedRuntime(home, bundle).runtime, 'server/dist/server.js'),
+        path.join(selectedRuntime(home, bundle).runtime, 'server/unleashd-server'),
         'utf8'
       ),
       'compiled'

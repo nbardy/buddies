@@ -34,11 +34,11 @@ test('managed source gitlink update builds B and preserves nested edits on refus
     built = fs.readFileSync(path.join(source, 'vendor/agent-cli-tool/version'), 'utf8');
   };
   const stage = async (_source, target) => {
-    fs.mkdirSync(path.join(target, 'server/dist'), { recursive: true });
-    fs.writeFileSync(path.join(target, 'server/dist/server.js'), built);
+    fs.mkdirSync(path.join(target, 'server'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'server/unleashd-server'), built);
   };
   const smoke = async (target) =>
-    assert.equal(fs.readFileSync(path.join(target, 'server/dist/server.js'), 'utf8'), built);
+    assert.equal(fs.readFileSync(path.join(target, 'server/unleashd-server'), 'utf8'), built);
   try {
     init(harness);
     fs.writeFileSync(path.join(harness, 'version'), 'A');
@@ -101,8 +101,8 @@ test('managed source gitlink update builds B and preserves nested edits on refus
     assert.equal(git(nested, 'rev-parse', 'owner-work'), ownerCommit);
     assert.equal(git(source, 'status', '--porcelain'), '');
     assert.equal(selectedRuntime(home, bundle).revision, outerB);
-    assert.equal(fs.readFileSync(path.join(runtimeA, 'server/dist/server.js'), 'utf8'), 'A');
-    assert.equal(fs.readFileSync(path.join(runtimeB, 'server/dist/server.js'), 'utf8'), 'B');
+    assert.equal(fs.readFileSync(path.join(runtimeA, 'server/unleashd-server'), 'utf8'), 'A');
+    assert.equal(fs.readFileSync(path.join(runtimeB, 'server/unleashd-server'), 'utf8'), 'B');
     console.log(JSON.stringify({ outerA, nestedA, outerB, nestedB, ownerCommit }));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

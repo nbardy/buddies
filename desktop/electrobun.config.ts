@@ -1,7 +1,7 @@
 import type { ElectrobunConfig } from 'electrobun';
 
-// The app is a shell around the UNMODIFIED Buddies server: `stage/payload` is
-// written by tools/desktop-build.mjs (bundled node + server/client/addons) and
+// The app is a shell around the native `unleashd-server`: `stage/payload` is
+// written by tools/desktop-build.mjs (server binary, client, bundled node) and
 // copied to Contents/Resources/app/payload. Build with `pnpm desktop:build`.
 export default {
   app: {

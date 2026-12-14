@@ -3,14 +3,14 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 // Buddies desktop main process (Cottontail). It does not run Buddies itself: it
-// starts the UNMODIFIED server (server/dist/server.js) with the bundled Node as a
+// starts the native `unleashd-server` binary (server/unleashd-server in the payload) as a
 // child process, waits for its HTTP port, and points a CEF window at it.
 //
 // State lives in BUDDIES_DESKTOP_HOME (default ~/Library/Application Support/Buddies),
 // never in the CLI's ~/.agent-viewer or ~/.buddies, so the app and a source checkout
 // can run side by side without sharing SQLite stores.
 import Electrobun, { BrowserWindow, PATHS } from 'electrobun/main';
-import { selectedRuntime } from '../../../tools/desktop-selection.mjs';
+import { selectedRuntime, serverBinary } from '../../../tools/desktop-selection.mjs';
 import { readSourceStatus } from '../../../tools/desktop-source-status.mjs';
 import { resolveLoginPath } from './login-path';
 import { serverEnv } from './server-env';
@@ -112,12 +112,15 @@ if (scheduler.exitCode !== 0) {
   log(message);
   throw new Error(message);
 }
-const server = Bun.spawn([join(nodeBin, 'node'), join(runtime, 'server', 'dist', 'server.js')], {
-  cwd: runtime,
-  env: environment,
-  stdout: Bun.file(join(home, 'server.log')),
-  stderr: Bun.file(join(home, 'server.err.log')),
-});
+const server = Bun.spawn(
+  [serverBinary(runtime), '--client-dist', join(runtime, 'client', 'dist')],
+  {
+    cwd: runtime,
+    env: environment,
+    stdout: Bun.file(join(home, 'server.log')),
+    stderr: Bun.file(join(home, 'server.err.log')),
+  }
+);
 log(`spawned server pid=${server.pid} port=${port} runtime=${runtime}`);
 
 let stopping = false;

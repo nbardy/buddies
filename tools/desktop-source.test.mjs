@@ -25,15 +25,12 @@ test('managed runtime publishing keeps the old build until a new build passes sm
     run('git', ['commit', '-qm', 'A']);
     assert.deepEqual(selectedRuntime(home, bundle), { runtime: bundle, source: null });
     const stage = async (_root, target) => {
-      fs.mkdirSync(path.join(target, 'server', 'dist'), { recursive: true });
-      fs.copyFileSync(
-        path.join(source, 'version'),
-        path.join(target, 'server', 'dist', 'server.js')
-      );
+      fs.mkdirSync(path.join(target, 'server'), { recursive: true });
+      fs.copyFileSync(path.join(source, 'version'), path.join(target, 'server', 'unleashd-server'));
     };
     const smoke = async (target) =>
       assert.equal(
-        fs.readFileSync(path.join(target, 'server', 'dist', 'server.js'), 'utf8'),
+        fs.readFileSync(path.join(target, 'server', 'unleashd-server'), 'utf8'),
         fs.readFileSync(path.join(source, 'version'), 'utf8')
       );
     const options = { home, source, bundle, run, stage, smoke };
@@ -52,13 +49,13 @@ test('managed runtime publishing keeps the old build until a new build passes sm
       /bad build/
     );
     assert.equal(selectedRuntime(home, bundle).runtime, a);
-    assert.equal(fs.readFileSync(path.join(a, 'server', 'dist', 'server.js'), 'utf8'), 'A');
+    assert.equal(fs.readFileSync(path.join(a, 'server', 'unleashd-server'), 'utf8'), 'A');
     assert.equal(fs.readdirSync(path.join(home, 'runtimes')).length, 1);
     const b = await publishRuntime(options);
     assert.equal(selectedRuntime(home, bundle).runtime, b);
     assert.equal(selectedRuntime(home, bundle).source, source);
-    assert.equal(fs.readFileSync(path.join(a, 'server', 'dist', 'server.js'), 'utf8'), 'A');
-    assert.equal(fs.readFileSync(path.join(b, 'server', 'dist', 'server.js'), 'utf8'), 'B');
+    assert.equal(fs.readFileSync(path.join(a, 'server', 'unleashd-server'), 'utf8'), 'A');
+    assert.equal(fs.readFileSync(path.join(b, 'server', 'unleashd-server'), 'utf8'), 'B');
     assert.ok(!fs.existsSync(path.join(home, 'agent-viewer')));
     assert.ok(!fs.existsSync(path.join(home, 'buddies')));
     fs.mkdirSync(bundle);
@@ -141,8 +138,8 @@ test('publishing refuses an old checkout under a new bundle until a preserving m
     execFileSync(command, args, { cwd: source, ...options });
   const git = (...args) => run('git', args, { encoding: 'utf8', stdio: 'pipe' }).trim();
   const stage = async (_root, target) => {
-    fs.mkdirSync(path.join(target, 'server/dist'), { recursive: true });
-    fs.copyFileSync(path.join(source, 'version'), path.join(target, 'server/dist/server.js'));
+    fs.mkdirSync(path.join(target, 'server'), { recursive: true });
+    fs.copyFileSync(path.join(source, 'version'), path.join(target, 'server/unleashd-server'));
   };
   const smoke = async () => {};
   try {
@@ -168,7 +165,7 @@ test('publishing refuses an old checkout under a new bundle until a preserving m
     assert.equal(fs.readFileSync(path.join(home, 'active-runtime.json'), 'utf8'), before);
     assert.equal(git('rev-parse', 'HEAD'), a);
     assert.deepEqual(selectedRuntime(home, bundle), { runtime: bundle, source });
-    assert.equal(fs.readFileSync(path.join(runtimeA, 'server/dist/server.js'), 'utf8'), 'A');
+    assert.equal(fs.readFileSync(path.join(runtimeA, 'server/unleashd-server'), 'utf8'), 'A');
     // A failed first setup has no manifest at all; retry still cannot label A as B.
     fs.unlinkSync(path.join(home, 'active-runtime.json'));
     await assert.rejects(

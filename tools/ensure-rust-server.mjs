@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Ensures the native Rust `unleashd-server` binary exists and is fresh relative to its crate
 // sources and shared generated catalog. Builds via `agent-build` when available.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,23 +30,23 @@ function newestMtimeMs(target) {
   return newest;
 }
 
+/** Where cargo puts the binary: `CARGO_TARGET_DIR` (shared worktree target dirs) or crates/target. */
 export function rustServerBinary(repositoryRoot = ROOT, { release = false } = {}) {
   const profile = release ? 'release' : 'debug';
-  return path.join(repositoryRoot, 'crates', 'target', profile, 'unleashd-server');
+  const target = process.env.CARGO_TARGET_DIR
+    ? path.resolve(repositoryRoot, process.env.CARGO_TARGET_DIR)
+    : path.join(repositoryRoot, 'crates', 'target');
+  return path.join(target, profile, 'unleashd-server');
 }
 
-export function ensureRustServer(
-  repositoryRoot = ROOT,
-  { release = false, log = console.error } = {}
-) {
+/** The binary, whether it is newer than every source, and the command that rebuilds it. */
+function plan(repositoryRoot, { release }) {
   const binary = rustServerBinary(repositoryRoot, { release });
   const binMtime = fs.existsSync(binary) ? fs.statSync(binary).mtimeMs : 0;
   const srcMtime = Math.max(
     newestMtimeMs(path.join(repositoryRoot, 'crates')),
     newestMtimeMs(path.join(repositoryRoot, 'shared', 'src', 'generated', 'catalog.ts'))
   );
-  if (binMtime > 0 && binMtime >= srcMtime) return binary;
-
   const cargoArgs = [
     'build',
     '--manifest-path',
@@ -55,19 +55,49 @@ export function ensureRustServer(
     'unleashd-server',
   ];
   if (release) cargoArgs.push('--release');
-
   const agentBuild = path.join(os.homedir(), '.local', 'bin', 'agent-build');
   const useScheduler = fs.existsSync(agentBuild) && process.env.UNLEASHD_SKIP_AGENT_BUILD !== '1';
-  const cmd = useScheduler ? agentBuild : 'cargo';
-  const args = useScheduler
-    ? ['--light', '--cpu-cores', '2', '--', 'cargo', ...cargoArgs]
-    : cargoArgs;
+  return {
+    binary,
+    fresh: binMtime > 0 && binMtime >= srcMtime,
+    command: useScheduler ? agentBuild : 'cargo',
+    args: useScheduler ? ['--light', '--cpu-cores', '2', '--', 'cargo', ...cargoArgs] : cargoArgs,
+  };
+}
+
+/** Blocking build, for one-shot callers (`pnpm start`, the `build` task). */
+export function ensureRustServer(
+  repositoryRoot = ROOT,
+  { release = false, log = console.error } = {}
+) {
+  const { binary, fresh, command, args } = plan(repositoryRoot, { release });
+  if (fresh) return binary;
   log(`[rust-server] building unleashd-server (${release ? 'release' : 'debug'})...`);
-  const res = spawnSync(cmd, args, { cwd: repositoryRoot, stdio: 'inherit' });
+  const res = spawnSync(command, args, { cwd: repositoryRoot, stdio: 'inherit' });
   if (res.status !== 0) {
     throw new Error(`cargo build unleashd-server failed with exit ${res.status ?? res.signal}`);
   }
   return binary;
+}
+
+/**
+ * The same build without blocking the event loop: the dev watcher rebuilds inside the supervisor
+ * process, which also hosts Vite. Resolves `{ ok: true }` or `{ ok: false, code, message }`.
+ */
+export function ensureRustServerAsync(repositoryRoot = ROOT, { release = false } = {}) {
+  const { fresh, command, args } = plan(repositoryRoot, { release });
+  if (fresh) return Promise.resolve({ ok: true });
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd: repositoryRoot, stdio: 'inherit' });
+    child.once('error', (error) => resolve({ ok: false, code: null, message: error.message }));
+    child.once('exit', (code, signal) =>
+      resolve(
+        code === 0
+          ? { ok: true }
+          : { ok: false, code, message: `cargo build exited ${code ?? signal}` }
+      )
+    );
+  });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

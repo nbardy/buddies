@@ -1,5 +1,11 @@
 # Sub-Agent UI Contract
 
+> **Cutover note (2026-12-14).** The server is now the native Rust `unleashd-server`
+> (`crates/unleashd-server`, see [AGENTS.md](../AGENTS.md) code map); the Node implementation named by
+> the `server/src/...` and `server/test/...` paths below was deleted in 1f40427. The reasoning and
+> incident history here still holds; for the code, read the Rust module named in the code map, or
+> recover the old file with `git show 1f40427^:<path>`. Not yet rewritten.
+
 This document describes the current server-to-client contract for sub-agent
 state in `unleashd`, with emphasis on Codex native sub-agents.
 

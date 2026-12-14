@@ -20,8 +20,7 @@ import { readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ensureAddonBuild } from './ensure-addons.mjs';
-import { ensureRustServer, rustServerBinary } from './ensure-rust-server.mjs';
+import { ensureRustServer, ensureRustServerAsync } from './ensure-rust-server.mjs';
 import { tscLauncher } from './lib/tsc.mjs';
 import { createBackendRunner } from './watch-server.mjs';
 
@@ -212,9 +211,9 @@ export async function startVite({ clientRoot, overrides = {} }) {
 
 /** The native Rust backend runner; its output is prefixed like the other tools. */
 export function startBackend({ repositoryRoot, env, log, onReady = () => {}, onSpawn = () => {} }) {
-  const binary = existsSync(rustServerBinary(repositoryRoot))
-    ? rustServerBinary(repositoryRoot)
-    : ensureRustServer(repositoryRoot, { log });
+  // Always ensured, never "exists": a binary older than the crates is the stale server the owner's
+  // fix did not reach on 2026-12-14. A fresh one costs a stat walk.
+  const binary = ensureRustServer(repositoryRoot, { log });
   const clientDist = path.join(repositoryRoot, 'client', 'dist');
   const args = existsSync(clientDist) ? ['--client-dist', clientDist] : [];
   const runner = createBackendRunner({
@@ -223,8 +222,7 @@ export function startBackend({ repositoryRoot, env, log, onReady = () => {}, onS
     cwd: repositoryRoot,
     env: { RUST_LOG: 'info', ...env },
     watchRoot: repositoryRoot,
-    check: async () => ({ ok: true }),
-    buildCrate: ensureAddonBuild(repositoryRoot, (line) => log(`[server-watch] ${line}`)),
+    build: () => ensureRustServerAsync(repositoryRoot),
     onSpawn,
     output: linePrefixer('[server]', (line) => {
       process.stdout.write(line);
