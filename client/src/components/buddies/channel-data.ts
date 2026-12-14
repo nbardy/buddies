@@ -284,7 +284,9 @@ export function useChannelFeed<V>(feed: PostFeed<V>) {
     if (edge.kind !== 'more' || !next) return;
     setHeld({ ...paging, request: { kind: 'loading' } });
     try {
-      const page = feed.page(await buddyApi<V>(pageUrl(feed, next)));
+      // Checked like every other page: this one is seeded into the history resource unparsed.
+      const url = pageUrl(feed, next);
+      const page = feed.page(checkWire(url, feed.schema, await buddyApi<unknown>(url)));
       const grown: History = paging.history
         ? { start: paging.history.start, pages: paging.history.pages + 1 }
         : { start: next, pages: 1 };
