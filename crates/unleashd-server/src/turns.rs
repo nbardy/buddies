@@ -358,7 +358,19 @@ impl Fold {
         match self.harness {
             Harness::Claude => self.claude(v, &mut out),
             Harness::Codex => codex(v, &mut out),
-            Harness::Opencode => opencode(v, &mut out),
+            Harness::Opencode => {
+                // Every step_finish is one request, tool_calls steps included (agent-cli
+                // parsers/opencode.ts `openCodeUsageEvents`): cache hits are outside `input`.
+                if s(v, "type").or_else(|| s(&v["part"], "type")).map(|t| t.replace('-', "_")).as_deref() == Some("step_finish") {
+                    let tokens = v["part"].get("tokens").unwrap_or(&v["tokens"]);
+                    if let Some(input) = tokens["input"].as_u64() {
+                        let cache = &tokens["cache"];
+                        let (read, write) = (cache["read"].as_u64(), cache["write"].as_u64());
+                        self.note_usage(Some(input), tokens["output"].as_u64(), read, write);
+                    }
+                }
+                opencode(v, &mut out)
+            }
             Harness::Pi => self.pi(v, &mut out),
             Harness::Agy => agy(v, &mut out),
         }
@@ -1194,6 +1206,12 @@ mod tests {
         let mut pi = Fold::new(Harness::Pi);
         pi.line(r#"{"type":"message_end","message":{"role":"assistant","model":"m","usage":{"input":7,"output":3}}}"#);
         assert_eq!(pi.usage.map(|u| (u.context_tokens, u.cache_write_tokens)), Some((7, Some(0))));
+        // Fix-guard: OpenCode usage was dropped, so its context meter never moved.
+        let mut opencode = Fold::new(Harness::Opencode);
+        opencode.line(r#"{"type":"step_finish","part":{"reason":"tool_calls","tokens":{"input":40,"output":2,"cache":{"read":60,"write":0}}}}"#);
+        let usage = opencode.usage.expect("opencode usage");
+        assert_eq!((usage.context_tokens, usage.output_tokens, usage.cached_input_tokens), (100, 2, Some(60)));
+        assert!(opencode.completion.is_none(), "a tool_calls step ends no turn");
     }
 
     #[test]
