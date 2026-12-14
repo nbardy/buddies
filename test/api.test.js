@@ -12,6 +12,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 // Overridable: another local process (a Remotion render, 2026-09-26) held 3001 and failed the gate.
 const PORT = Number(process.env.API_TEST_PORT ?? 3001);
@@ -113,10 +114,11 @@ function createConnection() {
     const ws = new WebSocket(SERVER_URL);
     ws._messageQueue = [];
     ws._messageWaiters = [];
-    ws.on('message', (data) => {
+    ws.on('message', (data, isBinary) => {
       let message;
       try {
-        message = JSON.parse(data.toString());
+        // A big hello is one gzipped binary frame (unleashd-server ws.rs `gzip_if_big`).
+        message = JSON.parse((isBinary ? zlib.gunzipSync(data) : data).toString());
       } catch (_error) {
         return; // Ignore malformed server output in this protocol-level helper.
       }

@@ -187,8 +187,12 @@ fn a_codex_sub_agent_rollout_is_its_own_usage_group_naming_its_parent() {
         token_count(T0 + 1.0, 1000, 800, 50, 1000),
     ]);
     let child = jsonl(&[
-        codex(T0, "session_meta", json!({ "id": "k1", "cwd": "/w",
-            "source": { "subagent": { "thread_spawn": { "parent_thread_id": "p1", "depth": 1 } } } })),
+        codex(
+            T0,
+            "session_meta",
+            json!({ "id": "k1", "cwd": "/w",
+            "source": { "subagent": { "thread_spawn": { "parent_thread_id": "p1", "depth": 1 } } } }),
+        ),
         codex(T0, "turn_context", json!({ "cwd": "/w", "model": "gpt-6.1-sol" })),
         codex(T0, "event_msg", json!({ "type": "user_message", "message": "probe" })),
         token_count(T0 + 2.0, 13_258, 0, 5, 13_258),
