@@ -339,10 +339,19 @@ impl Visible {
     /// `title`, else the first prompt's visible text on one line, at most 60 UTF-16 units.
     pub fn label(&self, title: Option<&str>) -> String {
         let source = title.or(self.first_user_text.as_deref()).unwrap_or("");
+        // Fix-guard: Cursor rows read '<timestamp>Saturday, Sep 26...' and 27 Codex rows
+        // '<image name=[Image #1] path=...'; the label shows the prompt, not provider markup.
+        let source = PROVIDER_MARKUP.replace_all(source, "");
         let line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         if utf16_len(&line) <= 60 { line } else { format!("{}…", crate::text::utf16_prefix(&line, 59)) }
     }
 }
+
+/// Wrapper tags a provider puts around a prompt: Cursor's `<timestamp>…</timestamp>` block and
+/// `<user_query>` tags, Codex's `<image …>` / `</image>` attachment markers.
+static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?s)<timestamp>.*?</timestamp>|</?user_query>|<image\b[^>]*>|</image>").unwrap()
+});
 
 #[cfg(test)]
 mod tests {
@@ -351,6 +360,16 @@ mod tests {
     fn v2(json: &str, briefing: &str, visible: &str) -> String {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
         format!("<!-- unleashd:buddy-context-v2 {b64} {} -->\n{briefing}{BUDDY_V2_SUFFIX}{visible}", utf16_len(briefing))
+    }
+
+    #[test]
+    fn labels_drop_provider_markup() {
+        let mut v = Visible::default();
+        v.user_message("<timestamp>Saturday, Sep 26, 2026</timestamp>\n<user_query>\nfix the bug\n</user_query>").unwrap();
+        assert_eq!(v.label(None), "fix the bug");
+        let mut v = Visible::default();
+        v.user_message("<image name=[Image #1] path=/tmp/a.png> look at this </image>").unwrap();
+        assert_eq!(v.label(None), "look at this");
     }
 
     #[test]

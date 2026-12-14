@@ -225,3 +225,47 @@ fn reading_every_stamp_never_touches_the_checkpoint_pages() {
     let (_, plan) = plans.iter().find(|(q, _)| q == unleashd_ingest::store::KNOWN).expect("known() is in plans()");
     assert!(plan.iter().any(|line| line.contains("COVERING INDEX")), "known() left its covering index: {plan:?}");
 }
+
+// Fix-guard: Codex rolls old rollouts to `.jsonl.zst`; 350 of 507 Codex chats read as empty until
+// they were ingested. The rename must also keep ONE session (same id), not add a duplicate.
+#[test]
+fn a_rollout_compressed_in_place_is_read_and_stays_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "01a14b64-cef5-7b50-a333-7823c702469e";
+    let row = |kind: &str, payload: serde_json::Value| {
+        format!("{}\n", json!({ "timestamp": "2026-09-10T07:00:00.000Z", "type": kind, "payload": payload }))
+    };
+    let user = |text: &str| {
+        row("response_item", json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }))
+    };
+    let head = row("session_meta", json!({ "id": id, "cwd": "/w" })) + &user("hello zst");
+    let tail = user("second frame");
+    let text = head.clone() + &tail;
+    let plain = dir.path().join(format!("codex/2026/09/10/rollout-2026-09-10T07-00-00-{id}.jsonl"));
+    write(&plain, &text);
+    let codex = vec![Root { format: Format::Codex, path: dir.path().join("codex").to_string_lossy().into_owned() }];
+    let db = dir.path().join("z.sqlite");
+    let mut engine = Engine::open(codex, &db).unwrap();
+    engine.scan(&mut |_| {});
+
+    let zst = plain.with_extension("jsonl.zst");
+    // Two data frames with a skippable frame between them: a decoder that stops after the first
+    // frame (ruzstd's StreamingDecoder) loses "second frame".
+    let frame = |t: &str| ruzstd::encoding::compress_to_vec(t.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+    let skippable = [0x50u8, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+    let packed = [frame(&head), skippable.to_vec(), frame(&tail)].concat();
+    std::fs::write(&zst, packed).unwrap();
+    std::fs::remove_file(&plain).unwrap();
+    engine.changed([plain.clone(), zst.clone()].into(), &mut |_| {});
+
+    let reader = Reader::open(&db).unwrap();
+    let (_, rows, _) = reader.list_sessions(0).unwrap();
+    assert_eq!(rows.iter().map(|r| (r.session_id.as_str(), r.message_count)).collect::<Vec<_>>(), [(id, 2)]);
+    assert_eq!(contents(&reader.messages(id, -1, 10).unwrap()), ["hello zst", "second frame"]);
+
+    // A cold scan of a root holding only the compressed file finds it too.
+    let db2 = dir.path().join("z2.sqlite");
+    let root = vec![Root { format: Format::Codex, path: dir.path().join("codex").to_string_lossy().into_owned() }];
+    Engine::open(root, &db2).unwrap().scan(&mut |_| {});
+    assert_eq!(Reader::open(&db2).unwrap().list_sessions(0).unwrap().1.len(), 1);
+}

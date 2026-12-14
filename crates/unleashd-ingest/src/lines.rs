@@ -1,7 +1,10 @@
 //! Byte-exact line reading from an offset, and the resume check for a file seen before.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use std::path::Path;
 
 const CHUNK: usize = 1 << 20;
@@ -15,9 +18,68 @@ pub const FINGERPRINT_BYTES: u64 = 64;
 /// byte offset just past the line (past its `\n` when terminated). The final unterminated
 /// fragment is offered with `terminated = false`; a writer may be mid-append, so the caller
 /// decides whether it is a record. Stops early when `each` returns `false`.
-pub fn for_each_line(path: &Path, start: u64, mut each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
+pub fn for_each_line(path: &Path, start: u64, each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
     let mut file = File::open(path)?;
+    if is_compressed(path) {
+        // Offsets are positions in the decompressed stream; a compressed source is only ever
+        // read whole (`start` 0), since a zstd file is not appendable.
+        debug_assert_eq!(start, 0);
+        return for_each_line_in(Frames { src: BufReader::new(file), dec: FrameDecoder::new(), open: false }, 0, each);
+    }
     file.seek(SeekFrom::Start(start))?;
+    for_each_line_in(file, start, each)
+}
+
+/// A source that is stored zstd-compressed (Codex rolls old rollouts to `.jsonl.zst`).
+pub fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+/// The decompressed bytes of EVERY frame of a zstd file, skippable frames skipped.
+// Fix-guard: ruzstd's `StreamingDecoder` stops after the first frame, and a zstd file may hold
+// several (concatenated or multi-threaded writers): the rest of the rollout was silently dropped.
+// Guard: `a_rollout_compressed_in_place_is_read_and_stays_one_session` (three-frame fixture).
+struct Frames<R: BufRead> {
+    src: R,
+    dec: FrameDecoder,
+    open: bool,
+}
+
+impl<R: BufRead> Read for Frames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.open {
+                while self.dec.can_collect() < buf.len() && !self.dec.is_finished() {
+                    let want = buf.len() - self.dec.can_collect();
+                    self.dec.decode_blocks(&mut self.src, BlockDecodingStrategy::UptoBytes(want)).map_err(io::Error::other)?;
+                }
+                let n = self.dec.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.open = false; // this frame is finished and drained
+            }
+            if self.src.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            match self.dec.init(&mut self.src) {
+                Ok(()) => self.open = true,
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                    let skipped = io::copy(&mut (&mut self.src).take(length.into()), &mut io::sink())?;
+                    if skipped != u64::from(length) {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zstd skippable frame"));
+                    }
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+    }
+}
+
+fn for_each_line_in(mut file: impl Read, start: u64, mut each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
     let mut base = start; // file offset of buf[0]
     let mut chunk = vec![0u8; CHUNK];
