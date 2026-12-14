@@ -44,7 +44,7 @@ export const SearchExcerpt = memo(function SearchExcerpt({
   body: string;
   terms: readonly string[];
 }) {
-  const pipeline = useMarkdownPipeline(flavorFor(terms));
+  const pipeline = useMarkdownPipeline(flavorFor(terms), body);
   return (
     <div className="search-excerpt channel-markdown">
       {renderMarkdownLive(pipeline, excerptLines(body, terms), EXCERPT_COMPONENTS)}

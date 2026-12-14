@@ -70,6 +70,11 @@ function SidebarBuddyIcon() {
 
 const DEFAULT_START: DirectoryStart = { t: 'default' };
 
+// Fix-guard (perf audit 2026-12-14): every folder group with a conversation in the last 7 days was
+// mounted (hundreds of throwaway worktree dirs, ~17K DOM nodes). Newest groups first; the rest
+// sit behind a button. Guard: client/test/sidebar-folder-window.test.tsx.
+export const VISIBLE_FOLDER_GROUPS = 30;
+
 export function Sidebar() {
   const { recent: recentGroups, olderIds } = useAtomValue(listField('folders'));
   const pendingCreations = pendingCreatesOf(useAtomValue(commandsAtom));
@@ -112,6 +117,16 @@ export function Sidebar() {
       if (!next.delete(key)) next.add(key);
       return next;
     });
+  const [showAllFolders, setShowAllFolders] = useState(false);
+  // The open chat's folder stays mounted even past the window, so opening a chat from search or a
+  // link still shows and highlights its row (review 2026-12-14; guard: sidebar-folder-window).
+  const shownGroups = showAllFolders
+    ? recentGroups
+    : recentGroups.filter(
+        (group, i) =>
+          i < VISIBLE_FOLDER_GROUPS ||
+          (activeConversationId !== null && group.activeIds.includes(activeConversationId))
+      );
   const listScroll = useScrollActivity();
   const navigate = useNavigate();
   const location = useLocation();
@@ -561,7 +576,7 @@ export function Sidebar() {
         </div>
         {recentGroups.length > 0 && (
           <div className="sidebar-section">
-            {recentGroups.map((group) => {
+            {shownGroups.map((group) => {
               const isCollapsed = collapsedSet.has(group.directory);
               const dirDisplay = shortenHomePath(group.directory);
               const projectColor = getProjectColor(group.directory);
@@ -644,6 +659,17 @@ export function Sidebar() {
                 </div>
               );
             })}
+            {recentGroups.length > VISIBLE_FOLDER_GROUPS && (
+              <button
+                type="button"
+                className="show-more-btn ui-muted"
+                onClick={() => setShowAllFolders((all) => !all)}
+              >
+                {showAllFolders
+                  ? 'show fewer folders'
+                  : `show ${recentGroups.length - shownGroups.length} more folders`}
+              </button>
+            )}
           </div>
         )}
 

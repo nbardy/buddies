@@ -11,52 +11,88 @@ import { type MarkdownFlavor, type MarkdownPipeline, markdownPipeline } from './
 /** Stable module constant — an unloaded render must not churn react-markdown. */
 const NO_PLUGINS: PluggableList = [];
 
-let loadedPlugins: PluggableList | null = null;
-let inFlight: Promise<PluggableList> | null = null;
+// Fix-guard (perf audit 2026-12-14): the first markdown render loaded KaTeX (79 KB gz) and
+// highlight.js (53 KB gz) together, even for plain text. Each loads only when the text needs it.
+// Guard: client/test/lazy-markdown-needs.test.ts.
+export interface MarkdownNeeds {
+  readonly math: boolean;
+  readonly code: boolean;
+}
+
+const MATH = /\$|\\\(|\\\[/;
+const FENCE = /^ {0,3}(```|~~~)/m;
+
+/** What `text` needs beyond plain markdown. Conservative: a stray `$` loads KaTeX. */
+export function markdownNeeds(text: string): MarkdownNeeds {
+  return { math: MATH.test(text), code: FENCE.test(text) };
+}
+
+type Plugin = PluggableList[number];
+const modules: { code?: Plugin; math?: Plugin } = {};
+const inFlight: { code?: Promise<void>; math?: Promise<void> } = {};
+/** One stable list per need combination: an unloaded or settled render must not churn react-markdown. */
+const lists = new Map<string, PluggableList>();
 
 /**
- * The CSS is imported here too (not from a component) so Vite emits it as an
- * async style chunk instead of inlining it into the entry stylesheet. KaTeX
- * fonts keep working: the emitted chunk keeps its hashed font URLs.
+ * The CSS is imported with its plugin (not from a component) so Vite emits it as an
+ * async style chunk instead of inlining it into the entry stylesheet.
  */
-function loadMarkdownPlugins(): Promise<PluggableList> {
-  if (inFlight) return inFlight;
-  inFlight = Promise.all([
-    import('rehype-highlight'),
-    import('rehype-katex'),
-    import('katex/dist/katex.min.css'),
-    import('highlight.js/styles/base16/solarized-dark.css'),
-  ]).then(([highlightMod, katexMod]) => {
-    loadedPlugins = [highlightMod.default, katexMod.default] as PluggableList;
-    return loadedPlugins;
+function loadModule(kind: 'code' | 'math'): Promise<void> {
+  inFlight[kind] ??= (
+    kind === 'code'
+      ? Promise.all([
+          import('rehype-highlight'),
+          import('highlight.js/styles/base16/solarized-dark.css'),
+        ]).then(([mod]) => {
+          modules.code = mod.default as Plugin;
+        })
+      : Promise.all([import('rehype-katex'), import('katex/dist/katex.min.css')]).then(([mod]) => {
+          modules.math = mod.default as Plugin;
+        })
+  ).catch(() => {
+    // Plugins are optional — markdown still renders without them.
+    inFlight[kind] = undefined;
   });
-  return inFlight;
+  return inFlight[kind] as Promise<void>;
+}
+
+/** The plugin list when everything `need` asks for has loaded, else null. */
+function settled(need: MarkdownNeeds): PluggableList | null {
+  if ((need.code && !modules.code) || (need.math && !modules.math)) return null;
+  const key = `${need.code ? 'c' : ''}${need.math ? 'm' : ''}`;
+  let list = lists.get(key);
+  if (!list) {
+    list = [need.code ? modules.code : null, need.math ? modules.math : null].filter(
+      (p): p is Plugin => p != null
+    );
+    lists.set(key, list);
+  }
+  return list;
 }
 
 /**
- * Returns `[]` until the chunk resolves, then the stable loaded plugin list.
- * Components already mounted after the first load get it synchronously, so
- * later messages never flash unhighlighted.
+ * Returns `[]` until what `text` needs has loaded, then the stable plugin list.
+ * Plain text never loads either chunk.
  */
-export function useLazyMarkdownPlugins(): PluggableList {
-  const [plugins, setPlugins] = useState<PluggableList>(() => loadedPlugins ?? NO_PLUGINS);
+export function useLazyMarkdownPlugins(text: string): PluggableList {
+  const { math, code } = markdownNeeds(text);
+  const [, setLoaded] = useState(0);
+  const ready = settled({ math, code });
 
   useEffect(() => {
-    if (loadedPlugins) return;
+    if (ready) return;
     let cancelled = false;
-    loadMarkdownPlugins()
-      .then((loaded) => {
-        if (!cancelled) setPlugins(loaded);
-      })
-      .catch(() => {
-        // Plugins are optional — markdown still renders without them.
-      });
+    void Promise.all([code ? loadModule('code') : null, math ? loadModule('math') : null]).then(
+      () => {
+        if (!cancelled) setLoaded((n) => n + 1);
+      }
+    );
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [ready, math, code]);
 
-  return plugins;
+  return ready ?? NO_PLUGINS;
 }
 
 /**
@@ -66,6 +102,6 @@ export function useLazyMarkdownPlugins(): PluggableList {
  * react-markdown's `<Markdown>`, which rebuilds and re-freezes the whole
  * processor on every render.
  */
-export function useMarkdownPipeline(flavor: MarkdownFlavor): MarkdownPipeline {
-  return markdownPipeline(flavor, useLazyMarkdownPlugins());
+export function useMarkdownPipeline(flavor: MarkdownFlavor, text: string): MarkdownPipeline {
+  return markdownPipeline(flavor, useLazyMarkdownPlugins(text));
 }
