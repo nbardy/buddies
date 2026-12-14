@@ -204,9 +204,25 @@ async function readMessagesAfter(
   const rest = await Promise.all(
     cursors.map((cursor) => fetchJson(messagesUrl(id, cursor), MessagePageSchema))
   );
+  // Fix-guard (review 2026-12-14): the parallel cursors assume full pages, and the client reads
+  // messages[i] as seq i, so a short page must never leave a silent gap. Only pages that start
+  // exactly where the previous one ended are joined; anything after a gap is read one page at a
+  // time, as before. Guard: "a short page is read on sequentially" in read-messages-parallel.
+  let cursor = afterSeq + first.messages.length;
   for (const page of rest) {
     if (page.epoch !== first.epoch) return readMessagesAfter(id, -1);
+    if (page.afterSeq !== cursor) break;
     messages.push(...page.messages);
+    cursor += page.messages.length;
+  }
+  let total = first.total;
+  while (cursor + 1 < total) {
+    const page = await fetchJson(messagesUrl(id, cursor), MessagePageSchema);
+    if (page.epoch !== first.epoch) return readMessagesAfter(id, -1);
+    if (page.messages.length === 0) break;
+    messages.push(...page.messages);
+    cursor += page.messages.length;
+    total = page.total;
   }
   return { epoch: first.epoch, messages };
 }
