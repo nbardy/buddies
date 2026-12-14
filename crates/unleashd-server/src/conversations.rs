@@ -13,7 +13,7 @@ use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
-use crate::turns::{self, Harness, Journal, McpAccess, Termination, TurnContext, TurnOutcome, TurnSpec, now_iso};
+use crate::turns::{self, Harness, Journal, McpAccess, TurnContext, TurnOutcome, TurnSpec, now_iso};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -170,55 +170,51 @@ fn put(obj: &mut Value, key: &str, value: Option<Value>) {
     }
 }
 
-/// `nativeBody` (server/src/ingest/content.ts). Receipt parts (`raw_result`) are not decoded here.
-fn body_of(message: &Message) -> Value {
-    if let Some(raw) = message.parts_json.as_deref().and_then(|p| serde_json::from_str::<Vec<Value>>(p).ok()) {
-        let parts: Vec<Value> = raw.iter().filter_map(native_part).collect();
-        if parts.is_empty() {
-            return json!({ "t": "text", "text": "" });
-        }
-        if parts.iter().all(|p| p["t"] == "text") {
-            let text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
-            return json!({ "t": "text", "text": text });
-        }
-        return json!({ "t": "parts", "parts": parts });
-    }
-    match &message.tool_call {
-        Some(call) => {
-            let input = call.input.as_deref().map(|i| serde_json::from_str(i).unwrap_or_else(|_| json!(i)));
-            let mut part = json!({ "t": "tool", "name": call.name });
-            put(&mut part, "input", input);
-            json!({ "t": "parts", "parts": [part] })
-        }
-        None => json!({ "t": "text", "text": message.content }),
-    }
-}
-
-fn native_part(part: &Value) -> Option<Value> {
-    match (part["t"].as_str(), part["name"].as_str()) {
-        (Some("text"), _) => part["text"].as_str().map(|text| json!({ "t": "text", "text": text })),
-        (Some("tool"), Some("AskUserQuestion")) if part["input"]["questions"].is_array() => {
-            Some(json!({ "t": "question", "question": part["input"] }))
-        }
-        (Some("tool"), Some(name)) => {
-            let mut tool = json!({ "t": "tool", "name": name });
-            put(&mut tool, "input", part.get("input").cloned());
-            put(&mut tool, "status", part.get("status").filter(|s| s.is_string()).cloned());
-            Some(tool)
-        }
-        _ => None,
-    }
-}
-
 /// `MessageSchema` on the wire.
 fn wire_message(message: &Message) -> Value {
     let mut out = json!({
         "role": message.role.as_str(),
-        "body": body_of(message),
+        "body": crate::content::body_of(message),
         "timestamp": iso(message.at.unwrap_or(0.0)),
     });
     put(&mut out, "completedAt", message.completed_at.map(|c| json!(iso(c))));
     out
+}
+
+/// `SubAgentSchema` for the newest `SUBAGENT_LIMIT` sub-agents of a session.
+fn sub_agents_of(row: &SessionRow) -> Vec<Value> {
+    let skip = row.sub_agents.len().saturating_sub(SUBAGENT_LIMIT);
+    row.sub_agents
+        .iter()
+        .skip(skip)
+        .map(|agent| {
+            let mut out = json!({
+                "id": agent.id,
+                "description": agent.description,
+                "status": if agent.completed_at.is_some() { "completed" } else { "running" },
+                "toolUses": agent.tool_uses,
+                "tokens": 0,
+                "startedAt": iso(agent.started_at.unwrap_or(row.created_at)),
+            });
+            put(&mut out, "currentAction", agent.current_action.clone().map(Value::String));
+            put(&mut out, "completedAt", agent.completed_at.map(|c| json!(iso(c))));
+            out
+        })
+        .collect()
+}
+
+/// `TurnObservationSchema`: the current session's model and the usage recorded on its binding.
+fn latest_turn(record: &ConversationRecord, current: Option<&SessionRow>) -> Value {
+    json!({
+        "observedModel": current.and_then(|row| row.observed_model.clone()),
+        "usage": record.current_session.as_ref().and_then(|s| s.latest_usage.clone()),
+    })
+}
+
+/// The ingest row of a record's current session, among its bound sessions.
+fn current_row<'a>(record: &ConversationRecord, sessions: &'a [SessionRow]) -> Option<&'a SessionRow> {
+    let current = record.current_session.as_ref()?;
+    sessions.iter().find(|s| s.session_id == current.session_id)
 }
 
 // ── The list join ────────────────────────────────────────────────────────────
@@ -466,17 +462,74 @@ fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) 
     ResolvedExecutionConfig { provider: config.provider, model_id, reasoning_effort }
 }
 
-/// `ConversationConfigStateSchema`.
+/// `ConfigErrorSchema`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigError {
+    code: &'static str,
+    message: String,
+    provider: Provider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_values: Option<Vec<String>>,
+}
+
+/// Why the catalog cannot run a selection (`resolveConfigAgainstProviderCatalog`: aliases
+/// normalized, a well-formed dynamic model id accepted); `None` = it can.
+fn catalog_error(config: &ConversationConfig) -> Option<ConfigError> {
+    let provider = config.provider;
+    let id = provider.as_str();
+    let error = |code, message: String| ConfigError { code, message, provider, model_id: None, valid_values: None };
+    let Some(entry) = catalog::provider_entry(id) else {
+        return Some(error("provider_unavailable", format!("Provider is unavailable: {id}")));
+    };
+    let (model_id, explicit) = match &config.model {
+        ModelSelection::Explicit { model_id } => (catalog::normalize_model_id(id, model_id), true),
+        ModelSelection::Default => (entry.default_model_id.clone(), false),
+    };
+    let model = entry.models.iter().find(|m| m.id == model_id);
+    let dynamic = explicit && entry.supports_dynamic_models && catalog::is_model_valid(id, &model_id);
+    if model.is_none() && !dynamic {
+        return Some(ConfigError {
+            model_id: Some(model_id.clone()),
+            valid_values: Some(entry.models.iter().map(|m| m.id.clone()).collect()),
+            ..error("model_unavailable", format!("Model is unavailable for {id}: {model_id}"))
+        });
+    }
+    let ReasoningSelection::Explicit { effort } = &config.reasoning else { return None };
+    match model.and_then(|m| m.reasoning.as_ref()) {
+        None => Some(ConfigError {
+            model_id: Some(model_id.clone()),
+            ..error("reasoning_unsupported", format!("Reasoning is not supported by {id}/{model_id}"))
+        }),
+        Some(reasoning) if !reasoning.levels.contains(effort) => Some(ConfigError {
+            model_id: Some(model_id.clone()),
+            valid_values: Some(reasoning.levels.clone()),
+            ..error("reasoning_unavailable", format!("Reasoning effort is unavailable for {id}/{model_id}: {effort}"))
+        }),
+        Some(_) => None,
+    }
+}
+
+/// `ConversationConfigStateSchema`. A selection the catalog cannot run is `unavailable` with its
+/// last resolution; a runnable one shows what a turn will execute.
 fn config_state(record: &ConversationRecord) -> Value {
-    json!({
-        "config": record.config,
-        "revision": record.config_revision,
-        "resolution": {
+    // Fix-guard: the port always answered `resolved`, so a retired model never showed as
+    // unavailable. Guard: tests::config_state_reports_an_unavailable_model.
+    let resolution = match catalog_error(&record.config) {
+        None => json!({
             "status": "resolved",
             "catalogRevision": CATALOG_REVISION,
             "value": resolve(&record.config, record.last_resolved_config.as_ref()),
-        },
-    })
+        }),
+        Some(error) => {
+            let mut unavailable = json!({ "status": "unavailable", "catalogRevision": CATALOG_REVISION, "error": error });
+            put(&mut unavailable, "lastResolved", record.last_resolved_config.as_ref().map(|l| json!(l)));
+            unavailable
+        }
+    };
+    json!({ "config": record.config, "revision": record.config_revision, "resolution": resolution })
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -592,6 +645,8 @@ pub struct Core {
     pub attempts: Arc<Mutex<rusqlite::Connection>>,
     live: tokio::sync::Mutex<HashMap<String, Live>>,
     rows: Mutex<HashMap<String, Row>>,
+    /// The sub-agents last sent per conversation, so ingest commits patch only what changed.
+    sub_agents: Mutex<HashMap<String, Vec<Value>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
     loaded: AtomicBool,
     /// Set by `spawn_ingest_watcher`: grants and the MCP address. A process-lifetime cycle
@@ -626,6 +681,7 @@ impl ConversationManager {
             attempts,
             live: tokio::sync::Mutex::new(HashMap::new()),
             rows: Mutex::new(HashMap::new()),
+            sub_agents: Mutex::new(HashMap::new()),
             by_session: Arc::new(Mutex::new(HashMap::new())),
             loaded: AtomicBool::new(false),
             app: OnceLock::new(),
@@ -660,6 +716,28 @@ impl Core {
 
     fn patch_run(&self, id: &str, run: RunState) {
         self.patch(id, json!({ "t": "run", "run": run }));
+    }
+
+    /// `{ t: 'subagent' }` for each sub-agent that is new or changed since the last commit.
+    /// Fix-guard: the port never sent this patch, so an open chat's sub-agent list froze until a
+    /// reload. Guard: tests::sub_agent_patches_carry_only_changes.
+    fn patch_sub_agents(&self, observed: Vec<(String, Vec<Value>)>) {
+        let mut patches = Vec::new();
+        {
+            let mut sent = locked(&self.sub_agents);
+            for (id, agents) in observed {
+                let before = sent.get(&id);
+                let changed = agents.iter().filter(|agent| before.is_none_or(|b| !b.contains(agent)));
+                patches.extend(changed.map(|agent| (id.clone(), agent.clone())));
+                match agents.is_empty() {
+                    true => sent.remove(&id),
+                    false => sent.insert(id, agents),
+                };
+            }
+        }
+        for (id, agent) in patches {
+            self.patch(&id, json!({ "t": "subagent", "subAgent": agent }));
+        }
     }
 
     /// Encode rows with their live run state.
@@ -778,7 +856,7 @@ impl Core {
             return Ok(());
         }
         let index = self.by_session.clone();
-        let (rows, mut gone, rewritten) = self
+        let (rows, mut gone, rewritten, agents) = self
             .db(move |records, reader| {
                 let mut touched = BTreeSet::new();
                 let mut rewritten = BTreeSet::new();
@@ -807,12 +885,13 @@ impl Core {
                         touched.insert(id);
                     }
                 }
-                let (mut rows, mut gone) = (Vec::new(), Vec::new());
+                let (mut rows, mut gone, mut agents) = (Vec::new(), Vec::new(), Vec::new());
                 for id in touched {
                     let row = match records.get(&id)? {
                         Some(record) => {
                             let summary = summary_of(&record);
                             let sessions = bound_sessions(&summary, reader)?;
+                            agents.push((id.clone(), current_row(&record, &sessions).map(sub_agents_of).unwrap_or_default()));
                             let refs: Vec<&SessionRow> = sessions.iter().collect();
                             let map = locked(&index);
                             listing(&summary, &refs, reader, &|sid: &str| map.get(sid).cloned())
@@ -824,10 +903,11 @@ impl Core {
                         None => gone.push(id),
                     }
                 }
-                Ok((rows, gone, rewritten))
+                Ok((rows, gone, rewritten, agents))
             })
             .await?;
         self.publish_rows(rows).await;
+        self.patch_sub_agents(agents);
         if !gone.is_empty() {
             let mut cache = locked(&self.rows);
             gone.retain(|id| cache.remove(id).is_some());
@@ -903,35 +983,14 @@ impl Core {
             rows.ok().and_then(|rows| rows.into_iter().next()).and_then(|row| serde_json::from_str::<Value>(&row).ok())
         })
         .await?;
-        let sub_agents: Vec<Value> = current
-            .iter()
-            .flat_map(|row| {
-                let skip = row.sub_agents.len().saturating_sub(SUBAGENT_LIMIT);
-                row.sub_agents.iter().skip(skip).map(move |agent| {
-                    let mut out = json!({
-                        "id": agent.id,
-                        "description": agent.description,
-                        "status": if agent.completed_at.is_some() { "completed" } else { "running" },
-                        "toolUses": agent.tool_uses,
-                        "tokens": 0,
-                        "startedAt": iso(agent.started_at.unwrap_or(row.created_at)),
-                    });
-                    put(&mut out, "currentAction", agent.current_action.clone().map(Value::String));
-                    put(&mut out, "completedAt", agent.completed_at.map(|c| json!(iso(c))));
-                    out
-                })
-            })
-            .collect();
+        let sub_agents = current.as_ref().map(sub_agents_of).unwrap_or_default();
         Ok(Some(json!({
             "id": record.conversation_id,
             "sessionId": record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default(),
             "config": config_state(&record),
             "queue": queue,
             "subAgents": sub_agents,
-            "latestTurn": {
-                "observedModel": current.as_ref().and_then(|row| row.observed_model.clone()),
-                "usage": record.current_session.as_ref().and_then(|s| s.latest_usage.clone()),
-            },
+            "latestTurn": latest_turn(&record, current.as_ref()),
             "latestAttempt": latest_attempt,
         })))
     }
@@ -1012,25 +1071,18 @@ impl Core {
         queue_message_id: Option<String>,
         stop: oneshot::Receiver<()>,
     ) -> TurnOutcome {
-        let (spec, grant) = match self.prepare(id, prompt, max_runtime_ms, bearer, queue_message_id).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let message = error.to_string();
-                self.events.broadcast_frame(&ServerFrame::Error { message: message.clone() });
-                self.events.broadcast_frame(&ServerFrame::MessageComplete {
-                    conversation_id: id.to_string(),
-                    reason: Some("error".into()),
-                });
-                let reason = Termination::SpawnFailed.as_str().to_string();
-                return TurnOutcome { reason, text: String::new(), session_id: None, error: Some(message) };
-            }
-        };
-        let provider = spec.harness.provider();
         let ctx = TurnContext {
             events: self.events.clone(),
             attempts: self.attempts.clone(),
             executions_dir: self.config.executions_dir.clone(),
         };
+        let queued = queue_message_id.clone();
+        let (spec, grant) = match self.prepare(id, prompt, max_runtime_ms, bearer, queue_message_id).await {
+            Ok(prepared) => prepared,
+            // Scoped to this conversation (attempt + system message), never a broadcast `error`.
+            Err(error) => return turns::fail_unstarted(&ctx, id, queued.as_deref(), error.to_string()),
+        };
+        let provider = spec.harness.provider();
         let (core, owner) = (self.clone(), id.to_string());
         let on_session = move |session_id: &str| core.bind_session(&owner, provider, session_id);
         let outcome = turns::run_turn(&ctx, spec, stop, &on_session).await;
@@ -1041,7 +1093,41 @@ impl Core {
         if let Some(session_id) = &outcome.session_id {
             self.bind_session(id, provider, session_id);
         }
+        self.observe_turn(id, provider, &outcome).await;
         outcome
+    }
+
+    /// Turn end: file the turn's usage under its session and send `{ t: 'turn', latestTurn }`.
+    /// Fix-guard: the port never wrote `latest_usage` nor sent this patch, so the context meter
+    /// stayed empty or stale. Guard: tests::a_settled_turn_files_usage_and_patches_latest_turn.
+    async fn observe_turn(&self, id: &str, provider: Provider, outcome: &TurnOutcome) {
+        let (owned, usage, session) = (id.to_string(), outcome.usage.clone(), outcome.session_id.clone());
+        let observed = self
+            .db(move |records, reader| {
+                if let (Some(usage), Some(session_id)) = (usage, session) {
+                    // bind_session's durable write is spawned: commit the binding here first, so
+                    // the usage never lands on (or is dropped for) the previous session.
+                    records.set_current_session(&owned, binding(provider, &session_id), now_ms())?;
+                    records.set_current_session_usage(&owned, &session_id, usage, now_ms())?;
+                }
+                let Some(record) = records.get(&owned)? else { return Ok(None) };
+                let current = match &record.current_session {
+                    Some(binding) => reader.session(&binding.session_id)?,
+                    None => None,
+                };
+                Ok(Some(latest_turn(&record, current.as_ref())))
+            })
+            .await;
+        match observed {
+            Ok(Some(mut turn)) => {
+                if let Some(model) = &outcome.observed_model {
+                    turn["observedModel"] = json!(model);
+                }
+                self.patch(id, json!({ "t": "turn", "latestTurn": turn }));
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, conversation = %id, "turn usage could not be recorded"),
+        }
     }
 
     async fn prepare(
@@ -1208,12 +1294,20 @@ impl Core {
     async fn retire(&self, journal: Journal) {
         let attempts = self.attempts.clone();
         let path = journal.path.clone();
+        let conversation_id = journal.conversation_id.clone();
         let retired = tokio::task::spawn_blocking(move || {
-            turns::interrupt_attempt(&attempts, &journal.execution_id, &journal.conversation_id);
-            std::fs::remove_file(&journal.path)
+            let snapshot = turns::interrupt_attempt(&attempts, &journal.execution_id, &journal.conversation_id);
+            (snapshot, std::fs::remove_file(&journal.path))
         })
         .await;
-        if !matches!(retired, Ok(Ok(()))) {
+        let (snapshot, removed) = match retired {
+            Ok((snapshot, removed)) => (snapshot, removed.is_ok()),
+            Err(_) => (None, false),
+        };
+        if let Some(snapshot) = snapshot {
+            self.events.broadcast_frame(&turns::attempt_patch(&conversation_id, snapshot));
+        }
+        if !removed {
             tracing::warn!(path = %path.display(), "[adopt] could not remove an execution journal");
         }
     }
@@ -1289,6 +1383,10 @@ impl Core {
             let message = format!("Working directory does not exist: {}", cmd.working_directory);
             return Err(CommandError::new("invalid_working_directory", message));
         }
+        // As config-service.ts `createOrReplay`: a new conversation's selection must resolve.
+        if let (None, Some(error)) = (&existing, catalog_error(&cmd.config)) {
+            return Err(CommandError::new(error.code, error.message));
+        }
         let resumed_from = match &cmd.kind {
             CreateKind::Fork { from } => Some(from.clone()),
             CreateKind::Chat | CreateKind::Buddy { .. } => None,
@@ -1331,6 +1429,10 @@ impl Core {
     ) -> CommandResult {
         let record = self.record(id).await?.ok_or_else(|| CommandError::not_found(id))?;
         let next = apply_patch(&record.config, patch);
+        // As config-service.ts `update`: a selection the catalog cannot run is never stored.
+        if let Some(error) = catalog_error(&next) {
+            return Err(CommandError::new(error.code, error.message));
+        }
         if next.provider != record.config.provider {
             if self.live.lock().await.get(id).is_some_and(|l| l.busy) {
                 return Err(CommandError::new("conversation_busy", "Wait for the running turn to finish"));
@@ -1615,6 +1717,155 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    async fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
+        let config = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            buddies_db: buddies.join("buddies-v3.sqlite"),
+            records_db: data.join("records-v1.sqlite"),
+            ingest_db: data.join("ingest-v1.sqlite"),
+            attempts_db: data.join("attempts-v1.sqlite"),
+            uploads_dir: data.join("uploads"),
+            executions_dir: data.join("executions"),
+            client_dist: None,
+            default_cwd: dir.path().to_path_buf(),
+            execution_enabled: false,
+            execution_disabled_reason: Some("test".into()),
+            data_dir: data,
+            buddies_home: buddies,
+        };
+        (dir, crate::init_state(config).await.expect("state"))
+    }
+
+    fn config(provider: Provider, model: ModelSelection) -> ConversationConfig {
+        ConversationConfig { provider, model, reasoning: ReasoningSelection::Default }
+    }
+
+    /// Bus frames (what every socket's writer forwards) until `done` says stop.
+    async fn frames_until(
+        bus: &mut tokio::sync::broadcast::Receiver<String>,
+        done: impl Fn(&[Value]) -> bool,
+    ) -> Vec<Value> {
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            let text = tokio::time::timeout(Duration::from_secs(10), bus.recv()).await.expect("frame in time").expect("bus open");
+            seen.push(serde_json::from_str(&text).expect("frame is JSON"));
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_is_a_scoped_attempt_not_a_broadcast_error() {
+        let (dir, state) = test_state().await;
+        let mut bus = state.events.subscribe_ws();
+        // Cursor has no harness here: the turn fails before any process starts (no CLI is run).
+        let cmd = CreateConversation {
+            command_id: "k1".into(),
+            conversation_id: "c1".into(),
+            working_directory: dir.path().to_string_lossy().into_owned(),
+            config: config(Provider::Cursor, ModelSelection::Default),
+            initial_message: None,
+            kind: CreateKind::Chat,
+        };
+        state.conversations.create_conversation(cmd).await.expect("created");
+        state.conversations.queue_message("c1", "hi".into(), false).await.expect("accepted");
+        let frames = frames_until(&mut bus, |seen| {
+            seen.iter().any(|f| f["type"] == "message" && f["role"] == "system")
+                && seen.iter().any(|f| f["type"] == "patch" && f["patch"] == json!({ "t": "run", "run": "idle" }))
+        })
+        .await;
+        assert!(!frames.iter().any(|f| f["type"] == "error"), "no broadcast `error` frame: {frames:?}");
+        let attempt = frames.iter().find(|f| f["patch"]["t"] == "attempt").expect("attempt patch");
+        assert_eq!(attempt["id"], "c1");
+        assert_eq!(
+            (attempt["patch"]["latestAttempt"]["state"].clone(), attempt["patch"]["latestAttempt"]["terminalCause"].clone()),
+            (json!("failed"), json!("spawn_failed"))
+        );
+        let system = frames.iter().find(|f| f["role"] == "system").expect("system message");
+        assert_eq!(system["conversationId"], "c1");
+        assert!(system["body"]["text"].as_str().is_some_and(|t| t.contains("cursor")));
+        let complete = frames.iter().position(|f| f["type"] == "message_complete").expect("message_complete");
+        let system_at = frames.iter().position(|f| f["role"] == "system").unwrap();
+        assert!(complete < system_at, "message_complete commits the streamed reply before the system line");
+        // The detail a reload reads agrees with the patch.
+        let detail = state.conversations.detail("c1").await.unwrap().unwrap();
+        assert_eq!(detail["latestAttempt"], attempt["patch"]["latestAttempt"]);
+    }
+
+    #[tokio::test]
+    async fn config_state_reports_an_unavailable_model() {
+        let (dir, state) = test_state().await;
+        let cwd = Some(dir.path().to_string_lossy().into_owned());
+        let retired = config(Provider::Claude, ModelSelection::Explicit { model_id: "claude-retired-1".into() });
+        let input = new_record("c1".into(), ConversationKind::Chat, cwd.clone(), retired.clone());
+        state.conversations.create_record(input).await.unwrap();
+        let detail = state.conversations.detail("c1").await.unwrap().unwrap();
+        let resolution = &detail["config"]["resolution"];
+        assert_eq!(resolution["status"], "unavailable");
+        assert_eq!(resolution["error"]["code"], "model_unavailable");
+        assert_eq!(resolution["error"]["modelId"], "claude-retired-1");
+        assert!(resolution.get("lastResolved").is_none(), "absent, never null");
+        let patch = ConfigPatch::Replace { config: retired };
+        let rejected = state.conversations.set_conversation_config("k", "c1", 0, patch).await.unwrap_err();
+        assert_eq!(rejected.code, "model_unavailable", "an unrunnable selection is never stored");
+        let ok = config(Provider::Claude, ModelSelection::Default);
+        assert!(catalog_error(&ok).is_none());
+        let effort = ConversationConfig { reasoning: ReasoningSelection::Explicit { effort: "ludicrous".into() }, ..ok };
+        assert_eq!(catalog_error(&effort).map(|e| e.code), Some("reasoning_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_settled_turn_files_usage_and_patches_latest_turn() {
+        let (dir, state) = test_state().await;
+        let cwd = Some(dir.path().to_string_lossy().into_owned());
+        let input = new_record("c1".into(), ConversationKind::Chat, cwd, config(Provider::Claude, ModelSelection::Default));
+        state.conversations.create_record(input).await.unwrap();
+        let mut bus = state.events.subscribe_ws();
+        let usage = unleashd_ingest::records::ProviderTurnUsage {
+            context_tokens: 1200,
+            output_tokens: 30,
+            cached_input_tokens: Some(1000),
+            cache_write_tokens: Some(199),
+            context_window: None,
+            observed_at: now_iso(),
+        };
+        let outcome = TurnOutcome {
+            reason: "success".into(),
+            text: String::new(),
+            session_id: Some("s1".into()),
+            error: None,
+            usage: Some(usage.clone()),
+            observed_model: Some("claude-opus-5-5".into()),
+        };
+        state.conversations.observe_turn("c1", Provider::Claude, &outcome).await;
+        let frames = frames_until(&mut bus, |seen| !seen.is_empty()).await;
+        assert_eq!(
+            frames[0],
+            json!({ "type": "patch", "id": "c1", "patch": { "t": "turn", "latestTurn": {
+                "observedModel": "claude-opus-5-5", "usage": serde_json::to_value(&usage).unwrap(),
+            }}})
+        );
+        let record = state.conversations.record("c1").await.unwrap().unwrap();
+        let current = record.current_session.expect("bound");
+        assert_eq!((current.session_id.as_str(), current.latest_usage), ("s1", Some(usage)));
+    }
+
+    #[tokio::test]
+    async fn sub_agent_patches_carry_only_changes() {
+        let (_dir, state) = test_state().await;
+        let mut bus = state.events.subscribe_ws();
+        let agent = |id: &str, status: &str| json!({ "id": id, "status": status });
+        let core = &state.conversations;
+        core.patch_sub_agents(vec![("c1".into(), vec![agent("a", "running"), agent("b", "running")])]);
+        core.patch_sub_agents(vec![("c1".into(), vec![agent("a", "running"), agent("b", "completed")])]);
+        let frames = frames_until(&mut bus, |seen| seen.len() == 3).await;
+        let sent: Vec<Value> = frames.iter().map(|f| f["patch"]["subAgent"].clone()).collect();
+        assert_eq!(sent, vec![agent("a", "running"), agent("b", "running"), agent("b", "completed")]);
+        assert!(bus.try_recv().is_err(), "an unchanged sub-agent is not re-sent");
+    }
+
     fn row(id: &str, kind: RowKind, cwd: &str) -> Row {
         Row {
             id: id.into(),
@@ -1659,25 +1910,6 @@ mod tests {
             encoded["rows"][0]["kind"],
             json!({ "t": "worker", "swarmId": null, "workerId": "w", "role": "review" })
         );
-    }
-
-    #[test]
-    fn native_parts_become_typed_bodies() {
-        let message = |parts: &str| Message {
-            seq: 0,
-            role: unleashd_ingest::model::Role::Assistant,
-            at: Some(0.0),
-            completed_at: None,
-            content: "fallback".into(),
-            tool_call: None,
-            parts_json: Some(parts.into()),
-        };
-        let text = body_of(&message(r#"[{"t":"text","text":"a"},{"t":"text","text":"b"}]"#));
-        assert_eq!(text, json!({ "t": "text", "text": "ab" }));
-        let tool = body_of(&message(r#"[{"t":"text","text":"a"},{"t":"tool","name":"Bash","input":{"c":1}}]"#));
-        assert_eq!(tool["parts"][1], json!({ "t": "tool", "name": "Bash", "input": { "c": 1 } }));
-        let wire = wire_message(&message("[]"));
-        assert!(wire.get("completedAt").is_none(), "an absent completion is omitted, never null");
     }
 
     #[test]

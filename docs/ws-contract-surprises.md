@@ -32,10 +32,11 @@ changes transcript messages from a `content` string to a typed `body`. The serve
 | `rows` | Upserts rows: startup batches, the disk poller, a creation seen by other sockets. |
 | `removed` | Deleted ids. |
 | `ready` | Startup hydration finished; `conversationIds` is the authoritative membership. |
-| `patch` | `{id, patch: RowPatch}` — one field group: `run`, `done`, `label`, `activity`, `config` (with the setter's `commandId`), `queue`, `session`, `subagent`, `turn`. Row-level ones move the row; detail-level ones apply only where that detail is loaded. |
+| `patch` | `{id, patch: RowPatch}` — one field group: `run`, `done`, `label`, `activity`, `config` (with the setter's `commandId`), `queue`, `session`, `subagent`, `turn`, `attempt`, `rewritten`. Row-level ones move the row; detail-level ones apply only where that detail is loaded. |
 | `ack` | The one acknowledgement: `created` (with the new row, to the creating socket), `accepted` (queue/interrupt admitted), `rejected` (typed error; never a snapshot — the authoritative state goes out as a patch first). |
 | `message` | `{conversationId, role, body}`. `body` is text or ordered typed parts (text, tool use, question, Buddy result/thread; a legacy `swarm_launch` part still decodes from old stored rows); renderers consume those parts without parsing marker text. |
-| `chunk`, `message_complete`, `error`, `buddy_*`, `channel_changed` | Unchanged. |
+| `error` | A protocol error for THIS socket only (malformed frame, uncorrelated command); the client rejects its pending sends on it. Never broadcast: a failed turn ends with `message_complete`, an `attempt` patch and a `system` message for its own conversation (the Rust port broadcast it and every tab's sends failed with another chat's error; `events.rs` has no `error` variant). |
+| `chunk`, `message_complete`, `buddy_*`, `channel_changed` | Unchanged. |
 
 Deleted: `init`, `conversations_updated`, `conversation_created`, `conversation_updated`,
 `conversation_deleted`, `conversation_load_complete`, `status`, `session_bound`, `queue_updated`,

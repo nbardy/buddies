@@ -9,6 +9,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use unleashd_ingest::model::Provider;
+use unleashd_ingest::records::ProviderTurnUsage;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -27,6 +29,12 @@ pub struct TurnOutcome {
     pub session_id: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// The latest request's provider-counted usage (the context meter); server-side only.
+    #[serde(skip)]
+    pub usage: Option<ProviderTurnUsage>,
+    /// The model the provider reported running; server-side only.
+    #[serde(skip)]
+    pub observed_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,8 +281,13 @@ pub struct Fold {
     pending_tool: Option<(String, String)>,
     pi_streamed: bool,
     pi_failure: Option<String>,
+    /// Claude repeats a multi-block message's usage under one id: counted once.
+    measured: HashSet<String>,
     pub text: String,
     pub session_id: Option<String>,
+    pub model: Option<String>,
+    /// Last write wins; it may go down on compaction (docs/turn-lifecycle.md#provider-usage).
+    pub usage: Option<ProviderTurnUsage>,
     /// `None` = the stream never said how the turn ended.
     pub completion: Option<Result<(), (String, bool)>>,
 }
@@ -297,8 +310,11 @@ impl Fold {
             pending_tool: None,
             pi_streamed: false,
             pi_failure: None,
+            measured: HashSet::new(),
             text: String::new(),
             session_id: None,
+            model: None,
+            usage: None,
             completion: None,
         }
     }
@@ -349,8 +365,46 @@ impl Fold {
         out
     }
 
+    /// One request's usage (agent-cli `claudeUsageEvents` / pi `request` usage): the context is
+    /// the sum of uncached, cache-read and cache-write input.
+    fn note_usage(&mut self, input: Option<u64>, output: Option<u64>, cache_read: Option<u64>, cache_write: Option<u64>) {
+        if input.is_none() && cache_read.is_none() && cache_write.is_none() {
+            return;
+        }
+        let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let total = [input, cache_read, cache_write].into_iter().flatten().fold(0u64, u64::saturating_add);
+        self.usage = Some(ProviderTurnUsage {
+            context_tokens: int(total),
+            output_tokens: int(output.unwrap_or(0)),
+            cached_input_tokens: cache_read.map(int),
+            cache_write_tokens: cache_write.map(int),
+            context_window: None,
+            observed_at: now_iso(),
+        });
+    }
+
     fn claude(&mut self, v: &Value, out: &mut Vec<CliEvent>) {
+        let n = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
         match s(v, "type") {
+            Some("system") => {
+                if let Some(model) = s(v, "model") {
+                    self.model = Some(model.to_string());
+                }
+            }
+            // agent-cli parsers/claude.ts: the main thread's requests only, each message id once.
+            Some("assistant") => {
+                let message = &v["message"];
+                if let Some(model) = s(message, "model").filter(|m| !m.starts_with('<')) {
+                    self.model = Some(model.to_string());
+                }
+                let fresh = s(message, "id").is_none_or(|id| self.measured.insert(id.to_string()));
+                let usage = &message["usage"];
+                if v["parent_tool_use_id"].is_null() && fresh && usage.is_object() {
+                    let read = n(usage, "cache_read_input_tokens");
+                    let write = n(usage, "cache_creation_input_tokens");
+                    self.note_usage(n(usage, "input_tokens"), n(usage, "output_tokens"), read, write);
+                }
+            }
             Some("stream_event") => {
                 let event = &v["event"];
                 match s(event, "type") {
@@ -421,6 +475,15 @@ impl Fold {
                             out.push(CliEvent::Text(t.to_string()));
                         }
                     }
+                }
+                let usage = &message["usage"];
+                if let (Some(input), Some(output)) = (usage["input"].as_u64(), usage["output"].as_u64()) {
+                    let read = Some(usage["cacheRead"].as_u64().unwrap_or(0));
+                    let write = Some(usage["cacheWrite"].as_u64().unwrap_or(0));
+                    self.note_usage(Some(input), Some(output), read, write);
+                }
+                if let Some(model) = s(message, "model") {
+                    self.model = Some(model.to_string());
                 }
                 self.pi_failure = (s(message, "stopReason") == Some("error"))
                     .then(|| s(message, "errorMessage").unwrap_or("Pi provider failed").to_string());
@@ -537,21 +600,35 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// The attempt journal for one turn: snapshot + event, committed together by `attempts::append`.
+/// The attempt journal for one turn: snapshot + event, committed together by `attempts::append`,
+/// then sent as the conversation's `attempt` patch.
 struct Attempt<'a> {
     ctx: &'a TurnContext,
-    spec: &'a TurnSpec,
+    attempt_id: String,
+    conversation_id: String,
+    queue_message_id: Option<String>,
     created_at: String,
     stamps: Map<String, Value>,
 }
 
-impl Attempt<'_> {
+impl<'a> Attempt<'a> {
+    fn new(ctx: &'a TurnContext, attempt_id: &str, conversation_id: &str, queue_message_id: Option<&str>) -> Self {
+        Self {
+            ctx,
+            attempt_id: attempt_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            queue_message_id: queue_message_id.map(str::to_owned),
+            created_at: now_iso(),
+            stamps: Map::new(),
+        }
+    }
+
     fn record(&mut self, state: &str, cause: Option<&str>, session: Option<&str>) {
         let now = now_iso();
         self.stamps.insert(state.to_string(), Value::String(now.clone()));
         let mut snapshot = json!({
-            "attemptId": self.spec.execution_id,
-            "conversationId": self.spec.conversation_id,
+            "attemptId": self.attempt_id,
+            "conversationId": self.conversation_id,
             "originServerBootId": boot_id(),
             "state": state,
             "stateTimestamps": self.stamps,
@@ -559,7 +636,7 @@ impl Attempt<'_> {
             "updatedAt": now,
         });
         let optional = [
-            ("queueMessageId", self.spec.queue_message_id.as_deref()),
+            ("queueMessageId", self.queue_message_id.as_deref()),
             ("providerSessionId", session),
             ("startedAt", self.stamps.get("running").and_then(Value::as_str)),
             ("terminalCause", cause),
@@ -570,9 +647,18 @@ impl Attempt<'_> {
                 snapshot[key] = Value::String(value.to_string());
             }
         }
-        let event = attempt_event(&self.spec.execution_id, &self.spec.conversation_id, state, cause, &now);
+        let event = attempt_event(&self.attempt_id, &self.conversation_id, state, cause, &now);
         append_attempt(&self.ctx.attempts, &snapshot, &event);
+        // Fix-guard: the port journaled attempts but never patched them, so a failed turn stayed
+        // invisible in an open chat until a reload fetched the detail. Guard:
+        // conversations::tests::a_failed_turn_is_a_scoped_attempt_not_a_broadcast_error.
+        self.ctx.events.broadcast_frame(&attempt_patch(&self.conversation_id, snapshot));
     }
+}
+
+/// `{ t: 'attempt', latestAttempt }`: the detail's latest attempt, replaced whole.
+pub fn attempt_patch(conversation_id: &str, snapshot: Value) -> ServerFrame {
+    ServerFrame::Patch { id: conversation_id.to_string(), patch: json!({ "t": "attempt", "latestAttempt": snapshot }) }
 }
 
 fn attempt_event(attempt_id: &str, conversation_id: &str, state: &str, cause: Option<&str>, now: &str) -> Value {
@@ -596,19 +682,23 @@ fn append_attempt(attempts: &Mutex<rusqlite::Connection>, snapshot: &Value, even
 }
 
 /// End an attempt a previous backend left open as `interrupted` / `server_restart` (server.ts
-/// `attemptInterrupted`). An unknown or already terminal attempt is left as it is.
-pub fn interrupt_attempt(attempts: &Mutex<rusqlite::Connection>, attempt_id: &str, conversation_id: &str) {
+/// `attemptInterrupted`). An unknown or already terminal attempt is left as it is. Returns the
+/// new snapshot, for the caller's `attempt` patch.
+pub fn interrupt_attempt(attempts: &Mutex<rusqlite::Connection>, attempt_id: &str, conversation_id: &str) -> Option<Value> {
     let stored = {
         let db = attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         unleashd_ingest::attempts::get(&db, attempt_id)
     };
     let mut snapshot = match stored.map(|s| s.and_then(|s| serde_json::from_str::<Value>(&s).ok())) {
         Ok(Some(snapshot)) if snapshot["stateTimestamps"].is_object() => snapshot,
-        Ok(_) => return,
-        Err(error) => return tracing::warn!(%error, attempt = attempt_id, "attempt journal read failed"),
+        Ok(_) => return None,
+        Err(error) => {
+            tracing::warn!(%error, attempt = attempt_id, "attempt journal read failed");
+            return None;
+        }
     };
     if matches!(snapshot["state"].as_str(), Some("succeeded" | "failed" | "cancelled" | "interrupted")) {
-        return;
+        return None;
     }
     let (state, cause, now) = ("interrupted", "server_restart", now_iso());
     snapshot["stateTimestamps"][state] = json!(now);
@@ -616,6 +706,7 @@ pub fn interrupt_attempt(attempts: &Mutex<rusqlite::Connection>, attempt_id: &st
         snapshot[key] = json!(value);
     }
     append_attempt(attempts, &snapshot, &attempt_event(attempt_id, conversation_id, state, Some(cause), &now));
+    Some(snapshot)
 }
 
 fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming: &mut bool) {
@@ -630,10 +721,11 @@ fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming
             }
             ServerFrame::Chunk { conversation_id: conversation_id.to_string(), text: text.clone() }
         }
+        // A live AskUserQuestion is a `question` part, as the transcript later reads it.
         CliEvent::Tool { name, input } => ServerFrame::Message {
             conversation_id: conversation_id.to_string(),
             role: "assistant".into(),
-            body: json!({ "t": "parts", "parts": [{ "t": "tool", "name": name, "input": input }] }),
+            body: json!({ "t": "parts", "parts": [crate::content::tool_part(name, Some(input), None)] }),
         },
         CliEvent::Session(id) => ServerFrame::Patch {
             id: conversation_id.to_string(),
@@ -685,7 +777,7 @@ pub async fn run_turn(
     stop: oneshot::Receiver<()>,
     on_session: OnSession<'_>,
 ) -> TurnOutcome {
-    let mut attempt = Attempt { ctx, spec: &spec, created_at: now_iso(), stamps: Map::new() };
+    let mut attempt = Attempt::new(ctx, &spec.execution_id, &spec.conversation_id, spec.queue_message_id.as_deref());
     attempt.record("starting", None, None);
     let call = invocation(&spec);
     let mut command = Command::new(&call.program);
@@ -699,8 +791,8 @@ pub async fn run_turn(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let message = format!("{} failed to start: {error}", call.program);
-            return settle(ctx, &spec, &mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
+            let message = spawn_failure(&spec, &call.program, &error);
+            return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
     };
     if let (Some(mut pipe), Some(prompt)) = (child.stdin.take(), call.stdin) {
@@ -787,27 +879,57 @@ pub async fn run_turn(
     };
     // The journal names a LIVE process for adoption; a settled turn has none.
     let _ = tokio::fs::remove_file(&journal).await;
-    settle(ctx, &spec, &mut attempt, termination, fold, error)
+    settle(&mut attempt, termination, fold, error)
 }
 
-fn settle(
-    ctx: &TurnContext,
-    spec: &TurnSpec,
-    attempt: &mut Attempt<'_>,
-    termination: Termination,
-    fold: Fold,
-    error: Option<String>,
-) -> TurnOutcome {
+/// Why a process did not start, in words the owner can act on (old runner.ts `missingCommand`).
+fn spawn_failure(spec: &TurnSpec, program: &str, error: &std::io::Error) -> String {
+    let provider = spec.harness.provider().as_str();
+    match (error.kind(), spec.cwd.is_dir()) {
+        (std::io::ErrorKind::NotFound, false) => {
+            format!("Couldn't start {provider}: the working directory {} does not exist.", spec.cwd.display())
+        }
+        (std::io::ErrorKind::NotFound, true) => format!(
+            "Couldn't start {provider}: the `{program}` command was not found on this server's PATH. Open Setup to install it, then send your message again."
+        ),
+        _ => format!("Couldn't start {provider}: {program} failed to start: {error}"),
+    }
+}
+
+/// A turn that failed before any process could start (its conversation or provider cannot run):
+/// the same visible end as a failed spawn.
+pub fn fail_unstarted(ctx: &TurnContext, conversation_id: &str, queue_message_id: Option<&str>, message: String) -> TurnOutcome {
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    let mut attempt = Attempt::new(ctx, &attempt_id, conversation_id, queue_message_id);
+    settle(&mut attempt, Termination::SpawnFailed, Fold::new(Harness::Claude), Some(message))
+}
+
+/// A turn's end, scoped to its conversation: the attempt patch, `message_complete`, then the
+/// failure as a system message (after `message_complete`, which commits only onto a trailing
+/// assistant message, so streamed text is kept).
+fn settle(attempt: &mut Attempt<'_>, termination: Termination, fold: Fold, error: Option<String>) -> TurnOutcome {
     let (state, cause) = termination.attempt();
     attempt.record(state, Some(cause), fold.session_id.as_deref());
-    if let Some(message) = &error {
-        ctx.events.broadcast_frame(&ServerFrame::Error { message: message.clone() });
-    }
-    ctx.events.broadcast_frame(&ServerFrame::MessageComplete {
-        conversation_id: spec.conversation_id.clone(),
+    let (events, conversation_id) = (&attempt.ctx.events, attempt.conversation_id.clone());
+    events.broadcast_frame(&ServerFrame::MessageComplete {
+        conversation_id: conversation_id.clone(),
         reason: Some(termination.wire_reason().to_string()),
     });
-    TurnOutcome { reason: termination.as_str().to_string(), text: fold.text, session_id: fold.session_id, error }
+    if let Some(message) = &error {
+        events.broadcast_frame(&ServerFrame::Message {
+            conversation_id,
+            role: "system".into(),
+            body: json!({ "t": "text", "text": message }),
+        });
+    }
+    TurnOutcome {
+        reason: termination.as_str().to_string(),
+        text: fold.text,
+        session_id: fold.session_id,
+        error,
+        usage: fold.usage,
+        observed_model: fold.model,
+    }
 }
 
 // ── Execution journals a previous backend left (adoption) ────────────────────
@@ -1051,6 +1173,72 @@ mod tests {
         fold.line(r#"{"type":"turn.completed","usage":{}}"#);
         assert_eq!((fold.session_id.as_deref(), fold.text.as_str()), (Some("th-9"), "done"));
         assert_eq!(fold.completion, Some(Ok(())));
+    }
+
+    #[test]
+    fn claude_and_pi_usage_is_the_latest_main_thread_request() {
+        let mut fold = Fold::new(Harness::Claude);
+        fold.line(r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}"#);
+        let assistant = |id: &str, parent: &str, input: u64| {
+            format!(
+                r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","model":"claude-opus-5-5","usage":{{"input_tokens":{input},"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":5}}}}}}"#
+            )
+        };
+        fold.line(&assistant("m1", "null", 2));
+        fold.line(&assistant("m1", "null", 999));
+        fold.line(&assistant("m2", "\"tool\"", 777));
+        let usage = fold.usage.clone().expect("usage");
+        assert_eq!((usage.context_tokens, usage.output_tokens, usage.cached_input_tokens), (112, 5, Some(100)));
+        assert!(usage.observed_at.ends_with('Z'), "zod .datetime() rejects offsets");
+        assert_eq!(fold.model.as_deref(), Some("claude-opus-5-5"));
+        let mut pi = Fold::new(Harness::Pi);
+        pi.line(r#"{"type":"message_end","message":{"role":"assistant","model":"m","usage":{"input":7,"output":3}}}"#);
+        assert_eq!(pi.usage.map(|u| (u.context_tokens, u.cache_write_tokens)), Some((7, Some(0))));
+    }
+
+    #[test]
+    fn a_live_ask_user_question_is_a_question_part() {
+        let ctx = TurnContext {
+            events: Arc::new(EventBus::new()),
+            attempts: Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+            executions_dir: PathBuf::from("/nonexistent"),
+        };
+        let mut bus = ctx.events.subscribe_ws();
+        let input = json!({ "questions": [{ "question": "Q?", "options": [{ "label": "A" }] }] });
+        publish(&ctx, "c1", &CliEvent::Tool { name: "AskUserQuestion".into(), input }, &mut false);
+        let frame: Value = serde_json::from_str(&bus.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["body"]["parts"][0]["t"], "question");
+    }
+
+    /// Fix-guard: a failed turn broadcast an `error` frame that rejected every client's pending
+    /// sends. It now ends as its own attempt, `message_complete` and a system message.
+    #[tokio::test]
+    async fn a_spawn_failure_is_scoped_to_its_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempts = unleashd_ingest::attempts::open(&dir.path().join("a.sqlite")).unwrap().db;
+        let ctx = TurnContext {
+            events: Arc::new(EventBus::new()),
+            attempts: Arc::new(Mutex::new(attempts)),
+            executions_dir: dir.path().to_path_buf(),
+        };
+        let mut bus = ctx.events.subscribe_ws();
+        let mut turn = spec(Harness::Claude);
+        turn.mcp = None;
+        // A missing working directory fails the spawn before any CLI runs.
+        turn.cwd = dir.path().join("missing");
+        let (_tx, stop) = oneshot::channel();
+        let outcome = run_turn(&ctx, turn, stop, &|_: &str| {}).await;
+        assert_eq!(outcome.reason, "spawn_failed");
+        let mut frames = Vec::new();
+        while let Ok(text) = bus.try_recv() {
+            frames.push(serde_json::from_str::<Value>(&text).unwrap());
+        }
+        assert!(!frames.iter().any(|f| f["type"] == "error"), "{frames:?}");
+        let states: Vec<&Value> = frames.iter().map(|f| &f["patch"]["latestAttempt"]["state"]).filter(|s| !s.is_null()).collect();
+        assert_eq!(states, [&json!("starting"), &json!("failed")]);
+        let system = frames.iter().find(|f| f["role"] == "system").expect("system message");
+        assert_eq!(system["conversationId"], "c1");
+        assert!(system["body"]["text"].as_str().unwrap().contains("does not exist"));
     }
 
     #[test]
