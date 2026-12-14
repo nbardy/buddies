@@ -370,3 +370,15 @@ pub struct ConversationInput {
     pub queued_at: String,
     pub executing_at: Option<String>,
 }
+
+/// A line of conversation history the provider's transcript does not hold: a failed turn's error
+/// text, and the owner message of a turn whose process never started (`conversation_note`).
+/// `anchor` is how many transcript messages preceded it when it was written, so it keeps its place
+/// as the transcript grows. `role` is `user` or `system`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationNote {
+    pub anchor: u32,
+    pub role: String,
+    pub text: String,
+    pub at_ms: i64,
+}

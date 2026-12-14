@@ -54,3 +54,47 @@ fn appends_reach_on_change_within_single_digit_ms() {
     eprintln!("append → onChange: {latencies:?}");
     assert!(median < Duration::from_millis(30), "append → onChange median {median:?} (all {latencies:?})");
 }
+
+/// Codex rolls an old rollout to `.jsonl.zst` while the watcher runs: the plain file's bytes become
+/// the compressed ones and the file is renamed. One session must survive the rename with every
+/// message, and the watcher must report it. Guard for the in-place rename the engine test only
+/// simulates by calling `changed` itself.
+#[test]
+fn a_rollout_renamed_to_zst_while_watched_stays_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "01a14b64-cef5-7b50-a333-7823c702469f";
+    let line = |kind: &str, payload: serde_json::Value| {
+        format!("{}\n", json!({ "timestamp": "2026-09-10T07:00:00.000Z", "type": kind, "payload": payload }))
+    };
+    let user = |text: &str| {
+        line("response_item", json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }))
+    };
+    let text = line("session_meta", json!({ "id": id, "cwd": "/w" })) + &user("before") + &user("after");
+    let root = dir.path().join("codex");
+    let plain = root.join(format!("2026/09/10/rollout-2026-09-10T07-00-00-{id}.jsonl"));
+    write(&plain, &text);
+    let db = dir.path().join("ingest.sqlite");
+    let (tx, rx) = channel();
+    let (handle, _) = watch::start(vec![Root { format: Format::Codex, path: root.to_string_lossy().into_owned() }], db.clone(), move |e| {
+        if let IngestEvent::Changes(c) = e {
+            let _ = tx.send(c);
+        }
+    })
+    .unwrap();
+    while rx.recv_timeout(Duration::from_millis(200)).is_ok() {} // the initial scan's commits
+    let packed = ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+    std::fs::write(&plain, packed).unwrap();
+    std::fs::rename(&plain, plain.with_extension("jsonl.zst")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let listed = loop {
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+        let rows = unleashd_ingest::store::Reader::open(&db).unwrap().list_sessions(0).unwrap().1;
+        if rows.iter().any(|r| r.source_path.ends_with(".jsonl.zst")) || Instant::now() > deadline {
+            break rows;
+        }
+    };
+    handle.stop();
+    let summary: Vec<(String, u32)> = listed.iter().map(|r| (r.session_id.clone(), r.message_count)).collect();
+    assert_eq!(summary, [(id.to_string(), 2)], "one session, both messages, after the rename: {listed:?}");
+    assert!(listed[0].source_path.ends_with(".jsonl.zst"), "{}", listed[0].source_path);
+}

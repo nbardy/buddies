@@ -78,6 +78,17 @@ CREATE TABLE IF NOT EXISTS conversation_input (
   executing_at TEXT,
   UNIQUE (conversation_id, position)
 ) WITHOUT ROWID;
+-- History the transcript cannot hold (a failed turn's error text, an owner message whose spawn
+-- failed). Additive at schema 3: an older build ignores the table, so no version bump or backup.
+CREATE TABLE IF NOT EXISTS conversation_note (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL REFERENCES conversation_record(conversation_id) ON DELETE CASCADE ON UPDATE CASCADE,
+  anchor INTEGER NOT NULL CHECK (anchor >= 0),
+  role TEXT NOT NULL CHECK (role IN ('user', 'system')),
+  text TEXT NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_note_by_conversation ON conversation_note(conversation_id, id);
 CREATE TABLE IF NOT EXISTS conversation_record_reject (
   source_path TEXT PRIMARY KEY NOT NULL,
   reason TEXT NOT NULL,
@@ -689,6 +700,30 @@ impl Records {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Append notes (in order) after `anchor` transcript messages, in one transaction. A missing
+    /// conversation takes none.
+    pub fn add_notes(&mut self, conversation_id: &str, anchor: u32, notes: &[(&str, &str)], at_ms: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (role, text) in notes {
+            tx.execute(
+                "INSERT INTO conversation_note (conversation_id, anchor, role, text, at_ms)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM conversation_record WHERE conversation_id = ?1)",
+                params![conversation_id, anchor, role, text, at_ms],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// One conversation's notes in write order (anchors never decrease with it).
+    pub fn list_notes(&self, conversation_id: &str) -> Result<Vec<ConversationNote>> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT anchor, role, text, at_ms FROM conversation_note WHERE conversation_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([conversation_id], |r| {
+            Ok(ConversationNote { anchor: r.get(0)?, role: r.get(1)?, text: r.get(2)?, at_ms: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Every conversation that holds a message: what boot hydrates.
     pub fn conversations_with_inputs(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT DISTINCT conversation_id FROM conversation_input ORDER BY conversation_id")?;
@@ -706,6 +741,7 @@ impl Records {
             "DELETE FROM conversation_session WHERE conversation_id = 'x'".to_string(),
             "DELETE FROM conversation_record WHERE conversation_id = 'x'".to_string(),
             "SELECT value FROM meta WHERE key = 'records_schema'".to_string(),
+            "SELECT anchor, role, text, at_ms FROM conversation_note WHERE conversation_id = 'x' ORDER BY id".to_string(),
         ];
         queries
             .into_iter()

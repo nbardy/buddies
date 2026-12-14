@@ -60,6 +60,14 @@ impl<R: BufRead> Read for Frames<R> {
                 if n > 0 {
                     return Ok(n);
                 }
+                // Fix-guard: frames were decoded without checking their content checksum, so a
+                // damaged rollout read as plausible text. Guard: tests::a_damaged_frame_checksum_is_an_error.
+                // The decoder holds the stored checksum only once the frame is fully read.
+                if let (Some(stored), Some(computed)) = (self.dec.get_checksum_from_data(), self.dec.get_calculated_checksum())
+                    && stored != computed
+                {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "zstd frame checksum mismatch"));
+                }
                 self.open = false; // this frame is finished and drained
             }
             if self.src.fill_buf()?.is_empty() {
@@ -170,5 +178,29 @@ mod tests {
         assert_eq!(lines[2], ("tail".to_string(), long.len() as u64 + 1 + 3 + 4, false));
         // Resuming at a recorded end yields exactly the rest.
         assert_eq!(collect(&path, lines[0].1).len(), 2);
+    }
+
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    fn lines_of(bytes: &[u8]) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        let frames = Frames { src: BufReader::new(bytes), dec: FrameDecoder::new(), open: false };
+        for_each_line_in(frames, 0, |line, _, _| {
+            out.push(String::from_utf8_lossy(line).into_owned());
+            true
+        })?;
+        Ok(out)
+    }
+
+    #[test]
+    fn a_damaged_frame_checksum_is_an_error() {
+        let mut packed = compress_to_vec(&b"one\ntwo\n"[..], CompressionLevel::Fastest);
+        // The frame header descriptor (byte 4 after the 4-byte magic) bit 2 says a checksum trails.
+        assert_ne!(packed[4] & 0x04, 0, "the encoder writes a content checksum");
+        assert_eq!(lines_of(&packed).unwrap(), ["one", "two"]);
+        let last = packed.len() - 1;
+        packed[last] ^= 0xff; // the stored checksum's last byte
+        let error = lines_of(&packed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     }
 }

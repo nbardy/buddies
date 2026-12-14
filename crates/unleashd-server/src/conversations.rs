@@ -31,9 +31,9 @@ use unleashd_ingest::model::{Cwd, Format, Identity, Message, Provider, Root, Ses
 use unleashd_ingest::records::store::Records;
 use unleashd_ingest::records::validate::parse_ms;
 use unleashd_ingest::records::{
-    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ConversationRecord, CreateOutcome,
-    ModelSelection, NewRecord, Provenance, ReasoningSelection, RecordStatus, RecordSummary, ResolvedExecutionConfig, SessionBinding,
-    SessionKey, SetConfig, SetConfigOutcome,
+    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ConversationNote, ConversationRecord,
+    CreateOutcome, ModelSelection, NewRecord, Provenance, ReasoningSelection, RecordStatus, RecordSummary, ResolvedExecutionConfig,
+    SessionBinding, SessionKey, SetConfig, SetConfigOutcome,
 };
 use unleashd_ingest::store::{Committed, MergePrefix, Reader as IngestReader};
 use unleashd_ingest::watch::{self, IngestEvent};
@@ -644,9 +644,57 @@ impl Live {
     }
 }
 
+#[derive(Clone, Copy)]
 enum PageAt {
     After(i64),
     Tail,
+}
+
+/// The history a conversation shows: its transcript with the notes (a failed turn's error text,
+/// the owner message of a spawn that failed) spliced in at their anchors. Notes are append-only and
+/// anchored at the transcript length when written, so a message's merged seq never changes once
+/// shown: transcript message k sits at `k + #{notes anchored at or before k}`, note j at
+/// `anchor_j + j`. Returns `(afterSeq, total, messages)` for the window after `at`.
+/// Fix-guard: a failed turn's text was only ever broadcast, so a reload lost it. Guard:
+/// tests::notes_splice_into_pages_at_stable_seqs.
+fn merged_window(
+    notes: &[ConversationNote],
+    transcript_total: u32,
+    at: PageAt,
+    limit: u32,
+    fetch: impl Fn(i64, u32) -> ApiResult<Vec<Value>>,
+) -> ApiResult<(i64, u32, Vec<Value>)> {
+    // An anchor past the transcript (it was truncated or rewritten) clamps to its end; anchors never
+    // decrease, so the merged order is total.
+    let mut anchors = Vec::with_capacity(notes.len());
+    let mut previous = 0;
+    for note in notes {
+        previous = previous.max(note.anchor.min(transcript_total));
+        anchors.push(previous);
+    }
+    let total = transcript_total + notes.len() as u32;
+    let after = match at {
+        PageAt::After(after) => after,
+        PageAt::Tail => (i64::from(total) - i64::from(limit) - 1).max(-1),
+    };
+    let note_seq = |j: usize| i64::from(anchors[j]) + j as i64;
+    // Transcript messages at or before `after`: every merged position up to it is a note or one of them.
+    let notes_before = (0..notes.len()).filter(|&j| note_seq(j) <= after).count() as i64;
+    let skipped = (after + 1 - notes_before).max(0);
+    let mut window: Vec<(i64, Value)> = fetch(skipped - 1, limit)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, message)| {
+            let k = skipped as u32 + i as u32;
+            (i64::from(k) + anchors.iter().filter(|&&a| a <= k).count() as i64, message)
+        })
+        .collect();
+    for (j, note) in notes.iter().enumerate().filter(|(j, _)| note_seq(*j) > after) {
+        let message = json!({ "role": note.role, "body": { "t": "text", "text": note.text }, "timestamp": iso(note.at_ms as f64) });
+        window.push((note_seq(j), message));
+    }
+    window.sort_by_key(|(seq, _)| *seq);
+    Ok((after, total, window.into_iter().take(limit as usize).map(|(_, message)| message).collect()))
 }
 
 /// Recover a poisoned lock: every guarded value here is a cache or a connection whose open
@@ -719,7 +767,7 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&mut locked(&records), &locked(&reader))).await?
     }
 
-    async fn record(&self, id: &str) -> ApiResult<Option<ConversationRecord>> {
+    pub(crate) async fn record(&self, id: &str) -> ApiResult<Option<ConversationRecord>> {
         let id = id.to_string();
         self.db(move |records, _| Ok(records.get(&id)?)).await
     }
@@ -932,6 +980,12 @@ impl Core {
         self.publish_rows(rows).await;
         self.patch_sub_agents(agents);
         if !gone.is_empty() {
+            // Fix-guard: sub_agents kept an entry for every conversation that left the list, for the
+            // life of the process. Guard: tests::sub_agent_cache_forgets_deleted_conversations.
+            let mut sent = locked(&self.sub_agents);
+            gone.iter().for_each(|id| drop(sent.remove(id)));
+        }
+        if !gone.is_empty() {
             let mut cache = locked(&self.rows);
             gone.retain(|id| cache.remove(id).is_some());
         }
@@ -961,21 +1015,18 @@ impl Core {
             let sessions = bound_sessions(&summary_of(&record), reader)?;
             let refs: Vec<&SessionRow> = sessions.iter().collect();
             let prefixes = prefixes(&refs);
-            let after_seq = match at {
-                PageAt::After(after) => after,
-                PageAt::Tail if prefixes.is_empty() => -1,
-                PageAt::Tail => {
-                    let total = reader.merged_page(&prefixes, -1, 0)?.total;
-                    (i64::from(total) - i64::from(limit) - 1).max(-1)
+            let transcript = |after: i64, limit: u32| -> ApiResult<(u32, Vec<Value>)> {
+                match prefixes.is_empty() {
+                    true => Ok((0, Vec::new())),
+                    false => {
+                        let page = reader.merged_page(&prefixes, after, limit)?;
+                        Ok((page.total, page.messages.iter().map(wire_message).collect()))
+                    }
                 }
             };
-            let (total, messages) = match prefixes.is_empty() {
-                true => (0, Vec::new()),
-                false => {
-                    let page = reader.merged_page(&prefixes, after_seq, limit)?;
-                    (page.total, page.messages.iter().map(wire_message).collect())
-                }
-            };
+            let notes = records.list_notes(&id)?;
+            let total = transcript(-1, 0)?.0;
+            let (after_seq, total, messages) = merged_window(&notes, total, at, limit, |after, n| Ok(transcript(after, n)?.1))?;
             Ok(Some(json!({ "epoch": epoch, "total": total, "afterSeq": after_seq, "messages": messages })))
         })
         .await
@@ -1136,6 +1187,46 @@ impl Core {
     }
 
     async fn execute(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: String,
+        max_runtime_ms: u64,
+        bearer: Option<String>,
+        queue_message_id: Option<String>,
+        stop: oneshot::Receiver<()>,
+    ) -> TurnOutcome {
+        // An owner turn (it has a queue message) shows its prompt as typed; a Buddy turn's prompt is a briefing.
+        let echo = queue_message_id.is_some().then(|| prompt.clone());
+        let outcome = self.run_prepared(id, prompt, max_runtime_ms, bearer, queue_message_id, stop).await;
+        self.note_failure(id, echo, &outcome).await;
+        outcome
+    }
+
+    /// Persist a failed turn's text so a reload shows it (the live frame is not history). When the
+    /// process never started, no transcript holds the owner's message either: echo it first.
+    /// Fix-guard: both lived only in the live view. Guard: tests::a_failed_spawn_is_history_after_a_reload.
+    async fn note_failure(&self, id: &str, echo: Option<String>, outcome: &TurnOutcome) {
+        let Some(error) = outcome.error.clone() else { return };
+        let echo = echo.filter(|_| outcome.reason == "spawn_failed");
+        let owned = id.to_string();
+        let written = self
+            .db(move |records, reader| {
+                let Some(record) = records.get(&owned)? else { return Ok(()) };
+                let sessions = bound_sessions(&summary_of(&record), reader)?;
+                let refs: Vec<&SessionRow> = sessions.iter().collect();
+                let prefixes = prefixes(&refs);
+                let anchor = if prefixes.is_empty() { 0 } else { reader.merged_page(&prefixes, -1, 0)?.total };
+                let mut notes: Vec<(&str, &str)> = echo.iter().map(|text| ("user", text.as_str())).collect();
+                notes.push(("system", &error));
+                Ok(records.add_notes(&owned, anchor, &notes, now_ms())?)
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, conversation = %id, "failed turn could not be recorded as history");
+        }
+    }
+
+    async fn run_prepared(
         self: &Arc<Self>,
         id: &str,
         prompt: String,
@@ -1560,6 +1651,8 @@ impl Core {
             })
             .await?;
         let listed = locked(&self.rows).remove(id).is_some();
+        // Fix-guard: same eviction as the ingest commit path (sub_agents outlived deleted chats).
+        locked(&self.sub_agents).remove(id);
         locked(&self.by_session).retain(|_, conversation| conversation != id);
         if deleted || listed {
             self.events.broadcast_frame(&ServerFrame::Removed { ids: vec![id.to_string()] });
@@ -1812,6 +1905,7 @@ mod tests {
             executions_dir: data.join("executions"),
             client_dist: None,
             default_cwd: dir.path().to_path_buf(),
+            checkout_root: None,
             execution_enabled: false,
             execution_disabled_reason: Some("test".into()),
             data_dir: data,
@@ -1942,6 +2036,71 @@ mod tests {
         let sent: Vec<Value> = frames.iter().map(|f| f["patch"]["subAgent"].clone()).collect();
         assert_eq!(sent, vec![agent("a", "running"), agent("b", "running"), agent("b", "completed")]);
         assert!(bus.try_recv().is_err(), "an unchanged sub-agent is not re-sent");
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawn_is_history_after_a_reload() {
+        let (dir, state) = test_state().await;
+        let mut bus = state.events.subscribe_ws();
+        let cmd = CreateConversation {
+            command_id: "k1".into(),
+            conversation_id: "c1".into(),
+            working_directory: dir.path().to_string_lossy().into_owned(),
+            config: config(Provider::Cursor, ModelSelection::Default),
+            initial_message: None,
+            kind: CreateKind::Chat,
+        };
+        state.conversations.create_conversation(cmd).await.expect("created");
+        state.conversations.queue_message("c1", "hello there".into(), false).await.expect("accepted");
+        frames_until(&mut bus, |seen| seen.iter().any(|f| f["patch"] == json!({ "t": "run", "run": "idle" }))).await;
+        let page = state.conversations.page("c1", PageAt::Tail, 50).await.unwrap().unwrap();
+        let shown: Vec<(Value, Value)> =
+            page["messages"].as_array().unwrap().iter().map(|m| (m["role"].clone(), m["body"]["text"].clone())).collect();
+        assert_eq!(page["total"], 2);
+        assert_eq!(shown[0], (json!("user"), json!("hello there")), "the owner's message is echoed when the spawn failed");
+        assert_eq!(shown[1].0, json!("system"));
+        assert!(shown[1].1.as_str().is_some_and(|t| t.contains("cursor")), "{shown:?}");
+        // Paging past the first note returns only the second.
+        let rest = state.conversations.page("c1", PageAt::After(0), 50).await.unwrap().unwrap();
+        assert_eq!(rest["messages"].as_array().unwrap().len(), 1);
+    }
+
+    fn note(anchor: u32, text: &str) -> ConversationNote {
+        ConversationNote { anchor, role: "system".into(), text: text.into(), at_ms: 0 }
+    }
+
+    #[test]
+    fn notes_splice_into_pages_at_stable_seqs() {
+        // Transcript t0 t1 t2 t3; a note after t1 and one after t3 (the end when written).
+        let transcript = |after: i64, n: u32| -> ApiResult<Vec<Value>> {
+            Ok((0..4i64).filter(|k| *k > after).take(n as usize).map(|k| json!(format!("t{k}"))).collect())
+        };
+        let notes = [note(2, "n-a"), note(4, "n-b")];
+        let text = |m: &Value| m.as_str().map_or_else(|| m["body"]["text"].as_str().unwrap().to_string(), str::to_string);
+        let all = |at, limit| {
+            let (after, total, messages) = merged_window(&notes, 4, at, limit, transcript).unwrap();
+            (after, total, messages.iter().map(text).collect::<Vec<_>>())
+        };
+        assert_eq!(all(PageAt::After(-1), 50), (-1, 6, ["t0", "t1", "n-a", "t2", "t3", "n-b"].map(String::from).to_vec()));
+        // Windows agree with the whole, wherever they start.
+        assert_eq!(all(PageAt::After(1), 2).2, ["n-a", "t2"]);
+        assert_eq!(all(PageAt::After(2), 50).2, ["t2", "t3", "n-b"]);
+        assert_eq!(all(PageAt::After(4), 50).2, ["n-b"]);
+        assert_eq!(all(PageAt::Tail, 2), (3, 6, ["t3", "n-b"].map(String::from).to_vec()));
+        // No transcript at all: the notes are the history.
+        let none = |_: i64, _: u32| -> ApiResult<Vec<Value>> { Ok(Vec::new()) };
+        let (_, total, messages) = merged_window(&[note(0, "only")], 0, PageAt::After(-1), 50, none).unwrap();
+        assert_eq!((total, messages.len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn sub_agent_cache_forgets_deleted_conversations() {
+        let (_dir, state) = test_state().await;
+        let core = &state.conversations;
+        core.patch_sub_agents(vec![("c1".into(), vec![json!({ "id": "a", "status": "running" })])]);
+        assert!(locked(&core.sub_agents).contains_key("c1"));
+        core.delete_conversation("c1").await.unwrap();
+        assert!(!locked(&core.sub_agents).contains_key("c1"), "a deleted conversation leaves no cache entry");
     }
 
     fn row(id: &str, kind: RowKind, cwd: &str) -> Row {

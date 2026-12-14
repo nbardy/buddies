@@ -432,3 +432,24 @@ fn an_absent_legacy_file_imports_nothing_and_a_foreign_schema_commits_nothing() 
         .count();
     assert_eq!(copies, 0, "a failed import leaves no pre-import copy behind, boot after boot");
 }
+
+// Guard: a failed turn's text lives in `conversation_note` (the transcript cannot hold it); notes
+// keep their write order and anchors across a reopen, and a missing conversation takes none.
+#[test]
+fn notes_persist_in_order_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.sqlite");
+    let mut r = Records::open(&path).unwrap();
+    r.create(new_record("c1"), T0).unwrap();
+    r.add_notes("c1", 0, &[("user", "hello"), ("system", "spawn failed")], 5).unwrap();
+    r.add_notes("c1", 3, &[("system", "again")], 9).unwrap();
+    r.add_notes("nope", 0, &[("system", "lost")], 9).unwrap();
+    drop(r);
+    let r = Records::open(&path).unwrap();
+    let notes: Vec<(u32, String, String)> = r.list_notes("c1").unwrap().into_iter().map(|n| (n.anchor, n.role, n.text)).collect();
+    assert_eq!(
+        notes,
+        [(0, "user".into(), "hello".into()), (0, "system".into(), "spawn failed".into()), (3, "system".into(), "again".into())]
+    );
+    assert!(r.list_notes("nope").unwrap().is_empty());
+}

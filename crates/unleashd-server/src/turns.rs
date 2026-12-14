@@ -1055,7 +1055,7 @@ pub async fn run_ephemeral_cli_prompt(
     }
     let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness)).await;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
-    ran.map_err(|_| ApiError::Internal(format!("no answer within {} s", timeout.as_secs())))?
+    ran.map_err(|_| ApiError::GatewayTimeout(format!("no answer within {} s", timeout.as_secs())))?
 }
 
 /// The child is killed when this future is dropped (the caller's timeout).

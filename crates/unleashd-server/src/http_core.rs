@@ -790,7 +790,8 @@ async fn list_errors(State(state): State<AppState>, Query(query): Query<ErrorsQu
     let limit = query.limit.and_then(|l| l.parse::<usize>().ok()).filter(|&l| l > 0).map_or(100, |l| l.min(1000));
     let journal = state.error_journal.lock().map_err(poisoned)?;
     let groups = journal.query(StatusFilter::parse(query.status.as_deref()), query.since.as_deref(), limit);
-    Ok(Json(json!({ "serverBootId": journal.boot_id(), "groups": groups })))
+    // `loading`: the journal files are still being folded in, so `groups` is this boot's only.
+    Ok(Json(json!({ "serverBootId": journal.boot_id(), "groups": groups, "loading": journal.is_loading() })))
 }
 
 const CLIENT_ERROR_SOURCES: [&str; 5] = ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught"];

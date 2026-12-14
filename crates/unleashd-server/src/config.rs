@@ -33,6 +33,9 @@ pub struct ServerConfig {
     pub executions_dir: PathBuf,
     pub client_dist: Option<PathBuf>,
     pub default_cwd: PathBuf,
+    /// The install's own checkout (`UNLEASHD_CHECKOUT_ROOT`): where the Builder opens with no workspace.
+    /// Held here so a test injects it instead of mutating process env.
+    pub checkout_root: Option<PathBuf>,
     pub execution_enabled: bool,
     pub execution_disabled_reason: Option<String>,
 }
@@ -86,6 +89,7 @@ impl ServerConfig {
             executions_dir,
             client_dist,
             default_cwd,
+            checkout_root: env::var_os("UNLEASHD_CHECKOUT_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from),
             execution_enabled,
             execution_disabled_reason,
         }

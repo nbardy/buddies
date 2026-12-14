@@ -73,7 +73,16 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let config_data_dir = config.data_dir.clone();
+    // Boot phase `error_journal_fold`: the journal's files are folded off the boot path, and server
+    // errors (`tracing::error!`) feed it from here on.
+    let error_journal = Arc::new(Mutex::new(ErrorJournal::open_lazy(&config.data_dir.join("observability"), http_core::server_boot_id())));
+    {
+        let config = config.clone();
+        error_journal::fold_in_background(error_journal.clone(), move |elapsed, groups| {
+            boot_phase(&config, "error_journal_fold", elapsed, serde_json::json!({ "groups": groups }));
+        });
+    }
+    error_journal::feed_errors_into(error_journal.clone());
     let auth = Arc::new(AuthRuntime::from_env(&config));
     let events = Arc::new(EventBus::new());
     let grants = Arc::new(GrantStore::new());
@@ -91,7 +100,7 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         grants,
         conversations,
         settings: Arc::new(RwLock::new(settings_val)),
-        error_journal: Arc::new(Mutex::new(ErrorJournal::open(&config_data_dir.join("observability"), http_core::server_boot_id()))),
+        error_journal: error_journal.clone(),
         mcp_addr: Arc::new(RwLock::new(None)),
         upstream: Arc::new(upstream::Upstream::new()),
         runner_wake: Arc::new(Notify::new()),
@@ -258,6 +267,7 @@ mod tests {
             executions_dir: data.join("executions"),
             client_dist: None,
             default_cwd: dir.path().to_path_buf(),
+            checkout_root: None,
             execution_enabled: false,
             execution_disabled_reason: Some("test".into()),
             data_dir: data.clone(),

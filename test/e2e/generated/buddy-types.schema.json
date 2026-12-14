@@ -1,5 +1,5 @@
 {
-  "inputsHash": "b75af8f46a078d5a",
+  "inputsHash": "2a1f444c5bb6760e",
   "generator": "ts-json-schema-generator@2.10.0",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
@@ -464,8 +464,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`background`: the model is idle while its own background jobs run (task_01a11aa8).",
-          "enum": ["replying", "background", "queued"],
+          "enum": ["replying", "queued"],
           "type": "string"
         },
         "threadRootId": {
@@ -1039,17 +1038,6 @@
         {
           "additionalProperties": false,
           "properties": {
-            "kind": {
-              "const": "next_step",
-              "type": "string"
-            }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
             "harness": {
               "type": "string"
             },
@@ -1059,17 +1047,6 @@
             }
           },
           "required": ["kind", "harness"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "spawned_before_live_delivery",
-              "type": "string"
-            }
-          },
-          "required": ["kind"],
           "type": "object"
         },
         {
@@ -1095,7 +1072,7 @@
           "type": "object"
         }
       ],
-      "description": "What reaches the live turn a queued owner post waits behind (server channels.ts `reachOf`). task_01a11af2 (owner, 2026-10-08): \"we should never see waiting unless it's at the 5 worker max.\" Each case is one cause, said as such, never a generic \"waiting\":\n- `next_step`: the turn takes it at its next tool use, a sub-agent's return, or at once when its   model is idle on background work.\n- `buddy_tool_only`: the harness has no per-turn hook; it lands at a Buddy tool call, or after.\n- `spawned_before_live_delivery`: the process predates its hook set being recorded.\n- `model_pick`: the owner picked a model; that pick needs its own turn.\n- `turn_not_live`: no live turn here (starting, or a dead holder until its lease ends). Table of every waiting path: agent_notes/2026-10-08_waiting-paths.md."
+      "description": "What reaches the live turn a queued owner post waits behind (server channels.ts `reachOf`). task_01a11af2 (owner, 2026-10-08): \"we should never see waiting unless it's at the 5 worker max.\" Each case is one cause, said as such, never a generic \"waiting\":\n- `buddy_tool_only`: the harness has no per-turn hook; it lands at a Buddy tool call, or after.\n- `model_pick`: the owner picked a model; that pick needs its own turn.\n- `turn_not_live`: no live turn here (starting, or a dead holder until its lease ends). The Rust host has one live-delivery path (the Buddy tool boundary), so the Node-only `next_step` and `spawned_before_live_delivery` reaches and the `background` state were deleted (2026-12-14). Table of every waiting path: agent_notes/2026-10-08_waiting-paths.md."
     },
     "ManagerRef": {
       "anyOf": [

@@ -316,6 +316,21 @@ fn gemini_document_with_tool_calls_and_sub_agents() {
 }
 
 #[test]
+fn gemini_document_with_no_user_turn_is_labelled_by_its_first_assistant_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("hash2");
+    let doc = json!({
+        "sessionId": "gem-2",
+        "startTime": "2026-09-01T00:00:00.000Z",
+        "messages": [{ "type": "gemini", "content": "Summarising the repo layout", "model": "gemini-3-pro" }]
+    });
+    let path = project.join("chats").join("session-2026-gem2.json");
+    write(&path, &doc.to_string());
+    let (_, row) = parse(Format::Gemini, &path);
+    assert_eq!(row.unwrap().label, "Summarising the repo layout");
+}
+
+#[test]
 fn opencode_session_directory_with_parts_metadata_and_usage() {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");

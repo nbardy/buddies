@@ -20,6 +20,9 @@ pub enum ApiError {
     NotFound(String),
     #[error("{message}")]
     Conflict { code: String, message: String },
+    /// A model call that outran its deadline: the upstream, not this server, failed (504, not 500).
+    #[error("{0}")]
+    GatewayTimeout(String),
     #[error("{0}")]
     Internal(String),
     #[error(transparent)]
@@ -72,6 +75,7 @@ impl ApiError {
             },
             Self::Ingest(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ingest_error"),
             Self::Io(e) if e.kind() == std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::GatewayTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
             Self::Io(_) | Self::Internal(_) | Self::Join(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
