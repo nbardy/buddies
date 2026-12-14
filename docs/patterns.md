@@ -111,8 +111,21 @@ keep an older id carry the ordered id in a separate column assigned in their ori
 
 ## one-type-source
 **Smell:** the same type hand-copied in several layers, drifting apart.
-**Pattern:** one definition plus codegen or inference (napi-generated `index.d.ts`, Zod-inferred TS types).
-**Here:** `crates/unleashd-buddies/index.d.ts`, generated from the Rust.
+**Pattern:** one definition plus codegen or inference (Rust types -> generated TS + Zod, Zod-inferred TS types).
+**Here:** every type the Rust server writes derives `schemars::JsonSchema` beside its serde derives (Buddies
+`types.rs`, the ingest records types, the owner API's read envelopes in `buddies_routes.rs`). `crates/unleashd-wire`
+prints `shared/src/generated/wire.ts`: an explicit `export interface X` plus `export const XSchema: z.ZodType<X>`
+per type (regenerate: `cargo run --manifest-path crates/Cargo.toml -p unleashd-wire`). The client parses Buddy
+reads with those schemas at the boundary (`wire()`/`checkWire` in `client/src/hooks/usePolledFetch.ts`: a mismatch
+is a `WireError` in the error journal as `client.wire-parse`, never a crash), and the e2e contract
+(`test/e2e/contract.mjs`) checks real server JSON with the same schemas, so there is one schema, not two. A `None`
+is never null on the wire: an `Option` field carries `skip_serializing_if = "Option::is_none"` (TS `field?: T`) or
+declares null as its contract with `#[schemars(extend("nullable" = true))]`; the generator refuses anything else.
+Incident: plain serde wrote `None` as `null`, `post.purpose.replaceAll` threw and every channel with a purpose-less
+post crashed (2026-12-14). Guards: `wire_ts_is_current` (stale file, prints the command; CI runs it),
+`nullable_option_fields_are_refused`. Until 2026-12-14 the source was napi-generated `crates/*/index.d.ts`, built
+by addons nothing loaded at run time; the addons are gone. Not yet generated: the WS frames and conversation
+read models (`shared/src/conversation.ts`, `index.ts`), which the Rust server still writes with `json!`.
 
 ## one-definition
 **Smell:** the same helper, regex or constant pasted inline in many files.
@@ -166,10 +179,10 @@ edit to a one-time tool rebuilds the shipped addon it happens to live in.
 **Pattern:** key each build output by a content hash of exactly its inputs, keep the outputs in one cache shared by
 every checkout, and publish into the cache by an atomic rename under a per-key lock. A hit copies files and never
 starts the compiler. Code that is not shipped lives in its own build unit, so editing it changes no shipped key.
-**Here:** `tools/ensure-addons.mjs` (key: the crate's `src/**`, `build.rs`, `Cargo.toml`, `package.json`, its
-reachable `Cargo.lock` entries, `rustc -vV`; cache `$UNLEASHD_ADDON_CACHE`); called by `pnpm run bootstrap`, the dev /
-build tasks, `test:server` and the dev watcher on a saved `.rs`. One-time tools get their own crates for the same reason. Guards: `tools/ensure-addons.test.mjs` (a TS or tool-crate edit keeps the key;
-a hit never spawns), `tools/watch-server.test.mjs` (a tool-crate save builds nothing). S12, 2026-09-26.
+**Here:** tools still get their own crates (`unleashd-fixtures`, `unleashd-wire`), so a tool edit changes no
+library crate's inputs; guard `tools/watch-server.test.mjs` (a tool-crate save builds nothing). The content-keyed
+addon cache (`tools/ensure-addons.mjs`, S12 2026-09-26) was deleted with the napi addons on 2026-12-14: nothing
+built them any more once the TS types came from `crates/unleashd-wire`.
 
 ## tokens-and-shells
 **Smell:** per-screen CSS values (45 font sizes, 172 paddings) and a copy of every screen per device.

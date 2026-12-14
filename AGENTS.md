@@ -50,10 +50,13 @@ server/src/expedition/             → the remaining TypeScript server code: the
                                      tool shells out to `bin/expedition.mjs`
 server/src/{auth,providers}/       → TS leftovers still imported: auth policy/login page used by
                                      client/vite.config.ts, providers/pricing.ts
-crates/unleashd-buddies/           → Buddies core (Rust library; its napi addon only generates the
-                                     committed index.d.ts that shared/ imports types from):
-                                     schema, authorize, posts/docs/tasks/runs
-crates/unleashd-ingest/            → transcript ingest + conversation records (Rust; same napi note)
+crates/unleashd-buddies/           → Buddies core (Rust library): schema, authorize,
+                                     posts/docs/tasks/runs
+crates/unleashd-ingest/            → transcript ingest + conversation records (Rust library)
+crates/unleashd-wire/              → the ONE type source for the Rust→TS wire: generates
+                                     shared/src/generated/wire.ts (interface + zod schema per
+                                     type) from the schemars derives; `wire_ts_is_current`
+                                     fails on a stale file. docs/patterns.md#one-type-source
 vendor/agent-cli-tool/             → GIT SUBMODULE: canonical request → argv →
                                      process → unified event stream. Thin wrapper;
                                      harness differences live at its edges only.
@@ -543,14 +546,14 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   the Rust server by itself when a crate source is saved (`tools/watch-server.mjs`); `pnpm start`
   and the desktop app run the RELEASE binary, which `pnpm build` makes and `bin/unleashd.js`
   refreshes when a crate is newer (`tools/ensure-rust-server.mjs`). Set `CARGO_TARGET_DIR` to share
-  one target dir across worktrees. `pnpm addons` (also run by `pnpm run bootstrap`) still builds
-  the napi addons, whose only product is the committed `crates/*/index.d.ts`; nothing loads them
-  at runtime. Deploy sequence: crate README "Deploy".
+  one target dir across worktrees. There are no napi addons any more (deleted 2026-12-14): the TS
+  types come from `crates/unleashd-wire` (docs/patterns.md#one-type-source). Deploy sequence:
+  crate README "Deploy".
 - Build cache: a lane that changes no Rust never runs rustc. The key is the
   crate's own inputs only (docs/patterns.md#build-cache), so one-time tools
   live in their own crates (the v33/records import CLIs did, until deleted after the 2026-09-27 swap);
   build them with `cargo build --release -p <crate>` and never move tool code
-  back into an addon crate. Worktree setup is `pnpm run bootstrap`, which initializes
+  back into a library crate. Worktree setup is `pnpm run bootstrap`, which initializes
   an empty `vendor/agent-cli-tool` submodule before installing. Never run
   `pnpm setup`: that is a pnpm BUILTIN which edits `~/.zshrc` (it did, 2026-09-26).
 - The Buddy MCP endpoint (`crates/unleashd-server/src/buddies_mcp.rs`) listens on its OWN loopback
