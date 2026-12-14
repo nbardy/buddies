@@ -1,5 +1,5 @@
 // DO NOT EDIT - generated from catalog.jsonc
-// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-11-18.gpt-6.2)
+// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-12-15.gpt-6.3-astra)
 // Generator: shared/scripts/gen-catalog.ts
 // Run: pnpm --filter @unleashd/shared gen:catalog
 
@@ -152,6 +152,22 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
     "displayName": "Codex",
     "shortName": "X",
     "models": [
+      {
+        "id": "gpt-6.3-astra",
+        "displayName": "GPT-6.3 Astra",
+        "reasoning": {
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+          ],
+          "defaultEffort": "medium"
+        }
+      },
       {
         "id": "gpt-6.2-astra",
         "displayName": "GPT-6.2 Astra",
