@@ -16,7 +16,8 @@ export function bodiesStep(transcript: Transcript, messageCount: number): Bodies
     case 'absent':
       return 'load';
     case 'loaded':
-      return transcript.messages.length === messageCount ? 'none' : 'refresh';
+      // base + length: the loaded copy may start mid-history (newest page first).
+      return transcript.base + transcript.messages.length === messageCount ? 'none' : 'refresh';
     case 'loading':
     case 'failed':
       return 'none';

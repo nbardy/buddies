@@ -9,8 +9,10 @@ import {
   useState,
 } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { loadEarlierMessages, loadFullHistory } from '../../atoms/actions';
 import { setConversationConfig } from '../../atoms/commands';
 import {
+  baseOf,
   childRowsFamily,
   commandFor,
   connectionAtom,
@@ -22,6 +24,7 @@ import {
   rowFamily,
   streamFamily,
   subAgentsOf,
+  totalOf,
   transcriptFamily,
 } from '../../atoms/conversations';
 import { forkConversation } from '../../atoms/fork-actions';
@@ -62,14 +65,22 @@ import { ComposerMobile } from '../components/ComposerMobile';
 /** Message groups mounted on open, and added per "Show earlier" tap. */
 const MOBILE_GROUP_PAGE = 30;
 
-/** First shown group index, pinned per conversation (see `groupWindow`). */
-type GroupWindow = { readonly conversationId: string; readonly firstShown: number };
+/**
+ * First shown group, pinned per conversation (see `groupWindow`) by its first message's seq, not
+ * its index: older history prepends groups when it loads, and an index would slide under the reader.
+ */
+type GroupWindow = { readonly conversationId: string; readonly firstSeq: number };
 /** Matches no conversation, so the first render with history pins a window. */
-const UNPINNED_GROUP_WINDOW: GroupWindow = { conversationId: '', firstShown: 0 };
+const UNPINNED_GROUP_WINDOW: GroupWindow = { conversationId: '', firstSeq: 0 };
 
 function CopyThreadButton({ conversation }: { conversation: OpenConversation }) {
-  const text = buildThreadTranscript(conversation);
-  const { state, copy } = useCopyAction(text);
+  // The whole thread, not just the newest page the view holds.
+  const { state, copy } = useCopyAction(async () =>
+    buildThreadTranscript({
+      ...conversation,
+      messages: await loadFullHistory(conversation.row.id),
+    })
+  );
   const label = state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy thread';
   return (
     <button
@@ -94,8 +105,13 @@ function ForkButton({ conversation }: { conversation: OpenConversation }) {
       className="mobile-chat__action ui-card"
       title="Fork into a new thread (soft handoff — carries the transcript as a draft)"
       onClick={() => {
-        const forkedId = forkConversation(conversation);
-        void navigate(`/chat/${forkedId}`, { state: mobileConversationRouteState(location) });
+        // The fork draft carries the whole thread, so the older pages load first.
+        loadFullHistory(conversation.row.id)
+          .then((messages) => {
+            const forkedId = forkConversation({ ...conversation, messages });
+            void navigate(`/chat/${forkedId}`, { state: mobileConversationRouteState(location) });
+          })
+          .catch((error) => console.warn('[fork] could not load the whole thread:', error));
       }}
     >
       Fork
@@ -127,12 +143,12 @@ export function ConversationView({
   const dmBuddy = rowBuddy(conversation);
   const transcript = useAtomValue(transcriptFamily(conversationId));
   const detail = detailOf(transcript);
-  const messages = messagesOf(transcript);
+  const base = baseOf(transcript);
   const subAgents = subAgentsOf(transcript);
   const { loaded: detailsLoaded, error: detailError } = useConversationBodies(conversationId);
   const streamingText = useAtomValue(streamFamily(conversationId));
   const messageGroups = useAtomValue(groupsFamily(conversationId));
-  const totalMessageCount = messages.length;
+  const totalMessageCount = totalOf(transcript);
   const { create: pendingCreation, config: pendingConfigCommand } = useAtomValue(
     commandFor(conversationId)
   );
@@ -151,13 +167,18 @@ export function ConversationView({
   const newestPageStart = Math.max(0, messageGroups.length - MOBILE_GROUP_PAGE);
   const [groupWindow, setGroupWindow] = useState(UNPINNED_GROUP_WINDOW);
   if (detailsLoaded && groupWindow.conversationId !== conversationId) {
-    setGroupWindow({ conversationId, firstShown: newestPageStart });
+    setGroupWindow({
+      conversationId,
+      firstSeq: messageGroups[newestPageStart]?.firstMessageIndex ?? 0,
+    });
   }
   // min(): if the history shrinks below the pinned start, show the newest page.
-  const firstShownGroup =
+  const pinnedGroup =
     groupWindow.conversationId === conversationId
-      ? Math.min(groupWindow.firstShown, newestPageStart)
-      : newestPageStart;
+      ? messageGroups.findIndex((group) => group.firstMessageIndex >= groupWindow.firstSeq)
+      : -1;
+  const firstShownGroup =
+    pinnedGroup < 0 ? newestPageStart : Math.min(pinnedGroup, newestPageStart);
   // Distance from the bottom captured just before "load earlier" grows the
   // window; restored after layout so the reader's place does not jump.
   const bottomOffsetBeforeGrow = useRef<number | null>(null);
@@ -210,14 +231,28 @@ export function ConversationView({
     if (el) el.scrollTop = el.scrollHeight;
   }, [conversationId]);
 
-  const showEarlierGroups = () => {
+  const growWindow = () => {
     const el = scrollRef.current;
     if (el) bottomOffsetBeforeGrow.current = el.scrollHeight - el.scrollTop;
     setGroupWindow({
       conversationId,
-      firstShown: Math.max(0, firstShownGroup - MOBILE_GROUP_PAGE),
+      firstSeq: messageGroups[Math.max(0, firstShownGroup - MOBILE_GROUP_PAGE)].firstMessageIndex,
     });
   };
+  // Every loaded group is already shown: fetch the page before it, then reveal a page of it
+  // (the layout effect below runs when `base` moves).
+  const growAfterLoad = useRef(false);
+  const showEarlierGroups = () => {
+    if (firstShownGroup > 0) return growWindow();
+    growAfterLoad.current = true;
+    void loadEarlierMessages(conversationId);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when older history lands
+  useLayoutEffect(() => {
+    if (!growAfterLoad.current || messageGroups.length === 0) return;
+    growAfterLoad.current = false;
+    growWindow();
+  }, [base]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the window grows
   useLayoutEffect(() => {
@@ -334,7 +369,7 @@ export function ConversationView({
   const dirDisplay = shortenHomePath(conversation.cwd);
   const isRunning = runtimeIsRunning;
   const isStreaming = runtimeIsStreaming;
-  const open: OpenConversation = { row: conversation, detail, messages };
+  const open: OpenConversation = { row: conversation, detail, messages: messagesOf(transcript) };
   const turnActive = isRunning || isStreaming;
   // The live assistant bubble hosts its own working indicator when it has no
   // renderable parts yet; the standalone row below covers every other shape
@@ -421,13 +456,15 @@ export function ConversationView({
       {/* Flat message list — not virtualized (iOS momentum-scroll, §10 Phase 1),
           but windowed from a pinned first group; see `groupWindow`. */}
       <div ref={scrollRef} className="mobile-chat__messages ui-stack">
-        {firstShownGroup > 0 && (
+        {(firstShownGroup > 0 || base > 0) && (
           <button
             type="button"
             className="mobile-chat__load-earlier ui-card ui-muted"
             onClick={showEarlierGroups}
           >
-            Show {Math.min(firstShownGroup, MOBILE_GROUP_PAGE)} earlier ({firstShownGroup} hidden)
+            {firstShownGroup > 0
+              ? `Show ${Math.min(firstShownGroup, MOBILE_GROUP_PAGE)} earlier (${firstShownGroup} hidden)`
+              : 'Load earlier messages'}
           </button>
         )}
         {messageGroups.length === 0 ? (

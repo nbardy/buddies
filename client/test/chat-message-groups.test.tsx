@@ -40,6 +40,7 @@ function seed(store: ReturnType<typeof createStore>, conversation: TestConversat
         {
           tag: 'loaded',
           epoch: 0,
+          base: 0,
           messages: conversation.messages,
           detail: syntheticDetail(conversation.id),
         },

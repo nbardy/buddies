@@ -6,9 +6,17 @@ import { useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDropzone } from 'react-dropzone';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { clearQueue, endConversation, interruptAndSend, queueMessage } from '../atoms/actions';
+import {
+  clearQueue,
+  endConversation,
+  interruptAndSend,
+  loadEarlierMessages,
+  loadFullHistory,
+  queueMessage,
+} from '../atoms/actions';
 import { createConversation, setConversationConfig } from '../atoms/commands';
 import {
+  baseOf,
   childRowsFamily,
   commandFor,
   connectionAtom,
@@ -21,6 +29,7 @@ import {
   rowFamily,
   streamFamily,
   subAgentsOf,
+  totalOf,
   transcriptFamily,
 } from '../atoms/conversations';
 import { forkConversation } from '../atoms/fork-actions';
@@ -249,6 +258,7 @@ export function Chat({ id }: { id: string }) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  const loadEarlier = useCallback(() => void loadEarlierMessages(id), [id]);
   const handleScrollStateChange = useCallback((_isNearBottom: boolean, showButton: boolean) => {
     setShowScrollToBottom(showButton);
   }, []);
@@ -285,23 +295,28 @@ export function Chat({ id }: { id: string }) {
 
   // Transcript and fork draft live in utils/conversation-transcript.ts so the
   // mobile conversation header produces byte-identical output.
-  const threadCopyText = useMemo(
-    () =>
-      conversation && detail ? buildThreadTranscript({ row: conversation, detail, messages }) : '',
-    [conversation, detail, messages]
-  );
-
   // Was an unguarded navigator.clipboard.writeText: secure-context gated, so
   // over a LAN IP it threw and the button silently never flipped to copied.
+  // The view holds only the newest page of a long chat, so the copy loads the rest first.
   const handleCopyThread = useCallback(async () => {
-    const copied = await copyText(threadCopyText);
+    let copied = false;
+    if (conversation && detail) {
+      try {
+        const all = await loadFullHistory(conversation.id);
+        copied = await copyText(
+          buildThreadTranscript({ row: conversation, detail, messages: all })
+        );
+      } catch {
+        copied = false;
+      }
+    }
     if (!copied) {
       setSubmissionError('Could not copy the thread to the clipboard.');
       return;
     }
     setThreadCopied(true);
     setTimeout(() => setThreadCopied(false), 2000);
-  }, [threadCopyText, setSubmissionError]);
+  }, [conversation, detail, setSubmissionError]);
 
   // Chat "Fork": new conversation + resumedFromConversationId + draft context.
   // The server upgrades the first send to a native CLI session fork only when
@@ -311,8 +326,13 @@ export function Chat({ id }: { id: string }) {
   // or lineage.
   const handleForkThread = useCallback(() => {
     if (!conversation || !detail || !id) return;
-    void navigate(`/chat/${forkConversation({ row: conversation, detail, messages })}`);
-  }, [conversation, detail, messages, id, navigate]);
+    // The fork draft carries the whole thread, so older pages load first.
+    loadFullHistory(id)
+      .then((all) => {
+        void navigate(`/chat/${forkConversation({ row: conversation, detail, messages: all })}`);
+      })
+      .catch(() => setSubmissionError('Could not load the whole thread to fork it.'));
+  }, [conversation, detail, id, navigate, setSubmissionError]);
 
   if (!conversation) {
     return (
@@ -624,7 +644,9 @@ export function Chat({ id }: { id: string }) {
             onScrollStateChange={handleScrollStateChange}
             conversationId={id!}
             markMessagesSeen={markMessagesSeen}
-            totalMessageCount={messages.length}
+            totalMessageCount={totalOf(transcript)}
+            hasEarlier={baseOf(transcript) > 0}
+            onNearTop={loadEarlier}
             scrollToBottomRef={scrollToBottomRef}
             workingDirectory={conversation.cwd}
             buddyContext={buddyContext}

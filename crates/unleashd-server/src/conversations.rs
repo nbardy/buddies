@@ -662,7 +662,10 @@ impl Live {
 
 enum PageAt {
     After(i64),
+    /// The newest `limit` messages.
     Tail,
+    /// The `limit` messages that end just before this seq (older pages, scrolling up).
+    Before(i64),
 }
 
 /// Recover a poisoned lock: every guarded value here is a cache or a connection whose open
@@ -980,6 +983,7 @@ impl Core {
             let prefixes = prefixes(&refs);
             let after_seq = match at {
                 PageAt::After(after) => after,
+                PageAt::Before(before) => (before - i64::from(limit) - 1).max(-1),
                 PageAt::Tail if prefixes.is_empty() => -1,
                 PageAt::Tail => {
                     let total = reader.merged_page(&prefixes, -1, 0)?.total;
@@ -989,7 +993,12 @@ impl Core {
             let (total, messages) = match prefixes.is_empty() {
                 true => (0, Vec::new()),
                 false => {
-                    let page = reader.merged_page(&prefixes, after_seq, limit)?;
+                    // `Before` ends at its seq even when fewer than `limit` messages precede it.
+                    let take = match at {
+                        PageAt::Before(before) => (before - 1 - after_seq).clamp(0, i64::from(limit)) as u32,
+                        PageAt::After(_) | PageAt::Tail => limit,
+                    };
+                    let page = reader.merged_page(&prefixes, after_seq, take)?;
                     (page.total, page.messages.iter().map(wire_message).collect())
                 }
             };
@@ -1754,15 +1763,28 @@ async fn messages(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
+    const BAD: &str = "afterSeq must be an integer >= -1, beforeSeq >= 0, tail and limit >= 1";
     let (Some(after), Some(limit)) =
         (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT))
     else {
-        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+        return Err(ApiError::bad_request(BAD));
+    };
+    // Perceived speed: a long chat paints its newest page first. `tail=N` is the newest N
+    // messages, `beforeSeq=B` the `limit` messages ending just before seq B (backfill on scroll-up);
+    // either way the page names its `afterSeq`, so the client knows where it sits.
+    let tail = query.get("tail").map(|v| v.parse::<i64>().ok().filter(|n| *n >= 1));
+    let before = query.get("beforeSeq").map(|v| v.parse::<i64>().ok().filter(|n| *n >= 0));
+    let (at, limit) = match (tail, before) {
+        (Some(None), _) | (_, Some(None)) => return Err(ApiError::bad_request(BAD)),
+        (Some(Some(n)), None) => (PageAt::Tail, n),
+        (None, Some(Some(b))) => (PageAt::Before(b), limit),
+        (None, None) => (PageAt::After(after), limit),
+        (Some(_), Some(_)) => return Err(ApiError::bad_request("tail and beforeSeq are exclusive")),
     };
     if after < -1 || limit < 1 {
-        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+        return Err(ApiError::bad_request(BAD));
     }
-    let page = state.conversations.page(&id, PageAt::After(after), limit.min(PAGE_MAX_LIMIT) as u32).await?;
+    let page = state.conversations.page(&id, at, limit.min(PAGE_MAX_LIMIT) as u32).await?;
     page.map(Json).ok_or_else(|| ApiError::not_found("Conversation not found"))
 }
 

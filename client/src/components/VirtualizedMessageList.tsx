@@ -29,12 +29,20 @@ interface VirtualizedMessageListProps {
   onScrollStateChange: (isNearBottom: boolean, showScrollButton: boolean) => void;
   conversationId: string;
   markMessagesSeen: (id: string, lastIndex: number) => void;
+  /** Messages in the whole history (older, not-yet-loaded ones included). */
   totalMessageCount: number;
+  /** Older history exists on the server that this list does not hold yet. */
+  hasEarlier: boolean;
+  /** Called while the reader is near the top and `hasEarlier`; must be idempotent in flight. */
+  onNearTop: () => void;
   scrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
   /** Conversation working directory — used to resolve relative file paths in previews. */
   workingDirectory: string;
   buddyContext?: BuddyContext;
 }
+
+// Distance from the top at which the next older page is requested (about two screens of reading).
+const NEAR_TOP_PX = 1500;
 
 // Estimate height based on content — rough approximation before measurement
 function estimateGroupSize(group: MessageGroup): number {
@@ -70,6 +78,8 @@ export function VirtualizedMessageList({
   conversationId,
   markMessagesSeen,
   totalMessageCount,
+  hasEarlier,
+  onNearTop,
   scrollToBottomRef,
   workingDirectory,
   buddyContext,
@@ -136,15 +146,43 @@ export function VirtualizedMessageList({
     }
   }, [totalItems, isRunning, virtualizer]);
 
+  // Backfill without a jump. Older pages are prepended, so every item below moves down by their
+  // height; after each commit we remember the first visible item (key + start), and when the
+  // first key's seq drops (a prepend) we shift scrollTop by how far that item moved. Keys are
+  // seqs and measurements are cached by key, so only the new items are estimated.
+  const anchorRef = useRef<{ key: string; start: number; first: string } | null>(null);
+  useLayoutEffect(() => {
+    const el = parentRef.current;
+    if (!el) return;
+    const keyAt = (index: number) => virtualizer.options.getItemKey(index) as string;
+    const first = totalItems > 0 ? keyAt(contextItemCount) : '';
+    const before = anchorRef.current;
+    if (before && first && first !== before.first && contextItemCount < totalItems) {
+      const moved = virtualizer.measurementsCache.find((item) => item.key === before.key);
+      if (moved && moved.start !== before.start) el.scrollTop += moved.start - before.start;
+    }
+    const top = el.scrollTop;
+    const visible = virtualizer.getVirtualItems().find((item) => item.end > top);
+    anchorRef.current = visible ? { key: String(visible.key), start: visible.start, first } : null;
+  });
+
   // Track scroll position for sticky-bottom mode
   const handleScroll = useCallback(() => {
     const el = parentRef.current;
     if (!el) return;
+    if (hasEarlier && el.scrollTop < NEAR_TOP_PX) onNearTop();
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const isNearBottom = distanceFromBottom < 150;
     stickyBottomRef.current = isNearBottom;
     onScrollStateChange(isNearBottom, distanceFromBottom >= 200);
-  }, [onScrollStateChange]);
+  }, [onScrollStateChange, hasEarlier, onNearTop]);
+
+  // A short page can leave the top in view with nothing to scroll: keep paging until it fills.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: totalItems re-runs it after a page lands
+  useEffect(() => {
+    const el = parentRef.current;
+    if (hasEarlier && el && el.scrollTop < NEAR_TOP_PX) onNearTop();
+  }, [hasEarlier, totalItems, onNearTop]);
 
   // IntersectionObserver for NEW badge — mark messages seen when last is visible
   useEffect(() => {

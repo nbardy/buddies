@@ -1,4 +1,4 @@
-import type { OwnerUnreadTotal } from './channel-data';
+import type { OwnerUnreadTotal } from './owner-unread';
 import type { BuddyOverview } from './types';
 
 // The workspace home at `/` (port of 6d04860 onto the T19 list index). Pure,

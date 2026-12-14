@@ -101,9 +101,24 @@ function evictRetained(cache: Map<string, ResourceEntry<unknown>>): void {
     if (inFlight.has(key)) continue;
     cache.delete(key);
     loaders.delete(key);
+    settledAt.delete(key);
     // jotai-family memoizes per-key atoms forever; drop ours with the entry.
     resourceAtomFamily.remove(key);
   }
+}
+
+// When each key last loaded successfully (for `loadedWithin`).
+const settledAt = new Map<string, number>();
+
+/**
+ * True when `key` loaded successfully less than `ms` ago. A component mounting on a fresh entry
+ * need not revalidate: a channels page mounts eight readers of /api/buddies/overview within one
+ * render pass, and each used to start its own request once the previous one had settled. Pushes
+ * (`buddies_changed`, `channel_changed`) and the poll interval keep the entry current.
+ */
+export function loadedWithin(key: string, ms: number): boolean {
+  const at = settledAt.get(key);
+  return at !== undefined && Date.now() - at < ms;
 }
 
 /**
@@ -214,6 +229,7 @@ export function loadResource<T>(resource: Resource<T>): Promise<void> {
         resource.key,
         settledEntry(jotaiStore.get(resourceCacheAtom).get(resource.key), value)
       );
+      settledAt.set(resource.key, Date.now());
     })
     .catch((cause) => {
       const error = normalizeError(cause);

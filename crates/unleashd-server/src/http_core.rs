@@ -885,7 +885,10 @@ async fn static_client(dist: Option<PathBuf>, req: Request) -> Response {
     let Some(dist) = dist else { return StatusCode::NOT_FOUND.into_response() };
     let method = req.method().clone();
     let is_asset = path.starts_with("/assets/");
-    let mut response = match ServeDir::new(&dist).call(req).await {
+    // Perf (2026-12-14): `client/dist` ships `.br`/`.gz` beside each text asset (tools/precompress-dist.mjs),
+    // so a launch costs no per-request compression and brotli is ~15% smaller than gzip. Without
+    // them (a dev build) ServeDir serves the plain file and CompressionLayer gzips it as before.
+    let mut response = match ServeDir::new(&dist).precompressed_br().precompressed_gzip().call(req).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
     };
@@ -923,6 +926,31 @@ mod tests {
         let cut = snippet(&content, "needle");
         assert!(cut.starts_with("...") && cut.ends_with("...") && cut.contains("Needle"));
         assert_eq!(snippet("short text", "absent"), "short text");
+    }
+
+    /// Fix-guard (perf, 2026-12-14): a precompressed sibling is served as-is with its encoding,
+    /// brotli before gzip, and a client that accepts neither gets the plain file.
+    #[tokio::test]
+    async fn precompressed_assets_are_served_by_accepted_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("app.js"), b"plain").unwrap();
+        std::fs::write(assets.join("app.js.br"), b"brotli-bytes").unwrap();
+        std::fs::write(assets.join("app.js.gz"), b"gzip-bytes").unwrap();
+        let get = |accept: &'static str| {
+            let dist = dir.path().to_path_buf();
+            async move {
+                let request = Request::builder().uri("/assets/app.js").header(header::ACCEPT_ENCODING, accept).body(Body::empty()).unwrap();
+                let response = static_client(Some(dist), request).await;
+                let encoding = response.headers().get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap().to_string());
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (encoding, body.to_vec())
+            }
+        };
+        assert_eq!(get("gzip, br").await, (Some("br".into()), b"brotli-bytes".to_vec()));
+        assert_eq!(get("gzip").await, (Some("gzip".into()), b"gzip-bytes".to_vec()));
+        assert_eq!(get("identity").await, (None, b"plain".to_vec()));
     }
 
     #[test]

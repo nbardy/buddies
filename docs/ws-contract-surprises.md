@@ -56,6 +56,14 @@ with seq > afterSeq, each with the same typed `body`). The epoch changes only wh
 REPLACED history (not an append), so a client refreshes a grown transcript by paging from its last
 held message.
 
+A page need not start at seq 0. `?tail=N` is the newest N messages and `?beforeSeq=B&limit=N` the N
+that end just before seq B (`tail` and `beforeSeq` are exclusive; both name `afterSeq`, so
+`messages[i]` is seq `afterSeq + 1 + i`). The client opens a conversation on `tail=200` and prepends
+older pages on scroll-up, so a loaded transcript holds `base` (the seq of `messages[0]`): anything
+that reads "index i is seq i" must add `base` (`totalOf`, `bodiesStep`, group keys, the refresh
+cursor), and Copy thread / Fork load the whole history first (`loadFullHistory`). Guard:
+`client/test/tail-first.test.ts`, and the `messages:` suite of `test/e2e/contract.mjs`.
+
 `create_conversation` carries `kind: {t:'chat'} | {t:'buddy', context} | {t:'fork', from}` — the one
 kind encoding. A fork inherits its source's kind on the server.
 

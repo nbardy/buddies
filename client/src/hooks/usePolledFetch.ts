@@ -6,6 +6,7 @@ import {
   type Resource,
   type ResourceEntry,
   loadResource,
+  loadedWithin,
   resourceAtomFamily,
   retainResourceKey,
 } from '../atoms/resources';
@@ -63,6 +64,9 @@ function viewOf<T>(entry: ResourceEntry<T>): PolledState<T> {
   }
 }
 
+/** A mount revalidates only entries older than this (see `loadedWithin`). */
+const MOUNT_FRESH_MS = 3_000;
+
 /**
  * Read a server resource into the keyed cache (atoms/resources.ts); owns no data. Remount renders
  * cached data and revalidates; a failed refresh is `stale`, never a blank page. `intervalMs` 0
@@ -95,10 +99,17 @@ export function usePolledFetch<T>(
   }, []);
 
   // Retain + initial load + interval + visibilitychange pause/resume.
+  // A changed interval restarts the timer only. Refetching on it too made a caller that backs
+  // off (DependenciesPrompt) fetch again at every step.
+  const loadedKey = useRef('');
   useEffect(() => {
+    loadedKey.current = key ? loadedKey.current : '';
     if (!key) return;
     const release = retainResourceKey(key);
-    void refresh();
+    if (loadedKey.current !== key) {
+      loadedKey.current = key;
+      if (!loadedWithin(key, MOUNT_FRESH_MS)) void refresh();
+    }
 
     let timer: number | null = null;
     const stop = () => {

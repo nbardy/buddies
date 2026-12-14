@@ -161,6 +161,11 @@ function evictStaleTranscripts(justWritten: string): void {
 // =============================================================================
 
 const MESSAGE_PAGE_LIMIT = 500;
+// Perceived speed: a conversation opens on its newest TAIL_PAGE messages and backfills
+// EARLIER_PAGE at a time while the reader scrolls up (the whole 4877-message chat used to gate
+// the first paint). A page is tens of KB, so one round trip.
+const TAIL_PAGE = 200;
+const EARLIER_PAGE = 300;
 
 async function fetchJson<T>(
   url: string,
@@ -227,12 +232,19 @@ async function readMessagesAfter(
   return { epoch: first.epoch, messages };
 }
 
-/** The whole history, tagged with the `rewritten` generation it was read under. */
+/**
+ * The newest page of history (`base` = seq of its first message), tagged with the `rewritten`
+ * generation it was read under. Older pages come from loadEarlierMessages.
+ */
 async function readCurrentHistory(
   id: string
-): Promise<{ generation: number; epoch: number; messages: Message[] }> {
+): Promise<{ generation: number; epoch: number; base: number; messages: Message[] }> {
   const generation = historyGeneration.get(id) ?? 0;
-  return { generation, ...(await readMessagesAfter(id, -1)) };
+  const page = await fetchJson(
+    `/api/conversations/${encodeURIComponent(id)}/messages?tail=${TAIL_PAGE}`,
+    MessagePageSchema
+  );
+  return { generation, epoch: page.epoch, base: page.afterSeq + 1, messages: page.messages };
 }
 
 function dedupe(id: string, start: () => Promise<void>): Promise<void> {
@@ -279,6 +291,7 @@ export function loadConversationDetails(conversationId: string): Promise<void> {
       putTranscript(conversationId, {
         tag: 'loaded',
         epoch: body.epoch,
+        base: body.base,
         messages: body.messages,
         detail: currentDetail,
       });
@@ -290,6 +303,65 @@ export function loadConversationDetails(conversationId: string): Promise<void> {
       });
     }
   });
+}
+
+const earlierRequests = new Map<string, Promise<void>>();
+
+/**
+ * Prepend the page of history just before the oldest message we hold (scroll-up backfill). A
+ * no-op once `base` is 0 or while one is in flight. Dropped when the history moved under it: the
+ * epoch changed, or another read already changed `base`.
+ */
+export function loadEarlierMessages(conversationId: string): Promise<void> {
+  const current = readLoaded(conversationId);
+  if (!current || current.base === 0) return Promise.resolve();
+  const running = earlierRequests.get(conversationId);
+  if (running) return running;
+  const requestEpoch = connectionEpoch;
+  const request = (async () => {
+    const page = await fetchJson(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages?beforeSeq=${current.base}&limit=${EARLIER_PAGE}`,
+      MessagePageSchema
+    );
+    const latest = readLoaded(conversationId);
+    if (requestEpoch !== connectionEpoch || !latest) return;
+    if (page.epoch !== latest.epoch || latest.base !== current.base) return;
+    // Fix-guard: seq of messages[i] is base + i, so a page that does not end exactly at `base`
+    // would silently shift every later message. Reload instead of splicing.
+    if (page.afterSeq + 1 + page.messages.length !== latest.base) {
+      putTranscript(conversationId, { tag: 'absent' });
+      return;
+    }
+    putTranscript(conversationId, {
+      ...latest,
+      base: page.afterSeq + 1,
+      messages: [...page.messages, ...latest.messages],
+    });
+  })()
+    .catch((error) => {
+      console.warn(`[WS] Could not load earlier history for ${conversationId}:`, error);
+    })
+    .finally(() => {
+      earlierRequests.delete(conversationId);
+    });
+  earlierRequests.set(conversationId, request);
+  return request;
+}
+
+/**
+ * Every message of the history, older pages included, for the actions that need the whole thread
+ * (Copy thread, Fork). Throws when a page cannot be loaded: a partial thread must never pass as
+ * the whole one.
+ */
+export async function loadFullHistory(conversationId: string): Promise<readonly Message[]> {
+  for (;;) {
+    const before = readLoaded(conversationId);
+    if (!before) throw new Error('The conversation is not loaded.');
+    if (before.base === 0) return before.messages;
+    await loadEarlierMessages(conversationId);
+    const after = readLoaded(conversationId);
+    if (!after || after.base >= before.base) throw new Error('Could not load the earlier history.');
+  }
 }
 
 /**
@@ -304,7 +376,9 @@ export function refreshTranscript(conversationId: string): Promise<void> {
   return dedupe(conversationId, async () => {
     const requestEpoch = connectionEpoch;
     const keep = Math.max(0, current.messages.length - 1);
-    const tail = await readMessagesAfter(conversationId, keep - 1);
+    // Absolute seq: messages[0] is `base`, not 0, once the history is read newest page first.
+    const keepSeq = current.base + keep;
+    const tail = await readMessagesAfter(conversationId, keepSeq - 1);
     if (requestEpoch !== connectionEpoch) return;
     const latest = readLoaded(conversationId);
     if (tail.epoch !== current.epoch || !latest) {
@@ -313,13 +387,16 @@ export function refreshTranscript(conversationId: string): Promise<void> {
       await loadConversationDetails(conversationId);
       return;
     }
-    reconcileStream(conversationId, tail.messages.at(-1) ?? latest.messages.at(keep - 1));
+    // An older page may have been prepended while the tail was in flight: re-derive the cut from
+    // the seq, not from `keep`.
+    const cut = Math.max(0, keepSeq - latest.base);
+    reconcileStream(conversationId, tail.messages.at(-1) ?? latest.messages.at(cut - 1));
     // Structural sharing: the kept prefix keeps its message objects, so only
     // the tail groups rebuild (T05's tail regroup).
     putTranscript(conversationId, {
       ...latest,
       epoch: tail.epoch,
-      messages: [...latest.messages.slice(0, keep), ...tail.messages],
+      messages: [...latest.messages.slice(0, cut), ...tail.messages],
     });
   }).catch((error) => {
     console.warn(`[WS] Could not refresh history for ${conversationId}:`, error);

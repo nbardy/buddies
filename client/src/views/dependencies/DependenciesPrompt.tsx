@@ -11,6 +11,7 @@ import {
 import { NEW_WORKSPACE_PATH } from '../../components/buddies/workspace-home';
 import { DEPENDENCIES_STATUS } from '../../hooks/dependencies-status';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
+import './DependenciesPrompt.css';
 import { DependencyCommand, SURFACE, buttonStyle } from './setup-ui';
 
 const STATUS = DEPENDENCIES_STATUS;
@@ -167,10 +168,26 @@ const STEP_PILLS = ['Welcome', 'Setup', 'Workspace'] as const;
 // Pattern: one-write-path (docs/patterns.md#one-write-path)
 // One app-wide prompt, shared by both shells. Polling reads the server's cached checks.
 // `children`: device-specific sections after the checks (desktop: Connect from mobile).
+// Perf audit 2026-12-14: the open dialog fetched /api/dependencies every 2 s forever. It polls only
+// while a check is still running, backing off from 2 s to 15 s; once every check has settled it
+// stops (Re-check and a WS reconnect refetch).
+const POLL_FIRST_MS = 2_000;
+const POLL_MAX_MS = 15_000;
+const stillChecking = (data: { checks: readonly { status: string }[] } | null) =>
+  !data || data.checks.some((c) => c.status === 'checking' || c.status === 'installing');
+
 export function DependenciesPrompt({ children }: { children?: ReactNode }) {
   const navigate = useNavigate();
   const dismissed = useAtomValue(setupDismissedAtom);
-  const status = usePolledFetch(STATUS, 2_000, !dismissed);
+  const [delay, setDelay] = useState(POLL_FIRST_MS);
+  const [running, setRunning] = useState(true);
+  const status = usePolledFetch(STATUS, running ? delay : 0, !dismissed);
+  // Each answer that still shows a running check lengthens the next wait.
+  useEffect(() => {
+    const checking = stillChecking(status.data);
+    setRunning(checking);
+    if (checking) setDelay((ms) => Math.min(ms * 1.5, POLL_MAX_MS));
+  }, [status.data]);
   const reveal = useAtomValue(setupRevealAtom);
   const [step, setStep] = useState<Step>('welcome');
   // Fix guard: "Connect mobile" opened the wizard on Welcome, where its section is not
@@ -207,6 +224,7 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     try {
       const response = await fetch('/api/dependencies/check', { method: 'POST' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setDelay(POLL_FIRST_MS);
       await status.refetch();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -218,11 +236,7 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     setSetupDismissed(true);
     void navigate(NEW_WORKSPACE_PATH);
   };
-  const checking =
-    !status.data ||
-    status.data.checks.some(
-      (check) => check.status === 'checking' || check.status === 'installing'
-    );
+  const checking = stillChecking(status.data);
   if (dismissed) return null;
   return (
     <dialog

@@ -26,6 +26,7 @@ test('a queue patch reaches the queue view, and a missing queue is one stable va
         {
           tag: 'loaded',
           epoch: 0,
+          base: 0,
           messages: [],
           detail: syntheticDetail(conversationId, { queue: [q1] }),
         },

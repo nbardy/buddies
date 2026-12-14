@@ -181,11 +181,12 @@ export const childRowsFamily = atomFamily((parentId: string) =>
 // -----------------------------------------------------------------------------
 
 /**
- * One conversation's bodies. `loaded` holds every message the server had at
- * `epoch` plus live `message` events appended since, and the detail
- * (config, queue, sub-agents), which detail-level patches keep current. A row
- * whose messageCount differs from `messages.length` makes the open view page
- * in its tail (useConversationBodies).
+ * One conversation's bodies. `loaded` holds the NEWEST messages the server had at `epoch` (a long
+ * chat paints its last page first; `loadEarlierMessages` prepends older ones) plus live `message`
+ * events appended since, and the detail (config, queue, sub-agents), which detail-level patches
+ * keep current. `messages[i]` has seq `base + i`: `base > 0` means older history is not loaded
+ * yet. A row whose messageCount differs from `base + messages.length` makes the open view page in
+ * its tail (useConversationBodies).
  */
 export type Transcript =
   | { tag: 'absent' }
@@ -193,6 +194,8 @@ export type Transcript =
   | {
       tag: 'loaded';
       epoch: number;
+      /** Seq of messages[0]; 0 once the whole history is held. */
+      base: number;
       messages: readonly Message[];
       detail: ConversationDetail;
     }
@@ -225,6 +228,13 @@ const EMPTY_QUEUE: readonly QueuedMessage[] = [];
 const EMPTY_SUB_AGENTS: readonly SubAgent[] = [];
 
 export const messagesOf = (t: Transcript) => loadedOf(t)?.messages ?? EMPTY_MESSAGES;
+/** Seq of messagesOf(t)[0]. */
+export const baseOf = (t: Transcript) => loadedOf(t)?.base ?? 0;
+/** Messages in the whole history as far as this client has seen it: older ones included. */
+export const totalOf = (t: Transcript) => {
+  const loaded = loadedOf(t);
+  return loaded ? loaded.base + loaded.messages.length : 0;
+};
 export const detailOf = (t: Transcript) => loadedOf(t)?.detail ?? null;
 export const queueOf = (t: Transcript) => loadedOf(t)?.detail.queue ?? EMPTY_QUEUE;
 export const subAgentsOf = (t: Transcript) => loadedOf(t)?.detail.subAgents ?? EMPTY_SUB_AGENTS;
@@ -238,6 +248,7 @@ export const streamStore = keyedAtoms<string, ''>({ label: 'stream', absent: '' 
 export const streamFamily = streamStore.byKey;
 
 interface SettledGroups {
+  base: number;
   messages: readonly Message[];
   groups: MessageGroup[];
 }
@@ -250,11 +261,12 @@ const settledGroupsFamily = atomFamily((id: string) =>
   atomWithPrevious((get, previous: SettledGroups | undefined): SettledGroups => {
     const transcript = get(transcriptFamily(id));
     const messages = messagesOf(transcript);
-    if (previous && previous.messages === messages) return previous;
+    const base = baseOf(transcript);
+    if (previous && previous.messages === messages && previous.base === base) return previous;
     const groups = previous
-      ? regroupChatMessages(previous.groups, previous.messages, messages)
-      : groupChatMessages(messages);
-    return { messages, groups };
+      ? regroupChatMessages(previous.groups, previous.messages, messages, previous.base, base)
+      : groupChatMessages(messages, base);
+    return { base, messages, groups };
   })
 );
 
@@ -264,7 +276,12 @@ export const groupsFamily = atomFamily((id: string) =>
   labelled(
     atom((get) => {
       const settled = get(settledGroupsFamily(id));
-      return withStreamingTail(settled.groups, settled.messages, get(streamFamily(id)));
+      return withStreamingTail(
+        settled.groups,
+        settled.messages,
+        get(streamFamily(id)),
+        settled.base
+      );
     }),
     `groups:${id}`
   )

@@ -1,7 +1,7 @@
 import { useAtomValue } from 'jotai';
 import { Link, Outlet, matchPath, useLocation } from 'react-router-dom';
 import { rowFamily } from '../../atoms/conversations';
-import { anyUnread, ownerUnreadTotal, useOwnerUnread } from '../../components/buddies/channel-data';
+import { anyUnread, ownerUnreadTotal, useOwnerUnread } from '../../components/buddies/owner-unread';
 import {
   type MobilePrimarySection,
   mobilePrimarySectionForPath,

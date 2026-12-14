@@ -17,7 +17,8 @@ export type CopyState = 'idle' | 'copied' | 'failed';
  * G3), so the shared piece has to live in `hooks/`.
  */
 export function useCopyAction(
-  text: string,
+  /** A thunk may fetch what it copies (the whole thread); a throw reads as `failed`. */
+  text: string | (() => Promise<string>),
   resetMs = 2000
 ): {
   state: CopyState;
@@ -35,11 +36,14 @@ export function useCopyAction(
   const copy = useCallback(() => {
     // copyText never throws and never leaves the promise pending; it reports
     // whether the text actually landed.
-    void copyText(text).then((ok) => {
-      setState(ok ? 'copied' : 'failed');
-      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
-      resetTimerRef.current = setTimeout(() => setState('idle'), resetMs);
-    });
+    void Promise.resolve(typeof text === 'function' ? text() : text)
+      .then(copyText)
+      .catch(() => false)
+      .then((ok) => {
+        setState(ok ? 'copied' : 'failed');
+        if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = setTimeout(() => setState('idle'), resetMs);
+      });
   }, [text, resetMs]);
 
   return { state, copy };
