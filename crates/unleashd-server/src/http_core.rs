@@ -1,25 +1,27 @@
 //! Core REST routes and the static SPA client. Port of `server/src/http/{core,filesystem,
 //! persisted-state,upload,search,usage,error-diagnostics}-routes.ts`, the palette, dependency,
-//! mobile-access and upstream-status routes, and `lifecycle/static-client.ts`. Wire shapes follow
+//! mobile-access routes, and `lifecycle/static-client.ts`. Wire shapes follow
 //! what `client/src` reads.
 
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, ErrorJournalEntry};
+use crate::error_journal::{Context, Severity, StatusFilter};
+use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tower::Service;
 use tower_http::services::{ServeDir, ServeFile};
+use unleashd_ingest::records::ConversationKind;
 use unleashd_ingest::model::{Cwd, Provider, UsageGroup, UsageGroupBy, UsageKey, UsageQuery};
 use unleashd_ingest::store::Reader as IngestReader;
 
@@ -56,14 +58,11 @@ pub fn router(client_dist: Option<PathBuf>) -> Router<AppState> {
         .route("/api/usage", get(usage))
         .route("/api/dependencies", get(dependencies))
         .route("/api/dependencies/check", post(check_dependencies))
-        .route("/api/custom-palettes", get(list_palettes))
-        .route("/api/custom-palettes/{key}", delete(delete_palette))
         .route("/api/diagnostics/errors", get(list_errors))
         .route("/api/diagnostics/errors/client", post(client_error))
         .route("/api/diagnostics/errors/{fingerprint}/acknowledge", post(acknowledge_error))
         .route("/api/mobile-access", get(mobile_access))
         .route("/api/mobile-access/pairing", post(mobile_pairing))
-        .route("/api/upstream/status", get(upstream_status))
         .fallback(move |req: Request| static_client(client_dist.clone(), req))
 }
 
@@ -139,16 +138,28 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// A stat walk of PATH plus ~/.cargo/bin and ~/.local/bin (where first-boot installs land), never
-/// a `which` subprocess: it runs on every dependencies poll.
-fn which(binary: &str) -> Option<PathBuf> {
+/// PATH plus ~/.cargo/bin and ~/.local/bin, where first-boot installs land.
+fn search_dirs() -> Vec<PathBuf> {
     let home = home_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain([home.join(".cargo/bin"), home.join(".local/bin")])
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(binary))
-        .find(|file| is_executable(file))
+    std::env::split_paths(&path).chain([home.join(".cargo/bin"), home.join(".local/bin")]).filter(|dir| !dir.as_os_str().is_empty()).collect()
+}
+
+fn which_in(binary: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(binary)).find(|file| is_executable(file))
+}
+
+/// A stat walk of the search dirs, never a `which` subprocess: it runs on every dependencies poll.
+pub(crate) fn which(binary: &str) -> Option<PathBuf> {
+    which_in(binary, &search_dirs())
+}
+
+/// The program a turn spawns. Fix-guard (2026-12-14): the dependency check searched
+/// ~/.local/bin and ~/.cargo/bin while the spawner used the bare name (PATH only), so a minimal
+/// PATH showed `claude` "ready" and then every turn failed with ENOENT. One resolution for both;
+/// a name found nowhere stays bare, so the spawn error names it. Guard: `which_in_finds_what_the_spawner_runs`.
+pub(crate) fn resolve_program(binary: &str) -> std::ffi::OsString {
+    which(binary).map_or_else(|| binary.into(), PathBuf::into_os_string)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -224,7 +235,7 @@ fn settings_with_defaults(stored: &Value) -> Map<String, Value> {
 }
 
 /// Write-then-rename, so a crash never leaves a truncated JSON file behind.
-async fn write_json(path: &Path, value: &Value) -> ApiResult<()> {
+pub(crate) async fn write_json(path: &Path, value: &Value) -> ApiResult<()> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
@@ -250,31 +261,6 @@ async fn post_settings(State(state): State<AppState>, Json(patch): Json<Value>) 
     write_json(&state.config.settings_path(), &next).await?;
     *stored = next.clone();
     Ok(Json(next))
-}
-
-static PALETTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn read_palettes(path: &Path) -> ApiResult<Map<String, Value>> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-async fn list_palettes(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(Value::Object(read_palettes(&state.config.palettes_path()).await?)))
-}
-
-async fn delete_palette(State(state): State<AppState>, UrlPath(key): UrlPath<String>) -> ApiResult<Json<Value>> {
-    let _serial = PALETTE_LOCK.lock().await;
-    let path = state.config.palettes_path();
-    let mut palettes = read_palettes(&path).await?;
-    if palettes.remove(&key).is_none() {
-        return Err(ApiError::not_found("Palette not found"));
-    }
-    write_json(&path, &Value::Object(palettes)).await?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -526,6 +512,11 @@ fn snippet(content: &str, query: &str) -> String {
     format!("{lead}{}{tail}", &content[start..end])
 }
 
+/// A Buddy conversation whose Buddy is archived is not searchable (the list hides it too).
+fn hides_hits(kind: &ConversationKind, archived: &HashSet<String>) -> bool {
+    matches!(kind, ConversationKind::Buddy { context, .. } if archived.contains(&context.buddy_id))
+}
+
 /// `{ query, results: [{ conversationId, messageIndex, role, snippet, workingDirectory, timestamp }] }`.
 /// Conversation messages only: Buddy channel posts have their own search (buddies routes), and
 /// the client renders every hit as a chat message.
@@ -539,6 +530,9 @@ async fn search(State(state): State<AppState>, Query(params): Query<SearchParams
     }
     let limit = params.limit.and_then(|l| l.parse::<usize>().ok()).filter(|&l| l > 0).map_or(50, |l| l.min(200));
     let filter = params.filter_directory.map(|f| f.trim().to_string()).unwrap_or_default();
+    // Fix-guard (2026-12-14): the port dropped the Node visibility predicate, so deep search listed
+    // conversations of archived Buddies that the sidebar hides. Guard: `archived_buddies_hide_their_hits`.
+    let archived: HashSet<String> = state.archived_buddy_ids().await?.into_iter().collect();
     let (reader, records, needle) = (state.ingest_reader.clone(), state.records.clone(), query.clone());
     let results = tokio::task::spawn_blocking(move || -> ApiResult<Vec<Value>> {
         // The store returns newest first; filters apply after, so over-read to fill `limit`.
@@ -560,6 +554,9 @@ async fn search(State(state): State<AppState>, Query(params): Query<SearchParams
             for (session_id, row) in &rows {
                 let Some(row) = row else { continue };
                 let record = records.find_by_session(row.provider, session_id)?;
+                if record.as_ref().is_some_and(|r| hides_hits(&r.kind, &archived)) {
+                    continue;
+                }
                 let cwd = record
                     .as_ref()
                     .and_then(|r| r.working_directory.clone())
@@ -773,7 +770,7 @@ async fn usage(State(state): State<AppState>, Query(params): Query<UsageParams>)
 // Error diagnostics
 // ---------------------------------------------------------------------------------------------
 
-fn server_boot_id() -> &'static str {
+pub(crate) fn server_boot_id() -> &'static str {
     static BOOT_ID: OnceLock<String> = OnceLock::new();
     BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
@@ -787,21 +784,9 @@ struct ErrorsQuery {
 
 async fn list_errors(State(state): State<AppState>, Query(query): Query<ErrorsQuery>) -> ApiResult<Json<Value>> {
     let limit = query.limit.and_then(|l| l.parse::<usize>().ok()).filter(|&l| l > 0).map_or(100, |l| l.min(1000));
-    let wanted = |entry: &ErrorJournalEntry| match query.status.as_deref() {
-        Some("all") => true,
-        Some("acknowledged") => entry.acknowledged,
-        _ => !entry.acknowledged,
-    };
-    let groups: Vec<ErrorJournalEntry> = state
-        .error_journal
-        .lock()
-        .map_err(poisoned)?
-        .list()
-        .into_iter()
-        .filter(|entry| wanted(entry) && query.since.as_deref().is_none_or(|s| entry.last_seen_at.as_str() >= s))
-        .take(limit)
-        .collect();
-    Ok(Json(json!({ "serverBootId": server_boot_id(), "groups": groups })))
+    let journal = state.error_journal.lock().map_err(poisoned)?;
+    let groups = journal.query(StatusFilter::parse(query.status.as_deref()), query.since.as_deref(), limit);
+    Ok(Json(json!({ "serverBootId": journal.boot_id(), "groups": groups })))
 }
 
 const CLIENT_ERROR_SOURCES: [&str; 5] = ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught"];
@@ -837,22 +822,25 @@ async fn client_error(State(state): State<AppState>, Json(body): Json<Value>) ->
     if !accept_client_report() {
         return Ok(error_json(StatusCode::TOO_MANY_REQUESTS, "Client error report rate limit exceeded"));
     }
-    let details = json!({ "origin": "client", "stack": body.get("stack"), "route": body.get("route") });
-    let group = state.error_journal.lock().map_err(poisoned)?.record(&format!("client.{source}"), message, Some(details));
+    let text_of = |key: &str| body.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let context = Context { origin: Some("client".into()), route: text_of("route").map(str::to_string), ..Context::default() };
+    let component = format!("client.{source}");
+    let group = state.error_journal.lock().map_err(poisoned)?.capture(Severity::Error, Some(&component), message, text_of("stack"), Some(context))?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true, "fingerprint": group.fingerprint }))).into_response())
 }
 
-async fn acknowledge_error(State(state): State<AppState>, UrlPath(fingerprint): UrlPath<String>) -> ApiResult<Response> {
-    let mut journal = state.error_journal.lock().map_err(poisoned)?;
-    if !journal.acknowledge(&fingerprint) {
-        return Ok(error_json(StatusCode::NOT_FOUND, &format!("Error group not found: {fingerprint}")));
-    }
-    let group = journal.entries.get(&fingerprint).cloned();
+async fn acknowledge_error(
+    State(state): State<AppState>,
+    UrlPath(fingerprint): UrlPath<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Response> {
+    let note = body.as_ref().and_then(|b| b["note"].as_str()).unwrap_or("Reviewed by local operator").to_string();
+    let group = state.error_journal.lock().map_err(poisoned)?.acknowledge(&fingerprint, &note)?;
     Ok(Json(json!({ "group": group })).into_response())
 }
 
 // ---------------------------------------------------------------------------------------------
-// Mobile access and upstream
+// Mobile access
 // ---------------------------------------------------------------------------------------------
 
 async fn mobile_access(State(state): State<AppState>) -> Json<Value> {
@@ -873,48 +861,6 @@ async fn mobile_pairing(State(state): State<AppState>) -> Response {
             error_json(StatusCode::INTERNAL_SERVER_ERROR, "pairing_failed")
         }
     }
-}
-
-async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output =
-        tokio::process::Command::new("git").arg("-C").arg(root).args(args).kill_on_drop(true).output().await.map_err(|e| e.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
-}
-
-/// `UpstreamCheck` against the last-fetched `origin/main`. ❌ gap: the TS server fetches every
-/// 6 hours and bootstraps the "unleashd" home workspace; this only compares and reports the home
-/// as `pending`.
-async fn upstream_check(root: &Path) -> Value {
-    let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let unavailable =
-        |reason: &str, detail: String| json!({ "kind": "unavailable", "reason": reason, "detail": detail, "checkedAt": checked_at });
-    if let Err(detail) = git(root, &["rev-parse", "--is-inside-work-tree"]).await {
-        return unavailable("not_git_checkout", detail);
-    }
-    let sha = match git(root, &["rev-parse", "--verify", "origin/main"]).await {
-        Ok(sha) => sha,
-        Err(detail) => return unavailable("no_remote", detail),
-    };
-    let counts = match git(root, &["rev-list", "--left-right", "--count", "HEAD...origin/main"]).await {
-        Ok(counts) => counts,
-        Err(detail) => return unavailable("compare_failed", detail),
-    };
-    let mut numbers = counts.split_whitespace().map(|n| n.parse::<u64>().unwrap_or(0));
-    let (ahead, behind) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
-    if behind == 0 {
-        json!({ "kind": "current", "remote": "origin", "sha": sha, "checkedAt": checked_at })
-    } else {
-        json!({ "kind": "behind", "remote": "origin", "sha": sha, "behind": behind, "ahead": ahead, "checkedAt": checked_at })
-    }
-}
-
-async fn upstream_status(State(state): State<AppState>) -> Json<Value> {
-    let root = std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map_or_else(|| state.config.default_cwd.clone(), PathBuf::from);
-    Json(json!({ "check": upstream_check(&root).await, "home": { "kind": "pending" } }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -968,6 +914,7 @@ async fn static_client(dist: Option<PathBuf>, req: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     #[test]
     fn snippet_centres_on_the_match_and_respects_char_boundaries() {
@@ -984,6 +931,84 @@ mod tests {
         for bad in ["", "..", "../x", "a/b", "/abs"] {
             assert!(upload_dir(root, bad).is_err(), "{bad} accepted");
         }
+    }
+
+    async fn call(state: &AppState, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+        crate::test_support::call(router(None), state, method, uri, body).await
+    }
+
+    #[tokio::test]
+    async fn error_groups_persist_with_the_old_fields_and_acknowledge_through_the_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        let report = r#"{"source":"react-boundary","message":"render failed 12","stack":"Error\n    at f (a.js:1:2)","route":"/chat"}"#;
+        let (status, accepted) = call(&state, "POST", "/api/diagnostics/errors/client", report).await;
+        assert_eq!((status, accepted["accepted"].clone()), (StatusCode::ACCEPTED, json!(true)));
+        let (_, listed) = call(&state, "GET", "/api/diagnostics/errors", "").await;
+        let group = &listed["groups"][0];
+        assert_eq!((group["component"].clone(), group["status"].clone(), group["count"].clone()), (json!("client.react-boundary"), json!("unresolved"), json!(1)));
+        assert_eq!((group["severity"].clone(), group["context"]["route"].clone()), (json!("error"), json!("/chat")));
+        // Reopened from the file: the journal survives a restart.
+        let reopened = crate::error_journal::ErrorJournal::open(&state.config.data_dir.join("observability"), "later");
+        assert_eq!(reopened.query(StatusFilter::All, None, 10).len(), 1);
+        let fingerprint = accepted["fingerprint"].as_str().unwrap();
+        let ack = format!("/api/diagnostics/errors/{fingerprint}/acknowledge");
+        let (status, acked) = call(&state, "POST", &ack, r#"{"note":"fixed"}"#).await;
+        assert_eq!((status, acked["group"]["status"].clone(), acked["group"]["acknowledgementNote"].clone()), (StatusCode::OK, json!("acknowledged"), json!("fixed")));
+        assert_eq!(call(&state, "GET", "/api/diagnostics/errors", "").await.1["groups"], json!([]));
+        assert_eq!(call(&state, "GET", "/api/diagnostics/errors?status=all", "").await.1["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&state, "POST", "/api/diagnostics/errors/nope/acknowledge", "{}").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&state, "POST", "/api/diagnostics/errors/client", r#"{"source":"other","message":"m"}"#).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn files_serves_old_and_new_upload_layouts_and_404s_a_file_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        // Node wrote channel images under uploads/channels/<channel>; Rust writes uploads/channel-media/<channel>.
+        let (old, new) = (state.config.uploads_dir.join("channels/list_a"), state.config.channel_media_dir("list_b"));
+        for folder in [&old, &new] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("1_shot.png"), b"png").unwrap();
+        }
+        for folder in [&old, &new] {
+            let uri = format!("/api/files?path={}", url::form_urlencoded::byte_serialize(folder.join("1_shot.png").to_string_lossy().as_bytes()).collect::<String>());
+            let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+            let response = router(None).with_state(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        let gone = old.join("2_gone.png");
+        let uri = format!("/api/files?path={}", url::form_urlencoded::byte_serialize(gone.to_string_lossy().as_bytes()).collect::<String>());
+        assert_eq!(call(&state, "GET", &uri, "").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn archived_buddies_hide_their_hits() {
+        let context = |id: &str| -> unleashd_ingest::records::BuddyContext {
+            serde_json::from_value(json!({ "buddyId": id, "workspaceId": "w" })).unwrap()
+        };
+        let kind = |id: &str| ConversationKind::Buddy { context: context(id), visibility: unleashd_ingest::records::BuddyVisibility::Foreground };
+        let archived: HashSet<String> = ["b_old".to_string()].into();
+        assert!(hides_hits(&kind("b_old"), &archived));
+        assert!(!hides_hits(&kind("b_live"), &archived));
+        assert!(!hides_hits(&ConversationKind::Chat, &archived));
+    }
+
+    #[test]
+    fn which_in_finds_what_the_spawner_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("fake-agent");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        let dirs = [PathBuf::from("/nonexistent"), dir.path().to_path_buf()];
+        assert_eq!(which_in("fake-agent", &dirs), None, "a file without the exec bit is not installed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(which_in("fake-agent", &dirs), Some(tool));
+        assert_eq!(which_in("absent-agent", &dirs), None);
+        assert_eq!(resolve_program("absent-agent"), std::ffi::OsString::from("absent-agent"));
     }
 
     #[test]

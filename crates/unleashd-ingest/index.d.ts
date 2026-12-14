@@ -342,6 +342,8 @@ export type RecordStatus = 'active' | 'deleted'
  */
 export interface RecordSummary {
   title?: string
+  /** `creation.resumedFromConversationId`: a fork's lineage, known before any transcript exists. */
+  resumedFromConversationId?: string
   conversationId: string
   status: RecordStatus
   done: boolean

@@ -13,12 +13,18 @@ pub mod buddies_routes;
 pub mod buddies_runner;
 pub mod catalog;
 pub mod config;
+pub mod context_meter;
 pub mod conversations;
 pub mod error;
+pub mod error_journal;
 pub mod events;
 pub mod http_core;
+pub mod palettes;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 pub mod turns;
+pub mod upstream;
 pub mod ws;
 
 use crate::auth::AuthRuntime;
@@ -27,7 +33,8 @@ use crate::config::ServerConfig;
 use crate::conversations::ConversationManager;
 use crate::error::ApiResult;
 use crate::events::EventBus;
-use crate::state::{AppState, ErrorJournal, StateInner};
+use crate::error_journal::ErrorJournal;
+use crate::state::{AppState, StateInner};
 use axum::Router;
 use axum::middleware;
 use std::net::SocketAddr;
@@ -61,6 +68,7 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
+    let config_data_dir = config.data_dir.clone();
     let auth = Arc::new(AuthRuntime::from_env(&config));
     let events = Arc::new(EventBus::new());
     let grants = Arc::new(GrantStore::new());
@@ -83,8 +91,9 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         grants,
         conversations,
         settings: Arc::new(RwLock::new(settings_val)),
-        error_journal: Arc::new(Mutex::new(ErrorJournal::default())),
+        error_journal: Arc::new(Mutex::new(ErrorJournal::open(&config_data_dir.join("observability"), http_core::server_boot_id()))),
         mcp_addr: Arc::new(RwLock::new(None)),
+        upstream: Arc::new(upstream::Upstream::new()),
         runner_wake: Arc::new(Notify::new()),
     })))
 }
@@ -95,6 +104,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ws::router())
         .merge(conversations::router())
         .merge(buddies_routes::router())
+        .merge(palettes::router())
+        .merge(upstream::router())
         .merge(http_core::router(state.config.client_dist.clone()))
         .layer(middleware::from_fn_with_state(state.clone(), auth::auth_middleware));
 
@@ -117,6 +128,9 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
 
     // 2. Start transcript ingestion watcher.
     conversations::spawn_ingest_watcher(state.clone());
+
+    // The home workspace and the 6-hourly fetch-only check; neither blocks startup.
+    upstream::spawn(state.clone());
 
     // 3. Start Buddy runner if execution is enabled (copied-store guard).
     if state.config.execution_enabled {

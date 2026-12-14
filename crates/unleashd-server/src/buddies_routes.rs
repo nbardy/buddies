@@ -377,7 +377,7 @@ async fn git(root: &FsPath, args: &[&str]) -> ApiResult<Option<String>> {
 // Pattern: parse-dont-validate (docs/patterns.md#parse-dont-validate)
 /// Git history plus repo-relative folder, as `workspace-registration.ts` writes it (the crate
 /// compares the string, so it is the same compact JSON).
-async fn repository_identity(root: &FsPath) -> ApiResult<Option<String>> {
+pub(crate) async fn repository_identity(root: &FsPath) -> ApiResult<Option<String>> {
     let (roots, prefix) =
         tokio::join!(git(root, &["rev-list", "--max-parents=0", "HEAD"]), git(root, &["rev-parse", "--show-prefix"]));
     let (Some(roots), Some(prefix)) = (roots?, prefix?) else { return Ok(None) };
@@ -824,7 +824,7 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
 
 // ---- posts -----------------------------------------------------------------------------------
 
-async fn post_create(State(s): State<AppState>, Path(channel_id): Id, body: Bytes) -> ApiResult<Response> {
+pub(crate) async fn post_create(State(s): State<AppState>, Path(channel_id): Id, body: Bytes) -> ApiResult<Response> {
     let p: PostBody = parse(&body)?;
     let text = trimmed("body", &p.body, 32_000)?;
     let k = key(&p.key)?;

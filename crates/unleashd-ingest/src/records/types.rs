@@ -286,6 +286,8 @@ pub struct SessionKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSummary {
     pub title: Option<String>,
+    /// `creation.resumedFromConversationId`: a fork's lineage, known before any transcript exists.
+    pub resumed_from_conversation_id: Option<String>,
     pub conversation_id: String,
     pub status: RecordStatus,
     pub done: bool,

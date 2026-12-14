@@ -342,6 +342,7 @@ impl Records {
                 r.get::<_, String>(10)?,
                 r.get::<_, String>(11)?,
                 r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -360,6 +361,7 @@ impl Records {
                 created_at,
                 updated_at,
                 title,
+                resumed_from_conversation_id,
             ) = row?;
             let kind = decode_json(&id, "kind", &kind)?;
             let current_session = match (cur_provider, cur_session) {
@@ -369,6 +371,7 @@ impl Records {
             };
             out.push(RecordSummary {
                 title,
+                resumed_from_conversation_id,
                 status: RecordStatus::parse(&status).ok_or_else(|| RecordsError::Corrupt(id.clone(), format!("status {status}")))?,
                 provenance: Provenance::parse(&provenance)
                     .ok_or_else(|| RecordsError::Corrupt(id.clone(), format!("provenance {provenance}")))?,
@@ -703,7 +706,8 @@ impl Records {
 const SUMMARY_SESSIONS: &str = "SELECT conversation_id, provider, session_id FROM conversation_session";
 const SUMMARY_ROWS: &str = "SELECT conversation_id, status, done, kind, provenance, working_directory,
   json_extract(config, '$.provider'), json_extract(current_session, '$.provider'), json_extract(current_session, '$.sessionId'),
-  config_revision, created_at, updated_at, json_extract(creation, '$.title') FROM conversation_record";
+  config_revision, created_at, updated_at, json_extract(creation, '$.title'),
+  json_extract(creation, '$.resumedFromConversationId') FROM conversation_record";
 
 fn parse_provider(id: &str, s: &str) -> Result<Provider> {
     Provider::parse(s).ok_or_else(|| RecordsError::Corrupt(id.to_string(), format!("provider {s}")))

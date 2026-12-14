@@ -184,6 +184,16 @@ fn read_buddy_state(s: &Store, buddy_id: &str, workspace_id: &str) -> unleashd_b
     Ok(Ok(BuddyState { buddy, workspace, soul, working, long_term, tasks }))
 }
 
+/// The briefing text a Buddy's turn is sent, for the context meter; `None` when the Buddy cannot
+/// take a turn (inactive, or its workspace is gone), so the meter then counts no briefing.
+pub async fn briefing_text(state: &AppState, buddy_id: &str, workspace_id: &str) -> Option<String> {
+    let (buddy_id, workspace_id) = (buddy_id.to_string(), workspace_id.to_string());
+    let read = state.buddies_read(move |s| read_buddy_state(s, &buddy_id, &workspace_id)).await.ok()?;
+    let b = read.ok()?;
+    let sources = BriefingSources { buddy: &b.buddy, workspace: &b.workspace, soul: b.soul.as_ref(), working: b.working.as_ref(), long_term: b.long_term.as_ref(), tasks: &b.tasks };
+    policy::assemble_briefing(&sources).ok().map(|briefing| briefing.text)
+}
+
 /// The seat model a gate asks: the run's explicit pick, else the Buddy's profile, else Claude
 /// (the host default for a profile with no provider); the model through the catalog.
 fn seat_model(run: &Run, buddy: &Buddy) -> Result<(Provider, Option<String>), String> {
