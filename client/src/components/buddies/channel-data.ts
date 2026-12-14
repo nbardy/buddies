@@ -569,11 +569,8 @@ export const respondingUrl = (channelId: string) =>
 // max." A post queued behind its Buddy's live turn says what reaches that turn (server `reachOf`).
 // Pattern: table-driven (docs/patterns.md#table-driven)
 const REACH_VERB: { readonly [R in LiveReach as R['kind']]: (reach: R) => string } = {
-  next_step: () => 'taking new messages at its next step…',
   buddy_tool_only: ({ harness }) =>
     `on ${harness}: reads new messages at its next Buddy tool call or after this turn…`,
-  spawned_before_live_delivery: () =>
-    'in a turn started before live delivery: it answers after it…',
   model_pick: () => 'answering on your picked model after this turn…',
   turn_not_live: () => 'answering after its current turn ends…',
 };
@@ -592,11 +589,9 @@ const WAIT_VERB: {
 const verbOf = (row: ChannelResponse) =>
   row.state === 'replying'
     ? 'replying…'
-    : row.state === 'background'
-      ? 'running background work…'
-      : row.waiting
-        ? WAIT_VERB[row.waiting.kind](row.waiting as never, row)
-        : 'queued…';
+    : row.waiting
+      ? WAIT_VERB[row.waiting.kind](row.waiting as never, row)
+      : 'queued…';
 
 /** "Ada is replying…", "Ada is queued at the run limit…", or several, per thread root. */
 export function respondingText(

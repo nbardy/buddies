@@ -133,7 +133,9 @@ fn content(role: Role, parts: &[Part], summary_title: Option<&str>) -> (String, 
             "tool" if assistant => {
                 structured.push(serde_json::json!({ "t": "tool", "name": part.tool.as_deref().unwrap_or("tool"), "input": part.input, "status": part.status }));
                 if matches!(part.status.as_deref(), None | Some("completed" | "done")) {
-                    if let Some(output) = &part.output && crate::text::has_buddy_receipt(Some(output)) {
+                    if let Some(output) = &part.output
+                        && crate::text::has_buddy_receipt(Some(output))
+                    {
                         structured.push(serde_json::json!({ "t": "raw_result", "output": output }));
                     }
                 }

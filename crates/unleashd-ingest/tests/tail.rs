@@ -36,10 +36,13 @@ fn an_old_content_checkpoint_rebuilds_before_appending_duplicate_tools() {
     // the old hash would duplicate a repeated tool at the append boundary.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("-w").join("s.jsonl");
-    let tool = format!("{}\n", json!({
-        "type": "assistant", "uuid": "tool-1", "timestamp": "2026-09-22T00:00:00.000Z",
-        "message": { "role": "assistant", "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "echo hi" } }] }
-    }));
+    let tool = format!(
+        "{}\n",
+        json!({
+            "type": "assistant", "uuid": "tool-1", "timestamp": "2026-09-22T00:00:00.000Z",
+            "message": { "role": "assistant", "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "echo hi" } }] }
+        })
+    );
     write(&path, &tool);
     let mut previous = read(Format::Claude, &path, None);
     previous.checkpoint.as_mut().unwrap().content_version = 0;

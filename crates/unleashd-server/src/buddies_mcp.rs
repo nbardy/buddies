@@ -295,35 +295,95 @@ macro_rules! tool {
 
 // Pattern: table-driven (docs/patterns.md#table-driven)
 static TOOLS: &[Tool] = &[
-    tool!("post", SEAT, true, post_schema,
-        "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."),
-    tool!("inbox", SEAT, false, || obj(json!({}), &[]),
-        "Requests you owe, your open requests (clipped), channels with unread posts (readChannels counts the rest)."),
+    tool!(
+        "post",
+        SEAT,
+        true,
+        post_schema,
+        "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."
+    ),
+    tool!(
+        "inbox",
+        SEAT,
+        false,
+        || obj(json!({}), &[]),
+        "Requests you owe, your open requests (clipped), channels with unread posts (readChannels counts the rest)."
+    ),
     tool!("channel", SEAT, true, channel_schema, "Create a public channel, or rename, archive or restore one."),
-    tool!("channel_read", SEAT, false, channel_read_schema,
-        "Read a channel (newest first), a thread, or search every channel here; returns {posts, next} (page older: `next` as `before`). Search text: words (all match; stems and one typo count), \"phrase\", -excluded, OR, @Name (posts by that Buddy or @owner). Reading from the newest post marks it read."),
-    tool!("tasks", SEAT | BUILDER, false, tasks_schema,
-        "List tasks by {buddyId}, {taskId} (children) or {workspace}, or get one; include:'all' adds closed ones."),
-    tool!("task_write", SEAT, true, task_write_schema,
-        "Create or compare-and-swap update a task; pausing, cancelling or reassigning cancels queued runs. changes.pin: N>0 pins a top-level task on Home (lower first, max + 1 appends), 0 unpins. Comment with post {channel:{task}}."),
-    tool!("task_write", BUILDER, true, task_write_schema,
-        "Create a task (ownerId required), or compare-and-swap update one. Comments use post {channel:{task}}."),
-    tool!("doc_read", SEAT, false, || doc_schema(false),
-        "Read soul, working or long-term memory, or a shared doc; returns the revision for doc_write. Notes are agent_notes/*.md files: use your own file tools."),
-    tool!("doc_write", SEAT, true, || doc_schema(true),
-        "Replace a doc with its complete content (compare-and-swap on baseRevision). Never copy task status into memory."),
-    tool!("runs", SEAT, true, runs_schema,
-        "List runs by {buddyId}, {taskId} or {workspace} (live first, then ended in the last 12 h) as {runs, truncated}; rows give purpose, taskTitle, status, errorCode (lease_expired = the holder died mid-run), conversationId, waiting. get {tail:n} adds its last n assistant entries. Also cancel, or retry a failed or cancelled run (same input, optionally another `worker`; reopens the request it answers)."),
-    tool!("schedule", SEAT, true, schedule_schema,
-        "List schedules, or create/update one (cron + IANA timezone + prompt). A due slot posts in its thread and wakes you there."),
+    tool!(
+        "channel_read",
+        SEAT,
+        false,
+        channel_read_schema,
+        "Read a channel (newest first), a thread, or search every channel here; returns {posts, next} (page older: `next` as `before`). Search text: words (all match; stems and one typo count), \"phrase\", -excluded, OR, @Name (posts by that Buddy or @owner). Reading from the newest post marks it read."
+    ),
+    tool!(
+        "tasks",
+        SEAT | BUILDER,
+        false,
+        tasks_schema,
+        "List tasks by {buddyId}, {taskId} (children) or {workspace}, or get one; include:'all' adds closed ones."
+    ),
+    tool!(
+        "task_write",
+        SEAT,
+        true,
+        task_write_schema,
+        "Create or compare-and-swap update a task; pausing, cancelling or reassigning cancels queued runs. changes.pin: N>0 pins a top-level task on Home (lower first, max + 1 appends), 0 unpins. Comment with post {channel:{task}}."
+    ),
+    tool!(
+        "task_write",
+        BUILDER,
+        true,
+        task_write_schema,
+        "Create a task (ownerId required), or compare-and-swap update one. Comments use post {channel:{task}}."
+    ),
+    tool!(
+        "doc_read",
+        SEAT,
+        false,
+        || doc_schema(false),
+        "Read soul, working or long-term memory, or a shared doc; returns the revision for doc_write. Notes are agent_notes/*.md files: use your own file tools."
+    ),
+    tool!(
+        "doc_write",
+        SEAT,
+        true,
+        || doc_schema(true),
+        "Replace a doc with its complete content (compare-and-swap on baseRevision). Never copy task status into memory."
+    ),
+    tool!(
+        "runs",
+        SEAT,
+        true,
+        runs_schema,
+        "List runs by {buddyId}, {taskId} or {workspace} (live first, then ended in the last 12 h) as {runs, truncated}; rows give purpose, taskTitle, status, errorCode (lease_expired = the holder died mid-run), conversationId, waiting. get {tail:n} adds its last n assistant entries. Also cancel, or retry a failed or cancelled run (same input, optionally another `worker`; reopens the request it answers)."
+    ),
+    tool!(
+        "schedule",
+        SEAT,
+        true,
+        schedule_schema,
+        "List schedules, or create/update one (cron + IANA timezone + prompt). A due slot posts in its thread and wakes you there."
+    ),
     tool!("team", SEAT | BUILDER, false, team_schema, "List workspace and Buddy rows, or get one full workspace or Buddy."),
-    tool!("team_admin", OWNER | BUILDER, true, team_admin_schema,
-        "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive)."),
+    tool!(
+        "team_admin",
+        OWNER | BUILDER,
+        true,
+        team_admin_schema,
+        "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive)."
+    ),
     // Sent on every Buddy turn. `propose` is not advertised: the Rust host cannot check a workflow
     // file or post a Launch card, and no owner route or UI could launch one (fix-guard: a tool
     // that advertises an action it refuses wastes turns; see expedition_propose_is_refused).
-    tool!("expedition", SEAT, true, expedition_schema,
-        "Expeditions: list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."),
+    tool!(
+        "expedition",
+        SEAT,
+        true,
+        expedition_schema,
+        "Expeditions: list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
+    ),
 ];
 
 fn denied(name: &str) -> ApiError {
@@ -1301,7 +1361,8 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
                 len_in("soul", soul, 0, 10_000)?;
             }
             let soul_key = format!("{key}:soul");
-            let input = BuddyCreate { workspace_id, slug, name, role, manager: manager(manager_id), provider, model, reasoning_effort, key };
+            let input =
+                BuddyCreate { workspace_id, slug, name, role, manager: manager(manager_id), provider, model, reasoning_effort, key };
             let buddy = state
                 .buddies_write(move |s| {
                     let buddy = s.create_buddy(&actor, input)?;
@@ -1330,15 +1391,27 @@ enum ExpeditionAction {
         at: Option<String>,
     },
     List,
-    Status { id: String },
-    Abort { id: String, key: String, why: String },
+    Status {
+        id: String,
+    },
+    Abort {
+        id: String,
+        key: String,
+        why: String,
+    },
     Continue {
         id: String,
         #[allow(dead_code)] // validated on input to match EXPEDITION_TOOL wire shape
         why: String,
     },
-    Stop { id: String, why: String },
-    Rewrite { id: String, why: String },
+    Stop {
+        id: String,
+        why: String,
+    },
+    Rewrite {
+        id: String,
+        why: String,
+    },
 }
 
 // A call that answers at once (list/status/abort/stop) gets this long; continue/rewrite host the
@@ -1671,7 +1744,10 @@ fn worker_schema() -> Value {
 fn post_schema() -> Value {
     let channel = any_of(vec![
         obj(json!({ "id": id() }), &["id"]),
-        desc(obj(json!({ "direct": { "type": "array", "items": id() } }), &["direct"]), "Buddy ids or 'owner'; you are always in it, so [] is you alone"),
+        desc(
+            obj(json!({ "direct": { "type": "array", "items": id() } }), &["direct"]),
+            "Buddy ids or 'owner'; you are always in it, so [] is you alone",
+        ),
         obj(json!({ "task": id() }), &["task"]),
         obj(json!({ "request": id(), "to": { "enum": ["worker", "parent"] } }), &["request", "to"]),
     ]);
@@ -1753,7 +1829,11 @@ fn task_write_schema() -> Value {
     });
     let write = any_of(vec![
         act("create", create, &["title", "doneCriteria"]),
-        act("update", json!({ "taskId": id(), "baseRevision": int(1), "changes": obj(changes, &[]) }), &["taskId", "baseRevision", "changes"]),
+        act(
+            "update",
+            json!({ "taskId": id(), "baseRevision": int(1), "changes": obj(changes, &[]) }),
+            &["taskId", "baseRevision", "changes"],
+        ),
     ]);
     obj(json!({ "write": write, "key": key_schema() }), &["write", "key"])
 }
@@ -1947,9 +2027,20 @@ pub(crate) mod tests {
         let (_dir, state) = test_state().await;
         let worker = state.grants.issue(worker_role());
         let names = tool_names(&rpc(&state, &worker.token, "tools/list", json!({})).await);
-        for name in
-            ["post", "inbox", "channel", "channel_read", "tasks", "task_write", "doc_read", "doc_write", "runs", "schedule", "team", "expedition"]
-        {
+        for name in [
+            "post",
+            "inbox",
+            "channel",
+            "channel_read",
+            "tasks",
+            "task_write",
+            "doc_read",
+            "doc_write",
+            "runs",
+            "schedule",
+            "team",
+            "expedition",
+        ] {
             assert!(names.iter().any(|n| n == name), "worker misses {name}");
         }
         assert!(!names.iter().any(|n| n == "team_admin"), "a Buddy-authored turn never sees team_admin");

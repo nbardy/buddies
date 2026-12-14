@@ -33,8 +33,7 @@ const INDEX_WALKS_BY_DESIGN: &[&str] = &[
 /// vocabulary read by term range (`term >= 'r' AND term < 's'`, INDEX 6) for typo matching: it
 /// walks one letter's terms. An unconstrained vocab read plans as `INDEX 0:` and would still fail.
 /// `covered`/`h` is a delivery's CTE of the threads its conversation subscribes to (deliveries.rs).
-const NOT_TABLES: &[&str] =
-    &["SCAN up", "SCAN CONSTANT ROW", "SCAN post_search_vocab VIRTUAL TABLE INDEX 6:", "SCAN covered", "SCAN h"];
+const NOT_TABLES: &[&str] = &["SCAN up", "SCAN CONSTANT ROW", "SCAN post_search_vocab VIRTUAL TABLE INDEX 6:", "SCAN covered", "SCAN h"];
 
 fn workload(s: &mut unleashd_buddies::Store) {
     let ic = buddy("ic");
@@ -82,7 +81,17 @@ fn workload(s: &mut unleashd_buddies::Store) {
     s.bind_run(&claim.run.id, &claim.lease_token, "c-ic").unwrap();
     s.renew_run(&claim.run.id, &claim.lease_token, 60_000).unwrap();
     s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
-    s.answer(&ic, AnswerInput { request_id: ask.id.clone(), body: "done".into(), evidence: vec![], from_conversation_id: Some("c-ic".into()), key: "r".into() }).unwrap();
+    s.answer(
+        &ic,
+        AnswerInput {
+            request_id: ask.id.clone(),
+            body: "done".into(),
+            evidence: vec![],
+            from_conversation_id: Some("c-ic".into()),
+            key: "r".into(),
+        },
+    )
+    .unwrap();
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "x".into(), error: "y".into() }).unwrap();
 
     let doc = DocRef { buddy_id: "ic".into(), scope: DocScope::Buddy, kind: DocKind::Working, name: String::new() };
@@ -137,7 +146,10 @@ fn workload(s: &mut unleashd_buddies::Store) {
     s.post(&ic, ChannelRef::Task { task_id: parent.id.clone() }, input(PostKind::Inform, "comment", "p5")).unwrap();
 
     let run = s
-        .enqueue_chat(&owner, ChatEnqueue { buddy_id: "peer".into(), conversation_id: "c-peer".into(), turn_id: "u2".into(), body: "{}".into() })
+        .enqueue_chat(
+            &owner,
+            ChatEnqueue { buddy_id: "peer".into(), conversation_id: "c-peer".into(), turn_id: "u2".into(), body: "{}".into() },
+        )
         .unwrap();
     s.cancel_run(&owner, &run.id).unwrap();
     for q in [
@@ -155,7 +167,8 @@ fn workload(s: &mut unleashd_buddies::Store) {
     ] {
         s.list_run_rows(&Actor::Owner, q, 10).unwrap();
     }
-    s.create_workspace(&owner, WorkspaceInput { repository_identity: Some("repo".into()), name: "w2".into(), root_path: "/tmp/w2".into() }).unwrap();
+    s.create_workspace(&owner, WorkspaceInput { repository_identity: Some("repo".into()), name: "w2".into(), root_path: "/tmp/w2".into() })
+        .unwrap();
     let hired = s
         .create_buddy(
             &owner,
@@ -228,10 +241,18 @@ fn workload(s: &mut unleashd_buddies::Store) {
     s.catch_up_thread(&mid, &top.id, 20).unwrap();
     s.follow_thread(&mid, &top.id, Some("c-follow".into()), 20).unwrap();
     let woke = s
-        .post(&owner, ChannelRef::Id { id: channel.id.clone() }, PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "news", "pf") })
+        .post(
+            &owner,
+            ChannelRef::Id { id: channel.id.clone() },
+            PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "news", "pf") },
+        )
         .unwrap();
-    s.post(&ic, ChannelRef::Id { id: channel.id.clone() }, PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "more", "pg") })
-        .unwrap();
+    s.post(
+        &ic,
+        ChannelRef::Id { id: channel.id.clone() },
+        PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "more", "pg") },
+    )
+    .unwrap();
     s.responding(&channel.id).unwrap();
     s.mark_thread_read(&mid, &top.id, &woke.id).unwrap();
     while let Some(claim) = s.claim_run(lease(60_000), &[]).unwrap() {
@@ -243,8 +264,12 @@ fn workload(s: &mut unleashd_buddies::Store) {
     }
     s.follow_thread(&mid, &top.id, None, 20).unwrap();
     let codex = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
-    s.post(&mid, ChannelRef::Direct { members: vec![mid.clone()] }, PostInput { run_config: Some(codex), from_conversation_id: Some("c-mid".into()), ..input(PostKind::Request, "w", "pw") })
-        .unwrap();
+    s.post(
+        &mid,
+        ChannelRef::Direct { members: vec![mid.clone()] },
+        PostInput { run_config: Some(codex), from_conversation_id: Some("c-mid".into()), ..input(PostKind::Request, "w", "pw") },
+    )
+    .unwrap();
     let worker = s.claim_run_at("2998-01-01T00:00:00.000Z", lease(60_000), &[]).unwrap().unwrap();
     s.record_run_model(&worker.run.id, &worker.lease_token, "gpt").unwrap();
     s.bind_run(&worker.run.id, &worker.lease_token, "c-worker").unwrap();

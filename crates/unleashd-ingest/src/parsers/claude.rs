@@ -122,7 +122,9 @@ impl ClaudeFold {
         let identity = Value::Array(parts.clone()).to_string();
         let duplicate = self.prev.is_duplicate(Role::Assistant, &identity);
         self.prev.set(Role::Assistant, &identity, at);
-        if !duplicate { sink.push_parts(Role::Assistant, at, completed, content, parts); }
+        if !duplicate {
+            sink.push_parts(Role::Assistant, at, completed, content, parts);
+        }
     }
 }
 
@@ -222,8 +224,11 @@ impl Fold for ClaudeFold {
         let content = prose.join("\n");
         if !parts.is_empty() {
             let started = if self.prev.exists() { self.prev.at } else { at };
-            if has_tool { self.push_parts(sink, parts, content, started, at); }
-            else { self.push(sink, Role::Assistant, content, started, at)?; }
+            if has_tool {
+                self.push_parts(sink, parts, content, started, at);
+            } else {
+                self.push(sink, Role::Assistant, content, started, at)?;
+            }
         }
         Ok(Line::Used)
     }

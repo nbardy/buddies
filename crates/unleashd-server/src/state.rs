@@ -49,9 +49,7 @@ impl AppState {
         F: FnOnce(&unleashd_buddies::Store) -> unleashd_buddies::Result<T> + Send + 'static,
     {
         let db = self.buddies.clone();
-        tokio::task::spawn_blocking(move || db.read(f))
-            .await?
-            .map_err(ApiError::from)
+        tokio::task::spawn_blocking(move || db.read(f)).await?.map_err(ApiError::from)
     }
 
     /// Run a write closure against the single `unleashd-buddies` WAL writer on a blocking thread.
@@ -61,9 +59,7 @@ impl AppState {
         F: FnOnce(&mut unleashd_buddies::Store) -> unleashd_buddies::Result<T> + Send + 'static,
     {
         let db = self.buddies.clone();
-        tokio::task::spawn_blocking(move || db.write(f))
-            .await?
-            .map_err(ApiError::from)
+        tokio::task::spawn_blocking(move || db.write(f)).await?.map_err(ApiError::from)
     }
 
     /// Ids of every archived Buddy, across workspaces: their conversations stay stored but are

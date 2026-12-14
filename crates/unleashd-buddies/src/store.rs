@@ -297,7 +297,11 @@ pub(crate) fn idempotent(tx: &Transaction, m: &Mutation, work: impl FnOnce(&Tran
 }
 
 /// `idempotent`, also saying whether this call did the write (true) or replayed it (false).
-pub(crate) fn idempotent_write(tx: &Transaction, m: &Mutation, work: impl FnOnce(&Transaction) -> Result<String>) -> Result<(String, bool)> {
+pub(crate) fn idempotent_write(
+    tx: &Transaction,
+    m: &Mutation,
+    work: impl FnOnce(&Transaction) -> Result<String>,
+) -> Result<(String, bool)> {
     let hash = sha256_hex(m.payload.to_string().as_bytes());
     match prior(tx, m, &hash)? {
         Prior::Replay { result_ref: Some(id), .. } => Ok((id, false)),

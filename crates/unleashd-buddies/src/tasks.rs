@@ -291,7 +291,8 @@ fn checked_move(tx: &Transaction, task: &Task, parent: &ParentRef) -> Result<Opt
     let ParentRef::Task { id } = parent else { return Ok(None) };
     let parent = get_task(tx, id)?;
     // The new parent's ancestor chain, itself included (PK lookups; UNION stops on a cycle).
-    let sql = "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT t.parent_id FROM task t JOIN up ON t.id = up.id WHERE t.parent_id IS NOT NULL)
+    let sql =
+        "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT t.parent_id FROM task t JOIN up ON t.id = up.id WHERE t.parent_id IS NOT NULL)
                SELECT EXISTS(SELECT 1 FROM up WHERE id = ?2)";
     let cycle: bool = tx.prepare_cached(sql)?.query_row(params![id, task.id], |r| r.get(0))?;
     let refusal = match () {

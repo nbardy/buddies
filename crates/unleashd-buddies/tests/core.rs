@@ -1,7 +1,7 @@
 mod common;
 
-use common::{WS, buddy, fixture, lease};
 use chrono::DateTime;
+use common::{WS, buddy, fixture, lease};
 use std::sync::{Arc, Barrier};
 use unleashd_buddies::types::*;
 use unleashd_buddies::{CoreError, Store};
@@ -431,7 +431,13 @@ fn request_answer_round_trip_and_failure_notice() {
     let answer = s
         .answer(
             &buddy("ic"),
-            AnswerInput { request_id: asked.id.clone(), body: "done".into(), evidence: vec!["a.md".into()], from_conversation_id: None, key: "rep".into() },
+            AnswerInput {
+                request_id: asked.id.clone(),
+                body: "done".into(),
+                evidence: vec!["a.md".into()],
+                from_conversation_id: None,
+                key: "rep".into(),
+            },
         )
         .unwrap();
     assert_eq!(
@@ -492,7 +498,11 @@ fn a_request_from_no_conversation_starts_no_run_for_its_answer_or_failure() {
     assert_eq!(s.get_post(&Actor::Owner, &failing.id).unwrap().request, RequestState::Failed);
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "neither the answer nor the failure queued a run");
     let notices = s.list_posts(&Actor::Owner, PostQuery::Thread { root_id: failing.id.clone() }, None, 5).unwrap().posts;
-    assert_eq!(notices.iter().map(|p| p.purpose.as_deref()).collect::<Vec<_>>(), [Some("run_failed")], "the failure is visible in the thread");
+    assert_eq!(
+        notices.iter().map(|p| p.purpose.as_deref()).collect::<Vec<_>>(),
+        [Some("run_failed")],
+        "the failure is visible in the thread"
+    );
 }
 
 // Step 6: promoting a queued message makes it the first claim of its conversation, durably.
@@ -560,7 +570,12 @@ fn a_burst_in_two_subscribed_threads_costs_one_delivery_turn() {
     }
     s.enqueue_chat(&Actor::Owner, chat("mid", "busy", "conv-sender")).unwrap();
     let busy = claim_executing(s, "2099-01-01T00:00:00.000Z", lease(600_000));
-    let inform = |root: &Post, body: &str, key: &str| PostInput { kind: PostKind::Inform, reply_to_id: Some(root.id.clone()), from_conversation_id: None, ..request(body, key) };
+    let inform = |root: &Post, body: &str, key: &str| PostInput {
+        kind: PostKind::Inform,
+        reply_to_id: Some(root.id.clone()),
+        from_conversation_id: None,
+        ..request(body, key)
+    };
     for (i, root) in [&t1, &t1, &t1, &t2, &t2].into_iter().enumerate() {
         s.post(&buddy("ic"), dm("mid", "ic"), inform(root, &format!("p{i}"), &format!("p{i}"))).unwrap();
     }
@@ -620,7 +635,10 @@ fn a_worker_request_runs_on_its_own_config_and_returns_to_the_spawner() {
     let b = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(
         [(&a.run.input, &a.run.config), (&b.run.input, &b.run.config)],
-        [(&RunInput::Post { post_id: first.id.clone() }, &Some(sol.clone())), (&RunInput::Post { post_id: second.id.clone() }, &Some(sol.clone()))],
+        [
+            (&RunInput::Post { post_id: first.id.clone() }, &Some(sol.clone())),
+            (&RunInput::Post { post_id: second.id.clone() }, &Some(sol.clone()))
+        ],
         "each worker is its own tracked run of the spawner, on the chosen model, in parallel"
     );
     // Spawner and worker are one Buddy in one thread: the worker's progress note and answer keep
@@ -634,7 +652,9 @@ fn a_worker_request_runs_on_its_own_config_and_returns_to_the_spawner() {
         ..request(body, key)
     };
     s.post(&buddy("mid"), me_only(), from_worker("halfway", "n1")).unwrap();
-    let done = s.answer(&buddy("mid"), AnswerInput { from_conversation_id: Some("worker-a".into()), ..answer_input(&first.id, "A done", "a1") }).unwrap();
+    let done = s
+        .answer(&buddy("mid"), AnswerInput { from_conversation_id: Some("worker-a".into()), ..answer_input(&first.id, "A done", "a1") })
+        .unwrap();
     s.settle_run(&a.run.id, &a.lease_token, Outcome::Complete { text: "A done".into() }).unwrap();
     let back = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(
@@ -670,7 +690,11 @@ fn a_hosted_self_request_answer_wakes_no_spawner() {
     let a = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     let b = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     s.bind_run(&a.run.id, &a.lease_token, "attempt-a").unwrap();
-    s.answer(&buddy("mid"), AnswerInput { from_conversation_id: Some("attempt-a".into()), ..answer_input(&answered.id, "brief: commit on main", "a1") }).unwrap();
+    s.answer(
+        &buddy("mid"),
+        AnswerInput { from_conversation_id: Some("attempt-a".into()), ..answer_input(&answered.id, "brief: commit on main", "a1") },
+    )
+    .unwrap();
     s.settle_run(&a.run.id, &a.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
     s.settle_run(&b.run.id, &b.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() }).unwrap();
     assert_eq!(s.get_post(&Actor::Owner, &failed.id).unwrap().request, RequestState::Failed);
@@ -714,8 +738,16 @@ fn two_answerers_race_and_exactly_one_answer_lands() {
                 std::thread::spawn(move || {
                     let mut store = Store::open(&path).unwrap();
                     barrier.wait();
-                    store
-                        .answer(&who, AnswerInput { request_id: id, body: format!("{who:?}"), evidence: vec![], from_conversation_id: None, key: format!("a-{round}") })
+                    store.answer(
+                        &who,
+                        AnswerInput {
+                            request_id: id,
+                            body: format!("{who:?}"),
+                            evidence: vec![],
+                            from_conversation_id: None,
+                            key: format!("a-{round}"),
+                        },
+                    )
                 })
             })
             .collect::<Vec<_>>()
@@ -752,7 +784,10 @@ fn pausing_a_task_cancels_its_queued_runs() {
     )
     .unwrap();
     let run = s.list_runs(RunQuery::Task { task_id: task.id.clone() }, 5).unwrap().remove(0);
-    assert_eq!((&run.input, run.status, run.error_code.as_deref()), (&RunInput::Post { post_id: asked.id }, RunStatus::Cancelled, Some("task_epoch_stale")));
+    assert_eq!(
+        (&run.input, run.status, run.error_code.as_deref()),
+        (&RunInput::Post { post_id: asked.id }, RunStatus::Cancelled, Some("task_epoch_stale"))
+    );
 }
 
 // Owner decision, 2026-10-07 ("stay simple, don't overload DMs"): a schedule fire posts nothing. It
@@ -1061,18 +1096,13 @@ fn a_renewed_lease_outlives_its_first_term() {
         "lease_lost",
         "a cleared run cannot be renewed back to life"
     );
-    assert_eq!(
-        s.renew_run_at("2099-01-01T00:13:00.000Z", &chat_run.run.id, "not-the-token", 300_000).unwrap_err().code(),
-        "lease_lost"
-    );
+    assert_eq!(s.renew_run_at("2099-01-01T00:13:00.000Z", &chat_run.run.id, "not-the-token", 300_000).unwrap_err().code(), "lease_lost");
     // An adopting backend after a long gap: the lease ran out, but no gate ran since; it renews.
     s.renew_run_at("2099-01-01T00:30:00.000Z", &chat_run.run.id, &chat_run.lease_token, 300_000).unwrap();
     s.claim_run_at("2099-01-01T00:30:01.000Z", lease(300_000), &[]).unwrap();
     s.settle_run(&chat_run.run.id, &chat_run.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
     assert_eq!(
-        s.settle_run(&chat_run.run.id, &chat_run.lease_token, Outcome::Complete { text: "again".into() })
-            .unwrap_err()
-            .code(),
+        s.settle_run(&chat_run.run.id, &chat_run.lease_token, Outcome::Complete { text: "again".into() }).unwrap_err().code(),
         "lease_lost",
         "a renewed run still settles once"
     );
@@ -1092,7 +1122,9 @@ fn post_search_finds_words_only_in_channels_the_reader_may_read() {
     s.post(&buddy("lead"), ChannelRef::Id { id: general.id.clone() }, say("Deploy the ranking model on Friday", "p1")).unwrap();
     s.post(&buddy("mid"), dm("mid", "ic"), say("secret ranking numbers", "p2")).unwrap();
     // Every word must match, in any order, case-insensitively; FTS syntax in the query is literal.
-    let hits = |who: &Actor, q: &str| s.search_posts(who, WS, &SearchQuery::text(q), None, 10).unwrap().posts.into_iter().map(|p| p.body).collect::<Vec<_>>();
+    let hits = |who: &Actor, q: &str| {
+        s.search_posts(who, WS, &SearchQuery::text(q), None, 10).unwrap().posts.into_iter().map(|p| p.body).collect::<Vec<_>>()
+    };
     assert_eq!(hits(&buddy("peer"), "friday RANKING"), ["Deploy the ranking model on Friday"]);
     assert_eq!(hits(&buddy("peer"), "ranking"), ["Deploy the ranking model on Friday"], "a DM is private to its members");
     assert_eq!(hits(&buddy("ic"), "ranking").len(), 2, "a member finds its DM");
@@ -1101,7 +1133,10 @@ fn post_search_finds_words_only_in_channels_the_reader_may_read() {
     for typed in ["ranking AND friday", "ranking NOT zzzz", "body:ranking", "NEAR(ranking friday)"] {
         assert!(hits(&Actor::Owner, typed).is_empty(), "{typed:?} is words, not syntax");
     }
-    assert!(matches!(s.search_posts(&buddy("gone"), WS, &SearchQuery::text("ranking"), None, 10), Err(CoreError::Denied(_))), "archived buddies cannot search");
+    assert!(
+        matches!(s.search_posts(&buddy("gone"), WS, &SearchQuery::text("ranking"), None, 10), Err(CoreError::Denied(_))),
+        "archived buddies cannot search"
+    );
 }
 
 #[test]
@@ -1275,11 +1310,7 @@ fn task_posts_gather_one_tasks_posts_across_the_channels_a_reader_may_read() {
     )
     .unwrap();
     assert!(matches!(
-        s.post(
-            &buddy("lead"),
-            ChannelRef::Task { task_id: task.id.clone() },
-            about(&other, "wrong task"),
-        ),
+        s.post(&buddy("lead"), ChannelRef::Task { task_id: task.id.clone() }, about(&other, "wrong task"),),
         Err(CoreError::Invalid(_))
     ));
     let bodies = |who: &Actor, before: Option<Cursor>, limit: i64| {
@@ -1354,7 +1385,12 @@ fn task_counts_are_unfinished_top_level_tasks_per_buddy() {
 fn channel_archive_preserves_history_and_restores_posting() {
     let mut f = fixture();
     let s = &mut f.store;
-    let channel = s.create_channel(&buddy("ic"), ChannelInput { workspace_id: WS.into(), name: "archive".into(), purpose: "history".into(), key: "archive-channel".into() }).unwrap();
+    let channel = s
+        .create_channel(
+            &buddy("ic"),
+            ChannelInput { workspace_id: WS.into(), name: "archive".into(), purpose: "history".into(), key: "archive-channel".into() },
+        )
+        .unwrap();
     let channel_ref = || ChannelRef::Id { id: channel.id.clone() };
     let post = s.post(&buddy("ic"), channel_ref(), PostInput { kind: PostKind::Inform, ..request("remember", "remember") }).unwrap();
     assert!(s.inbox(&Actor::Owner, WS).unwrap().channels.iter().any(|c| c.channel.id == channel.id && c.unread == 1));
@@ -1364,15 +1400,28 @@ fn channel_archive_preserves_history_and_restores_posting() {
     assert!(s.set_channel_archived(&buddy("peer"), &channel.id, false, "archive").is_err());
     assert!(s.set_channel_archived(&buddy("gone"), &channel.id, false, "gone").is_err());
     let conn = rusqlite::Connection::open(&f.path).unwrap();
-    conn.execute("INSERT INTO workspace(id, name, root_path, created_at) VALUES ('elsewhere', 'Elsewhere', '/tmp/elsewhere', 'now')", []).unwrap();
-    let elsewhere = s.create_channel(&Actor::Owner, ChannelInput { workspace_id: "elsewhere".into(), name: "foreign".into(), purpose: "p".into(), key: "foreign".into() }).unwrap();
+    conn.execute("INSERT INTO workspace(id, name, root_path, created_at) VALUES ('elsewhere', 'Elsewhere', '/tmp/elsewhere', 'now')", [])
+        .unwrap();
+    let elsewhere = s
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: "elsewhere".into(), name: "foreign".into(), purpose: "p".into(), key: "foreign".into() },
+        )
+        .unwrap();
     assert!(matches!(s.set_channel_archived(&buddy("peer"), &elsewhere.id, true, "foreign-denied"), Err(CoreError::Denied(_))));
 
     assert!(!s.inbox(&Actor::Owner, WS).unwrap().channels.iter().any(|c| c.channel.id == channel.id));
     assert_eq!(s.archived_channels(&Actor::Owner, WS).unwrap()[0].id, channel.id);
     assert_eq!(s.open_channel(&Actor::Owner, channel_ref()).unwrap().archived_at, archived.archived_at);
     assert_eq!(s.search_posts(&Actor::Owner, WS, &SearchQuery::text("remember"), None, 10).unwrap().posts[0].id, post.id);
-    assert!(s.post(&Actor::Owner, channel_ref(), PostInput { kind: PostKind::Inform, reply_to_id: Some(post.id.clone()), ..request("no", "no") }).is_err());
+    assert!(
+        s.post(
+            &Actor::Owner,
+            channel_ref(),
+            PostInput { kind: PostKind::Inform, reply_to_id: Some(post.id.clone()), ..request("no", "no") }
+        )
+        .is_err()
+    );
     s.set_channel_archived(&Actor::Owner, &channel.id, false, "restore").unwrap();
     assert!(s.archived_channels(&Actor::Owner, WS).unwrap().is_empty());
     s.post(&Actor::Owner, channel_ref(), PostInput { kind: PostKind::Inform, ..request("yes", "yes") }).unwrap();
@@ -1420,10 +1469,17 @@ fn followed_threads_track_replies_apart_from_the_channel() {
     let mut f = fixture();
     let s = &mut f.store;
     let general = s
-        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() })
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() },
+        )
         .unwrap();
     let to = || ChannelRef::Id { id: general.id.clone() };
-    let say = |body: &str, reply: Option<&Post>| PostInput { kind: PostKind::Inform, reply_to_id: reply.map(|p| p.id.clone()), ..request(body, body) };
+    let say = |body: &str, reply: Option<&Post>| PostInput {
+        kind: PostKind::Inform,
+        reply_to_id: reply.map(|p| p.id.clone()),
+        ..request(body, body)
+    };
     let unread = |s: &Store| {
         let inbox = s.inbox(&Actor::Owner, WS).unwrap();
         (inbox.channels.iter().find(|c| c.channel.id == general.id).unwrap().unread, inbox.unread_threads)
@@ -1484,10 +1540,17 @@ fn a_database_from_before_threads_arrives_caught_up() {
     let f = fixture();
     let mut s = f.store;
     let general = s
-        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() })
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() },
+        )
         .unwrap();
     let to = || ChannelRef::Id { id: general.id.clone() };
-    let say = |body: &str, reply: Option<&Post>| PostInput { kind: PostKind::Inform, reply_to_id: reply.map(|p| p.id.clone()), ..request(body, body) };
+    let say = |body: &str, reply: Option<&Post>| PostInput {
+        kind: PostKind::Inform,
+        reply_to_id: reply.map(|p| p.id.clone()),
+        ..request(body, body)
+    };
     let root = s.post(&buddy("ic"), to(), say("root", None)).unwrap();
     s.post(&Actor::Owner, to(), say("me too", Some(&root))).unwrap();
     s.post(&buddy("ic"), to(), say("answer", Some(&root))).unwrap();
@@ -1519,7 +1582,10 @@ fn a_dm_is_one_to_one_and_a_legacy_group_dm_is_read_only() {
     let group = ChannelRef::Direct { members: vec![buddy("mid"), buddy("ic"), buddy("peer")] };
     let refused = f.store.post(&buddy("mid"), group.clone(), request("both of you", "g1")).unwrap_err();
     assert!(refused.to_string().contains("public channel"), "{refused}");
-    assert!(f.store.post(&buddy("mid"), group.clone(), PostInput { kind: PostKind::Inform, ..request("fyi", "g2") }).is_err(), "an inform is refused too");
+    assert!(
+        f.store.post(&buddy("mid"), group.clone(), PostInput { kind: PostKind::Inform, ..request("fyi", "g2") }).is_err(),
+        "an inform is refused too"
+    );
     assert!(f.store.open_channel(&buddy("mid"), group.clone()).is_err(), "the group channel is never created");
     assert!(queued_runs(&f, &["mid", "ic", "peer"]).is_empty());
 
@@ -1546,7 +1612,11 @@ fn a_dm_is_one_to_one_and_a_legacy_group_dm_is_read_only() {
     .unwrap();
     let page = f.store.list_posts(&buddy("peer"), PostQuery::Channel { channel_id: "dm_old".into() }, None, 10).unwrap();
     assert_eq!(page.posts.len(), 1);
-    assert!(f.store.post(&buddy("peer"), ChannelRef::Id { id: "dm_old".into() }, PostInput { kind: PostKind::Inform, ..request("more", "g3") }).is_err());
+    assert!(
+        f.store
+            .post(&buddy("peer"), ChannelRef::Id { id: "dm_old".into() }, PostInput { kind: PostKind::Inform, ..request("more", "g3") })
+            .is_err()
+    );
 }
 
 // Regression guard (fresh-install trial 2026-10-05): a new workspace had no #general, so Home had
@@ -1560,13 +1630,20 @@ fn new_workspace_has_general_once() {
     let ws = s.create_workspace(&Actor::Owner, folder.clone()).unwrap();
     s.create_workspace(&Actor::Owner, folder).unwrap();
     let general = |s: &Store| -> Vec<Channel> {
-        s.inbox(&Actor::Owner, &ws.id).unwrap().channels.into_iter().map(|c| c.channel).filter(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name == "general")).collect()
+        s.inbox(&Actor::Owner, &ws.id)
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|c| c.channel)
+            .filter(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name == "general"))
+            .collect()
     };
     let found = general(s);
     assert_eq!(found.len(), 1, "one #general after create + re-register");
 
     s.set_channel_archived(&Actor::Owner, &found[0].id, true, "arch").unwrap();
-    s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "Fresh".into(), root_path: "/tmp/fresh".into() }).unwrap();
+    s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "Fresh".into(), root_path: "/tmp/fresh".into() })
+        .unwrap();
     assert!(general(s).is_empty(), "archived #general stays archived; no replacement appears");
     assert_eq!(s.archived_channels(&Actor::Owner, &ws.id).unwrap().len(), 1);
 }
@@ -1577,11 +1654,16 @@ fn structured_search_filters_before_paging_and_never_leaves_readable_channels() 
     // in the query were swallowed as words. Filters must narrow BEFORE the keyset page, or a page
     // of 3 could come back short/empty while matches exist further back.
     let mut f = fixture();
-    let (general, ops) = ["general", "ops"].map(|name| {
-        f.store
-            .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: name.into(), purpose: "p".into(), key: name.into() })
-            .unwrap()
-    }).into();
+    let (general, ops) = ["general", "ops"]
+        .map(|name| {
+            f.store
+                .create_channel(
+                    &Actor::Owner,
+                    ChannelInput { workspace_id: WS.into(), name: name.into(), purpose: "p".into(), key: name.into() },
+                )
+                .unwrap()
+        })
+        .into();
     let on = |c: &Channel| ChannelRef::Id { id: c.id.clone() };
     let say = |body: &str, key: &str| PostInput { kind: PostKind::Inform, from_conversation_id: None, ..request(body, key) };
     let s = &mut f.store;
@@ -1605,9 +1687,11 @@ fn structured_search_filters_before_paging_and_never_leaves_readable_channels() 
         conn.execute("UPDATE post SET created_at = ?1 WHERE id = ?2", rusqlite::params![format!("{day}T12:00:00.000Z"), id]).unwrap();
     }
     let root = dated[0].0.clone();
-    let reply = f.store.post(&buddy("lead"), on(&general), PostInput { reply_to_id: Some(root.clone()), ..say("a reply in thread", "r") }).unwrap();
+    let reply =
+        f.store.post(&buddy("lead"), on(&general), PostInput { reply_to_id: Some(root.clone()), ..say("a reply in thread", "r") }).unwrap();
     let s = &f.store;
-    let search = |who: &Actor, q: SearchQuery| s.search_posts(who, WS, &q, None, 50).unwrap().posts.into_iter().map(|p| p.body).collect::<Vec<_>>();
+    let search =
+        |who: &Actor, q: SearchQuery| s.search_posts(who, WS, &q, None, 50).unwrap().posts.into_iter().map(|p| p.body).collect::<Vec<_>>();
     let q = |text: &str| SearchQuery::text(text);
     let peer = buddy("peer");
 
@@ -1615,8 +1699,16 @@ fn structured_search_filters_before_paging_and_never_leaves_readable_channels() 
     assert_eq!(search(&peer, q("\"window friday\"")).len(), 0, "a phrase is adjacent words");
     assert_eq!(search(&peer, q("\"deploy window\"")), ["canary deploy window closed", "deploy window opens friday"]);
     assert_eq!(search(&peer, q("deploy -canary -draft -bulk")), ["deploy window opens friday"], "exclusion");
-    assert_eq!(search(&peer, q("draft OR canary -window")), ["deploy draft notes", "deploy the canary on friday"], "OR with a global exclusion");
-    assert_eq!(search(&peer, q("draft OR window friday")), ["deploy draft notes", "deploy window opens friday"], "AND binds tighter than OR");
+    assert_eq!(
+        search(&peer, q("draft OR canary -window")),
+        ["deploy draft notes", "deploy the canary on friday"],
+        "OR with a global exclusion"
+    );
+    assert_eq!(
+        search(&peer, q("draft OR window friday")),
+        ["deploy draft notes", "deploy window opens friday"],
+        "AND binds tighter than OR"
+    );
     for bad in ["", "\"open", "-x", "a OR", "OR"] {
         assert!(matches!(s.search_posts(&peer, WS, &q(bad), None, 5), Err(CoreError::Invalid(_))), "{bad:?}");
     }
@@ -1634,8 +1726,15 @@ fn structured_search_filters_before_paging_and_never_leaves_readable_channels() 
         x.before = Some("2026-03-15T12:00:00Z".into());
     });
     assert_eq!(search(&peer, range), ["deploy draft notes", "deploy the canary on friday"], "after inclusive, before exclusive");
-    assert_eq!(search(&peer, with("reply OR window", &|x| x.in_thread = Some(root.clone()))), [reply.body.clone(), "deploy window opens friday".into()], "the root and its replies only");
-    assert!(matches!(s.search_posts(&peer, WS, &with("deploy", &|x| x.after = Some("last week".into())), None, 5), Err(CoreError::Invalid(_))));
+    assert_eq!(
+        search(&peer, with("reply OR window", &|x| x.in_thread = Some(root.clone()))),
+        [reply.body.clone(), "deploy window opens friday".into()],
+        "the root and its replies only"
+    );
+    assert!(matches!(
+        s.search_posts(&peer, WS, &with("deploy", &|x| x.after = Some("last week".into())), None, 5),
+        Err(CoreError::Invalid(_))
+    ));
 
     // Authorization: no filter can reach a DM the reader is not in.
     let secret = |who: &Actor, edit: &dyn Fn(&mut SearchQuery)| search(who, with("secret", edit));
@@ -1673,7 +1772,10 @@ fn structured_search_filters_before_paging_and_never_leaves_readable_channels() 
 // another's work in a thread had no wake at all.
 fn follow_fixture(s: &mut Store) -> (Post, impl Fn(&str, &str) -> PostInput + use<>) {
     let general = s
-        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() })
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() },
+        )
         .unwrap();
     let say = |body: &str, key: &str| PostInput { kind: PostKind::Inform, from_conversation_id: None, ..request(body, key) };
     let root = s.post(&Actor::Owner, ChannelRef::Id { id: general.id }, say("ship the model", "root")).unwrap();
@@ -1707,7 +1809,10 @@ fn a_follow_returns_the_unread_posts_once_and_subscribes() {
     let read = s.follow_thread(&buddy("mid"), &root.id, Some("conv-mid".into()), 20).unwrap();
     assert_eq!((bodies(&read.posts), read.unshown), (vec!["ship the model", "first", "second"], 0));
     assert!(s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts.is_empty(), "returning them read them");
-    assert!(matches!(s.follow_thread(&Actor::Owner, &root.id, Some("c".into()), 20), Err(CoreError::Invalid(_))), "the owner reads in the app");
+    assert!(
+        matches!(s.follow_thread(&Actor::Owner, &root.id, Some("c".into()), 20), Err(CoreError::Invalid(_))),
+        "the owner reads in the app"
+    );
 }
 
 #[test]
@@ -1720,10 +1825,17 @@ fn a_followed_thread_delivers_anothers_post_to_the_following_conversation() {
     s.post(&buddy("mid"), channel.clone(), reply("on it", "own")).unwrap();
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "the follower's own post wakes nobody");
     let news = s.post(&buddy("peer"), channel.clone(), reply("model is green", "news")).unwrap();
-    assert_eq!(s.responding(&root.channel_id).unwrap().iter().map(|r| r.buddy_id.as_str()).collect::<Vec<_>>(), ["mid"], "the delivery is what shows mid replying");
+    assert_eq!(
+        s.responding(&root.channel_id).unwrap().iter().map(|r| r.buddy_id.as_str()).collect::<Vec<_>>(),
+        ["mid"],
+        "the delivery is what shows mid replying"
+    );
 
     let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("another's post is delivered now");
-    assert_eq!((&claim.run.input, claim.run.conversation_id.as_deref()), (&RunInput::Deliver { post_id: news.id.clone() }, Some("conv-mid")));
+    assert_eq!(
+        (&claim.run.input, claim.run.conversation_id.as_deref()),
+        (&RunInput::Deliver { post_id: news.id.clone() }, Some("conv-mid"))
+    );
     s.post(&buddy("peer"), channel.clone(), reply("one more thing", "late")).unwrap();
     let Delivery::Posts { posts, .. } = s.deliver_posts(&claim.run.id).unwrap() else { panic!() };
     assert_eq!(bodies(&posts), ["model is green", "one more thing"]);
@@ -1753,12 +1865,23 @@ fn a_sub_agent_notice_shows_an_owner_post_once_without_fencing_its_delivery() {
     s.mark_executing(&turn.run.id, &turn.lease_token).unwrap();
     s.post(&buddy("peer"), channel.clone(), reply("chatter", "chat")).unwrap();
     s.post(&Actor::Owner, channel, reply("use a 3x3x3 grid", "fix")).unwrap();
-    let notice = |s: &mut Store| bodies(&s.notice_sub_agent(&buddy("mid"), &turn.run.id, &root.id, 20).unwrap().posts).into_iter().map(str::to_string).collect::<Vec<_>>();
+    let notice = |s: &mut Store| {
+        bodies(&s.notice_sub_agent(&buddy("mid"), &turn.run.id, &root.id, 20).unwrap().posts)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(notice(s), ["use a 3x3x3 grid"], "owner posts only");
     assert!(notice(s).is_empty(), "every later sub-agent of the turn: nothing");
-    assert_eq!(bodies(&s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts), ["chatter", "use a 3x3x3 grid"], "a notice reads nothing");
+    assert_eq!(
+        bodies(&s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts),
+        ["chatter", "use a 3x3x3 grid"],
+        "a notice reads nothing"
+    );
     s.settle_run(&turn.run.id, &turn.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    let mid_queued = |s: &Store| s.list_runs(RunQuery::Buddy { buddy_id: "mid".into() }, 20).unwrap().into_iter().filter(|r| r.status == RunStatus::Queued).count();
+    let mid_queued = |s: &Store| {
+        s.list_runs(RunQuery::Buddy { buddy_id: "mid".into() }, 20).unwrap().into_iter().filter(|r| r.status == RunStatus::Queued).count()
+    };
     assert_eq!(mid_queued(s), 0, "the parent's take fenced mid's deliveries");
 }
 
@@ -1816,9 +1939,17 @@ fn retrying_a_failed_run_makes_attempt_two_and_reopens_the_request() {
     let sol = RunConfig { provider: "codex".into(), model: Some("gpt-6-sol".into()), reasoning_effort: None };
     let retry = s.retry_run(&buddy("mid"), &first.id, Some(sol.clone()), "k1").unwrap();
     assert_eq!((retry.attempt, retry.status, &retry.input, &retry.config), (2, RunStatus::Queued, &first.input, &Some(sol.clone())));
-    assert_eq!((retry.input_key.as_str(), retry.conversation_id.as_deref()), (first.input_key.as_str(), None), "a profile run moved to a worker model starts fresh");
+    assert_eq!(
+        (retry.input_key.as_str(), retry.conversation_id.as_deref()),
+        (first.input_key.as_str(), None),
+        "a profile run moved to a worker model starts fresh"
+    );
     assert_eq!(s.get_post(&buddy("mid"), &asked.id).unwrap().request, RequestState::Awaiting);
-    assert_eq!(s.retry_run(&buddy("mid"), &first.id, Some(sol.clone()), "k1").unwrap().id, retry.id, "a replayed key returns the same retry");
+    assert_eq!(
+        s.retry_run(&buddy("mid"), &first.id, Some(sol.clone()), "k1").unwrap().id,
+        retry.id,
+        "a replayed key returns the same retry"
+    );
 
     // Live, already-retried and complete runs are typed errors, never silent no-ops.
     let live = s.retry_run(&buddy("mid"), &retry.id, None, "k2");
@@ -1847,9 +1978,8 @@ fn retry_authority_is_the_requester_a_manager_or_the_owner_and_only_managers_pic
     let s = &mut f.store;
     let asked = s.post(&buddy("peer"), dm("peer", "ic"), request("please do X", "r1")).unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    let failed = s
-        .settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() })
-        .unwrap();
+    let failed =
+        s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() }).unwrap();
     assert_eq!(asked.request, RequestState::Awaiting);
     let sol = RunConfig { provider: "codex".into(), model: Some("gpt-6-sol".into()), reasoning_effort: None };
 
@@ -1864,9 +1994,8 @@ fn retry_authority_is_the_requester_a_manager_or_the_owner_and_only_managers_pic
     s.settle_run(&notice.run.id, &notice.lease_token, Outcome::Complete { text: "read".into() }).unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(claim.run.attempt, 2);
-    let failed2 = s
-        .settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() })
-        .unwrap();
+    let failed2 =
+        s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() }).unwrap();
     assert_eq!(s.retry_run(&buddy("lead"), &failed2.id, None, "k3").unwrap().attempt, 3, "a transitive manager may retry");
 }
 
@@ -1881,8 +2010,11 @@ fn inbox_waiting_on_is_scoped_to_the_workspace() {
     s.post(&buddy("mid"), dm("mid", "ic"), request("here", "r-here")).unwrap();
     let there = s.post(&buddy("mid"), dm("mid", "peer"), request("elsewhere", "r-there")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute("INSERT INTO workspace (id, name, root_path, created_at) VALUES ('ws_2', 'ws2', '/tmp/ws2', '2026-01-01T00:00:00.000Z')", [])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO workspace (id, name, root_path, created_at) VALUES ('ws_2', 'ws2', '/tmp/ws2', '2026-01-01T00:00:00.000Z')",
+        [],
+    )
+    .unwrap();
     conn.execute("UPDATE channel SET workspace_id = 'ws_2' WHERE id = ?1", [&there.channel_id]).unwrap();
     drop(conn);
     let here: Vec<_> = s.inbox(&buddy("mid"), WS).unwrap().waiting_on.into_iter().map(|p| p.id).collect();
@@ -1909,10 +2041,7 @@ fn run_rows_share_one_window_across_scopes() {
     conn.execute("UPDATE run SET ended_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1", [&old.run.id]).unwrap();
     drop(conn);
     let ids = |q: ListScope| s.list_run_rows(&Actor::Owner, q, 100).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
-    for rows in [
-        ids(ListScope::Buddy { buddy_id: "peer".into() }),
-        ids(ListScope::Workspace { workspace_id: WS.into() }),
-    ] {
+    for rows in [ids(ListScope::Buddy { buddy_id: "peer".into() }), ids(ListScope::Workspace { workspace_id: WS.into() })] {
         assert_eq!(rows.len(), 2, "queued + recently ended; the 2020 run is outside the window");
         assert!(rows.contains(&new.run.id) && !rows.contains(&old.run.id));
     }
@@ -1926,7 +2055,8 @@ fn a_mention_is_a_delivery_with_no_conversation_until_the_buddy_has_one_in_the_t
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
     let pick = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
-    let mention = |config: Option<RunConfig>| PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config }], ..reply("peer, look", "m1") };
+    let mention =
+        |config: Option<RunConfig>| PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config }], ..reply("peer, look", "m1") };
     s.post(&Actor::Owner, channel.clone(), mention(Some(pick.clone()))).unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("the mention woke peer");
     assert_eq!((claim.run.buddy_id.as_str(), claim.run.conversation_id.as_deref()), ("peer", None));
@@ -1936,7 +2066,8 @@ fn a_mention_is_a_delivery_with_no_conversation_until_the_buddy_has_one_in_the_t
     // Once peer follows the thread from a conversation, the next mention goes there, once.
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
     s.follow_thread(&buddy("peer"), &root.id, Some("conv-peer".into()), 20).unwrap();
-    s.post(&Actor::Owner, channel, PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("again", "m2") }).unwrap();
+    s.post(&Actor::Owner, channel, PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("again", "m2") })
+        .unwrap();
     let again = s.claim_run(lease(60_000), &[]).unwrap().expect("delivered once");
     assert_eq!(again.run.conversation_id.as_deref(), Some("conv-peer"));
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "the fan-out skipped the mentioned subscriber: no second run");
@@ -1949,17 +2080,26 @@ fn a_retried_delivery_shows_its_trigger_and_a_second_click_starts_nothing() {
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    let trigger = s.post(&Actor::Owner, channel, PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("peer, please", "m1") }).unwrap();
+    let trigger = s
+        .post(
+            &Actor::Owner,
+            channel,
+            PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("peer, please", "m1") },
+        )
+        .unwrap();
     let claim = claim_executing(s, "2099-01-01T00:00:00.000Z", lease(60_000));
     s.deliver_posts(&claim.run.id).unwrap();
     s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
-    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "execution_failed".into(), error: "out of tokens".into() }).unwrap();
+    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "execution_failed".into(), error: "out of tokens".into() })
+        .unwrap();
     let to = |model: &str| RunConfig { provider: "claude".into(), model: Some(model.into()), reasoning_effort: None };
     let retry = s.retry_delivery(&Actor::Owner, &trigger.id, "peer", to("opus")).unwrap();
     assert_eq!(retry.attempt, 2);
     assert_eq!(s.retry_delivery(&Actor::Owner, &trigger.id, "peer", to("sonnet")).unwrap().id, retry.id, "a queued retry is not doubled");
     let again = s.claim_run(lease(60_000), &[]).unwrap().expect("the retry runs");
-    let Delivery::Posts { posts, .. } = s.deliver_posts(&again.run.id).unwrap() else { panic!("a retry showing nothing would answer nothing") };
+    let Delivery::Posts { posts, .. } = s.deliver_posts(&again.run.id).unwrap() else {
+        panic!("a retry showing nothing would answer nothing")
+    };
     assert!(posts.iter().any(|p| p.id == trigger.id));
 }
 
@@ -2089,10 +2229,12 @@ fn a_subscribed_delivery_waits_for_an_unbound_claim_in_the_same_thread() {
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.post(&Actor::Owner, channel.clone(), PostInput {
-        mentions: vec![Mention { buddy_id: "peer".into(), config: None }],
-        ..reply("peer, look", "race-first")
-    }).unwrap();
+    s.post(
+        &Actor::Owner,
+        channel.clone(),
+        PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("peer, look", "race-first") },
+    )
+    .unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(claim.run.conversation_id, None);
     // A tool's follow can bind the subscription while the runner is opening its seat.
@@ -2133,9 +2275,15 @@ fn a_run_placed_in_a_busy_seat_waits_for_it_instead_of_failing() {
 
 /// Five self-spawned workers hold ic's slots, with three older workers queued.
 fn ic_at_cap_with_queued_workers(s: &mut Store) -> Vec<Run> {
-    s.update_buddy(&Actor::Owner, BuddyUpdate {
-        buddy_id: "ic".into(), changes: BuddyChanges { max_active_runs: Some(5), ..Default::default() }, key: "cap-five".into()
-    }).unwrap();
+    s.update_buddy(
+        &Actor::Owner,
+        BuddyUpdate {
+            buddy_id: "ic".into(),
+            changes: BuddyChanges { max_active_runs: Some(5), ..Default::default() },
+            key: "cap-five".into(),
+        },
+    )
+    .unwrap();
     for n in 0..8 {
         s.post(&buddy("ic"), ChannelRef::Direct { members: vec![buddy("ic")] }, request("work", &format!("worker-{n}"))).unwrap();
     }
@@ -2143,7 +2291,8 @@ fn ic_at_cap_with_queued_workers(s: &mut Store) -> Vec<Run> {
         s.claim_run_at("2099-01-02T00:00:00.000Z", lease(300_000), &[]).unwrap().expect("under the cap");
     }
     assert!(s.claim_run_at("2099-01-02T00:00:00.000Z", lease(300_000), &[]).unwrap().is_none());
-    let queued: Vec<_> = s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().filter(|r| r.status == RunStatus::Queued).collect();
+    let queued: Vec<_> =
+        s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().filter(|r| r.status == RunStatus::Queued).collect();
     assert_eq!(queued.len(), 3);
     queued
 }
@@ -2155,21 +2304,44 @@ fn an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit() {
     for route in ["dm", "mention", "follow"] {
         let mut f = fixture();
         let s = &mut f.store;
-        let channel = s.create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "test".into(), key: "general".into() }).unwrap();
-        let root = s.post(&Actor::Owner, ChannelRef::Id { id: channel.id.clone() }, PostInput { kind: PostKind::Inform, ..request("thread", "root") }).unwrap();
+        let channel = s
+            .create_channel(
+                &Actor::Owner,
+                ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "test".into(), key: "general".into() },
+            )
+            .unwrap();
+        let root = s
+            .post(
+                &Actor::Owner,
+                ChannelRef::Id { id: channel.id.clone() },
+                PostInput { kind: PostKind::Inform, ..request("thread", "root") },
+            )
+            .unwrap();
         if route == "follow" {
             s.follow_thread(&buddy("ic"), &root.id, Some("seat-ic".into()), 20).unwrap();
         }
         let workers = ic_at_cap_with_queued_workers(s);
-        let target = if route == "dm" { ChannelRef::Direct { members: vec![Actor::Owner, buddy("ic")] } } else { ChannelRef::Id { id: channel.id } };
-        let owner = s.post(&Actor::Owner, target, PostInput {
-            kind: PostKind::Inform,
-            reply_to_id: (route == "follow").then_some(root.id),
-            // Owner DM intake uses the same typed wake as a public mention (host mentions.ts).
-            mentions: if route != "follow" { vec![Mention { buddy_id: "ic".into(), config: None }] } else { vec![] },
-            ..request("answer me", "owner-q")
-        }).unwrap();
-        let row = s.list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().find(|r| r.input == RunInput::Deliver { post_id: owner.id.clone() }).unwrap();
+        let target =
+            if route == "dm" { ChannelRef::Direct { members: vec![Actor::Owner, buddy("ic")] } } else { ChannelRef::Id { id: channel.id } };
+        let owner = s
+            .post(
+                &Actor::Owner,
+                target,
+                PostInput {
+                    kind: PostKind::Inform,
+                    reply_to_id: (route == "follow").then_some(root.id),
+                    // Owner DM intake uses the same typed wake as a public mention (host mentions.ts).
+                    mentions: if route != "follow" { vec![Mention { buddy_id: "ic".into(), config: None }] } else { vec![] },
+                    ..request("answer me", "owner-q")
+                },
+            )
+            .unwrap();
+        let row = s
+            .list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.input == RunInput::Deliver { post_id: owner.id.clone() })
+            .unwrap();
         assert_eq!(row.waiting, None, "owner admission and its visible waiting reason agree");
         let claim = s.claim_run_at("2099-01-02T00:00:01.000Z", lease(300_000), &[]).unwrap().expect("owner admitted over cap");
         assert_eq!(claim.run.input, RunInput::Deliver { post_id: owner.id });
@@ -2177,7 +2349,8 @@ fn an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit() {
         for worker in workers {
             assert_eq!(s.get_run(&worker.id).unwrap().status, RunStatus::Queued);
         }
-        let active = s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20).unwrap().iter().filter(|r| r.status == RunStatus::Running).count();
+        let active =
+            s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20).unwrap().iter().filter(|r| r.status == RunStatus::Running).count();
         assert_eq!(active, 6, "the five workers retain their slots while the owner gets an answer ({route})");
     }
 }
@@ -2188,16 +2361,30 @@ fn a_buddy_post_stays_queued_at_the_run_limit() {
         let mut f = fixture();
         let s = &mut f.store;
         ic_at_cap_with_queued_workers(s);
-        let post = s.post(&buddy("peer"), dm("peer", "ic"), PostInput {
-            kind, mentions: vec![Mention { buddy_id: "ic".into(), config: None }], ..request("also work", "peer-q")
-        }).unwrap();
+        let post = s
+            .post(
+                &buddy("peer"),
+                dm("peer", "ic"),
+                PostInput { kind, mentions: vec![Mention { buddy_id: "ic".into(), config: None }], ..request("also work", "peer-q") },
+            )
+            .unwrap();
         assert!(s.claim_run_at("2099-01-02T00:00:01.000Z", lease(300_000), &[]).unwrap().is_none());
-        let run = s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().find(|r| match &r.input {
-            RunInput::Post { post_id } | RunInput::Deliver { post_id } => post_id == &post.id,
-            _ => false,
-        }).unwrap();
+        let run = s
+            .list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 20)
+            .unwrap()
+            .into_iter()
+            .find(|r| match &r.input {
+                RunInput::Post { post_id } | RunInput::Deliver { post_id } => post_id == &post.id,
+                _ => false,
+            })
+            .unwrap();
         assert_eq!((run.status, run.admission), (RunStatus::Queued, Admission::Capped));
-        let row = s.list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().find(|r| r.id == run.id).unwrap();
+        let row = s
+            .list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run.id)
+            .unwrap();
         assert_eq!(row.waiting, Some(RunWaiting::PoolFull { active: 5, max: 5 }));
     }
 }
@@ -2211,7 +2398,12 @@ fn owner_admission_still_waits_for_its_conversation() {
     let live = s.claim_run_at("2099-01-02T00:00:01.000Z", lease(300_000), &[]).unwrap().unwrap();
     assert_eq!(live.run.id, first.id);
     let next = s.enqueue_chat(&Actor::Owner, chat("ic", "next", "owner-chat")).unwrap();
-    let row = s.list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20).unwrap().into_iter().find(|r| r.id == next.id).unwrap();
+    let row = s
+        .list_run_rows(&Actor::Owner, ListScope::Buddy { buddy_id: "ic".into() }, 20)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == next.id)
+        .unwrap();
     assert_eq!(row.waiting, Some(RunWaiting::ConversationBusy));
     assert!(s.claim_run_at("2099-01-02T00:00:02.000Z", lease(300_000), &[]).unwrap().is_none());
     s.settle_run(&live.run.id, &live.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
@@ -2222,10 +2414,14 @@ fn owner_admission_still_waits_for_its_conversation() {
 fn existing_owner_inputs_are_classified_once_on_upgrade_and_retries_keep_the_class() {
     let mut f = fixture();
     ic_at_cap_with_queued_workers(&mut f.store);
-    let owner = f.store.post(&Actor::Owner, ChannelRef::Direct { members: vec![Actor::Owner, buddy("ic")] }, request("answer", "upgrade-owner")).unwrap();
+    let owner = f
+        .store
+        .post(&Actor::Owner, ChannelRef::Direct { members: vec![Actor::Owner, buddy("ic")] }, request("answer", "upgrade-owner"))
+        .unwrap();
     let owner_chat = f.store.enqueue_chat(&Actor::Owner, chat("ic", "upgrade-chat", "owner-chat")).unwrap();
     drop(f.store);
-    { // Reproduce a pre-admission schema on a temporary store, never on live data.
+    {
+        // Reproduce a pre-admission schema on a temporary store, never on live data.
         let conn = rusqlite::Connection::open(&f.path).unwrap();
         conn.execute_batch("ALTER TABLE run DROP COLUMN admission").unwrap();
     }
@@ -2256,7 +2452,10 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     let sol = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
     let me_only = || ChannelRef::Direct { members: vec![buddy("mid")] };
     let work = |body: &str, key: &str| PostInput { run_config: Some(sol.clone()), ..request(body, key) };
-    let (a, b) = (s.post(&buddy("mid"), me_only(), work("sweep A", "wa")).unwrap(), s.post(&buddy("mid"), me_only(), work("sweep B", "wb")).unwrap());
+    let (a, b) = (
+        s.post(&buddy("mid"), me_only(), work("sweep A", "wa")).unwrap(),
+        s.post(&buddy("mid"), me_only(), work("sweep B", "wb")).unwrap(),
+    );
     let ca = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     let cb = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     s.bind_run(&ca.run.id, &ca.lease_token, "worker-a").unwrap();
@@ -2275,7 +2474,10 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     let direction = s.write_post(&buddy("mid"), to(&a, RequestEndpoint::Worker), msg("use 3x3x3", "conv-sender", "d1")).unwrap();
     assert!(direction.created);
     assert_eq!(direction.post.reply_to_id.as_deref(), Some(a.id.as_str()), "it lands in the request's thread");
-    assert_eq!((pending(s, "worker-a"), pending(s, "worker-b"), pending(s, "conv-sender")), (vec!["use 3x3x3".to_string()], vec![], vec![]));
+    assert_eq!(
+        (pending(s, "worker-a"), pending(s, "worker-b"), pending(s, "conv-sender")),
+        (vec!["use 3x3x3".to_string()], vec![], vec![])
+    );
     // Idempotent on the key; the destination is part of the recorded mutation.
     let replay = s.write_post(&buddy("mid"), to(&a, RequestEndpoint::Worker), msg("use 3x3x3", "conv-sender", "d1")).unwrap();
     assert_eq!((replay.created, replay.post.id.as_str()), (false, direction.post.id.as_str()));
@@ -2287,7 +2489,8 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     // thread read never shows the message to the wrong conversation.
     let read = s.catch_up_thread(&buddy("mid"), &a.id, 20).unwrap();
     assert!(read.posts.iter().all(|p| p.id != direction.post.id), "a thread read does not show an addressed message");
-    s.post(&buddy("mid"), me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("parent note", "n1") }).unwrap();
+    s.post(&buddy("mid"), me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("parent note", "n1") })
+        .unwrap();
     assert_eq!(pending(s, "worker-a"), ["use 3x3x3"], "the thread fence leaves it queued");
 
     // Authority: the opposite endpoint's conversation only, never the same Buddy id elsewhere.
@@ -2301,7 +2504,11 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     }
     let outsider = s.write_post(&buddy("peer"), to(&a, RequestEndpoint::Worker), msg("x", "conv-sender", "peer"));
     assert!(matches!(outsider, Err(CoreError::Denied(_))), "a Buddy outside the DM: {outsider:?}");
-    let extra = s.write_post(&buddy("mid"), to(&a, RequestEndpoint::Worker), PostInput { reply_to_id: Some(a.id.clone()), ..msg("x", "conv-sender", "extra") });
+    let extra = s.write_post(
+        &buddy("mid"),
+        to(&a, RequestEndpoint::Worker),
+        PostInput { reply_to_id: Some(a.id.clone()), ..msg("x", "conv-sender", "extra") },
+    );
     assert!(matches!(extra, Err(CoreError::Invalid(_))), "the request places the message: {extra:?}");
 
     // Worker → parent; the receipt is the destination's own and settles only there.
@@ -2360,14 +2567,19 @@ fn a_request_message_sent_inside_a_boundary_window_is_never_lost() {
     let ca = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     s.bind_run(&ca.run.id, &ca.lease_token, "worker-a").unwrap();
     let to_worker = || ChannelRef::Request { request_id: a.id.clone(), to: RequestEndpoint::Worker };
-    let msg = |body: &str, key: &str| PostInput { kind: PostKind::Inform, from_conversation_id: Some("conv-sender".into()), ..request(body, key) };
+    let msg = |body: &str, key: &str| PostInput {
+        kind: PostKind::Inform,
+        from_conversation_id: Some("conv-sender".into()),
+        ..request(body, key)
+    };
 
     s.write_post(&buddy("mid"), to_worker(), msg("first", "m1")).unwrap();
     let shown: Vec<String> = s.pending_messages("worker-a").unwrap().into_iter().map(|m| m.run_id).collect();
     // Inside the window: a second message, then an owner post the worker's turn takes, which
     // advances the shared mark past both messages.
     s.write_post(&buddy("mid"), to_worker(), msg("second", "m2")).unwrap();
-    s.post(&Actor::Owner, me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("owner aside", "o1") }).unwrap();
+    s.post(&Actor::Owner, me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("owner aside", "o1") })
+        .unwrap();
     let took = s.take_steering(&buddy("mid"), &ca.run.id, &a.id, SteerBoundary::BuddyTool, 20).unwrap();
     assert!(matches!(&took, Steering::Taken { posts, .. } if bodies(posts) == ["owner aside"]), "{took:?}");
     assert_eq!(s.acknowledge_messages("worker-a", &shown).unwrap(), 1);
@@ -2379,12 +2591,19 @@ fn a_request_message_sent_inside_a_boundary_window_is_never_lost() {
 fn post_interactions_preserve_threads_and_deliveries_and_survive_reopen() {
     let f = fixture();
     let mut s = f.store;
-    let channel = s.create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "emoji".into(), purpose: "reactions".into(), key: "channel".into() }).unwrap();
+    let channel = s
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: WS.into(), name: "emoji".into(), purpose: "reactions".into(), key: "channel".into() },
+        )
+        .unwrap();
     let mut input = request("original", "post");
     input.kind = PostKind::Inform;
     input.from_conversation_id = None;
     let root = s.post(&Actor::Owner, ChannelRef::Id { id: channel.id.clone() }, input.clone()).unwrap();
-    input.body = "reply".into(); input.key = "reply".into(); input.reply_to_id = Some(root.id.clone());
+    input.body = "reply".into();
+    input.key = "reply".into();
+    input.reply_to_id = Some(root.id.clone());
     let reply = s.post(&buddy("ic"), ChannelRef::Id { id: channel.id.clone() }, input).unwrap();
     let before = s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 100).unwrap().len();
     let edited = s.edit_post(&Actor::Owner, &root.id, "updated 🚀", 1, "edit").unwrap();

@@ -21,8 +21,20 @@ use unleashd_ingest::model::Provider;
 /// `PALETTE_GENERATION_TIMEOUT_MS`.
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(90);
 const KEYS: [&str; 14] = [
-    "bgCanvas", "bgSurface", "textMuted", "textSubtle", "textBody", "textBright", "primary", "user", "ai", "success",
-    "warning", "queue", "danger", "meta",
+    "bgCanvas",
+    "bgSurface",
+    "textMuted",
+    "textSubtle",
+    "textBody",
+    "textBright",
+    "primary",
+    "user",
+    "ai",
+    "success",
+    "warning",
+    "queue",
+    "danger",
+    "meta",
 ];
 
 /// One writer at a time: numbering scans the directory, and delete/write must not interleave.
@@ -115,20 +127,28 @@ fn parse_reply(reply: &str) -> Result<Value, String> {
     Ok(palette)
 }
 
-async fn generate(State(state): State<AppState>, Query(query): Query<HashMap<String, String>>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+/// A provider with no restricted one-shot mode is the caller's choice (400), not a server fault.
+/// Fix-guard: a generation timeout answered 500; it is the model's deadline, so it stays 504.
+fn generation_error(e: ApiError) -> ApiError {
+    match e {
+        ApiError::BadRequest(_) | ApiError::GatewayTimeout(_) => e,
+        other => ApiError::Internal(format!("Palette generation failed: {other}")),
+    }
+}
+
+async fn generate(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let description = body["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
     let Some(description) = description else { return Err(ApiError::bad_request("description is required")) };
     let name = query.get("provider").map_or("claude", String::as_str);
     let provider = Provider::parse(name).ok_or_else(|| ApiError::bad_request(format!("unknown provider {name}")))?;
     let reply = run_ephemeral_cli_prompt(provider, None, build_prompt(description), GENERATION_TIMEOUT, Ephemeral::Gate)
         .await
-        // A provider with no restricted one-shot mode is the caller's choice, not a server fault.
-        .map_err(|e| match e {
-            ApiError::BadRequest(_) => e,
-            other => ApiError::Internal(format!("Palette generation failed: {other}")),
-        })?;
-    let palette = parse_reply(&reply)
-        .map_err(|e| ApiError::Internal(format!("Failed to parse palette from {name} response: {e}")))?;
+        .map_err(generation_error)?;
+    let palette = parse_reply(&reply).map_err(|e| ApiError::Internal(format!("Failed to parse palette from {name} response: {e}")))?;
     let _serial = PALETTES_LOCK.lock().await;
     let dir = state.config.palettes_dir();
     let number = read_all(&dir).await?.1 + 1;
@@ -250,8 +270,24 @@ fn build_prompt(description: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w));
     let light = has(&["light", "bright", "pastel", "white", "cream", "latte", "day", "snow", "paper", "chalk", "morning"]);
     let wild = has(&[
-        "rainbow", "neon", "chaos", "wild", "crazy", "fun", "vaporwave", "psychedelic", "glitch", "acid", "funky", "party", "matrix",
-        "cyberpunk", "retro", "80s", "90s", "unreadable",
+        "rainbow",
+        "neon",
+        "chaos",
+        "wild",
+        "crazy",
+        "fun",
+        "vaporwave",
+        "psychedelic",
+        "glitch",
+        "acid",
+        "funky",
+        "party",
+        "matrix",
+        "cyberpunk",
+        "retro",
+        "80s",
+        "90s",
+        "unreadable",
     ]);
     let head = HEAD.replace("{description}", description.trim()).replace("{examples}", EXAMPLES);
     let wild = if wild { WILD } else { "" };
@@ -305,6 +341,14 @@ mod tests {
         assert_eq!(call(&state, "POST", "/api/generate-palette", "{}").await.0, StatusCode::BAD_REQUEST);
         let uri = "/api/generate-palette?provider=nope";
         assert_eq!(call(&state, "POST", uri, r#"{"description":"ocean"}"#).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_generation_timeout_is_a_504_and_other_failures_a_500() {
+        let status = |e: ApiError| e.status_and_code().0;
+        assert_eq!(status(generation_error(ApiError::GatewayTimeout("no answer within 90 s".into()))), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(status(generation_error(ApiError::bad_request("no one-shot mode"))), StatusCode::BAD_REQUEST);
+        assert_eq!(status(generation_error(ApiError::Internal("boom".into()))), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

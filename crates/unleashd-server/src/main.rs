@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer};
 use unleashd_server::config::ServerConfig;
 
 #[derive(Debug, Parser)]
@@ -16,11 +16,12 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // The filter sits on the console layer only: ERROR events always reach the error journal.
+    let console =
+        tracing_subscriber::fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
+    tracing_subscriber::registry().with(console).with(unleashd_server::error_journal::ErrorFeed).init();
 
     let cli = Cli::parse();
     let config = ServerConfig::from_env(cli.host, cli.port, cli.client_dist);

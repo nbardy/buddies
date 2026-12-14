@@ -34,8 +34,8 @@ use crate::buddies_mcp::GrantStore;
 use crate::config::ServerConfig;
 use crate::conversations::ConversationManager;
 use crate::error::ApiResult;
-use crate::events::EventBus;
 use crate::error_journal::ErrorJournal;
+use crate::events::EventBus;
 use crate::state::{AppState, StateInner};
 use axum::Router;
 use axum::middleware;
@@ -73,17 +73,21 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let config_data_dir = config.data_dir.clone();
+    // Boot phase `error_journal_fold`: the journal's files are folded off the boot path, and server
+    // errors (`tracing::error!`) feed it from here on.
+    let error_journal = Arc::new(Mutex::new(ErrorJournal::open_lazy(&config.data_dir.join("observability"), http_core::server_boot_id())));
+    {
+        let config = config.clone();
+        error_journal::fold_in_background(error_journal.clone(), move |elapsed, groups| {
+            boot_phase(&config, "error_journal_fold", elapsed, serde_json::json!({ "groups": groups }));
+        });
+    }
+    error_journal::feed_errors_into(error_journal.clone());
     let auth = Arc::new(AuthRuntime::from_env(&config));
     let events = Arc::new(EventBus::new());
     let grants = Arc::new(GrantStore::new());
-    let conversations = Arc::new(ConversationManager::new(
-        config.clone(),
-        events.clone(),
-        records.clone(),
-        ingest_reader.clone(),
-        attempts.clone(),
-    ));
+    let conversations =
+        Arc::new(ConversationManager::new(config.clone(), events.clone(), records.clone(), ingest_reader.clone(), attempts.clone()));
 
     Ok(AppState(Arc::new(StateInner {
         config,
@@ -96,7 +100,7 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         grants,
         conversations,
         settings: Arc::new(RwLock::new(settings_val)),
-        error_journal: Arc::new(Mutex::new(ErrorJournal::open(&config_data_dir.join("observability"), http_core::server_boot_id()))),
+        error_journal: error_journal.clone(),
         mcp_addr: Arc::new(RwLock::new(None)),
         upstream: Arc::new(upstream::Upstream::new()),
         runner_wake: Arc::new(Notify::new()),
@@ -204,10 +208,7 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
     if state.config.execution_enabled {
         buddies_runner::spawn_runner(state.clone());
     } else {
-        tracing::info!(
-            reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"),
-            "[buddies] Execution disabled"
-        );
+        tracing::info!(reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"), "[buddies] Execution disabled");
     }
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
@@ -216,11 +217,7 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "unleashd-server listening");
 
-    axum::serve(
-        listener,
-        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    axum::serve(listener, build_router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -239,11 +236,8 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         {
             let mut legacy = Records::open(&data.join("conversation-records.sqlite")).unwrap();
-            let config = ConversationConfig {
-                provider: Provider::Claude,
-                model: ModelSelection::Default,
-                reasoning: ReasoningSelection::Default,
-            };
+            let config =
+                ConversationConfig { provider: Provider::Claude, model: ModelSelection::Default, reasoning: ReasoningSelection::Default };
             legacy
                 .create(
                     NewRecord {
@@ -273,6 +267,7 @@ mod tests {
             executions_dir: data.join("executions"),
             client_dist: None,
             default_cwd: dir.path().to_path_buf(),
+            checkout_root: None,
             execution_enabled: false,
             execution_disabled_reason: Some("test".into()),
             data_dir: data.clone(),

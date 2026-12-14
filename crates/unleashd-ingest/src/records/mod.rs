@@ -15,9 +15,9 @@
 // change nothing napi generates and save ~400 bytes on a value that lives for one call.
 #![allow(clippy::large_enum_variant)]
 
+pub mod legacy_import;
 #[cfg(feature = "node")]
 pub mod node;
-pub mod legacy_import;
 pub mod store;
 pub mod types;
 pub mod validate;

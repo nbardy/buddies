@@ -739,10 +739,7 @@ fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming
             role: "assistant".into(),
             body: json!({ "t": "parts", "parts": [crate::content::tool_part(name, Some(input), None)] }),
         },
-        CliEvent::Session(id) => ServerFrame::Patch {
-            id: conversation_id.to_string(),
-            patch: json!({ "t": "session", "sessionId": id }),
-        },
+        CliEvent::Session(id) => ServerFrame::Patch { id: conversation_id.to_string(), patch: json!({ "t": "session", "sessionId": id }) },
         CliEvent::Complete | CliEvent::Failed { .. } => return,
     };
     ctx.events.broadcast_frame(&frame);
@@ -783,12 +780,7 @@ enum Ended {
 const STDERR_TAIL: usize = 4096;
 
 /// Run one turn to its end. `stop` firing is the explicit Stop; dropping its sender is not.
-pub async fn run_turn(
-    ctx: &TurnContext,
-    spec: TurnSpec,
-    stop: oneshot::Receiver<()>,
-    on_session: OnSession<'_>,
-) -> TurnOutcome {
+pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver<()>, on_session: OnSession<'_>) -> TurnOutcome {
     let mut attempt = Attempt::new(ctx, &spec.execution_id, &spec.conversation_id, spec.queue_message_id.as_deref());
     attempt.record("starting", None, None);
     let call = invocation(&spec);
@@ -961,14 +953,12 @@ pub struct Journal {
 /// Every journal in `dir`, in path order. An unreadable one names nothing to adopt: it is deleted.
 pub fn scan_journals(dir: &Path) -> Vec<Journal> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     let mut out = Vec::new();
     for path in paths {
         let entry = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let Some((v, Some(execution_id), Some(conversation_id))) =
-            entry.as_ref().map(|v| (v, s(v, "executionId"), s(v, "conversationId")))
+        let Some((v, Some(execution_id), Some(conversation_id))) = entry.as_ref().map(|v| (v, s(v, "executionId"), s(v, "conversationId")))
         else {
             tracing::warn!(path = %path.display(), "[adopt] discarding an unreadable execution journal");
             let _ = std::fs::remove_file(&path);
@@ -1059,15 +1049,13 @@ pub async fn run_ephemeral_cli_prompt(
         _ => {
             call.args.retain(|a| a != "--dangerously-bypass-approvals-and-sandbox");
             let stdin_marker = call.args.len() - 1; // codex's trailing `-`
-            call.args.splice(
-                stdin_marker..stdin_marker,
-                strs(&["--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"]),
-            );
+            call.args
+                .splice(stdin_marker..stdin_marker, strs(&["--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"]));
         }
     }
     let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness)).await;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
-    ran.map_err(|_| ApiError::Internal(format!("no answer within {} s", timeout.as_secs())))?
+    ran.map_err(|_| ApiError::GatewayTimeout(format!("no answer within {} s", timeout.as_secs())))?
 }
 
 /// The child is killed when this future is dropped (the caller's timeout).
@@ -1208,7 +1196,9 @@ mod tests {
         assert_eq!(pi.usage.map(|u| (u.context_tokens, u.cache_write_tokens)), Some((7, Some(0))));
         // Fix-guard: OpenCode usage was dropped, so its context meter never moved.
         let mut opencode = Fold::new(Harness::Opencode);
-        opencode.line(r#"{"type":"step_finish","part":{"reason":"tool_calls","tokens":{"input":40,"output":2,"cache":{"read":60,"write":0}}}}"#);
+        opencode.line(
+            r#"{"type":"step_finish","part":{"reason":"tool_calls","tokens":{"input":40,"output":2,"cache":{"read":60,"write":0}}}}"#,
+        );
         let usage = opencode.usage.expect("opencode usage");
         assert_eq!((usage.context_tokens, usage.output_tokens, usage.cached_input_tokens), (100, 2, Some(60)));
         assert!(opencode.completion.is_none(), "a tool_calls step ends no turn");

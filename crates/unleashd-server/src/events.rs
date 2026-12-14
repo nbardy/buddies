@@ -133,21 +133,11 @@ impl EventBus {
                 self.broadcast_frame(&ServerFrame::BuddyArchived { buddy_id: buddy_id.clone() });
             }
             BuddyEvent::ChannelChanged { channel_id, threads } => {
-                self.broadcast_frame(&ServerFrame::ChannelChanged {
-                    channel_id: channel_id.clone(),
-                    threads: threads.clone(),
-                });
+                self.broadcast_frame(&ServerFrame::ChannelChanged { channel_id: channel_id.clone(), threads: threads.clone() });
             }
             BuddyEvent::Posted { post, channel } => {
-                let threads = post
-                    .root_id
-                    .as_deref()
-                    .map(ChannelThreads::one)
-                    .unwrap_or_else(|| ChannelThreads::one(&post.id));
-                self.broadcast_frame(&ServerFrame::ChannelChanged {
-                    channel_id: channel.id.clone(),
-                    threads,
-                });
+                let threads = post.root_id.as_deref().map(ChannelThreads::one).unwrap_or_else(|| ChannelThreads::one(&post.id));
+                self.broadcast_frame(&ServerFrame::ChannelChanged { channel_id: channel.id.clone(), threads });
             }
         }
         let _ = self.buddy_tx.send(event);

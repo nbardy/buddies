@@ -31,8 +31,8 @@ use crate::posts::{NewPost, get_post, write_post};
 use crate::runs::{RUN_COLS, cancel_queued, enqueue, run_row};
 use crate::store::{collect, now_iso};
 use crate::types::*;
-use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 use rusqlite::types::Value;
+use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
 /// One end of a request: the Buddy and, once it has one, the conversation that receives there.
 struct Endpoint {
@@ -51,7 +51,9 @@ fn worker(tx: &Transaction, request: &Post) -> Result<Endpoint> {
 
 fn parent(tx: &Transaction, request: &Post) -> Result<Endpoint> {
     match &request.author {
-        Actor::Buddy { id } => Ok(Endpoint { buddy_id: id.clone(), conversation: crate::deliveries::subscription(tx, id, request.root())? }),
+        Actor::Buddy { id } => {
+            Ok(Endpoint { buddy_id: id.clone(), conversation: crate::deliveries::subscription(tx, id, request.root())? })
+        }
         Actor::Owner => Err(CoreError::Invalid(format!("request {} is the owner's: reply in its thread instead", request.id))),
     }
 }
@@ -59,7 +61,9 @@ fn parent(tx: &Transaction, request: &Post) -> Result<Endpoint> {
 fn require_awaiting(request: &Post) -> Result<()> {
     match &request.request {
         RequestState::Awaiting => Ok(()),
-        other => Err(CoreError::Invalid(format!("request {} is not awaiting ({other:?}): its worker is done; send a new request", request.id))),
+        other => {
+            Err(CoreError::Invalid(format!("request {} is not awaiting ({other:?}): its worker is done; send a new request", request.id)))
+        }
     }
 }
 
@@ -93,15 +97,10 @@ pub(crate) fn write(tx: &Transaction, actor: &Actor, request_id: &str, to: Reque
         RequestEndpoint::Worker => (parent(tx, &request)?, worker(tx, &request)?, "parent"),
         RequestEndpoint::Parent => (worker(tx, &request)?, parent(tx, &request)?, "worker"),
     };
-    let writes_from_endpoint = actor.buddy_id() == Some(from.buddy_id.as_str())
-        && from.conversation.is_some()
-        && input.from_conversation_id == from.conversation;
+    let writes_from_endpoint =
+        actor.buddy_id() == Some(from.buddy_id.as_str()) && from.conversation.is_some() && input.from_conversation_id == from.conversation;
     if !writes_from_endpoint {
-        return Err(CoreError::Denied(format!(
-            "only the {sender} conversation of request {} may message its {}",
-            request.id,
-            to.as_str()
-        )));
+        return Err(CoreError::Denied(format!("only the {sender} conversation of request {} may message its {}", request.id, to.as_str())));
     }
     let conversation = dest.conversation.ok_or_else(|| {
         CoreError::Invalid(format!("request {}'s {} has no conversation yet (not started); send it once it runs", request.id, to.as_str()))
@@ -110,27 +109,33 @@ pub(crate) fn write(tx: &Transaction, actor: &Actor, request_id: &str, to: Reque
     if channel.archived_at.is_some() {
         return Err(CoreError::Invalid("channel is archived; restore it before posting".into()));
     }
-    let id = write_post(tx, NewPost {
-        channel_id: &request.channel_id,
-        author: actor.buddy_id(),
-        root_id: Some(request.root()),
-        reply_to_id: Some(&request.id),
-        task_id: request.task_id.as_deref(),
-        purpose: input.purpose.as_deref(),
-        body: &input.body,
-        evidence: &input.evidence,
-        conversation_id: input.from_conversation_id.as_deref(),
-        ..NewPost::default()
-    })?;
+    let id = write_post(
+        tx,
+        NewPost {
+            channel_id: &request.channel_id,
+            author: actor.buddy_id(),
+            root_id: Some(request.root()),
+            reply_to_id: Some(&request.id),
+            task_id: request.task_id.as_deref(),
+            purpose: input.purpose.as_deref(),
+            body: &input.body,
+            evidence: &input.evidence,
+            conversation_id: input.from_conversation_id.as_deref(),
+            ..NewPost::default()
+        },
+    )?;
     // No `after_write`: no subscription moves, no thread mark moves, no fan-out. The receipt run
     // below is the message's only delivery (one accepted write, one receipt).
-    enqueue(tx, EnqueueInput {
-        buddy_id: dest.buddy_id,
-        input: RunInput::Message { post_id: id.clone(), to },
-        conversation_id: Some(conversation),
-        task_id: request.task_id.clone(),
-        config: None,
-    })?;
+    enqueue(
+        tx,
+        EnqueueInput {
+            buddy_id: dest.buddy_id,
+            input: RunInput::Message { post_id: id.clone(), to },
+            conversation_id: Some(conversation),
+            task_id: request.task_id.clone(),
+            config: None,
+        },
+    )?;
     Ok(id)
 }
 
@@ -144,9 +149,13 @@ pub(crate) fn compose(tx: &Transaction, post_id: &str) -> Result<Delivery> {
 /// information for a live endpoint). Called where a request closes (posts.rs `answer`, runs.rs
 /// `close_request`).
 pub(crate) fn close(tx: &Transaction, request_id: &str) -> Result<()> {
-    cancel_queued(tx, "request_closed", Some("its request is no longer awaiting"),
+    cancel_queued(
+        tx,
+        "request_closed",
+        Some("its request is no longer awaiting"),
         "input_kind = 'deliver' AND delivery_scope = 'to_worker' AND input_id IN (SELECT id FROM post WHERE reply_to_id = ?2)",
-        params![now_iso(), request_id])?;
+        params![now_iso(), request_id],
+    )?;
     Ok(())
 }
 

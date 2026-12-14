@@ -14,9 +14,8 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, LEASE_RENEW_MS,
-    MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace,
-    TurnPolicyDecision,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, LEASE_RENEW_MS, MEMORY_REVIEW_TIMEOUT_MS,
+    MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace, TurnPolicyDecision,
 };
 use crate::catalog;
 use crate::config::{BUDDY_RUN_LEASE_MS, BUDDY_RUNNER_BACKSTOP_MS};
@@ -35,9 +34,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef,
-    DocScope, EventInput, Outcome, Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput,
-    RunQuery, RunStatus, Task, TaskQuery, Workspace,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, EventInput,
+    Outcome, Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 use unleashd_ingest::model::Provider;
@@ -108,7 +106,11 @@ enum Turned {
     /// Back in the queue behind its busy seat (`defer_run`): nothing to settle.
     Deferred,
     Skipped(String),
-    Ran { conversation_id: String, owner: bool, outcome: Outcome },
+    Ran {
+        conversation_id: String,
+        owner: bool,
+        outcome: Outcome,
+    },
 }
 
 /// What a completed turn's ending found (runner.ts `requestEnding` / `deliveryEnding`).
@@ -190,7 +192,14 @@ pub async fn briefing_text(state: &AppState, buddy_id: &str, workspace_id: &str)
     let (buddy_id, workspace_id) = (buddy_id.to_string(), workspace_id.to_string());
     let read = state.buddies_read(move |s| read_buddy_state(s, &buddy_id, &workspace_id)).await.ok()?;
     let b = read.ok()?;
-    let sources = BriefingSources { buddy: &b.buddy, workspace: &b.workspace, soul: b.soul.as_ref(), working: b.working.as_ref(), long_term: b.long_term.as_ref(), tasks: &b.tasks };
+    let sources = BriefingSources {
+        buddy: &b.buddy,
+        workspace: &b.workspace,
+        soul: b.soul.as_ref(),
+        working: b.working.as_ref(),
+        long_term: b.long_term.as_ref(),
+        tasks: &b.tasks,
+    };
     policy::assemble_briefing(&sources).ok().map(|briefing| briefing.text)
 }
 
@@ -258,10 +267,7 @@ impl Runner {
     }
 
     fn held(&self) -> Vec<RunHold> {
-        lock(&self.holds)
-            .iter()
-            .map(|(run_id, hold)| RunHold { run_id: run_id.clone(), lease_token: hold.lease_token.clone() })
-            .collect()
+        lock(&self.holds).iter().map(|(run_id, hold)| RunHold { run_id: run_id.clone(), lease_token: hold.lease_token.clone() }).collect()
     }
 
     /// Stop every dispatched turn whose run the owner asked to cancel.
@@ -277,7 +283,10 @@ impl Runner {
         let cancelled = self
             .state
             .buddies_read(move |s| {
-                Ok(ids.into_iter().filter(|id| s.get_run(id).is_ok_and(|r| r.status == RunStatus::CancelRequested)).collect::<Vec<String>>())
+                Ok(ids
+                    .into_iter()
+                    .filter(|id| s.get_run(id).is_ok_and(|r| r.status == RunStatus::CancelRequested))
+                    .collect::<Vec<String>>())
             })
             .await
             .unwrap_or_else(|error| {
@@ -357,11 +366,8 @@ impl Runner {
             hold.conversation_id = Some(conversation_id.clone());
         }
         let heartbeat = self.spawn_heartbeat(&run.id, lease_token);
-        let result = self
-            .state
-            .conversations
-            .dispatch_buddy_turn(&conversation_id, &prompt, max_runtime_ms, Some(grant.grant.token.clone()))
-            .await;
+        let result =
+            self.state.conversations.dispatch_buddy_turn(&conversation_id, &prompt, max_runtime_ms, Some(grant.grant.token.clone())).await;
         heartbeat.abort();
         drop(grant);
         // A prompt that never reached a provider briefed nothing: the next turn briefs again.
@@ -553,7 +559,8 @@ impl Runner {
     /// turn's transcript. Returns the receipt's status, model and writes. Writes are counted by doc
     /// revision: the MCP endpoint does not report a reviewer's calls back.
     async fn memory_review(&self, review_id: &str, run: &Run, conversation_id: &str) -> Value {
-        let skipped = |error: String| json!({ "status": "skipped", "model": "none", "writes": { "working": 0, "longTerm": 0 }, "error": error });
+        let skipped =
+            |error: String| json!({ "status": "skipped", "model": "none", "writes": { "working": 0, "longTerm": 0 }, "error": error });
         let before = match self.buddy_state(run).await {
             Ok(state) => state,
             Err(error) => return skipped(error),
@@ -604,9 +611,8 @@ impl Runner {
         }
         let after = self.buddy_state(run).await.ok();
         let revision = |doc: Option<&Doc>| doc.map_or(0, |d| d.revision);
-        let written = |pick: fn(&BuddyState) -> Option<&Doc>| {
-            after.as_ref().map_or(0, |a| (revision(pick(a)) - revision(pick(&before))).max(0))
-        };
+        let written =
+            |pick: fn(&BuddyState) -> Option<&Doc>| after.as_ref().map_or(0, |a| (revision(pick(a)) - revision(pick(&before))).max(0));
         let writes = json!({ "working": written(|b| b.working.as_ref()), "longTerm": written(|b| b.long_term.as_ref()) });
         let first = policy::MEMORY_REVIEW_MODELS[0].1;
         match answered {

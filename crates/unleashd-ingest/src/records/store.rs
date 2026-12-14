@@ -78,6 +78,17 @@ CREATE TABLE IF NOT EXISTS conversation_input (
   executing_at TEXT,
   UNIQUE (conversation_id, position)
 ) WITHOUT ROWID;
+-- History the transcript cannot hold (a failed turn's error text, an owner message whose spawn
+-- failed). Additive at schema 3: an older build ignores the table, so no version bump or backup.
+CREATE TABLE IF NOT EXISTS conversation_note (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL REFERENCES conversation_record(conversation_id) ON DELETE CASCADE ON UPDATE CASCADE,
+  anchor INTEGER NOT NULL CHECK (anchor >= 0),
+  role TEXT NOT NULL CHECK (role IN ('user', 'system')),
+  text TEXT NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_note_by_conversation ON conversation_note(conversation_id, id);
 CREATE TABLE IF NOT EXISTS conversation_record_reject (
   source_path TEXT PRIMARY KEY NOT NULL,
   reason TEXT NOT NULL,
@@ -282,7 +293,8 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
 /// that includes the WAL. A failed copy (a full disk) fails the open. A new or current file takes
 /// no copy. Guard: `a_v2_file_is_copied_then_migrated_with_its_records_intact`.
 fn backup_v2(conn: &Connection, path: &Path) -> Result<()> {
-    let has_meta: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')", [], |r| r.get(0))?;
+    let has_meta: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')", [], |r| r.get(0))?;
     if !has_meta {
         return Ok(());
     }
@@ -530,12 +542,15 @@ impl Records {
             if !r.current_session.as_ref().is_some_and(|c| c.session_id == session_id) {
                 return Edit::Keep(());
             }
-            Edit::Write(ConversationRecord {
-                session_bindings: r.all_bindings().into_iter().cloned().collect(),
-                current_session: None,
-                updated_at: validate::iso(at),
-                ..r.clone()
-            }, ())
+            Edit::Write(
+                ConversationRecord {
+                    session_bindings: r.all_bindings().into_iter().cloned().collect(),
+                    current_session: None,
+                    updated_at: validate::iso(at),
+                    ..r.clone()
+                },
+                (),
+            )
         })?;
         Ok(found.record())
     }
@@ -657,7 +672,8 @@ impl Records {
 
     /// The turn is about to spawn. A second call keeps the first stamp. false = unknown.
     pub fn mark_input_executing(&mut self, id: &str, at: &str) -> Result<bool> {
-        let n = self.conn.execute("UPDATE conversation_input SET executing_at = coalesce(executing_at, ?2) WHERE id = ?1", params![id, at])?;
+        let n =
+            self.conn.execute("UPDATE conversation_input SET executing_at = coalesce(executing_at, ?2) WHERE id = ?1", params![id, at])?;
         Ok(n == 1)
     }
 
@@ -673,7 +689,37 @@ impl Records {
             "SELECT id, conversation_id, body, queued_at, executing_at FROM conversation_input WHERE conversation_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map([conversation_id], |r| {
-            Ok(ConversationInput { id: r.get(0)?, conversation_id: r.get(1)?, body: r.get(2)?, queued_at: r.get(3)?, executing_at: r.get(4)? })
+            Ok(ConversationInput {
+                id: r.get(0)?,
+                conversation_id: r.get(1)?,
+                body: r.get(2)?,
+                queued_at: r.get(3)?,
+                executing_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Append notes (in order) after `anchor` transcript messages, in one transaction. A missing
+    /// conversation takes none.
+    pub fn add_notes(&mut self, conversation_id: &str, anchor: u32, notes: &[(&str, &str)], at_ms: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (role, text) in notes {
+            tx.execute(
+                "INSERT INTO conversation_note (conversation_id, anchor, role, text, at_ms)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM conversation_record WHERE conversation_id = ?1)",
+                params![conversation_id, anchor, role, text, at_ms],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// One conversation's notes in write order (anchors never decrease with it).
+    pub fn list_notes(&self, conversation_id: &str) -> Result<Vec<ConversationNote>> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT anchor, role, text, at_ms FROM conversation_note WHERE conversation_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([conversation_id], |r| {
+            Ok(ConversationNote { anchor: r.get(0)?, role: r.get(1)?, text: r.get(2)?, at_ms: r.get(3)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -695,6 +741,7 @@ impl Records {
             "DELETE FROM conversation_session WHERE conversation_id = 'x'".to_string(),
             "DELETE FROM conversation_record WHERE conversation_id = 'x'".to_string(),
             "SELECT value FROM meta WHERE key = 'records_schema'".to_string(),
+            "SELECT anchor, role, text, at_ms FROM conversation_note WHERE conversation_id = 'x' ORDER BY id".to_string(),
         ];
         queries
             .into_iter()

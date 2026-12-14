@@ -21,8 +21,8 @@ use unleashd_buddies::{CoreError, Store};
 use unleashd_ingest::model::Provider;
 use unleashd_ingest::records::store::Records;
 use unleashd_ingest::records::{
-    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ModelSelection,
-    NewRecord, Provenance, ReasoningSelection, RecordStatus,
+    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ModelSelection, NewRecord, Provenance,
+    ReasoningSelection, RecordStatus,
 };
 
 const OWNER: Actor = Actor::Owner;
@@ -64,7 +64,10 @@ enum Slot {
     Absent,
     Deleted,
     /// `user`: the owner chose this config (an explicit thread override), not inferred.
-    Live { config: ConversationConfig, user: bool },
+    Live {
+        config: ConversationConfig,
+        user: bool,
+    },
 }
 
 /// The current generation (None when none lives), every live id oldest first, the first unused.
@@ -282,12 +285,7 @@ pub async fn dm_chain(state: &AppState, buddy_id: &str) -> ApiResult<Vec<String>
 
 /// A new DM generation without handoff; earlier chats stay visible. A message retries on a
 /// different harness; otherwise the config defaults to the current chat's.
-pub async fn new_dm(
-    state: &AppState,
-    buddy_id: &str,
-    config: Option<ConversationConfig>,
-    message: Option<String>,
-) -> ApiResult<String> {
+pub async fn new_dm(state: &AppState, buddy_id: &str, config: Option<ConversationConfig>, message: Option<String>) -> ApiResult<String> {
     let direct = direct(state, buddy_id, true).await?;
     let current = direct.seats.current.as_ref().map(|(_, config, _)| config.clone());
     let same = config.as_ref().map(|c| c.provider) == current.as_ref().map(|c| c.provider);
@@ -375,9 +373,8 @@ fn seats_of(slots: &mut Slots, thread: &[Post]) -> ApiResult<Vec<Value>> {
 /// `ThreadSeatsResult` per root: an unreadable root fails alone, never the whole batch.
 pub async fn thread_seats(state: &AppState, roots: Vec<String>) -> ApiResult<Value> {
     let ids = roots.clone();
-    let threads: Vec<Result<Option<Vec<Post>>, String>> = state
-        .buddies_read(move |st| Ok(ids.iter().map(|id| whole_thread(st, id).map_err(|e| e.to_string())).collect()))
-        .await?;
+    let threads: Vec<Result<Option<Vec<Post>>, String>> =
+        state.buddies_read(move |st| Ok(ids.iter().map(|id| whole_thread(st, id).map_err(|e| e.to_string())).collect())).await?;
     let seats = with_records(state, move |records| {
         let mut slots = Slots::new(records);
         let mut out = Map::new();
@@ -499,7 +496,10 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         let buddy_id = state
             .buddies_write(move |st| {
-                let ws = st.create_workspace(&OWNER, unleashd_buddies::types::WorkspaceInput { repository_identity: None, name: "W".into(), root_path: root })?;
+                let ws = st.create_workspace(
+                    &OWNER,
+                    unleashd_buddies::types::WorkspaceInput { repository_identity: None, name: "W".into(), root_path: root },
+                )?;
                 let input = unleashd_buddies::types::BuddyCreate {
                     workspace_id: ws.id,
                     slug: "old".into(),
@@ -534,7 +534,9 @@ mod tests {
 
     #[test]
     fn only_harness_failures_are_retryable() {
-        for yes in ["Out of tokens: limit", "You’ve hit your weekly limit", "request timed out", "Codex completed the turn with reason: error"] {
+        for yes in
+            ["Out of tokens: limit", "You’ve hit your weekly limit", "request timed out", "Codex completed the turn with reason: error"]
+        {
             assert!(HARNESS_RETRY.is_match(yes), "{yes}");
         }
         for no in ["Buddy is not active", "post not found"] {

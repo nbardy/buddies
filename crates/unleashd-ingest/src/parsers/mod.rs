@@ -13,14 +13,14 @@
 //! Gemini (one JSON document) and OpenCode (a directory of JSON files) have no append order;
 //! they are re-read whole when their change stamp moves.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
-pub mod agy;
 pub mod cursor;
 pub mod gemini;
 pub mod muse;
-pub mod pi;
 pub mod opencode;
+pub mod pi;
 
 use crate::markers::{Hints, Rebuild, Visible};
 use crate::model::{ContextReading, Cwd, Message, Provider, Role, SubAgent, ToolCall, Usage, UsageTurn};
@@ -129,7 +129,11 @@ impl Sink {
     ) -> Result<(), Rebuild> {
         let content = match role {
             Role::User => self.visible.user_message(&content)?,
-            Role::Assistant | Role::System => content,
+            Role::Assistant => {
+                self.visible.assistant_message(&content);
+                content
+            }
+            Role::System => content,
         };
         let parts_json = tool_call.as_ref().map(|call| {
             let input = call.input.as_ref().map(|text| serde_json::from_str::<Value>(text).unwrap_or(Value::String(text.clone())));
@@ -139,13 +143,32 @@ impl Sink {
                 serde_json::json!([{ "t": "tool", "name": call.name, "input": input }]).to_string()
             }
         });
-        self.out.push(Message { seq: self.next_seq, role, at, completed_at, content: if parts_json.is_some() { String::new() } else { content }, tool_call: None, parts_json });
+        self.out.push(Message {
+            seq: self.next_seq,
+            role,
+            at,
+            completed_at,
+            content: if parts_json.is_some() { String::new() } else { content },
+            tool_call: None,
+            parts_json,
+        });
         self.next_seq += 1;
         Ok(())
     }
 
     pub fn push_parts(&mut self, role: Role, at: Option<f64>, completed_at: Option<f64>, content: String, parts: Vec<Value>) {
-        self.out.push(Message { seq: self.next_seq, role, at, completed_at, content, tool_call: None, parts_json: Some(Value::Array(parts).to_string()) });
+        if role == Role::Assistant {
+            self.visible.assistant_message(&content);
+        }
+        self.out.push(Message {
+            seq: self.next_seq,
+            role,
+            at,
+            completed_at,
+            content,
+            tool_call: None,
+            parts_json: Some(Value::Array(parts).to_string()),
+        });
         self.next_seq += 1;
     }
 }

@@ -15,16 +15,20 @@ fn run_steered_at_is_added_to_an_existing_database() {
         "INSERT INTO workspace (id, name, root_path, created_at) VALUES ('kept', 'Kept', '/kept', 'now');
          ALTER TABLE run DROP COLUMN steered_boundary;
          ALTER TABLE run DROP COLUMN steered_at;",
-    ).unwrap();
+    )
+    .unwrap();
     drop(conn);
     for _ in 0..2 {
         drop(Store::open(path).unwrap());
         let conn = Connection::open(path).unwrap();
-        let (columns, retained): (i64, i64) = conn.query_row(
-            "SELECT (SELECT count(*) FROM pragma_table_info('run') WHERE name IN ('steered_at', 'steered_boundary')),
+        let (columns, retained): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('run') WHERE name IN ('steered_at', 'steered_boundary')),
                     (SELECT count(*) FROM workspace WHERE id = 'kept')",
-            [], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
         assert_eq!((columns, retained), (2, 1), "reopen adds the columns once and preserves existing data");
     }
 }

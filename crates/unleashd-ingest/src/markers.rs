@@ -250,6 +250,11 @@ pub struct Visible {
     worker: Option<WorkerTag>,
     /// The first user message's visible text, for the label.
     pub first_user_text: Option<String>,
+    /// The first assistant text seen while no user turn has been: the label of a session that has
+    /// none (a Gemini document that opens on the model, a resumed fragment). Absent from older
+    /// checkpoints, which read it as `None`.
+    #[serde(default)]
+    pub first_assistant_text: Option<String>,
     pub durable: Durable,
 }
 
@@ -295,6 +300,14 @@ impl Visible {
         Ok(text)
     }
 
+    /// Note one assistant message, in history order, for the no-user-turn label fallback.
+    /// Fix-guard: Gemini rows with no user turn all read "New conversation".
+    pub fn assistant_message(&mut self, content: &str) {
+        if self.first_user_text.is_none() && self.first_assistant_text.is_none() && !content.trim().is_empty() {
+            self.first_assistant_text = Some(crate::text::utf16_prefix(content, LABEL_SOURCE_UNITS).to_string());
+        }
+    }
+
     /// Durable facts may arrive on any line; they can invalidate a worker tag already removed.
     pub fn check(&self) -> Result<(), Rebuild> {
         if self.worker.is_some() && self.owned() {
@@ -338,7 +351,7 @@ impl Visible {
 
     /// `title`, else the first prompt's visible text on one line, at most 60 UTF-16 units.
     pub fn label(&self, title: Option<&str>) -> String {
-        let source = title.or(self.first_user_text.as_deref()).unwrap_or("");
+        let source = title.or(self.first_user_text.as_deref()).or(self.first_assistant_text.as_deref()).unwrap_or("");
         // Fix-guard: Cursor rows read '<timestamp>Saturday, Sep 26...' and 27 Codex rows
         // '<image name=[Image #1] path=...'; the label shows the prompt, not provider markup.
         let source = PROVIDER_MARKUP.replace_all(source, "");
@@ -349,9 +362,8 @@ impl Visible {
 
 /// Wrapper tags a provider puts around a prompt: Cursor's `<timestamp>…</timestamp>` block and
 /// `<user_query>` tags, Codex's `<image …>` / `</image>` attachment markers.
-static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?s)<timestamp>.*?</timestamp>|</?user_query>|<image\b[^>]*>|</image>").unwrap()
-});
+static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<timestamp>.*?</timestamp>|</?user_query>|<image\b[^>]*>|</image>").unwrap());
 
 #[cfg(test)]
 mod tests {
@@ -360,6 +372,18 @@ mod tests {
     fn v2(json: &str, briefing: &str, visible: &str) -> String {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
         format!("<!-- unleashd:buddy-context-v2 {b64} {} -->\n{briefing}{BUDDY_V2_SUFFIX}{visible}", utf16_len(briefing))
+    }
+
+    #[test]
+    fn a_session_with_no_user_turn_is_labelled_by_its_first_assistant_text() {
+        let mut v = Visible::default();
+        assert_eq!(v.label(None), "");
+        v.assistant_message("  \n");
+        v.assistant_message("Here is the plan\nfor today");
+        v.assistant_message("a later reply");
+        assert_eq!(v.label(None), "Here is the plan for today");
+        v.user_message("the real question").unwrap();
+        assert_eq!(v.label(None), "the real question", "a user turn wins when there is one");
     }
 
     #[test]

@@ -42,7 +42,6 @@ pub fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-
 /// JSON.stringify(value, null, 2) for verbatim Codex tool arguments.
 pub fn pretty_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).expect("a serde_json::Value always serializes")
@@ -52,7 +51,9 @@ pub fn pretty_json(value: &Value) -> String {
 /// The shared application ingress validates once; failed/preview results never become cards.
 pub fn has_buddy_receipt(output: Option<&Value>) -> bool {
     fn visit(value: &Value, depth: usize) -> bool {
-        if depth > 10 { return false; }
+        if depth > 10 {
+            return false;
+        }
         match value {
             Value::String(text) => serde_json::from_str::<Value>(text).is_ok_and(|parsed| visit(&parsed, depth + 1)),
             Value::Array(items) => items.iter().any(|item| visit(item, depth + 1)),
@@ -60,11 +61,14 @@ pub fn has_buddy_receipt(output: Option<&Value>) -> bool {
                 if ["isError", "is_error", "error", "preview"].iter().any(|key| truthy(record.get(*key))) {
                     return false;
                 }
-                if record.contains_key("buddyWorkerThread") || record.contains_key("buddyBuilderEvent") ||
-                    (record.contains_key("conversationId") && record.contains_key("homeWorkspace") && record.contains_key("buddy")) {
+                if record.contains_key("buddyWorkerThread")
+                    || record.contains_key("buddyBuilderEvent")
+                    || (record.contains_key("conversationId") && record.contains_key("homeWorkspace") && record.contains_key("buddy"))
+                {
                     return true;
                 }
-                ["structuredContent", "content", "text", "result", "data"].iter()
+                ["structuredContent", "content", "text", "result", "data"]
+                    .iter()
                     .any(|key| record.get(*key).is_some_and(|nested| visit(nested, depth + 1)))
             }
             _ => false,

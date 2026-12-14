@@ -14,15 +14,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use unleashd_ingest::model::Provider;
 use unleashd_buddies::types::{
-    Actor, Buddy, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput,
-    RunStatus, Task, TaskStatus, Workspace,
+    Actor, Buddy, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput, RunStatus, Task, TaskStatus,
+    Workspace,
 };
+use unleashd_ingest::model::Provider;
 
 // ---- clocks ------------------------------------------------------------------------------------
 
@@ -49,8 +49,9 @@ pub fn run_budgets() -> RunBudgets {
 pub fn turn_deadline_ms(run: &Run) -> u64 {
     match (&run.input, &run.conversation_id) {
         (RunInput::Chat { .. }, Some(_)) => TURN_MAX_RUNTIME_MS,
-        (RunInput::Chat { .. }, None)
-        | (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _) => BUDDY_BACKGROUND_TURN_MS,
+        (RunInput::Chat { .. }, None) | (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _) => {
+            BUDDY_BACKGROUND_TURN_MS
+        }
     }
 }
 
@@ -114,7 +115,9 @@ pub fn decide(run: &Run, facts: RunFacts, now: DateTime<Utc>) -> TurnPolicyDecis
         RunFacts::Request { post, previous } => request_turn(run, &post, previous.as_ref(), turn),
         RunFacts::Delivery { delivery, trigger, gate } => delivery_turn(run, delivery, &trigger, gate, turn),
         RunFacts::Message { post, to } => match &run.conversation_id {
-            Some(conversation_id) => turn(message_prompt(&post, to), false, TurnPlace::Existing { conversation_id: conversation_id.clone() }),
+            Some(conversation_id) => {
+                turn(message_prompt(&post, to), false, TurnPlace::Existing { conversation_id: conversation_id.clone() })
+            }
             None => TurnPolicyDecision::Skip { reason: "the message's conversation is not open".into() },
         },
     }
@@ -254,9 +257,8 @@ pub fn chat_content(body: &str) -> Result<String, String> {
 /// The Buddies a body @mentions, by id, in order (shared/src/body-references.ts `mentionedIds`):
 /// `[@Name](buddy:<id>)` outside code spans and fences.
 pub fn mentioned_ids(body: &str) -> Vec<String> {
-    static SPAN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\[([^\]]*)\]\(([^)]*)\)").expect("span regex")
-    });
+    static SPAN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\[([^\]]*)\]\(([^)]*)\)").expect("span regex"));
     static BUDDY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^buddy:([A-Za-z0-9_-]+)$").expect("scheme regex"));
     let mut ids: Vec<String> = Vec::new();
     for span in SPAN.captures_iter(body) {
@@ -279,7 +281,9 @@ pub fn requires_channel_reply(trigger: &Post, channel: &Channel, buddy_id: &str)
 /// Whether `conversation_id` posted in the trigger's thread after it (a failure notice is no reply).
 pub fn replied(thread: &[Post], trigger: &Post, conversation_id: Option<&str>) -> bool {
     thread.iter().any(|p| {
-        p.conversation_id.as_deref() == conversation_id && conversation_id.is_some() && p.ord > trigger.ord
+        p.conversation_id.as_deref() == conversation_id
+            && conversation_id.is_some()
+            && p.ord > trigger.ord
             && p.purpose.as_deref() != Some("reply_failed")
     })
 }
@@ -489,10 +493,16 @@ pub fn briefed_prompt(context: &str, seen: Option<&BriefedSession>, briefing: &B
 /// non-DM thread (owner 2026-10-07). Everything decidable without a model is decided here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyGateDecision {
-    Respond { why: &'static str },
-    Skip { reason: String },
+    Respond {
+        why: &'static str,
+    },
+    Skip {
+        reason: String,
+    },
     /// Ask the Buddy's seat model this prompt; answer exactly `<yes>` or `<no>`.
-    Ask { prompt: String },
+    Ask {
+        prompt: String,
+    },
 }
 
 /// What the gate reads. `thread`: the replies under the trigger's root, newest first.
@@ -534,7 +544,8 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
         Actor::Owner => "Owner".to_string(),
         Actor::Buddy { id } => by_id(id).map_or(id.clone(), |b| b.name.clone()),
     };
-    let line = |p: &Post| format!("[{}] {} ({}): {}", p.created_at, name_of(&p.author), p.id, p.body.chars().take(4000).collect::<String>());
+    let line =
+        |p: &Post| format!("[{}] {} ({}): {}", p.created_at, name_of(&p.author), p.id, p.body.chars().take(4000).collect::<String>());
     let me = by_id(&run.buddy_id).map_or(run.buddy_id.clone(), |b| format!("{} ({})", b.name, b.role));
     let mut others: Vec<String> = Vec::new();
     for b in talk.iter().filter_map(|p| p.author.buddy_id()).filter(|id| *id != run.buddy_id).filter_map(|id| by_id(id)) {
@@ -682,9 +693,8 @@ pub fn memory_review_prompt(src: &ReviewSources) -> String {
 
 /// Strip the turn's briefing envelope: the reviewer reads the memory docs themselves.
 fn clean_prose(text: &str) -> String {
-    static ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?s)<!-- unleashd:buddy-context-v2.*?<!-- /unleashd:buddy-context-v2 -->").expect("envelope regex")
-    });
+    static ENVELOPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<!-- unleashd:buddy-context-v2.*?<!-- /unleashd:buddy-context-v2 -->").expect("envelope regex"));
     ENVELOPE.replace_all(text, "").trim().to_string()
 }
 
@@ -880,7 +890,9 @@ mod tests {
         let mut previous = run(RunInput::Post { post_id: "p1".into() }, Some("conv"));
         previous.error_code = Some("lease_expired".into());
         let d = decide(&retry, RunFacts::Request { post: ask, previous: Some(previous) }, now());
-        assert!(matches!(&d, TurnPolicyDecision::Turn { place: TurnPlace::Existing { .. }, prompt, .. } if prompt.contains("was interrupted")));
+        assert!(
+            matches!(&d, TurnPolicyDecision::Turn { place: TurnPlace::Existing { .. }, prompt, .. } if prompt.contains("was interrupted"))
+        );
 
         let msg = run(RunInput::Message { post_id: "p2".into(), to: RequestEndpoint::Worker }, None);
         let d = decide(&msg, RunFacts::Message { post: post("p2", Actor::Owner, None, "x"), to: RequestEndpoint::Worker }, now());
@@ -954,7 +966,8 @@ mod tests {
     fn review_transcript_keeps_recent_messages_and_declares_omissions() {
         let text = |role: &str, text: &str| json!({ "role": role, "body": { "t": "text", "text": text } });
         let long = "x".repeat(REVIEW_TRANSCRIPT_MAX);
-        let tool = json!({ "role": "assistant", "body": { "t": "parts", "parts": [{ "t": "tool", "name": "Bash", "input": { "c": 1 } }] } });
+        let tool =
+            json!({ "role": "assistant", "body": { "t": "parts", "parts": [{ "t": "tool", "name": "Bash", "input": { "c": 1 } }] } });
         let out = review_transcript(&[text("user", "old"), text("assistant", &long), tool, text("system", "s")]);
         assert_eq!(out[0]["content"].as_str().map(|c| c.contains("omitted 1 older")), Some(true));
         assert_eq!(out.last().unwrap()["content"], json!("[tool call] Bash {\"c\":1}"));
@@ -983,7 +996,14 @@ mod tests {
 
     #[test]
     fn briefing_is_sent_once_per_generation() {
-        let workspace = Workspace { folders: None, repository_identity: None, id: "w1".into(), name: "W".into(), root_path: "/w".into(), created_at: String::new() };
+        let workspace = Workspace {
+            folders: None,
+            repository_identity: None,
+            id: "w1".into(),
+            name: "W".into(),
+            root_path: "/w".into(),
+            created_at: String::new(),
+        };
         let b = buddy();
         let doc = |kind, revision, content: &str| Doc {
             id: "d".into(),
@@ -999,7 +1019,15 @@ mod tests {
         let w1 = doc(unleashd_buddies::types::DocKind::Working, 1, "alpha line one\nbeta line two\ngamma line three");
         let w2 = doc(unleashd_buddies::types::DocKind::Working, 2, "alpha line one\ndelta line four\ngamma line three");
         let brief = |working: &Doc| {
-            assemble_briefing(&BriefingSources { buddy: &b, workspace: &workspace, soul: None, working: Some(working), long_term: None, tasks: &[] }).unwrap()
+            assemble_briefing(&BriefingSources {
+                buddy: &b,
+                workspace: &workspace,
+                soul: None,
+                working: Some(working),
+                long_term: None,
+                tasks: &[],
+            })
+            .unwrap()
         };
         let (first, seen) = briefed_prompt("{}", None, &brief(&w1), "hi");
         assert!(first.starts_with("<!-- unleashd:buddy-context-v2 ") && first.contains("You are Ada.") && first.ends_with("\n\nhi"));

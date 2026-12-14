@@ -127,7 +127,9 @@ impl MuseFold {
             let parts = serde_json::from_str(&parts_json).unwrap_or_default();
             sink.push_parts(raw.role, at, completed, raw.content, parts);
             Ok(())
-        } else { sink.push(raw.role, at, completed, raw.content, None) }
+        } else {
+            sink.push(raw.role, at, completed, raw.content, None)
+        }
     }
 
     fn durable(&mut self, sink: &mut Sink, payload_type: &str, payload: &Value) -> Result<(), Rebuild> {
@@ -231,7 +233,10 @@ impl Fold for MuseFold {
                     })
                     .collect();
                 if !parts.is_empty() {
-                    self.raw(sink, Raw { role: Role::Assistant, content: String::new(), at, parts_json: Some(Value::Array(parts).to_string()) })?;
+                    self.raw(
+                        sink,
+                        Raw { role: Role::Assistant, content: String::new(), at, parts_json: Some(Value::Array(parts).to_string()) },
+                    )?;
                 }
             }
             Some("tool_result_batch_committed") => {

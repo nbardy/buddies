@@ -21,7 +21,7 @@
 
 use crate::error::{CoreError, Result};
 use crate::posts::{POST_COLS, hydrate_posts, post_row};
-use crate::runs::{RUN_WITH_ACTIVITY_SQL, WAITING_REASON_SQL, RUN_COLS, cancel_queued, enqueue, run_row};
+use crate::runs::{RUN_COLS, RUN_WITH_ACTIVITY_SQL, WAITING_REASON_SQL, cancel_queued, enqueue, run_row};
 use crate::store::{Store, collect, now_iso, require};
 use crate::types::*;
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -50,10 +50,14 @@ macro_rules! not_addressed {
 /// post still being delivered to this Buddy (a note to self, which the Buddy itself authored).
 /// A request-addressed message (messages.rs) is never shown by a thread delivery: it reaches only
 /// its destination conversation, through its own run (`not_addressed!`).
-const SHOWABLE: &str = concat!("p.ord > h.mark AND ", not_addressed!(), "
+const SHOWABLE: &str = concat!(
+    "p.ord > h.mark AND ",
+    not_addressed!(),
+    "
     AND (p.author_id IS NOT ?1 OR EXISTS (
     SELECT 1 FROM run d WHERE d.input_kind = 'deliver' AND d.input_id = p.id AND d.buddy_id = ?1
-      AND d.delivery_scope = 'thread' AND d.status IN ('queued','running','cancel_requested')))");
+      AND d.delivery_scope = 'thread' AND d.status IN ('queued','running','cancel_requested')))"
+);
 
 /// Moves `reader`'s mark in a thread forward to `ord` (never back), creating the row, then fences
 /// a Buddy's deliveries. The subscription column is left as it is.
@@ -85,7 +89,11 @@ pub(crate) fn advance(tx: &Transaction, reader: &Actor, root_id: &str, ord: &str
 pub(crate) fn fence(tx: &Transaction, buddy_id: &str, root_id: &str, through: &str) -> Result<()> {
     // `thread` only: a request-addressed message is received by its own conversation, never by a
     // thread read (the parent and its self-worker share this one mark; messages.rs).
-    cancel_queued(tx, "consumed", Some("the reader already read it"), "input_kind = 'deliver' AND delivery_scope = 'thread' AND buddy_id = ?2 AND attempt = 1
+    cancel_queued(
+        tx,
+        "consumed",
+        Some("the reader already read it"),
+        "input_kind = 'deliver' AND delivery_scope = 'thread' AND buddy_id = ?2 AND attempt = 1
            AND input_id IN (SELECT p.id FROM post p WHERE p.root_id = ?3 AND p.ord <= ?4
                             UNION ALL SELECT p.id FROM post p WHERE p.id = ?3 AND p.ord <= ?4)",
         params![now_iso(), buddy_id, root_id, through],
@@ -181,9 +189,8 @@ fn follow_ups(tx: &Transaction, post: &Post, skip: &[String], subscribed: &[(Str
     if post.purpose.as_deref() == Some("reply_failed") {
         return Ok(());
     }
-    let direct: bool = tx
-        .prepare_cached("SELECT kind = 'direct' FROM channel WHERE id = ?1")?
-        .query_row(params![post.channel_id], |r| r.get(0))?;
+    let direct: bool =
+        tx.prepare_cached("SELECT kind = 'direct' FROM channel WHERE id = ?1")?.query_row(params![post.channel_id], |r| r.get(0))?;
     if direct {
         return Ok(());
     }
@@ -221,24 +228,30 @@ pub(crate) fn wake(tx: &Transaction, channel: &Channel, post: &Post, mention: &M
         return Ok(());
     }
     let conversation = subscription(tx, &mention.buddy_id, post.root())?;
-    enqueue(tx, EnqueueInput {
-        buddy_id: mention.buddy_id.clone(),
-        input: RunInput::Deliver { post_id: post.id.clone() },
-        conversation_id: conversation,
-        task_id: post.task_id.clone(),
-        config: mention.config.clone(),
-    })
+    enqueue(
+        tx,
+        EnqueueInput {
+            buddy_id: mention.buddy_id.clone(),
+            input: RunInput::Deliver { post_id: post.id.clone() },
+            conversation_id: conversation,
+            task_id: post.task_id.clone(),
+            config: mention.config.clone(),
+        },
+    )
     .map(|_| ())
 }
 
 pub(crate) fn enqueue_delivery(tx: &Transaction, buddy_id: &str, post: &Post, conversation_id: Option<String>) -> Result<Run> {
-    enqueue(tx, EnqueueInput {
-        buddy_id: buddy_id.to_string(),
-        input: RunInput::Deliver { post_id: post.id.clone() },
-        conversation_id,
-        task_id: post.task_id.clone(),
-        config: None,
-    })
+    enqueue(
+        tx,
+        EnqueueInput {
+            buddy_id: buddy_id.to_string(),
+            input: RunInput::Deliver { post_id: post.id.clone() },
+            conversation_id,
+            task_id: post.task_id.clone(),
+            config: None,
+        },
+    )
 }
 
 /// A post a Buddy's WORKER writes in the thread of the request that Buddy sent itself (a request
@@ -303,9 +316,8 @@ pub(crate) fn compose(tx: &Transaction, run: &Run, post: &Post) -> Result<Delive
     let retried = (run.attempt > 1).then_some(post.id.as_str());
     let args = params![run.buddy_id, run.conversation_id, post.root(), run.through_ord, retried];
     let window = "(?4 IS NULL OR p.ord <= ?4)";
-    let select = |what: &str, join: &str| {
-        format!("SELECT {what} FROM covered h JOIN post p ON {join} WHERE ({SHOWABLE} OR p.id = ?5) AND {window}")
-    };
+    let select =
+        |what: &str, join: &str| format!("SELECT {what} FROM covered h JOIN post p ON {join} WHERE ({SHOWABLE} OR p.id = ?5) AND {window}");
     let mut posts = collect(
         tx.prepare_cached(&format!(
             // `+ord`: sorting by the bare column let the planner walk all of `post` in ord order
@@ -324,8 +336,7 @@ pub(crate) fn compose(tx: &Transaction, run: &Run, post: &Post) -> Result<Delive
         ))?
         .query_row(args, |r| r.get(0))?;
     let Some(newest) = posts.first() else { return Ok(Delivery::Consumed) };
-    tx.prepare_cached("UPDATE run SET through_ord = ?2 WHERE id = ?1 AND through_ord IS NULL")?
-        .execute(params![run.id, newest.ord])?;
+    tx.prepare_cached("UPDATE run SET through_ord = ?2 WHERE id = ?1 AND through_ord IS NULL")?.execute(params![run.id, newest.ord])?;
     posts.reverse();
     hydrate_posts(tx, &mut posts)?;
     let unshown = total - posts.len() as i64;
@@ -427,13 +438,18 @@ pub(crate) fn redeliver_unanswered(tx: &Transaction, run: &Run, post_id: &str) -
 
 /// The same page as `take_unread`, NOT marked read: no delivery is fenced.
 fn unread_page(tx: &Transaction, buddy_id: &str, root_id: &str, limit: i64) -> Result<ThreadUnread> {
-    let unread = concat!("(p.root_id = ?2 OR p.id = ?2) AND p.author_id IS NOT ?1 AND ", not_addressed!(), "
-        AND p.ord > coalesce((SELECT t.last_ord FROM thread_read t WHERE t.reader = ?1 AND t.root_id = ?2), '')");
+    let unread = concat!(
+        "(p.root_id = ?2 OR p.id = ?2) AND p.author_id IS NOT ?1 AND ",
+        not_addressed!(),
+        "
+        AND p.ord > coalesce((SELECT t.last_ord FROM thread_read t WHERE t.reader = ?1 AND t.root_id = ?2), '')"
+    );
     let mut posts = collect(
         tx.prepare_cached(&format!("SELECT {POST_COLS} FROM post p WHERE {unread} ORDER BY p.ord DESC LIMIT ?3"))?
             .query_map(params![buddy_id, root_id, limit], post_row)?,
     )?;
-    let total: i64 = tx.prepare_cached(&format!("SELECT count(*) FROM post p WHERE {unread}"))?.query_row(params![buddy_id, root_id], |r| r.get(0))?;
+    let total: i64 =
+        tx.prepare_cached(&format!("SELECT count(*) FROM post p WHERE {unread}"))?.query_row(params![buddy_id, root_id], |r| r.get(0))?;
     posts.reverse();
     hydrate_posts(tx, &mut posts)?;
     let unshown = total - posts.len() as i64;
@@ -453,7 +469,9 @@ fn readable_root(tx: &Transaction, actor: &Actor, root_id: &str) -> Result<Post>
 fn reader(actor: &Actor) -> Result<&str> {
     match actor {
         Actor::Buddy { id } => Ok(id),
-        Actor::Owner => Err(CoreError::Invalid("only a Buddy's conversation subscribes to a thread; the owner sees new posts in the app".into())),
+        Actor::Owner => {
+            Err(CoreError::Invalid("only a Buddy's conversation subscribes to a thread; the owner sees new posts in the app".into()))
+        }
     }
 }
 
@@ -509,8 +527,11 @@ impl Store {
             let Some(newest) = page.posts.last().filter(|_| takes) else { return Ok(Steering::Quiet) };
             advance(tx, &Actor::Buddy { id: buddy_id.clone() }, &root.id, &newest.ord)?;
             if owner {
-                tx.prepare_cached("UPDATE run SET steered_at = ?2, steered_boundary = ?3 WHERE id = ?1")?
-                    .execute(params![run_id, now_iso(), boundary])?;
+                tx.prepare_cached("UPDATE run SET steered_at = ?2, steered_boundary = ?3 WHERE id = ?1")?.execute(params![
+                    run_id,
+                    now_iso(),
+                    boundary
+                ])?;
             }
             Ok(Steering::Taken { posts: page.posts, unshown: page.unshown })
         })
@@ -552,11 +573,8 @@ impl Store {
     /// The Buddies replying in a channel: its queued and running deliveries, by the thread of the
     /// post that triggered them ("X is replying…", derived from runs, not from host memory).
     pub fn responding(&self, channel_id: &str) -> Result<Vec<Responding>> {
-        let Some(workspace_id): Option<String> = self
-            .conn
-            .prepare_cached("SELECT workspace_id FROM channel WHERE id = ?1")?
-            .query_row([channel_id], |r| r.get(0))
-            .optional()?
+        let Some(workspace_id): Option<String> =
+            self.conn.prepare_cached("SELECT workspace_id FROM channel WHERE id = ?1")?.query_row([channel_id], |r| r.get(0)).optional()?
         else {
             return Ok(Vec::new());
         };

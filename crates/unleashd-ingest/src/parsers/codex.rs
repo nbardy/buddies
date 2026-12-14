@@ -487,7 +487,12 @@ impl Fold for CodexFold {
             (Some("response_item"), Some(kind @ ("function_call" | "custom_tool_call"))) => self.tool_call(sink, kind, &payload, at)?,
             (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
                 if has_buddy_receipt(payload.get("output")) {
-                    self.other(sink, String::new(), at, Some(ToolCall { name: "__raw_result__".to_string(), input: payload.get("output").map(Value::to_string) }))?;
+                    self.other(
+                        sink,
+                        String::new(),
+                        at,
+                        Some(ToolCall { name: "__raw_result__".to_string(), input: payload.get("output").map(Value::to_string) }),
+                    )?;
                 }
             }
             (Some("event_msg"), Some(kind @ ("user_message" | "agent_message"))) => {

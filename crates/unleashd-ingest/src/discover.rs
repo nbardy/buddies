@@ -37,9 +37,12 @@ pub fn discover(root: &Root) -> Vec<PathBuf> {
         Format::Agy => files(base, ".db"),
         Format::Pi => subdirs(base).iter().flat_map(|d| files(d, ".jsonl")).collect(),
         Format::Claude => subdirs(base).iter().flat_map(|d| files(d, ".jsonl")).collect(),
-        Format::Codex => {
-            subdirs(base).iter().flat_map(|y| subdirs(y)).flat_map(|m| subdirs(&m)).flat_map(|d| files(&d, ".jsonl").into_iter().chain(files(&d, ".jsonl.zst"))).collect()
-        }
+        Format::Codex => subdirs(base)
+            .iter()
+            .flat_map(|y| subdirs(y))
+            .flat_map(|m| subdirs(&m))
+            .flat_map(|d| files(&d, ".jsonl").into_iter().chain(files(&d, ".jsonl.zst")))
+            .collect(),
         Format::Cursor => {
             subdirs(base).iter().flat_map(|p| subdirs(&p.join("agent-transcripts"))).flat_map(|s| files(&s, ".jsonl")).collect()
         }
@@ -82,7 +85,9 @@ pub fn classify(root: &Root, path: &Path) -> Touched {
         Format::Agy => parts.len() == 1 && name.ends_with(".db"),
         Format::Pi => parts.len() == 2 && visible(0) && name.ends_with(".jsonl"),
         Format::Claude => parts.len() == 2 && visible(0) && name.ends_with(".jsonl"),
-        Format::Codex => parts.len() == 4 && visible(0) && visible(1) && visible(2) && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")),
+        Format::Codex => {
+            parts.len() == 4 && visible(0) && visible(1) && visible(2) && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+        }
         Format::Cursor => parts.len() == 4 && visible(0) && parts[1] == "agent-transcripts" && visible(2) && name.ends_with(".jsonl"),
         Format::Gemini => parts.len() == 3 && visible(0) && parts[1] == "chats" && name.starts_with("session-") && name.ends_with(".json"),
         Format::Muse => (name.ends_with(".jsonl") || name.ends_with(".json")) && !parts.contains(&"subagent"),

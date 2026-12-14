@@ -246,7 +246,9 @@ impl From<parsers::muse::MuseFold> for FoldState {
 }
 
 impl From<parsers::pi::PiFold> for FoldState {
-    fn from(f: parsers::pi::PiFold) -> Self { Self::Pi(f) }
+    fn from(f: parsers::pi::PiFold) -> Self {
+        Self::Pi(f)
+    }
 }
 
 fn finish<F: Fold + Into<FoldState>>(
@@ -307,7 +309,9 @@ fn full<F: Fold + Into<FoldState>>(path: &Path, ctx: &Ctx, stamp: Stamp, mut hin
 
 fn plan(path: &Path, stamp: &Stamp, prior: &Option<(Stamp, Checkpoint)>) -> io::Result<Result<(), FullReason>> {
     let Some((old, checkpoint)) = prior else { return Ok(Err(FullReason::Unseen)) };
-    if checkpoint.content_version != 1 { return Ok(Err(FullReason::ContentUpgrade)); }
+    if checkpoint.content_version != 1 {
+        return Ok(Err(FullReason::ContentUpgrade));
+    }
     if old.dev != stamp.dev || old.ino != stamp.ino {
         return Ok(Err(FullReason::Replaced));
     }

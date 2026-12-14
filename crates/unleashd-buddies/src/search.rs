@@ -232,7 +232,9 @@ mod tests {
         assert_eq!(fts("a OR b c -x -\"y z\" \"p q\""), "((\"a\"*) OR (\"b\"* AND \"c\"* AND \"p q\")) NOT (\"x\" OR \"y z\")");
         assert_eq!(fts("NEAR( rank* a:b"), "(\"NEAR(\"* AND \"rank*\"* AND \"a:b\"*)");
         assert_eq!(fts("a or b"), "(\"a\"* AND \"or\"* AND \"b\"*)");
-        for bad in ["", "  ", "\"open", "\"\"", "-", "a -", "@", "OR a", "a OR", "a OR OR b", "-x", "a OR -x", "ab\"cd", "@lead OR", "@lead -x"] {
+        for bad in
+            ["", "  ", "\"open", "\"\"", "-", "a -", "@", "OR a", "a OR", "a OR OR b", "-x", "a OR -x", "ab\"cd", "@lead OR", "@lead -x"]
+        {
             assert!(parse(bad, &none).is_err(), "{bad:?} must be a typed error");
         }
     }
@@ -256,7 +258,11 @@ mod tests {
         };
         assert_eq!(parse("markte go", &similar).unwrap().fts.unwrap(), "((\"markte\"* OR \"market\" OR \"a\"\"b\") AND \"go\"*)");
         assert_eq!(parse("short", &|_| Ok(vec!["x".into()])).unwrap().fts.unwrap(), "((\"short\"* OR \"x\"))", "5 letters expands");
-        assert_eq!(fts("deploy copy"), "((\"deploy\"* OR \"deplo\"*) AND \"copy\"*)", "a final y also gets the stem-safe prefix, from 6 letters");
+        assert_eq!(
+            fts("deploy copy"),
+            "((\"deploy\"* OR \"deplo\"*) AND \"copy\"*)",
+            "a final y also gets the stem-safe prefix, from 6 letters"
+        );
         assert_eq!(parse("four", &|_| Ok(vec!["x".into()])).unwrap().fts.unwrap(), "(\"four\"*)", "4 letters does not");
         assert_eq!(parse("\"markte x\"", &similar).unwrap().fts.unwrap(), "(\"markte x\")", "phrases stay exact");
     }

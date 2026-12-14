@@ -346,12 +346,10 @@ static MARKER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 static TOOL_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?mR)^(?:📖|✍️|✏️|⚡|💻|📂|🔍|🌐|📓|📝|🔧|▶️|📦|🔀|📁|🔒|🗑️|❌)[ \t]+(\S+)(?:[ \t]+([^\n]*))?$")
-        .expect("valid regex")
+    Regex::new(r"(?mR)^(?:📖|✍️|✏️|⚡|💻|📂|🔍|🌐|📓|📝|🔧|▶️|📦|🔀|📁|🔒|🗑️|❌)[ \t]+(\S+)(?:[ \t]+([^\n]*))?$").expect("valid regex")
 });
 // JavaScript's `.` stops at every line terminator, so a `\r`-ended line is no fence there.
-static FENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})([^\r\n\u{2028}\u{2029}]*)$").expect("valid regex"));
+static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})([^\r\n\u{2028}\u{2029}]*)$").expect("valid regex"));
 
 /// Byte ranges of fenced code blocks, fence lines included.
 fn fenced_ranges(content: &str) -> Vec<(usize, usize)> {

@@ -33,9 +33,7 @@ test('a busy thread names its delivery boundary; only capacity names the run lim
       <Replying text={respondingText([response], { buddy: 'Ada' }).get('root')!} />
     );
   const cases: Array<[LiveReach | undefined, RegExp]> = [
-    [{ kind: 'next_step' }, /next step/],
     [{ kind: 'buddy_tool_only', harness: 'gemini' }, /gemini.*next Buddy tool call/],
-    [{ kind: 'spawned_before_live_delivery' }, /started before live delivery/],
     [{ kind: 'model_pick' }, /picked model after this turn/],
     [{ kind: 'turn_not_live' }, /after its current turn ends/],
     [undefined, /after its current turn ends/],
@@ -61,11 +59,11 @@ test('a Buddy with many waiting posts is named once, with the count', () => {
     startedAt: '',
     state,
     ...(state === 'queued'
-      ? { waiting: { kind: 'conversation_busy' as const }, reach: { kind: 'next_step' as const } }
+      ? { waiting: { kind: 'conversation_busy' as const }, reach: { kind: 'turn_not_live' as const } }
       : {}),
   });
   const rows = [
-    row('designer', 'background'),
+    row('designer', 'replying'),
     ...Array.from({ length: 15 }, () => row('designer', 'queued')),
     row('engineer', 'replying'),
     row('ceo', 'queued'),
@@ -75,6 +73,6 @@ test('a Buddy with many waiting posts is named once, with the count', () => {
   );
   assert.equal(
     text,
-    'Game Designer is running background work… · Game Designer (15 posts) and CEO are taking new messages at its next step… · Eng is replying…'
+    'Game Designer and Eng are replying… · Game Designer (15 posts) and CEO are answering after its current turn ends…'
   );
 });

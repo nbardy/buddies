@@ -6,6 +6,11 @@
 > still works. Sections below that describe Node files (`console.error` capture, `uncaughtException`
 > monitor, `backend-exits`, event-loop stalls, perf telemetry) describe code that no longer exists;
 > they are kept as the record of the incidents and of what the Rust server has not yet replaced.
+> The Rust server journals every `tracing::error!` event (the `ErrorFeed` layer in
+> `error_journal.rs`; its fields are folded into the message, so `conversation=<uuid>` fills the
+> context), and folds the journal files on a background thread at boot (phase
+> `error_journal_fold`). Until that fold lands, the list answers with `"loading": true` and holds
+> only this boot's errors.
 
 Unleashd persists server `console.error` and `console.warn` calls after observability startup, plus
 high-signal browser and React failures, to `<data-dir>/observability/errors.jsonl`. The data directory

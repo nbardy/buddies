@@ -47,9 +47,14 @@ pub enum ContextWindow {
     Operator(f64),
     /// The harness reported its own window (codex).
     Provider(f64),
-    Model { tokens: f64, model_id: String },
+    Model {
+        tokens: f64,
+        model_id: String,
+    },
     /// No match: `tokens` is a floor for display only.
-    Unknown { model_id: Option<String> },
+    Unknown {
+        model_id: Option<String>,
+    },
 }
 
 impl ContextWindow {

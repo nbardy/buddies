@@ -102,10 +102,7 @@ fn verify(db: &Connection) -> rusqlite::Result<()> {
     let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     match verdict.as_str() {
         "ok" => Ok(()),
-        _ => Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-            Some(verdict),
-        )),
+        _ => Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), Some(verdict))),
     }
 }
 
@@ -129,10 +126,7 @@ pub fn open_fast(path: &PathBuf) -> Result<Opened, OpenError> {
 /// Run `quick_check` on a separate read-only connection (WAL readers do not block the writer). On
 /// damage, swap a fresh store in under the writer's lock and move the old files aside, exactly as
 /// `open` does for a file that fails at open. Returns where the damage went.
-pub fn check_and_replace(
-    db: &std::sync::Mutex<Connection>,
-    path: &PathBuf,
-) -> Result<Option<PathBuf>, OpenError> {
+pub fn check_and_replace(db: &std::sync::Mutex<Connection>, path: &PathBuf) -> Result<Option<PathBuf>, OpenError> {
     let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     match verify(&reader) {
         Ok(()) => return Ok(None),

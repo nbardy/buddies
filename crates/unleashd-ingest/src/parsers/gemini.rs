@@ -59,7 +59,13 @@ pub fn read(path: &Path, ctx: &Ctx) -> std::io::Result<Option<Doc>> {
                 }
                 if !parts.is_empty() {
                     let has_tool = parts.iter().any(|part| part.get("t").and_then(Value::as_str) == Some("tool"));
-                    messages.push(DocMessage { role: Role::Assistant, at, completed_at: None, content: js_trim(&prose).to_string(), parts_json: has_tool.then(|| Value::Array(parts).to_string()) });
+                    messages.push(DocMessage {
+                        role: Role::Assistant,
+                        at,
+                        completed_at: None,
+                        content: js_trim(&prose).to_string(),
+                        parts_json: has_tool.then(|| Value::Array(parts).to_string()),
+                    });
                 }
             }
             _ => {}
