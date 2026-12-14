@@ -19,9 +19,11 @@ read the guide for the area you are changing.
 | Work on Buddies or planned product changes | [Product index](../product/README.md) and the area-specific links in [AGENTS.md](../AGENTS.md) |
 
 Current client conversation and UI state lives in [atoms](../client/src/atoms/).
-[server.ts](../server/src/server.ts) wires the [conversation runtime](../server/src/conversations/runtime.ts)
-and [WebSocket router](../server/src/transport/conversation-websocket.ts);
-persistence loads through the [adapter registry](../server/src/adapters/registry.ts).
+The server is the native Rust [unleashd-server](../crates/unleashd-server/src/lib.rs): it wires the
+[conversation runtime](../crates/unleashd-server/src/conversations.rs) and
+[WebSocket router](../crates/unleashd-server/src/ws.rs); transcripts and records persist through the
+[ingest crate](../crates/unleashd-ingest/). Docs that cite `server/src/...` Node paths predate the
+cutover (1f40427); `git show 1f40427^:<path>` recovers the file.
 
 ## Historical context
 

@@ -30,7 +30,7 @@ export function serverEnv(input: ServerEnvInput): Record<string, string | undefi
       : undefined,
     NODE_ENV: 'production',
     PORT: String(input.port),
-    UNLEASHD_HOST: '127.0.0.1',
+    HOST: '127.0.0.1',
     UNLEASHD_DATA_DIR: input.dataDir,
     BUDDIES_HOME: input.buddiesHome,
     UNLEASHD_BUDDIES_DB: join(input.buddiesHome, 'buddies-v3.sqlite'),

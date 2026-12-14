@@ -1,72 +1,62 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  backendExitsFile,
-  crateOfSource,
-  createBackendRunner,
-  esbuildCheck,
-} from './watch-server.mjs';
+import { createBackendRunner, isRustInput } from './watch-server.mjs';
 
-// A stand-in backend: loads a local module and a node_modules package, records
-// each boot, and honours the reload request the way the real server does
-// (drain, then exit 0).
-const BACKEND = `
-const fs = require('node:fs');
-const local = require('./local.cjs');
-const pkg = require('pkg');
-const addon = require('./crates/demo/addon.cjs');
-fs.appendFileSync('boots.log', JSON.stringify({ pid: process.pid, local: local.value, pkg: pkg.value, addon: addon.value }) + '\\n');
-process.on('message', (message) => {
-  if (message?.type === 'unleashd:dev-reload') setTimeout(() => process.exit(0), Number(process.env.DRAIN_MS));
-});
+// The stand-in "binary" is a script the fixture's build writes from crates/demo/src/lib.rs (a
+// number), the way cargo links a binary from sources. It records each boot.
+function serverScript(value) {
+  return `#!/usr/bin/env node
+require('node:fs').appendFileSync('boots.log', JSON.stringify({ pid: process.pid, value: ${value} }) + '\\n');
 setInterval(() => {}, 1000);
 `;
+}
 
-// The crate's "build" stands in for napi-rs: it compiles src/lib.rs (here, copies
-// its number) into the addon the backend loads, and fails on a non-number.
-function buildDemoCrate(root, builds) {
-  return async (crate) => {
-    builds.push(crate);
-    const source = readFileSync(path.join(root, 'crates', crate, 'src', 'lib.rs'), 'utf8').trim();
+// Writes the binary only when its content changes, like cargo: an unchanged build keeps its mtime.
+function buildDemo(root, binary, builds) {
+  return async () => {
+    builds.push(Date.now());
+    const source = readFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), 'utf8').trim();
     if (!/^\d+$/.test(source)) return { ok: false, message: `bad source: ${source}` };
-    writeFileSync(
-      path.join(root, 'crates', crate, 'addon.cjs'),
-      `module.exports = { value: ${source} };\n`
-    );
+    const script = serverScript(source);
+    let current = '';
+    try {
+      current = readFileSync(binary, 'utf8');
+    } catch {}
+    if (current !== script) {
+      writeFileSync(binary, script);
+      chmodSync(binary, 0o755);
+    }
     return { ok: true };
   };
 }
 
-function fixture(t, { drainMs = 50 } = {}) {
+function fixture(t) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'watch-server-')));
-  mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
   mkdirSync(path.join(root, 'crates', 'demo', 'src'), { recursive: true });
+  mkdirSync(path.join(root, 'crates', 'target', 'debug'), { recursive: true });
   writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '1\n');
-  writeFileSync(path.join(root, 'crates', 'demo', 'addon.cjs'), 'module.exports = { value: 1 };\n');
-  // An addon crate is one with a napi package.json; `tool` is a plain Cargo crate (an import CLI).
-  writeFileSync(path.join(root, 'crates', 'demo', 'package.json'), '{}');
-  mkdirSync(path.join(root, 'crates', 'tool', 'src'), { recursive: true });
+  const binary = path.join(root, 'crates', 'target', 'debug', 'server');
+  writeFileSync(binary, serverScript(1));
+  chmodSync(binary, 0o755);
   const builds = [];
   const logs = [];
-  writeFileSync(path.join(root, 'package.json'), '{}');
-  writeFileSync(path.join(root, 'backend.cjs'), BACKEND);
-  writeFileSync(path.join(root, 'local.cjs'), 'module.exports = { value: 1 };\n');
-  writeFileSync(
-    path.join(root, 'node_modules', 'pkg', 'index.js'),
-    'module.exports = { value: 1 };\n'
-  );
   const runner = createBackendRunner({
-    command: process.execPath,
-    args: ['backend.cjs'],
+    command: binary,
+    args: [],
     cwd: root,
-    // Never the live ~/.agent-viewer: the runner records every exit there.
-    env: { UNLEASHD_DATA_DIR: path.join(root, 'data'), DRAIN_MS: String(drainMs) },
     watchRoot: root,
-    check: esbuildCheck('backend.cjs', root),
-    buildCrate: buildDemoCrate(root, builds),
+    build: buildDemo(root, binary, builds),
     settleMs: 100,
     initialBackoffMs: 100,
     log: (line) => logs.push(line),
@@ -82,12 +72,7 @@ function fixture(t, { drainMs = 50 } = {}) {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-  const exits = () =>
-    readFileSync(backendExitsFile({ UNLEASHD_DATA_DIR: path.join(root, 'data') }), 'utf8')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
-  return { root, runner, boots, builds, logs, exits };
+  return { root, runner, boots, builds, logs };
 }
 
 async function until(predicate, timeoutMs = 5000) {
@@ -104,66 +89,59 @@ async function until(predicate, timeoutMs = 5000) {
 
 // macOS starts a recursive fs.watch stream asynchronously and drops writes made
 // in its first few milliseconds (measured: 1 in 10 at 0ms, none after 50ms).
-// A real backend takes seconds to boot; this fixture boots in milliseconds.
-async function firstBoot(boots) {
+// FSEvents also replays the fixture's own just-created files as changes, so the first builds are
+// let through and forgotten.
+async function firstBoot(boots, builds) {
   await until(() => boots().length === 1);
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  builds.length = 0;
 }
 
-test('editing a loaded node_modules package reloads the backend', async (t) => {
-  // Regression, 2026-09-23: a vendored package upgrade was invisible to the
-  // hand-written watch list and the backend served the old code for hours.
-  const { root, runner, boots } = fixture(t);
+test('saving a Rust source rebuilds the binary and restarts the backend', async (t) => {
+  // Regression, 2026-12-14: after the Node-to-Rust cutover the runner still rebuilt napi addons,
+  // so a saved .rs never reached the running unleashd-server.
+  const { root, runner, boots, builds } = fixture(t);
   runner.start();
-  await firstBoot(boots);
-  writeFileSync(
-    path.join(root, 'node_modules', 'pkg', 'index.js'),
-    'module.exports = { value: 2 };\n'
-  );
-  const [, second] = await until(() => boots().length === 2 && boots());
-  assert.equal(second.pkg, 2);
+  await firstBoot(boots, builds);
+  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '2\n');
+  const [first, second] = await until(() => boots().length === 2 && boots());
+  assert.equal(second.value, 2);
+  assert.notEqual(second.pid, first.pid);
+  assert.equal(builds.length, 1);
 });
 
-test('rewriting loaded files with identical content does not restart the backend', async (t) => {
-  // `pnpm typecheck` and `pnpm build` clean-rebuild shared/dist byte-for-byte
-  // while dev runs; each rebuild must not cost a backend restart.
-  const { root, runner, boots } = fixture(t);
+test('a build that does not compile keeps the running backend until it is fixed', async (t) => {
+  const { root, runner, boots, builds } = fixture(t);
   runner.start();
-  await firstBoot(boots);
-  const file = path.join(root, 'node_modules', 'pkg', 'index.js');
-  rmSync(file);
-  writeFileSync(file, 'module.exports = { value: 1 };\n');
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.equal(boots().length, 1);
-});
-
-test('truncating then rewriting a loaded file with identical content does not restart', async (t) => {
-  // Regression, 2026-09-25: `tsc --watch` truncates each output before writing
-  // it. The runner digested the empty intermediate as a change, so the cli
-  // watcher's initial (byte-identical) emit restarted the backend mid-startup
-  // and every `pnpm dev` loaded the conversation history twice.
-  const { root, runner, boots } = fixture(t);
-  runner.start();
-  await firstBoot(boots);
-  const file = path.join(root, 'node_modules', 'pkg', 'index.js');
-  writeFileSync(file, '');
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  writeFileSync(file, 'module.exports = { value: 1 };\n');
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.equal(boots().length, 1);
-});
-
-test('code that does not build keeps the current backend until it is fixed', async (t) => {
-  const { root, runner, boots } = fixture(t);
-  runner.start();
-  await firstBoot(boots);
-  writeFileSync(path.join(root, 'local.cjs'), 'module.exports = { value: ;\n');
-  await new Promise((resolve) => setTimeout(resolve, 600));
+  await firstBoot(boots, builds);
+  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), 'syntax error\n');
+  await until(() => builds.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 400));
   assert.equal(boots().length, 1);
   process.kill(boots()[0].pid, 0);
-  writeFileSync(path.join(root, 'local.cjs'), 'module.exports = { value: 3 };\n');
+  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '3\n');
   const [, second] = await until(() => boots().length === 2 && boots());
-  assert.equal(second.local, 3);
+  assert.equal(second.value, 3);
+});
+
+test('a save that leaves the binary unchanged restarts nothing', async (t) => {
+  const { root, runner, boots, builds } = fixture(t);
+  runner.start();
+  await firstBoot(boots, builds);
+  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '1\n');
+  await until(() => builds.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(boots().length, 1);
+});
+
+test('files that are not binary inputs build nothing', async (t) => {
+  const { root, runner, boots, builds } = fixture(t);
+  runner.start();
+  await firstBoot(boots, builds);
+  writeFileSync(path.join(root, 'crates', 'target', 'debug', 'out.rs'), '1\n');
+  writeFileSync(path.join(root, 'notes.md'), 'x\n');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(builds, []);
 });
 
 test('a backend killed from outside is restarted', async (t) => {
@@ -177,65 +155,13 @@ test('a backend killed from outside is restarted', async (t) => {
   assert.notEqual(second.pid, first.pid);
 });
 
-test('a backend killed while draining is recorded as a crash with its signal', async (t) => {
-  // Regression, 2026-09-30: a native SIGBUS during a drain was logged as
-  // "Backend finished its active work" and its code and signal were dropped.
-  const { root, runner, boots, logs, exits } = fixture(t, { drainMs: 60_000 });
-  runner.start();
-  await firstBoot(boots);
-  writeFileSync(path.join(root, 'local.cjs'), 'module.exports = { value: 2 };\n');
-  await until(() => logs.some((line) => line.startsWith('Source changed')));
-  process.kill(boots()[0].pid, 'SIGKILL');
-  await until(() => boots().length === 2);
-  const [exit] = exits();
-  assert.equal(exit.kind, 'crash');
-  assert.equal(exit.state, 'draining');
-  assert.equal(exit.signal, 'SIGKILL');
-  assert.equal(exit.pid, boots()[0].pid);
-  assert.ok(
-    logs.some((line) => line.startsWith('Backend crashed while draining (signal SIGKILL)'))
-  );
-});
-
-test('saving a crate source rebuilds its addon, and the new addon reloads the backend', async (t) => {
-  // T14b, 2026-09-26: the backend loads crates/<c>/*.node, never the .rs files,
-  // so before this a Rust edit reached dev only after a hand-run crate build.
-  const { root, runner, boots, builds } = fixture(t);
-  runner.start();
-  await firstBoot(boots);
-  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '2\n');
-  const [, second] = await until(() => boots().length === 2 && boots());
-  assert.equal(second.addon, 2);
-  assert.deepEqual(builds, ['demo']);
-});
-
-test('saving a source of a non-addon crate builds nothing', async (t) => {
-  // S12, 2026-09-26: the import CLIs became their own crates so an importer edit
-  // never rebuilds a shipped addon; the watcher must not rebuild them either.
-  const { root, runner, boots, builds } = fixture(t);
-  runner.start();
-  await firstBoot(boots);
-  writeFileSync(path.join(root, 'crates', 'tool', 'src', 'main.rs'), '1\n');
-  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), '2\n');
-  await until(() => builds.length === 1);
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.deepEqual(builds, ['demo']);
-});
-
-test('a crate that does not build keeps the backend and its current addon', async (t) => {
-  const { root, runner, boots, builds } = fixture(t);
-  runner.start();
-  await firstBoot(boots);
-  writeFileSync(path.join(root, 'crates', 'demo', 'src', 'lib.rs'), 'syntax error\n');
-  await until(() => builds.length === 1);
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.equal(boots().length, 1);
-});
-
-test('crateOfSource maps build inputs, not build outputs, to their crate', () => {
-  assert.equal(crateOfSource('crates/unleashd-buddies/src/store/post.rs'), 'unleashd-buddies');
-  assert.equal(crateOfSource('crates/unleashd-ingest/Cargo.toml'), 'unleashd-ingest');
+test('isRustInput maps build inputs, not build outputs', () => {
+  assert.equal(isRustInput('crates/unleashd-server/src/ws.rs'), true);
+  assert.equal(isRustInput('crates/unleashd-ingest/Cargo.toml'), true);
+  assert.equal(isRustInput('crates/Cargo.lock'), true);
+  assert.equal(isRustInput('shared/src/generated/catalog.ts'), true);
   // cargo writes .rs under target/ (build scripts); matching it would loop builds forever.
-  assert.equal(crateOfSource('crates/target/release/build/x/out/bindings.rs'), null);
-  assert.equal(crateOfSource('crates/unleashd-buddies/buddies-core.node'), null);
+  assert.equal(isRustInput('crates/target/release/build/x/out/bindings.rs'), false);
+  assert.equal(isRustInput('crates/unleashd-buddies/buddies-core.node'), false);
+  assert.equal(isRustInput('client/src/App.tsx'), false);
 });

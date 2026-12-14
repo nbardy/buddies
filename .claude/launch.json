@@ -4,8 +4,8 @@
     {
       "name": "unleashd",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["server/dist/server.js"],
-      "port": 7489
+      "runtimeArgs": ["bin/unleashd.js"],
+      "port": 3001
     }
   ]
 }

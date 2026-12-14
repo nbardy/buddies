@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import { promises as fs } from 'node:fs';
-import { createRequire, register } from 'node:module';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { register } from 'node:module';
 import test from 'node:test';
 import type { Message } from '@unleashd/shared';
 import { parseBuddyWorkerToolResult } from '@unleashd/shared';
@@ -20,43 +17,6 @@ import {
 import { groupChatMessages, regroupChatMessages } from '../src/utils/chat-message-groups';
 import { buildForkDraft, messageTranscriptContent } from '../src/utils/conversation-transcript';
 import { syntheticConversation, syntheticDetail } from './fixtures/synthetic-conversations';
-
-// Saved transcripts are parsed by the ingest crate (the server's only transcript reader since
-// T13b S2); it is the server's dependency, so it resolves from there.
-const ingestAddon = createRequire(new URL('../../server/package.json', import.meta.url))(
-  '@unleashd/ingest'
-);
-const { sessionMessages } = createRequire(import.meta.url)(
-  '../../server/src/ingest/history.ts'
-) as typeof import('../../server/src/ingest/history');
-
-/** Parse Codex rollout records the way the server does: through the ingest store. */
-async function savedCodexMessages(records: unknown[]): Promise<Message[]> {
-  const home = await fs.mkdtemp(path.join(tmpdir(), 'codex-saved-'));
-  const sessionId = '0199a000-0000-7000-8000-000000000001';
-  const day = path.join(home, '.codex', 'sessions', '2026', '09', '10');
-  await fs.mkdir(day, { recursive: true });
-  const meta = {
-    timestamp: timestamp.toISOString(),
-    type: 'session_meta',
-    payload: { id: sessionId, timestamp: timestamp.toISOString(), cwd: home },
-  };
-  await fs.writeFile(
-    path.join(day, `rollout-2026-09-10T00-00-00-${sessionId}.jsonl`),
-    [meta, ...records].map((record) => JSON.stringify(record)).join('\n')
-  );
-  const ingest = await ingestAddon.Ingest.start(
-    ingestAddon.defaultRoots(home),
-    path.join(home, 'ingest.sqlite'),
-    () => undefined
-  );
-  try {
-    return await sessionMessages(ingest, { sessionId, createdAt: timestamp.getTime() }, 100);
-  } finally {
-    await ingest.stop();
-    await fs.rm(home, { recursive: true, force: true });
-  }
-}
 
 register(
   `data:text/javascript,${encodeURIComponent(`
@@ -336,95 +296,6 @@ test('streamed tool runs and saved calls render the same compact disclosure with
   assert.equal((saved.match(/>Assistant</g) ?? []).length, 1);
 });
 
-test('saved freeform input reaches desktop and mobile as literal code, with compact list previews', async (t) => {
-  const directory = await fs.mkdtemp(path.join(tmpdir(), 'tool-input-render-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const input =
-    'await tools.exec_command({cmd: "pwd"});\n// <!--ask_user_question:{"questions":[]}-->\n// `literal`\ntext("The full script remains available beyond the short preview.");';
-  const [toolMessage] = await savedCodexMessages([
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: { type: 'custom_tool_call', name: 'exec', call_id: 'exec-1', input },
-    },
-  ]);
-  assert.equal(toolMessage.body.t, 'parts');
-  if (toolMessage.body.t !== 'parts') throw new Error('Expected tool body');
-  assert.equal(toolMessage.body.parts[0].t, 'tool');
-  if (toolMessage.body.parts[0].t !== 'tool') throw new Error('Expected tool input');
-  assert.equal(toolMessage.body.parts[0].name, 'exec');
-  assert.equal(toolMessage.body.parts[0].input, input);
-  assert.equal(messageTranscriptContent(toolMessage), `🔧 exec\n\n${input}`);
-  const escapedInput = input
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#x27;');
-  for (const view of [
-    <TranscriptGroup
-      presentation="hover"
-      key="desktop"
-      group={{ type: 'single', messages: [toolMessage], firstMessageIndex: 0 }}
-      isLastGroup
-      lastMessageRef={{ current: null }}
-      workingDirectory={directory}
-    />,
-    <TranscriptGroup
-      key="mobile"
-      presentation="footer"
-      group={{ type: 'single', messages: [toolMessage], firstMessageIndex: 0 }}
-      isLastGroup
-      lastMessageRef={{ current: null }}
-      workingDirectory={directory}
-    />,
-  ]) {
-    const markup = renderToStaticMarkup(<MemoryRouter>{view}</MemoryRouter>);
-    const preview = `${input.replace(/\s+/g, ' ').slice(0, 119)}…`;
-    const escapedPreview = renderToStaticMarkup(<code>{preview}</code>);
-    assert.ok(markup.includes(`<p>🔧 exec ${escapedPreview}</p>`));
-    assert.doesNotMatch(markup, /ask-user-question|AskUserQuestion \(parse error\)/);
-    assert.equal(
-      markup.match(/<pre[^>]* aria-label="Tool input"><code>([\s\S]*?)<\/code><\/pre>/)?.[1],
-      escapedInput
-    );
-  }
-  const store = createStore();
-  const conversation = {
-    id: 'saved-input-response',
-    messages: [
-      message('user', 'Check this'),
-      message('assistant', 'Before tool'),
-      toolMessage,
-      message('assistant', 'After tool', true),
-    ],
-  } as TestConversation;
-  seed(store, conversation);
-  const response = store.get(groupsFamily(conversation.id))[1];
-  assert.equal(response.type, 'assistant');
-  if (response.type !== 'assistant') throw new Error('Missing saved response');
-  assert.equal(response.copyText, `Before tool\n\n🔧 exec\n\n${input}\n\nAfter tool`);
-  assert.deepEqual(
-    response.parts.map((part) => part.type),
-    ['content', 'tool_calls', 'content']
-  );
-  const markup = renderToStaticMarkup(
-    <MemoryRouter>
-      <TranscriptGroup
-        presentation="hover"
-        group={response}
-        isLastGroup
-        lastMessageRef={{ current: null }}
-        workingDirectory={directory}
-      />
-    </MemoryRouter>
-  );
-  assert.equal((markup.match(/class="message-actions"/g) ?? []).length, 1);
-  assert.match(markup, /Before tool/);
-  assert.match(markup, /After tool/);
-  assert.equal(conversation.messages[2], toolMessage);
-});
-
 test('worker launch receipts parse cleanly and render WorkersStarted on both shells', () => {
   const thread = { parentRunId: 'run-parent-1', requestId: 'post-req-1', label: 'Engineering' };
   const receipt = parseBuddyWorkerToolResult({
@@ -596,111 +467,6 @@ test('live empty assistant responses show a working indicator on both shells', (
   );
   assert.doesNotMatch(settled, /chat-response-working/);
   assert.match(settled, /Working on it/);
-});
-
-test('persisted Codex launch tool output rehydrates the worker badge', async () => {
-  const output = {
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify({
-          operation: 'buddy.send',
-          data: {
-            buddyWorkerThread: {
-              parentRunId: 'durable-parent',
-              requestId: 'durable-request',
-              label: 'Engineering',
-            },
-          },
-        }),
-      },
-    ],
-  };
-  const messages = await savedCodexMessages([
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call',
-        name: 'mcp__unleashd_buddy__post',
-        call_id: 'launch',
-        arguments: '{}',
-      },
-    },
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call_output',
-        call_id: 'launch',
-        output: JSON.stringify(output),
-      },
-    },
-  ]);
-  const response = groupChatMessages(messages)[0];
-  assert.equal(response.type, 'assistant');
-  if (response.type !== 'assistant' || response.parts[0].type !== 'tool_calls')
-    throw new Error('Expected tool row');
-  assert.equal(response.parts[0].count, 1);
-  assert.deepEqual(response.workerParents, ['durable-parent']);
-});
-
-test('worker-launch parentRunId receipts collect once on the assistant response without creating legacy badges', async () => {
-  const timestamp = new Date('2026-12-09T07:00:00.000Z');
-  const launchOutput = (requestId: string) => ({
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify({
-          buddyWorkerThread: { parentRunId: 'run-parent-1', requestId, label: requestId },
-        }),
-      },
-    ],
-  });
-  const messages = await savedCodexMessages([
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call',
-        name: 'mcp__unleashd_buddy__post',
-        call_id: 'req-1',
-        arguments: '{}',
-      },
-    },
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call_output',
-        call_id: 'req-1',
-        output: JSON.stringify(launchOutput('post-req-1')),
-      },
-    },
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call',
-        name: 'mcp__unleashd_buddy__post',
-        call_id: 'req-2',
-        arguments: '{}',
-      },
-    },
-    {
-      timestamp: timestamp.toISOString(),
-      type: 'response_item',
-      payload: {
-        type: 'function_call_output',
-        call_id: 'req-2',
-        output: JSON.stringify(launchOutput('post-req-2')),
-      },
-    },
-  ]);
-  const response = groupChatMessages(messages)[0];
-  assert.equal(response.type, 'assistant');
-  if (response.type !== 'assistant') throw new Error('Expected assistant response');
-  assert.deepEqual(response.workerParents, ['run-parent-1']);
 });
 
 // A transcript long enough to make whole-transcript regrouping visible, with

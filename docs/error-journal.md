@@ -1,5 +1,12 @@
 # Error journal and bounded autonomous triage
 
+> **Node era.** The server is now the native Rust `unleashd-server` (cutover 1f40427, which deleted
+> the Node implementation). The Rust server keeps its own error journal behind
+> `GET /api/diagnostics/errors` (`crates/unleashd-server/src/http_core.rs`), so `pnpm errors:list`
+> still works. Sections below that describe Node files (`console.error` capture, `uncaughtException`
+> monitor, `backend-exits`, event-loop stalls, perf telemetry) describe code that no longer exists;
+> they are kept as the record of the incidents and of what the Rust server has not yet replaced.
+
 Unleashd persists server `console.error` and `console.warn` calls after observability startup, plus
 high-signal browser and React failures, to `<data-dir>/observability/errors.jsonl`. The data directory
 is `UNLEASHD_DATA_DIR` when configured and otherwise defaults to `~/.agent-viewer`. Uncaught server
@@ -46,16 +53,14 @@ and could not detect the missing CLI host. Guard: the no-memory-reads test in `b
 
 ## Backend crashes
 
-A dying backend cannot journal its own death (a SIGBUS or SIGKILL runs no JS), so the dev runner
-(`tools/watch-server.mjs`) appends every backend exit to `<data-dir>/observability/backend-exits.jsonl`
-as `{at, kind, state, code, signal, uptimeMs, pid}`, where `kind` is `crash`, `drained` (a clean
-reload drain) or `stopped`. A draining exit with a signal or non-zero code is a `crash`: on
-2026-09-30 a SIGBUS during a drain was logged as a finished drain. The next backend boot journals
-each unreported crash as an `error` with component `backend-exit`
-(`server/src/observability/backend-exits.ts`); `backend-exits.reported` holds the byte offset already
-reported. `pnpm start` runs no dev runner, so it records nothing.
+A dying backend cannot journal its own death. The Node-era dev runner appended every exit to
+`<data-dir>/observability/backend-exits.jsonl` and the next Node backend journaled it (2026-09-30:
+a SIGBUS during a drain was logged as a finished drain). The Rust-era runner
+(`tools/watch-server.mjs`) restarts the server on a rebuilt binary or a crash and logs each exit
+to the dev console only; nothing writes or reads `backend-exits.jsonl` any more. `pnpm start` runs
+no dev runner, so it records nothing either.
 
-## Event-loop stalls
+## Event-loop stalls (Node era, deleted with the Node server)
 
 Any pause of the server's event loop of 100 ms or more is journaled as a `warn` with component
 `event-loop` (`server/src/observability/event-loop-stall.ts`). Detection is
@@ -101,7 +106,9 @@ outside this workflow.
 The automation reuses existing Buddy execution, Tasks and source files. Enabling its schedule and
 background admission remains an explicit owner-controlled operation.
 
-## Performance telemetry (`server/src/observability/perf*.ts`)
+## Performance telemetry (Node era: `server/src/observability/perf*.ts`, deleted in 1f40427)
+
+`pnpm perf:audit` and `pnpm perf:profile` were removed with it; only the dev supervisor's `boot.jsonl` (`tools/boot-phases.mjs`) is still written.
 
 Separate from the error journal, and never fed back into it: small JSONL files under
 `<data-dir>/observability/perf/`, mode `0600`, rotated at 5 MiB x 4 like the journal. Writes are fire-and-forget on

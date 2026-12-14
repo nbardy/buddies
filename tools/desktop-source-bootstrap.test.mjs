@@ -29,7 +29,7 @@ test('a fresh managed clone builds its dependencies before typecheck and publish
     assert.equal(active.revision, revision);
     assert.equal(active.source, path.join(home, 'source'));
     assert.notEqual(active.runtime, bundle);
-    assert.ok(fs.existsSync(path.join(active.runtime, 'server', 'dist', 'server.js')));
+    assert.ok(fs.existsSync(path.join(active.runtime, 'server', 'unleashd-server')));
     assert.equal(
       execFileSync('git', ['status', '--porcelain'], { cwd: active.source, encoding: 'utf8' }),
       ''

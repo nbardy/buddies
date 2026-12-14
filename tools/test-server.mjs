@@ -1,10 +1,13 @@
 // Pattern: fix-guards (docs/patterns.md#fix-guards)
-// The server suite: every test file (and every shard of a long file) is its own process, run from
-// a pool. 2026-11-02: files ran whole, four at a time, so expeditions (418 s) and the retired
-// oompa-mcp (184 s) alone set the wall clock. Long files now split into shards
-// (server/test/fixtures/shard.ts) that run side by side; each unit gets its own TMPDIR, removed
-// when it exits, so no two units share a temp store. --fast is an explicitly smaller development
-// gate, never the complete release proof. --slow adds the opt-in end-to-end files (SLOW below); release checks run with it.
+// The TypeScript server suite: every file in server/test is its own process, run from a pool, each
+// with its own TMPDIR removed when it exits so no two files share a temp store. What lives there
+// is what is still TypeScript: the expedition host and the smoke over the native binary.
+// The Rust server's own tests are `pnpm test:rust` (cargo test).
+//
+// Guard (2026-12-14): the old runner kept a `fast` list and a SHARDS table of file names and never
+// checked they existed. After the Node server was deleted `--fast` ran zero tests and exited 0,
+// and SHARDS named 12 deleted files. A bare word that names no file now throws, and `--fast` is
+// gone (a smaller gate over three files has nothing to skip).
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,38 +16,11 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 
-const fast = [
-  'wire-v3',
-  'execution-crash-checker',
-  'config-service',
-  'tool-contract',
-  'buddy-conversation-contract',
-  'buddy-creation-service',
-  'startup',
-];
-/**
- * Files run as `shards` processes, at most `live` of them at once. Every test in them builds its
- * own fixture (the shard wrapper's contract). `live` is measured, not a guess: nine shards of the
- * retired oompa-mcp file at once failed nearly every shard on a loaded machine (each test passed
- * alone; three at once passed), and sixteen expeditions shards at once took 4x the CPU-seconds of eight.
- */
-const SHARDS = {
-  'buddies-v2': { shards: 4, live: 4 },
-  'execution-adoption': { shards: 6, live: 6 },
-  'run-lease': { shards: 4, live: 4 },
-  'idle-background-delivery': { shards: 3, live: 3 },
-  'ctrl-c-adoption': { shards: 3, live: 3 },
-};
-/** Opt-in (--slow) files; none today. A file belongs here only when it is slow by nature (a real
- * agent CLI end to end), never because a wait in it could be awaited or injected instead. */
-const SLOW = [];
-
 const args = process.argv.slice(2);
-const mode = args.includes('--fast') ? 'fast' : args.includes('--slow') ? 'slow' : 'full';
-// Bare words pick files by name (`node tools/test-server.mjs expeditions run-lease`); other
-// flags go to every `node --test` (e.g. --test-name-pattern).
+// Bare words pick files by name (`node tools/test-server.mjs expedition`); flags go to every
+// `node --test` (e.g. --test-name-pattern).
 const picked = args.filter((arg) => !arg.startsWith('-'));
-const forwarded = args.filter((arg) => arg.startsWith('-') && arg !== '--fast' && arg !== '--slow');
+const forwarded = args.filter((arg) => arg.startsWith('-'));
 // Pool size leaves room for whatever else the machine is running. Every unit boots real backends
 // and fake CLIs whose wall-clock deadlines (leases, idle and runtime timers) are scaled for an idle
 // core each; on 2026-11-03 a full run at load 50+ failed units that all pass alone, because ten
@@ -57,32 +33,18 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 64) {
   throw new Error('UNLEASHD_TEST_CONCURRENCY must be an integer from 1 to 64');
 }
 
-const included = {
-  fast: (name) => fast.includes(name),
-  full: (name) => !SLOW.includes(name),
-  slow: () => true,
-}[mode];
-const names = readdirSync(new URL('../server/test/', import.meta.url))
+const all = readdirSync(new URL('../server/test/', import.meta.url))
   .filter((file) => file.endsWith('.test.ts'))
   .map((file) => file.replace('.test.ts', ''))
-  .filter(included)
-  .filter((name) => picked.length === 0 || picked.includes(name))
   .sort();
-// Longest first: the sharded files, then the rest; a long unit started last would set the wall.
-const units = [
-  ...names
-    .filter((name) => name in SHARDS)
-    .flatMap((name) =>
-      Array.from({ length: SHARDS[name].shards }, (_, i) => ({
-        name,
-        shard: `${i + 1}/${SHARDS[name].shards}`,
-      }))
-    ),
-  ...names.filter((name) => !(name in SHARDS)).map((name) => ({ name, shard: '' })),
-];
-console.log(
-  `[server tests] ${mode}: ${names.length} files as ${units.length} processes, concurrency ${concurrency}`
-);
+const unknown = picked.filter((name) => !all.includes(name));
+if (unknown.length > 0) {
+  throw new Error(`no server/test file named ${unknown.join(', ')}; have ${all.join(', ')}`);
+}
+const names = picked.length === 0 ? all : picked;
+if (names.length === 0) throw new Error('server/test has no *.test.ts files');
+const units = names.map((name) => ({ name }));
+console.log(`[server tests] ${names.length} files, concurrency ${concurrency}`);
 
 const tsx = require.resolve('tsx/cli');
 const UNIT_TIMEOUT_MS = Number(process.env.UNLEASHD_TEST_UNIT_TIMEOUT_MS ?? 600_000);
@@ -103,7 +65,7 @@ for (const signal of ['SIGINT', 'SIGTERM'])
 const results = [];
 
 function run(unit) {
-  const label = unit.shard ? `${unit.name} [${unit.shard}]` : unit.name;
+  const label = unit.name;
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'ut-'));
   // tsx keeps its transform cache at $TMPDIR/tsx-<uid>. A private TMPDIR without this link made
   // every unit, and every backend a unit boots, compile the whole server cold (a full run spent
@@ -115,14 +77,7 @@ function run(unit) {
       process.execPath,
       [tsx, '--test', ...forwarded, `server/test/${unit.name}.test.ts`],
       {
-        // Backends a unit boots never profile continuously (a test opts in by calling the
-        // monitor with its own StallProfiling); stall profiles under a temp store are noise.
-        env: {
-          ...process.env,
-          UNLEASHD_TEST_SHARD: unit.shard,
-          TMPDIR: tmp,
-          UNLEASHD_CONTINUOUS_PROFILE: '0',
-        },
+        env: { ...process.env, TMPDIR: tmp },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       }
@@ -157,32 +112,13 @@ function run(unit) {
   });
 }
 
-// Start the first queued unit whose file is under its `live` cap whenever a slot frees.
+// A pool of `concurrency` workers draining one queue.
 const queue = [...units];
-const running = new Map();
-const cap = (name) => (name in SHARDS ? SHARDS[name].live : 1);
-await new Promise((done) => {
-  const fill = () => {
-    for (
-      let i = 0;
-      i < queue.length && [...running.values()].reduce((a, b) => a + b, 0) < concurrency;
-    ) {
-      const unit = queue[i];
-      if ((running.get(unit.name) ?? 0) >= cap(unit.name)) {
-        i++;
-        continue;
-      }
-      queue.splice(i, 1);
-      running.set(unit.name, (running.get(unit.name) ?? 0) + 1);
-      void run(unit).then(() => {
-        running.set(unit.name, running.get(unit.name) - 1);
-        fill();
-      });
-    }
-    if (queue.length === 0 && [...running.values()].every((n) => n === 0)) done();
-  };
-  fill();
-});
+await Promise.all(
+  Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+    for (let unit = queue.shift(); unit; unit = queue.shift()) await run(unit);
+  })
+);
 
 const failed = results.filter((r) => !r.ok);
 const slowest = [...results].sort((a, b) => b.seconds - a.seconds).slice(0, 8);
@@ -190,7 +126,7 @@ console.log(
   `[server tests] slowest: ${slowest.map((r) => `${r.label} ${r.seconds.toFixed(1)}s`).join(', ')}`
 );
 console.log(
-  `[server tests] ${mode} wall ${((performance.now() - started) / 1000).toFixed(1)} s, ` +
+  `[server tests] wall ${((performance.now() - started) / 1000).toFixed(1)} s, ` +
     `${results.length - failed.length}/${results.length} processes passed`
 );
 if (failed.length) console.log(`[server tests] FAILED: ${failed.map((r) => r.label).join(', ')}`);

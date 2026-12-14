@@ -49,7 +49,7 @@ runs after a new backend has opened app data. Fully unattended merging and nativ
 
 Validation: `pnpm test:desktop` includes the filesystem/Git A→B publishing test,
 failed smoke and dirty-source refusal, newer-native selection, and live/dead setup
-lock tests. `server/test/upstream.test.ts` exercises the real API/crate boundary,
-merge-request deduplication and desktop handoff with a path containing spaces.
+lock tests. `server/test/upstream.test.ts` (Node era, deleted in 1f40427, not yet ported to Rust) exercised the
+real API/crate boundary, merge-request deduplication and desktop handoff with a path containing spaces.
 DMG builds and managed source builds share `tools/desktop-runtime.mjs` and the
 same isolated-store smoke boundary.

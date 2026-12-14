@@ -1,5 +1,12 @@
 # Auth — shared secret
 
+> **Cutover note (2026-12-14).** The server is now the native Rust `unleashd-server`
+> (`crates/unleashd-server`, see [AGENTS.md](../AGENTS.md) code map); the Node implementation named by
+> the `server/src/...` and `server/test/...` paths below was deleted in 1f40427. The reasoning and
+> incident history here still holds; for the code, read the Rust module named in the code map, or
+> recover the old file with `git show 1f40427^:<path>`. The Rust port is `crates/unleashd-server/src/auth.rs`;
+> `server/src/auth/*` survives only for `client/vite.config.ts`. Not yet rewritten.
+
 unleashd is a single-user personal tool, so auth is one shared secret rather
 than accounts. This doc covers what that does and does not buy you, because the
 answer depends entirely on which network path you reach the app over.
