@@ -36,6 +36,7 @@ use tokio::sync::{Notify, RwLock};
 use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use unleashd_buddies::Database;
+use unleashd_ingest::records::LegacyImport;
 use unleashd_ingest::records::store::Records;
 use unleashd_ingest::store::Reader as IngestReader;
 
@@ -45,7 +46,9 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
 
     let buddies_path = config.buddies_db.to_string_lossy().to_string();
     let buddies = Arc::new(Database::open(&buddies_path)?);
-    let records = Arc::new(Mutex::new(Records::open(&config.records_db)?));
+    let mut records = Records::open(&config.records_db)?;
+    import_legacy_records(&config, &mut records);
+    let records = Arc::new(Mutex::new(records));
 
     // Ensure ingest DB exists before opening a reader.
     let _ingest_init = unleashd_ingest::store::Writer::open(&config.ingest_db)?;
@@ -87,6 +90,64 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
         mcp_addr: Arc::new(RwLock::new(None)),
         runner_wake: Arc::new(Notify::new()),
     })))
+}
+
+/// Boot phase `records_legacy_import`: fold the Node server's `conversation-records.sqlite` into
+/// the records store once, before discovery (`load_all`) can re-list its sessions as new chats.
+/// A failure keeps the server up with the records it has and retries next boot (the meta key is
+/// written only by a finished import), so it is logged as an error, never swallowed.
+fn import_legacy_records(config: &ServerConfig, records: &mut Records) {
+    let started = std::time::Instant::now();
+    let outcome = records.import_legacy(&config.records_db, &config.legacy_records_db());
+    let detail = match &outcome {
+        Ok(LegacyImport::Imported(counts)) => {
+            for (id, reason) in &counts.rejected {
+                tracing::error!(conversation = %id, %reason, "[records] legacy record does not decode; left in the legacy file");
+            }
+            tracing::info!(
+                records = counts.records,
+                sessions = counts.sessions,
+                inputs = counts.inputs,
+                folded = counts.folded,
+                kept_existing = counts.kept_existing,
+                rejected = counts.rejected.len(),
+                backup = %counts.backup.display(),
+                "[records] imported the Node-era conversation records"
+            );
+            serde_json::json!({ "outcome": "imported", "records": counts.records, "folded": counts.folded,
+                "rejected": counts.rejected.len() })
+        }
+        Ok(LegacyImport::AlreadyImported) => serde_json::json!({ "outcome": "already_imported" }),
+        Ok(LegacyImport::Absent) => serde_json::json!({ "outcome": "absent" }),
+        Err(error) => {
+            tracing::error!(%error, "[records] legacy records import failed; retrying next boot");
+            serde_json::json!({ "outcome": "failed", "error": error.to_string() })
+        }
+    };
+    boot_phase(config, "records_legacy_import", started.elapsed(), detail);
+}
+
+/// One line in `<data dir>/observability/perf/boot.jsonl`, the shape the dev supervisor writes
+/// (tools/boot-phases.mjs) with `source: 'backend'`, joined on `UNLEASHD_BOOT_ID` when it set one.
+/// Diagnostics only: a write failure never fails a boot.
+fn boot_phase(config: &ServerConfig, phase: &str, elapsed: std::time::Duration, extra: serde_json::Value) {
+    use std::io::Write;
+    let boot_id = std::env::var("UNLEASHD_BOOT_ID").unwrap_or_else(|_| turns::boot_id().to_string());
+    let mut line = serde_json::json!({
+        "bootId": boot_id,
+        "source": "backend",
+        "phase": phase,
+        "ms": (elapsed.as_secs_f64() * 10_000.0).round() / 10.0,
+        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    if let (Some(line), serde_json::Value::Object(extra)) = (line.as_object_mut(), extra) {
+        line.extend(extra);
+    }
+    let directory = config.data_dir.join("observability").join("perf");
+    let _ = std::fs::create_dir_all(&directory).and_then(|()| {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(directory.join("boot.jsonl"))?;
+        writeln!(file, "{line}")
+    });
 }
 
 /// Build the full Axum router with the auth gate FIRST before any `/api/*`, `/ws`, or SPA route.
@@ -140,4 +201,68 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unleashd_ingest::model::Provider;
+    use unleashd_ingest::records::*;
+
+    /// Boot reads the Node-era records: a legacy done record is in the store the list is built
+    /// from, and the phase is in boot.jsonl.
+    #[tokio::test]
+    async fn boot_imports_the_node_era_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
+        std::fs::create_dir_all(&data).unwrap();
+        {
+            let mut legacy = Records::open(&data.join("conversation-records.sqlite")).unwrap();
+            let config = ConversationConfig {
+                provider: Provider::Claude,
+                model: ModelSelection::Default,
+                reasoning: ReasoningSelection::Default,
+            };
+            legacy
+                .create(
+                    NewRecord {
+                        conversation_id: "legacy-done".into(),
+                        kind: ConversationKind::Builder,
+                        session_bindings: vec![],
+                        current_session: None,
+                        working_directory: Some("/work".into()),
+                        creation: None,
+                        config,
+                        last_resolved_config: None,
+                        provenance: Provenance::User,
+                    },
+                    1_790_000_000_000,
+                )
+                .unwrap();
+            legacy.set_done("legacy-done", true, 1_790_000_000_001).unwrap();
+        }
+        let config = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            buddies_db: buddies.join("buddies-v3.sqlite"),
+            records_db: data.join("records-v1.sqlite"),
+            ingest_db: data.join("ingest-v1.sqlite"),
+            attempts_db: data.join("attempts-v1.sqlite"),
+            uploads_dir: data.join("uploads"),
+            executions_dir: data.join("executions"),
+            client_dist: None,
+            default_cwd: dir.path().to_path_buf(),
+            execution_enabled: false,
+            execution_disabled_reason: Some("test".into()),
+            data_dir: data.clone(),
+            buddies_home: buddies,
+        };
+        let state = init_state(config).await.expect("state");
+        let summaries = state.records.lock().unwrap().list_summaries().unwrap();
+        let record = summaries.iter().find(|s| s.conversation_id == "legacy-done").expect("imported");
+        assert!(record.done && record.kind == ConversationKind::Builder);
+        let boot = std::fs::read_to_string(data.join("observability/perf/boot.jsonl")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(boot.lines().next().unwrap()).unwrap();
+        assert_eq!((line["phase"].as_str(), line["outcome"].as_str()), (Some("records_legacy_import"), Some("imported")));
+    }
 }

@@ -122,6 +122,12 @@ impl ServerConfig {
         self.uploads_dir.join("channel-media").join(channel_id)
     }
 
+    /// The Node server's records store, read once by the boot import (records/legacy_import.rs)
+    /// and never written.
+    pub fn legacy_records_db(&self) -> PathBuf {
+        self.data_dir.join("conversation-records.sqlite")
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
