@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
     Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
     ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput,
-    PostKind, PostPage, PostQuery, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
+    PostKind, PostPage, PostQuery, Responding, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
     TaskQuery, TaskStatus, TaskWrite, WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
@@ -396,7 +396,11 @@ async fn workspace_create(State(s): State<AppState>, body: Bytes) -> ApiResult<R
 /// Fix-guard: the Builder opens in the named workspace's root, not the unleashd checkout.
 async fn builder_open(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let root = match parse::<BuilderBody>(&body)?.workspace_id {
-        None => None,
+        // Fix-guard: with no workspace the Builder used the process cwd, so it found no workspace
+        // when the server ran outside a registered root. It opens on the install checkout, the
+        // root upstream_status reads (Node: "stays on the install checkout"). Scoped here, not in
+        // ServerConfig::default_cwd, which also seeds every new chat's cwd.
+        None => std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map(|root| root.to_string_lossy().into_owned()),
         Some(id) => {
             let found = s.buddies_read(|st| st.list_workspaces()).await?.into_iter().find(|w| w.id == id);
             Some(found.ok_or_else(|| ApiError::not_found(format!("workspace {id}")))?.root_path)
@@ -835,15 +839,15 @@ async fn threads(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiRes
 /// "X is replying…": a running delivery replies, a queued one says why it waits.
 async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResult<Response> {
     let id = channel_id.clone();
-    let rows = s.buddies_read(move |st| st.responding(&id)).await?;
+    let rows: Vec<Responding> = s.buddies_read(move |st| st.responding(&id)).await?;
     let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
+    for r in &rows {
         let state = if r.running { "replying" } else { "queued" };
         let mut row = json!({ "channelId": channel_id, "threadRootId": r.thread_root_id, "buddyId": r.buddy_id, "startedAt": r.started_at, "state": state });
         if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
-            row["reach"] = reach_of(&s, &r).await;
+            row["reach"] = reach_of(&s, r, &rows).await;
         }
-        if let Some(waiting) = r.waiting {
+        if let Some(waiting) = &r.waiting {
             row["waiting"] = json!(waiting);
         }
         out.push(row);
@@ -856,17 +860,27 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
 /// `live_delivery`): there are no Stop/PostToolUse hooks, so `next_step`, `spawned_before_live_delivery`
 /// and the `background` activity state do not arise here. Fix-guard: reach was never sent, so a
 /// queued post lost its explanation (task_01a11af2).
-async fn reach_of(s: &AppState, r: &unleashd_buddies::types::Responding) -> Value {
-    if r.picked {
+/// As Node `reachOf` did, the queued delivery's own seat is asked first, then any running seat of
+/// the same Buddy and thread (a second seat of one thread).
+async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> Value {
+    if queued.picked {
         return json!({ "kind": "model_pick" });
     }
-    match &r.conversation_id {
-        Some(id) if s.grants.is_live(id) => match s.conversations.harness_of(id).await {
-            Some(harness) => json!({ "kind": "buddy_tool_only", "harness": harness }),
-            None => json!({ "kind": "turn_not_live" }),
-        },
-        _ => json!({ "kind": "turn_not_live" }),
+    // Collected before any await: a borrowing iterator chain held across it is not Send (axum).
+    let mut seats: Vec<String> = queued.conversation_id.iter().cloned().collect();
+    for r in rows {
+        if r.running && r.buddy_id == queued.buddy_id && r.thread_root_id == queued.thread_root_id {
+            seats.extend(r.conversation_id.iter().cloned());
+        }
     }
+    for id in &seats {
+        if s.grants.is_live(id) {
+            if let Some(harness) = s.conversations.harness_of(id).await {
+                return json!({ "kind": "buddy_tool_only", "harness": harness });
+            }
+        }
+    }
+    json!({ "kind": "turn_not_live" })
 }
 
 // ---- posts -----------------------------------------------------------------------------------
@@ -1154,9 +1168,8 @@ mod tests {
         assert!(channels_named(vec![public("eng")], "@lead -x OR").is_empty());
     }
 
-    // Guards: unknown workspace/channel ids are 404 (a stale URL rendered a ghost shell), a
-    // duplicate Buddy slug is a typed 409 (was a raw-sqlite 500), and a Builder without a
-    // workspaceId opens in the configured default cwd.
+    // Guards: unknown workspace/channel ids are 404 (a stale URL rendered a ghost shell), and a
+    // duplicate Buddy slug is a typed 409 (was a raw-sqlite 500).
     #[tokio::test]
     async fn unknown_ids_are_404_and_duplicate_slug_is_409() {
         use axum::body::Body;
@@ -1179,6 +1192,8 @@ mod tests {
             "/api/buddies/workspaces/project_nope/inbox",
             "/api/buddies/workspaces/project_nope/threads",
             "/api/buddies/workspaces/project_nope/tasks",
+            "/api/buddies/workspaces/project_nope/search?q=x",
+            "/api/buddies/workspaces/project_nope/channels?archived=1",
             "/api/buddies/channels/nope/posts",
         ] {
             assert_eq!(call("GET", uri.into(), Value::Null).await.0, StatusCode::NOT_FOUND, "{uri}");
@@ -1193,5 +1208,37 @@ mod tests {
         assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("slug_taken")), "{body}");
         let (status, _) = call("GET", format!("/api/buddies/workspaces/{id}/channels"), Value::Null).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    // Guard: a delivery queued behind a live turn says what reaches it (task_01a11af2); reach was
+    // never sent after the Rust cutover, so every queued post read the generic fallback.
+    #[tokio::test]
+    async fn reach_names_the_live_seat_harness_or_model_pick() {
+        use crate::buddies_mcp::TurnGrantRole;
+        let (_dir, state) = crate::buddies_mcp::tests::test_state().await;
+        let live = state.conversations.create_builder_conversation(None).await.unwrap();
+        let row = |conversation: Option<&str>, running: bool, picked: bool| Responding {
+            waiting: (!running).then_some(RunWaiting::ConversationBusy),
+            buddy_id: "b".into(),
+            thread_root_id: "t".into(),
+            started_at: String::new(),
+            running,
+            conversation_id: conversation.map(String::from),
+            picked,
+        };
+        let queued = row(None, false, false);
+        let seat = row(Some(&live), true, false);
+        assert_eq!(reach_of(&state, &queued, &[seat.clone()]).await, json!({ "kind": "turn_not_live" }));
+        state.grants.issue(TurnGrantRole::Buddy {
+            buddy_id: "b".into(),
+            workspace_id: "w".into(),
+            conversation_id: live.clone(),
+            run_id: None,
+            subscribes_self: true,
+        });
+        // The queued row is unbound; the running seat of the same thread holds the live turn.
+        let rows = [queued.clone(), seat];
+        assert_eq!(reach_of(&state, &queued, &rows).await, json!({ "kind": "buddy_tool_only", "harness": "claude" }));
+        assert_eq!(reach_of(&state, &row(Some(&live), false, true), &rows).await, json!({ "kind": "model_pick" }));
     }
 }
