@@ -699,21 +699,21 @@ fn usage_report(reader: &IngestReader, days: i64, now: f64) -> ApiResult<Value> 
     let since = now - days as f64 * DAY_MS;
     let (sessions, codex_raw) = sessions_in(reader, since, None)?;
 
-    // One range query per UTC day that has usage (the `day` grouping names them).
-    let mut daily = Vec::new();
-    for group in reader.usage(&UsageQuery { since, until: None, group_by: UsageGroupBy::Day })?.groups {
-        let UsageKey::Day { day } = group.key else { continue };
-        let Some(start) = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|t| t.and_utc().timestamp_millis() as f64)
-        else {
-            continue;
-        };
-        let (in_day, _) = sessions_in(reader, start.max(since), Some(start + DAY_MS))?;
-        let (input, output, cost, count) = totals(&in_day);
-        daily.push(json!({ "date": day, "inputTokens": input, "outputTokens": output, "costUsd": cost, "sessions": count }));
+    // Fix-guard: one DaySession scan buckets every (day, session) group; this was one Session
+    // scan per day (~34 scans, 0.3-1.7 s, all under the shared reader mutex).
+    let mut by_day: std::collections::BTreeMap<String, (u64, u64, f64, usize)> = std::collections::BTreeMap::new();
+    for group in reader.usage(&UsageQuery { since, until: None, group_by: UsageGroupBy::DaySession })?.groups {
+        let UsageKey::DaySession { day, provider } = group.key.clone() else { continue };
+        let entry = by_day.entry(day).or_default();
+        entry.0 += group.input as u64;
+        entry.1 += group.output as u64;
+        entry.2 += estimate_usd(provider, &group);
+        entry.3 += 1;
     }
+    let mut daily: Vec<Value> = by_day
+        .into_iter()
+        .map(|(day, (input, output, cost, count))| json!({ "date": day, "inputTokens": input, "outputTokens": output, "costUsd": cost, "sessions": count }))
+        .collect();
     daily.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
 
     // Top 20 by cost, plus each provider's top session so every provider tab has a row.
@@ -760,9 +760,10 @@ struct UsageParams {
 async fn usage(State(state): State<AppState>, Query(params): Query<UsageParams>) -> ApiResult<Json<Value>> {
     let days = params.days.and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != 0).unwrap_or(30).clamp(1, 365);
     let now = chrono::Utc::now().timestamp_millis() as f64;
-    let reader = state.ingest_reader.clone();
-    let report =
-        tokio::task::spawn_blocking(move || -> ApiResult<Value> { usage_report(&*reader.lock().map_err(poisoned)?, days, now) }).await??;
+    // Its own read-only connection (SQLite WAL readers run concurrently): the report no longer
+    // holds `ingest_reader`, which every transcript page, search and file route shares.
+    let db = state.config.ingest_db.clone();
+    let report = tokio::task::spawn_blocking(move || -> ApiResult<Value> { usage_report(&IngestReader::open(&db)?, days, now) }).await??;
     Ok(Json(report))
 }
 

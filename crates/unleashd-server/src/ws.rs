@@ -77,12 +77,37 @@ async fn hello(state: &AppState) -> String {
     frame.to_string()
 }
 
+/// A hello at or above this size goes out gzipped as ONE binary frame (the client inflates it with
+/// `DecompressionStream`). Fix-guard: axum's tungstenite has no permessage-deflate, so the 729 KB
+/// hello was sent raw on every connect (the Node server deflated it to ~180 KB); gzip is 4.8x
+/// smaller on it. Guard: `ws::tests::big_hello_is_gzipped`.
+const GZIP_FRAME_MIN_BYTES: usize = 16 * 1024;
+
+fn gzip_if_big(text: String) -> Message {
+    use std::io::Write;
+    if text.len() < GZIP_FRAME_MIN_BYTES {
+        return Message::Text(text.into());
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    match encoder.write_all(text.as_bytes()).and_then(|()| encoder.finish()) {
+        Ok(bytes) => Message::Binary(bytes.into()),
+        Err(_) => Message::Text(text.into()),
+    }
+}
+
+async fn hello_message(text: String) -> Message {
+    tokio::task::spawn_blocking(move || gzip_if_big(text)).await.unwrap_or_else(|_| Message::Text(String::new().into()))
+}
+
 async fn session(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     // Subscribe before `hello` is built, so no change between the two is lost.
     let mut bus = state.events.subscribe_ws();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let _ = out_tx.send(hello(&state).await);
+    // The hello goes first, straight to the sink, so a bus frame can never overtake it.
+    if sink.send(hello_message(hello(&state).await).await).await.is_err() {
+        return;
+    }
     let writer = tokio::spawn(async move {
         loop {
             let text = tokio::select! {
@@ -201,6 +226,7 @@ pub fn router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use super::*;
 
     fn parse(value: Value) -> ClientMessage {
@@ -259,5 +285,16 @@ mod tests {
                 "t": "rejected", "conversationId": "c1", "error": { "code": "conversation_not_found", "message": "gone" },
             }})
         );
+    }
+
+    #[test]
+    fn big_hello_is_gzipped() {
+        let text = format!("{{\"rows\":\"{}\"}}", "x".repeat(100_000));
+        let Message::Binary(bytes) = gzip_if_big(text.clone()) else { panic!("big frame stays text") };
+        assert!(bytes.len() < text.len() / 10);
+        let mut back = String::new();
+        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut back).unwrap();
+        assert_eq!(back, text);
+        assert!(matches!(gzip_if_big("{}".into()), Message::Text(_)));
     }
 }

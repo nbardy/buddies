@@ -7,7 +7,7 @@ use common::*;
 use serde_json::{Value, json};
 use std::path::Path;
 use unleashd_ingest::engine::Engine;
-use unleashd_ingest::model::{Format, Root, UsageGroupBy, UsageKey, UsageQuery};
+use unleashd_ingest::model::{Format, Provider, Root, UsageGroupBy, UsageKey, UsageQuery};
 use unleashd_ingest::store::Reader;
 
 const T0: f64 = 1_788_000_000_000.0; // 2026-08-29T10:40:00Z
@@ -65,6 +65,19 @@ fn claude_turns_count_each_request_once_and_the_meter_skips_sidechains() {
     let second_day = reader.usage(&UsageQuery { since: T0 + 1.0, until: None, group_by: UsageGroupBy::Day }).unwrap();
     let [d] = second_day.groups.as_slice() else { panic!("{second_day:?}") };
     assert_eq!((&d.key, d.turns, d.input + d.output), (&UsageKey::Day { day: "2026-08-30".into() }, 2, 12.0));
+
+    // One group per (day, session): the daily report's single scan, replacing a Session query per day.
+    let by_day_session = reader.usage(&UsageQuery { since: 0.0, until: None, group_by: UsageGroupBy::DaySession }).unwrap();
+    let mut days: Vec<_> = by_day_session
+        .groups
+        .iter()
+        .map(|g| match &g.key {
+            UsageKey::DaySession { day, provider } => (day.clone(), *provider, g.turns, g.sessions),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    days.sort();
+    assert_eq!(days, vec![("2026-08-29".into(), Provider::Claude, 1, 1), ("2026-08-30".into(), Provider::Claude, 2, 1)]);
 
     let context = reader.latest_context("s1").unwrap().unwrap();
     assert_eq!(context.context_tokens, 3.0 + 900.0);
@@ -174,8 +187,12 @@ fn a_codex_sub_agent_rollout_is_its_own_usage_group_naming_its_parent() {
         token_count(T0 + 1.0, 1000, 800, 50, 1000),
     ]);
     let child = jsonl(&[
-        codex(T0, "session_meta", json!({ "id": "k1", "cwd": "/w",
-            "source": { "subagent": { "thread_spawn": { "parent_thread_id": "p1", "depth": 1 } } } })),
+        codex(
+            T0,
+            "session_meta",
+            json!({ "id": "k1", "cwd": "/w",
+            "source": { "subagent": { "thread_spawn": { "parent_thread_id": "p1", "depth": 1 } } } }),
+        ),
         codex(T0, "turn_context", json!({ "cwd": "/w", "model": "gpt-6.1-sol" })),
         codex(T0, "event_msg", json!({ "type": "user_message", "message": "probe" })),
         token_count(T0 + 2.0, 13_258, 0, 5, 13_258),

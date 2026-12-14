@@ -219,7 +219,10 @@ pub struct SessionRow {
 }
 
 // How `usage()` groups turns.
-str_enum!(UsageGroupBy { Session = "session", Day = "day", Model = "model" });
+// `DaySession` is one group per (UTC day, transcript source): a daily report needs each session's
+// share of each day (cost is priced per session), which `Day` loses and a per-day `Session` query
+// re-scans for (`/api/usage` ran ~34 scans for one report).
+str_enum!(UsageGroupBy { Session = "session", Day = "day", DaySession = "daySession", Model = "model" });
 
 /// A usage query: turns whose transcript time is in `[since, until)` (epoch ms). `since` is
 /// required: every query is a range on the turn-time index, never a scan of all turns.
@@ -250,6 +253,11 @@ pub enum UsageKey {
     /// A UTC calendar day, `YYYY-MM-DD` (what `toISOString().slice(0, 10)` gave).
     Day {
         day: String,
+    },
+    /// One session's turns on one UTC day (`UsageGroupBy::DaySession`).
+    DaySession {
+        day: String,
+        provider: Provider,
     },
     Model {
         provider: Provider,

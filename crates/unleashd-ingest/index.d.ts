@@ -519,7 +519,7 @@ export interface UsageGroup {
   lastAt: number
 }
 
-export type UsageGroupBy = 'session' | 'day' | 'model'
+export type UsageGroupBy = 'session' | 'day' | 'daySession' | 'model'
 
 /** What one usage group is. */
 export type UsageKey =
@@ -530,6 +530,7 @@ export type UsageKey =
      */
   parentSessionId?: string }
   | { t: 'day'; day: string }
+  | { t: 'daySession'; day: string; provider: Provider }
   | { t: 'model'; provider: Provider; model?: string }
 
 /**

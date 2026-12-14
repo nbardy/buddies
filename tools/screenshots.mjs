@@ -35,6 +35,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { WS_PATH } from '@unleashd/shared';
 import { inspectChannelModelPicker } from './lib/channel-model-picker.mjs';
 import { inspectChannelStarLayout } from './lib/channel-star-layout.mjs';
@@ -236,8 +237,15 @@ async function discoverConversation(baseUrl, token) {
     const timer = setTimeout(() => reject(new Error(`No hello from ${wsUrl} in 30s`)), 30_000);
     const seen = new Map();
     socket.addEventListener('error', () => reject(new Error(`WebSocket ${wsUrl} failed`)));
+    // A big hello is one gzipped binary frame (crates/unleashd-server/src/ws.rs `gzip_if_big`);
+    // inflating synchronously keeps it ordered before the text frames behind it.
+    socket.binaryType = 'arraybuffer';
     socket.addEventListener('message', (event) => {
-      const message = JSON.parse(event.data);
+      const raw =
+        typeof event.data === 'string'
+          ? event.data
+          : gunzipSync(Buffer.from(event.data)).toString();
+      const message = JSON.parse(raw);
       if (message.type === 'hello' || message.type === 'rows') {
         for (const row of message.rows) seen.set(row.id, row);
       }
