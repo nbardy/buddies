@@ -697,6 +697,24 @@ fn merged_window(
     Ok((after, total, window.into_iter().take(limit as usize).map(|(_, message)| message).collect()))
 }
 
+/// How many transcript lines `catch_up` looks past a note's anchor for ones stamped before it.
+const NOTE_CATCH_UP: u32 = 32;
+
+/// Move each note past transcript messages stamped no later than it. A note is written at settle,
+/// when the watcher may not yet have ingested the failed turn's last lines (or committed a new
+/// session's binding), so its stored anchor can fall short and a reload showed the error above the
+/// turn it ended. Lines written after the note (the next turn) are stamped later, so they never
+/// move it: a seq once shown stays. `after(anchor)` returns the `at` of the transcript messages at
+/// and after `anchor`, at most `NOTE_CATCH_UP` of them.
+/// Fix-guard: tests::a_note_follows_lines_of_its_turn_ingested_after_it.
+fn catch_up(notes: &mut [ConversationNote], total: u32, after: impl Fn(u32) -> ApiResult<Vec<Option<f64>>>) -> ApiResult<()> {
+    for note in notes.iter_mut().filter(|n| n.anchor < total) {
+        let earlier = after(note.anchor)?.into_iter().take_while(|at| at.is_some_and(|at| at <= note.at_ms as f64)).count();
+        note.anchor += earlier as u32;
+    }
+    Ok(())
+}
+
 /// Recover a poisoned lock: every guarded value here is a cache or a connection whose open
 /// transaction rolled back when the panicking holder unwound.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1024,8 +1042,14 @@ impl Core {
                     }
                 }
             };
-            let notes = records.list_notes(&id)?;
+            let mut notes = records.list_notes(&id)?;
             let total = transcript(-1, 0)?.0;
+            if !notes.is_empty() && !prefixes.is_empty() {
+                catch_up(&mut notes, total, |anchor| {
+                    let page = reader.merged_page(&prefixes, i64::from(anchor) - 1, NOTE_CATCH_UP)?;
+                    Ok(page.messages.iter().map(|m| m.at).collect())
+                })?;
+            }
             let (after_seq, total, messages) = merged_window(&notes, total, at, limit, |after, n| Ok(transcript(after, n)?.1))?;
             Ok(Some(json!({ "epoch": epoch, "total": total, "afterSeq": after_seq, "messages": messages })))
         })
@@ -2091,6 +2115,22 @@ mod tests {
         let none = |_: i64, _: u32| -> ApiResult<Vec<Value>> { Ok(Vec::new()) };
         let (_, total, messages) = merged_window(&[note(0, "only")], 0, PageAt::After(-1), 50, none).unwrap();
         assert_eq!((total, messages.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_note_follows_lines_of_its_turn_ingested_after_it() {
+        // Written at t=100 when 2 lines were ingested; the turn's last line (t=90) landed later,
+        // then the next turn's (t=200). The note sits after t=90 and before t=200.
+        let stamps = [Some(10.0), Some(20.0), Some(90.0), Some(200.0)];
+        let after = |anchor: u32| -> ApiResult<Vec<Option<f64>>> { Ok(stamps[anchor as usize..].to_vec()) };
+        let mut notes = [ConversationNote { at_ms: 100, ..note(2, "failed") }];
+        catch_up(&mut notes, 4, after).unwrap();
+        assert_eq!(notes[0].anchor, 3);
+        // An unstamped line stops it: no guess about where it belongs.
+        let unstamped = |_: u32| -> ApiResult<Vec<Option<f64>>> { Ok(vec![None, Some(1.0)]) };
+        let mut notes = [ConversationNote { at_ms: 100, ..note(0, "failed") }];
+        catch_up(&mut notes, 2, unstamped).unwrap();
+        assert_eq!(notes[0].anchor, 0);
     }
 
     #[tokio::test]
