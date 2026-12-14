@@ -596,7 +596,7 @@ test('channel reply status recovery keeps one failure per trigger and removes it
   assert.deepEqual(ids([answer, other, second, first]), ['c', 'd']);
 });
 
-test('unknown DM id: loader until the list loads, then "not found" instead of a forever spinner', async () => {
+test('unknown DM id: loader until the list loads and a grace passes, then "not found" instead of a forever spinner', async () => {
   await seed();
   const previous = jotaiStore.get(connectionAtom);
   try {
@@ -609,9 +609,18 @@ test('unknown DM id: loader until the list loads, then "not found" instead of a 
       socket: { tag: 'closed' },
       server: { tag: 'v3', defaultCwd: '/', loadComplete: true },
     });
-    const html = desktop('dm_unknown');
-    assert.match(html, /Conversation not found/);
-    assert.doesNotMatch(html, /Opening DM/);
+    // Just loaded: a freshly created DM's row may still be in flight on the socket.
+    assert.match(desktop('dm_unknown'), /Opening DM/);
+    const realNow = Date.now;
+    const start = realNow();
+    Date.now = () => start + 10_000;
+    try {
+      const html = desktop('dm_unknown');
+      assert.match(html, /Conversation not found/);
+      assert.doesNotMatch(html, /Opening DM/);
+    } finally {
+      Date.now = realNow;
+    }
   } finally {
     jotaiStore.set(connectionAtom, previous);
   }

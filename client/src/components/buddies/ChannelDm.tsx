@@ -112,6 +112,15 @@ const saveBuddyDefault = (buddyId: string, { provider, model, reasoning }: Conve
 
 type Buddy = { buddyId: string; name: string; role: string; linkPath: string };
 
+const DM_ROW_GRACE_MS = 5_000;
+/** When each DM id was first seen missing from a loaded list; module scope so remounts keep it. */
+const dmMissingSince = new Map<string, number>();
+const markMissing = (conversationId: string): number => {
+  const since = dmMissingSince.get(conversationId) ?? Date.now();
+  dmMissingSince.set(conversationId, since);
+  return since;
+};
+
 /** Buddy DMs and Builder setup chats both open inside Channels, on either shell. */
 export function ChannelDmRoute(props: {
   conversationId: string;
@@ -132,8 +141,20 @@ export function ChannelDmRoute(props: {
   const listLoaded = loadCompleteOf(useAtomValue(connectionAtom).server);
   const buddy = rowBuddy(row);
   // Fix-guard: an id absent from a fully loaded list (a channel id in ?dm=, a deleted chat)
-  // spun on "Opening DM…" forever. Guard: channel-dm.test.tsx "unknown DM id".
-  if (row === null && listLoaded) {
+  // spun on "Opening DM…" forever. But a DM created over HTTP (builder.open, a new direct chat)
+  // is navigated to before its row patch arrives on the socket, so "not found" waits out a grace
+  // instead of flashing a role=alert on every create. Guard: channel-dm.test.tsx "unknown DM id".
+  const missing = row === null && listLoaded;
+  const missingSince = missing ? markMissing(conversationId) : null;
+  const [, wake] = useState(0);
+  useEffect(() => {
+    if (missingSince === null) return;
+    const left = missingSince + DM_ROW_GRACE_MS - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(() => wake((n) => n + 1), left);
+    return () => clearTimeout(timer);
+  }, [missingSince]);
+  if (missingSince !== null && Date.now() - missingSince >= DM_ROW_GRACE_MS) {
     return (
       <div className="empty-state ui-muted" role="alert">
         <p>Conversation not found.</p>
