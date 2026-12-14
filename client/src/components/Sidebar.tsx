@@ -70,6 +70,11 @@ function SidebarBuddyIcon() {
 
 const DEFAULT_START: DirectoryStart = { t: 'default' };
 
+// Fix-guard (perf audit 2026-12-14): every folder group with a conversation in the last 7 days was
+// mounted (hundreds of throwaway worktree dirs, ~17K DOM nodes). Newest groups first; the rest
+// sit behind a button. Guard: client/test/sidebar-folder-window.test.tsx.
+export const VISIBLE_FOLDER_GROUPS = 30;
+
 export function Sidebar() {
   const { recent: recentGroups, olderIds } = useAtomValue(listField('folders'));
   const pendingCreations = pendingCreatesOf(useAtomValue(commandsAtom));
@@ -112,6 +117,7 @@ export function Sidebar() {
       if (!next.delete(key)) next.add(key);
       return next;
     });
+  const [showAllFolders, setShowAllFolders] = useState(false);
   const listScroll = useScrollActivity();
   const navigate = useNavigate();
   const location = useLocation();
@@ -561,89 +567,104 @@ export function Sidebar() {
         </div>
         {recentGroups.length > 0 && (
           <div className="sidebar-section">
-            {recentGroups.map((group) => {
-              const isCollapsed = collapsedSet.has(group.directory);
-              const dirDisplay = shortenHomePath(group.directory);
-              const projectColor = getProjectColor(group.directory);
-              const runningCount = runningCountByFolder.get(group.directory) ?? 0;
-              // Done rows are already out; the group keeps its position.
-              const activeConvs = group.activeIds;
+            {(showAllFolders ? recentGroups : recentGroups.slice(0, VISIBLE_FOLDER_GROUPS)).map(
+              (group) => {
+                const isCollapsed = collapsedSet.has(group.directory);
+                const dirDisplay = shortenHomePath(group.directory);
+                const projectColor = getProjectColor(group.directory);
+                const runningCount = runningCountByFolder.get(group.directory) ?? 0;
+                // Done rows are already out; the group keeps its position.
+                const activeConvs = group.activeIds;
 
-              return (
-                <div key={group.directory} className="folder-group">
-                  <div
-                    className="folder-group-header ui-control ui-row sidebar-project-divider"
-                    onClick={() => toggleGalleryCollapsed(group.directory)}
-                    style={{ borderLeftColor: projectColor }}
-                  >
-                    <SidebarFolderIcon />
-                    <span className="folder-group-name ui-truncate" title={group.directory}>
-                      {dirDisplay}
-                    </span>
-                    <span className="sidebar-project-rule" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="folder-group-add-btn ui-control ui-row"
-                      aria-label={`Search in ${dirDisplay}`}
-                      title={`Search in ${dirDisplay}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSearchFilterDir(group.directory);
-                        setShowSearch(true);
-                      }}
+                return (
+                  <div key={group.directory} className="folder-group">
+                    <div
+                      className="folder-group-header ui-control ui-row sidebar-project-divider"
+                      onClick={() => toggleGalleryCollapsed(group.directory)}
+                      style={{ borderLeftColor: projectColor }}
                     >
-                      <svg
-                        role="img"
-                        aria-hidden="true"
-                        width="10"
-                        height="10"
-                        viewBox="0 0 16 16"
-                        fill="none"
+                      <SidebarFolderIcon />
+                      <span className="folder-group-name ui-truncate" title={group.directory}>
+                        {dirDisplay}
+                      </span>
+                      <span className="sidebar-project-rule" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className="folder-group-add-btn ui-control ui-row"
+                        aria-label={`Search in ${dirDisplay}`}
+                        title={`Search in ${dirDisplay}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSearchFilterDir(group.directory);
+                          setShowSearch(true);
+                        }}
                       >
-                        <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
-                        <line
-                          x1="11"
-                          y1="11"
-                          x2="14.5"
-                          y2="14.5"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
+                        <svg
+                          role="img"
+                          aria-hidden="true"
+                          width="10"
+                          height="10"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                        >
+                          <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
+                          <line
+                            x1="11"
+                            y1="11"
+                            x2="14.5"
+                            y2="14.5"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="folder-group-add-btn ui-control ui-row"
+                        title={`New conversation in ${dirDisplay}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPicker({ t: 'chosen', path: group.directory });
+                        }}
+                      >
+                        +
+                      </button>
+                      <FolderRunningStatus count={runningCount} />
+                      <span className="folder-group-count ui-muted">
+                        {activeConvs.length || ''}
+                      </span>
+                    </div>
+                    {!isCollapsed &&
+                      (activeConvs.length > 0 ? (
+                        <SidebarRows
+                          ids={activeConvs}
+                          expanded={expanded.has(group.directory)}
+                          onToggle={() => toggleExpanded(group.directory)}
+                          activeId={activeConversationId}
+                          folder="hidden"
+                          onDone={onDone}
                         />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      className="folder-group-add-btn ui-control ui-row"
-                      title={`New conversation in ${dirDisplay}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPicker({ t: 'chosen', path: group.directory });
-                      }}
-                    >
-                      +
-                    </button>
-                    <FolderRunningStatus count={runningCount} />
-                    <span className="folder-group-count ui-muted">{activeConvs.length || ''}</span>
+                      ) : (
+                        <div className="folder-group-all-done ui-muted">
+                          All conversations marked done
+                        </div>
+                      ))}
                   </div>
-                  {!isCollapsed &&
-                    (activeConvs.length > 0 ? (
-                      <SidebarRows
-                        ids={activeConvs}
-                        expanded={expanded.has(group.directory)}
-                        onToggle={() => toggleExpanded(group.directory)}
-                        activeId={activeConversationId}
-                        folder="hidden"
-                        onDone={onDone}
-                      />
-                    ) : (
-                      <div className="folder-group-all-done ui-muted">
-                        All conversations marked done
-                      </div>
-                    ))}
-                </div>
-              );
-            })}
+                );
+              }
+            )}
+            {recentGroups.length > VISIBLE_FOLDER_GROUPS && (
+              <button
+                type="button"
+                className="show-more-btn ui-muted"
+                onClick={() => setShowAllFolders((all) => !all)}
+              >
+                {showAllFolders
+                  ? 'show fewer folders'
+                  : `show ${recentGroups.length - VISIBLE_FOLDER_GROUPS} more folders`}
+              </button>
+            )}
           </div>
         )}
 

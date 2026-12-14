@@ -69,9 +69,15 @@ interface MessageContentProps {
   markdown: MarkdownRenderer;
 }
 
+/** The text the markdown pipeline will see, to decide which plugins to load. */
+function messageText(msg: Message): string {
+  if (msg.body.t === 'text') return msg.body.text;
+  return msg.body.parts.map((part) => (part.t === 'text' ? part.text : '')).join('\n');
+}
+
 const MessageContent = memo(
   function MessageContent({ msg, workingDirectory, markdown }: MessageContentProps) {
-    const pipeline = useMarkdownPipeline(CHAT_MARKDOWN);
+    const pipeline = useMarkdownPipeline(CHAT_MARKDOWN, messageText(msg));
     const mdComponents = useMemo(
       () => makeMarkdownComponents(workingDirectory),
       [workingDirectory]

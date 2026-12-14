@@ -92,9 +92,23 @@ export function railChannels(inbox: Inbox | null) {
   };
 }
 
-/** Warm every rail channel's newest page at idle, so a first switch renders from cache. */
+// Fix-guard (perf audit 2026-12-14): warming every rail channel at idle was 16 feed requests on a
+// cold channel page (134 KB gz). Only what the owner is likely to switch to next is warmed; any
+// other channel loads on first open. Guard: client/test/warm-channels.test.ts.
+const WARM_RECENT = 5;
+const WARM_MAX = 8;
+
+/** Unread channels, then the first rail entries (the rail is activity-ordered), capped. */
+export function channelsToWarm(entries: readonly ChannelUnread[]): string[] {
+  const unread = entries.filter((entry) => entry.unread > 0);
+  const recent = entries.slice(0, WARM_RECENT);
+  const ids = new Set([...unread, ...recent].map((entry) => entry.channel.id));
+  return [...ids].slice(0, WARM_MAX);
+}
+
+/** Warm the likely next channels' newest page at idle, so a first switch renders from cache. */
 export function useWarmChannelPosts(entries: readonly ChannelUnread[]): void {
-  const ids = entries.map((entry) => entry.channel.id).join('\n');
+  const ids = channelsToWarm(entries).join('\n');
   useEffect(() => {
     if (ids) warmResources(ids.split('\n').map((id) => latestResource(channelFeed(id))));
   }, [ids]);

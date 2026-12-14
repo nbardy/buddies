@@ -2,7 +2,6 @@ import type {
   ConversationDetail,
   ConversationRow,
   Message,
-  MessagePage,
   RowPatch,
   ServerMessage,
 } from '@unleashd/shared';
@@ -188,19 +187,28 @@ async function readMessagesAfter(
   id: string,
   afterSeq: number
 ): Promise<{ epoch: number; messages: Message[] }> {
-  let first: MessagePage | null = null;
-  const messages: Message[] = [];
-  let cursor = afterSeq;
-  while (true) {
-    const page = await fetchJson(messagesUrl(id, cursor), MessagePageSchema);
-    if (first && page.epoch !== first.epoch) return readMessagesAfter(id, -1);
-    first ??= page;
-    messages.push(...page.messages);
-    cursor += page.messages.length;
-    if (page.messages.length === 0 || cursor + 1 >= page.total) {
-      return { epoch: page.epoch, messages };
-    }
+  // Fix-guard (perf audit 2026-12-14): pages were awaited one after another (10 round trips,
+  // ~1.2 s for 4877 messages). The first page names `total`, so every later page is requested at
+  // once. Guard: client/test/read-messages-parallel.test.ts.
+  const first = await fetchJson(messagesUrl(id, afterSeq), MessagePageSchema);
+  const messages: Message[] = [...first.messages];
+  if (first.messages.length === 0) return { epoch: first.epoch, messages };
+  const cursors: number[] = [];
+  for (
+    let cursor = afterSeq + first.messages.length;
+    cursor + 1 < first.total;
+    cursor += MESSAGE_PAGE_LIMIT
+  ) {
+    cursors.push(cursor);
   }
+  const rest = await Promise.all(
+    cursors.map((cursor) => fetchJson(messagesUrl(id, cursor), MessagePageSchema))
+  );
+  for (const page of rest) {
+    if (page.epoch !== first.epoch) return readMessagesAfter(id, -1);
+    messages.push(...page.messages);
+  }
+  return { epoch: first.epoch, messages };
 }
 
 /** The whole history, tagged with the `rewritten` generation it was read under. */

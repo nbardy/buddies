@@ -386,7 +386,7 @@ function MarkdownFileCopy({ src }: { src: string }) {
 
 function MarkdownFile({ src }: { src: string }) {
   const file = useFileText(src);
-  const pipeline = useMarkdownPipeline(CHANNEL_MARKDOWN);
+  const pipeline = useMarkdownPipeline(CHANNEL_MARKDOWN, file.data ?? '');
   return (
     <>
       {(file.kind === 'failed' || file.kind === 'stale') && (
@@ -538,7 +538,10 @@ export const ChannelMarkdown = memo(function ChannelMarkdown({
   );
   const openTask = openTaskId === null ? undefined : tasks.get(openTaskId);
   const parts = useMemo(() => channelParts(body), [body]);
-  const pipeline = useMarkdownPipeline(CHANNEL_MARKDOWN);
+  const pipeline = useMarkdownPipeline(
+    CHANNEL_MARKDOWN,
+    parts.map((part) => (part.t === 'text' ? part.text : '')).join('\n')
+  );
   const markdown = (text: string, key?: number) => (
     <Fragment key={key}>
       {renderMarkdownCached(pipeline, normalizeLatexDelimiters(text), CHANNEL_COMPONENTS)}
