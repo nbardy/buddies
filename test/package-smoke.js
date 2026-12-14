@@ -13,11 +13,18 @@ const path = require('node:path');
 const ROOT = path.join(__dirname, '..');
 
 async function main() {
-  const { rustServerBinary } = await import(path.join(ROOT, 'tools', 'ensure-rust-server.mjs'));
   const { smokeServer } = await import(path.join(ROOT, 'tools', 'lib', 'server-smoke.mjs'));
-  const binary = rustServerBinary(ROOT, { release: true });
+  // The binary the package SHIPS (package.json `files`, bin/unleashd.js), not wherever
+  // CARGO_TARGET_DIR put this build: a redirected build left the packed path empty and still passed.
+  const binary = path.join(ROOT, 'crates', 'target', 'release', 'unleashd-server');
+  const files = require(path.join(ROOT, 'package.json')).files;
+  if (!files.includes(path.relative(ROOT, binary))) {
+    throw new Error(`package.json files does not ship ${path.relative(ROOT, binary)}`);
+  }
   const clientDist = path.join(ROOT, 'client', 'dist');
-  if (!fs.existsSync(binary)) throw new Error(`${binary} missing: pnpm build`);
+  if (!fs.existsSync(binary)) {
+    throw new Error(`${binary} missing: pnpm build (with CARGO_TARGET_DIR unset)`);
+  }
   if (!fs.existsSync(path.join(clientDist, 'index.html'))) throw new Error('client/dist missing');
   await smokeServer({ binary, clientDist, cwd: ROOT });
 }

@@ -95,7 +95,7 @@ client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in
   view's device tweak is a colocated `[data-device="mobile"] .x` rule.
   Gates: `bash tools/check-client-invariants.sh`.
 - One WS bridge (`App.tsx`), one `handleMessage` spine — never a second.
-- Auth gate stays FIRST in the axum router (layer order in `http_core.rs`) and the WS upgrade
+- Auth gate stays FIRST in the axum router (`build_router` in `crates/unleashd-server/src/lib.rs`) and the WS upgrade
   goes through the same gate. The Node-era incident: `new WebSocketServer({ server })` accepted every
   upgrade before app code ran and republished the whole command channel.
   Same for the Vite dev server: Connect middleware never sees `upgrade`, so
@@ -670,8 +670,9 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   conversation's kind is ONE stored value (`record.kind`: chat | buddy | builder
   | worker); never derive identity from transcript text. Node-era guard
   `server/test/wire-v3.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
-- The wire is compressed: WS permessage-deflate (the 2.4 MB `init` goes out
-  as ~180 KB) and tower-http compression after the auth gate for HTTP.
+- HTTP is gzip-compressed (tower-http `CompressionLayer` in `build_router`). The Rust WS has NO
+  permessage-deflate (the Node server's did: its 2.4 MB `init` went out as ~180 KB), so keep WS
+  frames small (patches, not snapshots).
   A new streaming route (SSE, chunked `res.write`) must flush after
   each write or compression buffers it. Hashed `client/dist/assets/*` are
   `immutable`; everything else served statically is `no-cache`. Node-era guards

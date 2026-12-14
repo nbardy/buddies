@@ -11,13 +11,13 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 
 async function main() {
-  const { ensureRustServer, rustServerBinary } = await import(
-    path.join(root, 'tools', 'ensure-rust-server.mjs')
-  );
+  const { ensureRustServer } = await import(path.join(root, 'tools', 'ensure-rust-server.mjs'));
   const inCheckout = fs.existsSync(path.join(root, 'crates', 'Cargo.toml'));
+  // A package ships the binary at the `files` path in package.json; never resolve it through
+  // CARGO_TARGET_DIR there, or a user who exports it for their own Rust work gets "not found".
   const binary = inCheckout
     ? ensureRustServer(root, { release: true })
-    : rustServerBinary(root, { release: true });
+    : path.join(root, 'crates', 'target', 'release', 'unleashd-server');
   if (!fs.existsSync(binary)) {
     console.error(`unleashd-server binary not found at ${binary}. Run \`pnpm build\`.`);
     process.exit(1);
