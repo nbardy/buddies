@@ -9,6 +9,7 @@
 
 use crate::buddies_mcp::TurnGrantRole;
 use crate::catalog;
+use crate::context_meter;
 use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
@@ -221,6 +222,22 @@ fn wire_message(message: &Message) -> Value {
     out
 }
 
+/// Characters a message body adds to the provider's context (typed tool payloads included).
+fn body_chars(body: &Value) -> usize {
+    match body["t"].as_str() {
+        Some("text") => body["text"].as_str().map_or(0, |t| t.chars().count()),
+        _ => body["parts"].as_array().map_or(0, |parts| {
+            parts
+                .iter()
+                .map(|p| match (p["t"].as_str(), p["text"].as_str()) {
+                    (Some("text"), Some(text)) => text.chars().count(),
+                    _ => p.to_string().chars().count(),
+                })
+                .sum()
+        }),
+    }
+}
+
 // ── The list join ────────────────────────────────────────────────────────────
 
 fn first_text<'a>(options: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
@@ -275,7 +292,9 @@ fn listing(
         .iter()
         .find_map(|s| s.parent_session_id.as_deref())
         .map(|p| conversation_of(p).unwrap_or_else(|| p.to_string()));
-    row.resumed_from = sessions.iter().find_map(|s| s.resumed_from_conversation_id.clone());
+    // The record's own lineage wins; a bound transcript's (Muse) is the fallback.
+    row.resumed_from =
+        rec.resumed_from_conversation_id.clone().or_else(|| sessions.iter().find_map(|s| s.resumed_from_conversation_id.clone()));
     Some(row)
 }
 
@@ -286,7 +305,8 @@ fn bare_row(rec: &RecordSummary, cwd: String) -> Row {
         id: rec.conversation_id.clone(),
         kind: RowKind::of(&rec.kind),
         parent: None,
-        resumed_from: None,
+        // A fork has its lineage from creation, before any transcript exists (bareRowOf).
+        resumed_from: rec.resumed_from_conversation_id.clone(),
         provider: rec.provider,
         cwd,
         label: first_text([rec.title.as_deref()]).unwrap_or(NEW_CONVERSATION).to_string(),
@@ -303,6 +323,7 @@ fn summary_of(record: &ConversationRecord) -> RecordSummary {
     let key = |b: &SessionBinding| SessionKey { provider: b.provider, session_id: b.session_id.clone() };
     RecordSummary {
         title: record.creation.as_ref().and_then(|c| c.title.clone()),
+        resumed_from_conversation_id: record.creation.as_ref().and_then(|c| c.resumed_from_conversation_id.clone()),
         conversation_id: record.conversation_id.clone(),
         status: record.status,
         done: record.done,
@@ -934,6 +955,56 @@ impl Core {
             },
             "latestAttempt": latest_attempt,
         })))
+    }
+
+    /// What the context meter reads about one conversation (`None`: no such record).
+    async fn context_subject(&self, id: &str) -> ApiResult<Option<(context_meter::Subject, Option<(String, String)>)>> {
+        let owned = id.to_string();
+        self.db(move |records, reader| {
+            let Some(record) = records.get(&owned)? else { return Ok(None) };
+            let sessions = bound_sessions(&summary_of(&record), reader)?;
+            let refs: Vec<&SessionRow> = sessions.iter().collect();
+            let prefixes = prefixes(&refs);
+            let history_chars = match prefixes.is_empty() {
+                true => 0,
+                false => reader.merged_page(&prefixes, -1, u32::MAX)?.messages.iter().map(|m| body_chars(&body_of(m))).sum(),
+            };
+            let session_id = record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default();
+            let current = sessions.iter().find(|s| s.session_id == session_id);
+            // The harness's session log: retroactive, so an idle thread still shows a real number.
+            let context = match session_id.is_empty() {
+                true => None,
+                false => reader.latest_context(&session_id)?,
+            };
+            let resolved = resolve(&record.config, record.last_resolved_config.as_ref());
+            let live = record.current_session.as_ref().and_then(|s| s.latest_usage.as_ref());
+            let buddy = match &record.kind {
+                ConversationKind::Buddy { context, .. } => Some((context.buddy_id.clone(), context.workspace_id.clone())),
+                _ => None,
+            };
+            let mcp_chars = match &record.kind {
+                ConversationKind::Buddy { .. } => crate::buddies_mcp::tool_manifest(false).chars().count(),
+                ConversationKind::Builder => crate::buddies_mcp::tool_manifest(true).chars().count(),
+                ConversationKind::Chat | ConversationKind::Worker { .. } => 0,
+            };
+            let subject = context_meter::Subject {
+                id: record.conversation_id.clone(),
+                session_id,
+                provider: record.config.provider,
+                observed_model: current.and_then(|s| s.observed_model.clone()),
+                model_id: Some(resolved.model_id).filter(|m| m != DEFAULT_MODEL_ID),
+                live: live.map(|u| (u.context_tokens as f64, u.context_window.map(|w| w as f64))),
+                resumed_from: record.creation.as_ref().and_then(|c| c.resumed_from_conversation_id.clone()),
+                history_chars,
+                branch_handoff: record.creation.as_ref().and_then(|c| c.branch.as_ref()).map(|b| b.handoff.clone()),
+                briefing: None,
+                mcp_chars,
+                usage: current.and_then(|s| s.usage.clone()),
+                context,
+            };
+            Ok(Some((subject, buddy)))
+        })
+        .await
     }
 
     pub async fn tail_messages(&self, conversation_id: &str, limit: usize) -> ApiResult<Vec<Value>> {
@@ -1602,6 +1673,23 @@ async fn diagnostics(
     Ok(Json(body))
 }
 
+async fn context_breakdown(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let Some((mut subject, buddy)) = state.conversations.context_subject(&id).await? else {
+        return Err(ApiError::not_found("Conversation not found"));
+    };
+    if let Some((buddy_id, workspace_id)) = buddy {
+        subject.briefing = crate::buddies_runner::briefing_text(&state, &buddy_id, &workspace_id).await;
+    }
+    let window = context_meter::resolve_window(
+        subject.model_id.as_deref(),
+        subject.observed_model.as_deref(),
+        // codex reports its window with its usage, so the session log can supply it too.
+        subject.live.and_then(|(_, w)| w).or(subject.context.as_ref().and_then(|c| c.context_window)),
+        context_meter::operator_override(),
+    );
+    Ok(Json(context_meter::breakdown(&subject, &window, &now_iso())))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         // The client reads `/api/conversations/{id}`; `/detail` is the same projection.
@@ -1609,6 +1697,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/conversations/{conversationId}/detail", get(detail))
         .route("/api/conversations/{conversationId}/messages", get(messages))
         .route("/api/conversations/{conversationId}/diagnostics", get(diagnostics))
+        .route("/api/conversations/{conversationId}/context-breakdown", get(context_breakdown))
 }
 
 #[cfg(test)]
@@ -1693,5 +1782,23 @@ mod tests {
         let codex_default = catalog::default_model("codex").unwrap_or(DEFAULT_MODEL_ID);
         assert_eq!(resolve(&switched, Some(&last)).model_id, codex_default, "another provider's resolution never leaks");
         assert_eq!(resolve(&config, None).reasoning_effort.as_deref(), Some("high"));
+    }
+
+    // The route 404'd under the first Rust port (the meter showed nothing). Guard: a real record
+    // through the router, before any provider session exists.
+    #[tokio::test]
+    async fn context_breakdown_serves_a_fresh_record_and_404s_an_unknown_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        let id = state.conversations.create_builder_conversation(None).await.unwrap();
+        let (status, out) =
+            crate::test_support::call(router(), &state, "GET", &format!("/api/conversations/{id}/context-breakdown"), "").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!((out["conversationId"].clone(), out["sessionId"].clone()), (json!(id), json!("")));
+        assert_eq!((out["readingSource"].clone(), out["providerUsage"].clone()), (json!("estimated"), Value::Null));
+        assert!(out["sections"]["mcp"]["chars"].as_u64().unwrap() > 0, "the Builder loads its tool manifest");
+        assert!(out["contextWindow"]["tokens"].as_f64().unwrap() > 0.0);
+        let missing = crate::test_support::call(router(), &state, "GET", "/api/conversations/nope/context-breakdown", "").await;
+        assert_eq!(missing.0, axum::http::StatusCode::NOT_FOUND);
     }
 }

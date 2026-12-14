@@ -15,7 +15,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
-use unleashd_buddies::types::BuddyStatus;
 
 /// `ClientMessageSchema` (shared/src/index.ts).
 #[derive(Debug, Deserialize)]
@@ -63,14 +62,7 @@ async fn close_mismatch(mut socket: WebSocket) {
 async fn hello(state: &AppState) -> String {
     let (rows, loading) = state.conversations.hello_rows().await;
     let archived = state
-        .buddies_read(|store| {
-            let mut ids = Vec::new();
-            for workspace in store.list_workspaces()? {
-                let buddies = store.list_buddies(&workspace.id)?;
-                ids.extend(buddies.into_iter().filter(|b| matches!(b.status, BuddyStatus::Archived)).map(|b| b.id));
-            }
-            Ok(ids)
-        })
+        .archived_buddy_ids()
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "archived Buddy ids unavailable for hello");

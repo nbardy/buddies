@@ -270,6 +270,18 @@ fn visible(grant: &TurnGrant) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().filter(move |tool| tool.audience & who != 0)
 }
 
+/// The tool names and descriptions a Buddy turn (or the Builder chat) loads, as one JSON string:
+/// what the context meter charges the turn for them (`toolManifest`).
+pub fn tool_manifest(builder: bool) -> String {
+    let who = if builder { BUILDER } else { WORKER };
+    let tools: Vec<Value> = TOOLS
+        .iter()
+        .filter(|tool| tool.audience & who != 0)
+        .map(|tool| json!({ "name": tool.name, "description": tool.description }))
+        .collect();
+    Value::Array(tools).to_string()
+}
+
 macro_rules! tool {
     ($name:literal, $audience:expr, $writes:literal, $schema:expr, $description:expr) => {
         Tool { name: $name, audience: $audience, writes: $writes, schema: $schema, description: $description }

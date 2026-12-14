@@ -154,6 +154,24 @@ fn the_first_message_lease_is_exclusive_for_fifteen_seconds() {
 }
 
 #[test]
+fn a_fork_summary_carries_its_lineage_before_any_transcript_exists() {
+    // The list's bare row reads `resumedFrom` from the summary; the 2026-12 port dropped it, so a
+    // fresh fork showed no lineage until its transcript landed. Guard: this test (SUMMARY_ROWS column 13).
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Records::open(&dir.path().join("r.sqlite")).unwrap();
+    let fork = NewRecord {
+        creation: Some(ConversationCreation { resumed_from_conversation_id: Some("c0".into()), ..Default::default() }),
+        ..new_record("c1")
+    };
+    r.create(fork, T0).unwrap();
+    r.create(new_record("c2"), T0).unwrap();
+    let mut summaries = r.list_summaries().unwrap();
+    summaries.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
+    let lineage: Vec<Option<&str>> = summaries.iter().map(|s| s.resumed_from_conversation_id.as_deref()).collect();
+    assert_eq!(lineage, [Some("c0"), None]);
+}
+
+#[test]
 fn two_connections_open_a_new_file_at_once() {
     // Regression (T23b): concurrent opens of a fresh file raced on the WAL switch and the schema
     // row, and one failed (`database is locked` / `UNIQUE constraint failed: meta.key`).

@@ -688,7 +688,7 @@ pub async fn run_turn(
     let mut attempt = Attempt { ctx, spec: &spec, created_at: now_iso(), stamps: Map::new() };
     attempt.record("starting", None, None);
     let call = invocation(&spec);
-    let mut command = Command::new(&call.program);
+    let mut command = Command::new(crate::http_core::resolve_program(&call.program));
     command
         .args(&call.args)
         .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -938,7 +938,7 @@ pub async fn run_ephemeral_cli_prompt(
 
 /// The child is killed when this future is dropped (the caller's timeout).
 async fn one_shot(call: Invocation, cwd: &Path, harness: Harness) -> ApiResult<String> {
-    let mut child = Command::new(&call.program)
+    let mut child = Command::new(crate::http_core::resolve_program(&call.program))
         .args(&call.args)
         .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(cwd)

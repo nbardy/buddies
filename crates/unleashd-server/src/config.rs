@@ -132,8 +132,9 @@ impl ServerConfig {
         self.data_dir.join("settings.json")
     }
 
-    pub fn palettes_path(&self) -> PathBuf {
-        self.data_dir.join("custom-palettes.json")
+    /// One `palette_N.json` per palette (the Node layout; see `palettes.rs`).
+    pub fn palettes_dir(&self) -> PathBuf {
+        self.data_dir.join("palettes")
     }
 
     pub fn auth_token_default_path(&self) -> PathBuf {
