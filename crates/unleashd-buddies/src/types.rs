@@ -1,6 +1,12 @@
 //! Canonical domain types. Kinds are sum types; the napi attributes make the same types the
 //! TypeScript contract (`index.d.ts` is generated from them). Rows are decoded once, here, and
 //! a stored value outside its domain is a typed `Corrupt` error, never a default.
+//!
+//! Every `Option` field carries `skip_serializing_if = "Option::is_none"`: the contract types
+//! it `field?: T`, and napi (and the old Node server's JSON.stringify) left `None` out. Plain
+//! serde wrote `null`, so the native server's first build crashed every channel with a
+//! purpose-less post (`post.purpose.replaceAll` on null, 2026-12-14). Guard:
+//! `none_is_absent_on_the_wire` below.
 
 use crate::error::{CoreError, Result};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -244,10 +250,10 @@ pub struct RunConfig {
     /// Absent: the provider's default model, resolved by the host when the run is claimed and
     /// written back onto the run (`record_run_model`), so the run says which model answered
     /// (owner decision J, 2026-10-06). A "default" chip pick could not ride a run before this.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Absent: the provider's default effort.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }
 
@@ -285,9 +291,9 @@ impl DocScope {
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
     /// Registered folders, oldest first. Optional on the wire for older servers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folders: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_identity: Option<String>,
     pub id: String,
     pub name: String,
@@ -305,15 +311,15 @@ pub struct Buddy {
     pub name: String,
     pub role: String,
     pub status: BuddyStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soul_path: Option<String>,
     pub max_active_runs: i64,
     pub created_at: String,
@@ -326,16 +332,16 @@ pub struct Task {
     pub id: String,
     pub workspace_id: String,
     pub owner_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub title: String,
     pub done_criteria: String,
     pub status: TaskStatus,
     pub paused: bool,
     pub epoch: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     pub evidence: Vec<String>,
     pub position: i64,
@@ -368,14 +374,14 @@ pub struct TaskSummary {
     pub id: String,
     pub workspace_id: String,
     pub owner_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub title: String,
     pub status: TaskStatus,
     pub paused: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     pub position: i64,
     pub pin: i64,
@@ -397,13 +403,13 @@ pub struct SearchQuery {
     /// Buddy ids, or `owner`.
     pub from: Vec<String>,
     /// Inclusive lower bound: `YYYY-MM-DD` or an RFC 3339 timestamp.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     /// Exclusive upper bound, same formats.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
     /// A thread's root post id: the root and its replies.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_thread: Option<String>,
 }
 
@@ -418,7 +424,7 @@ impl SearchQuery {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     pub id: String,
     pub workspace_id: String,
@@ -439,13 +445,13 @@ pub struct WorkerLaunch {
     pub root_id: String,
     pub workspace_id: String,
     pub status: RunStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
 }
 
@@ -453,9 +459,9 @@ pub struct WorkerLaunch {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostWrite {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Post>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_parent_id: Option<String>,
     pub post: Post,
     pub created: bool,
@@ -465,35 +471,35 @@ pub struct PostWrite {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Post {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_parent_run_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_statuses: Option<Vec<RunStatus>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_thread_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_channel_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_revision: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<Vec<PostReaction>>,
     pub id: String,
     pub channel_id: String,
     pub author: Actor,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     pub body: String,
     pub evidence: Vec<String>,
     pub request: RequestState,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub created_at: String,
     /// The post's ordered id (UUIDv7): threads, pages and read cursors order by it.
@@ -553,16 +559,16 @@ pub struct Schedule {
     pub id: String,
     pub buddy_id: String,
     pub workspace_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub name: String,
     pub cron: String,
     pub timezone: String,
     pub prompt: String,
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     pub created_at: String,
 }
@@ -577,44 +583,44 @@ pub struct Run {
     pub input: RunInput,
     pub buddy_id: String,
     pub workspace_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_epoch: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_run_id: Option<String>,
     pub status: RunStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub ready_at: String,
     pub created_at: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
     /// Absent: the run executes on its buddy's profile.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
     /// A chat run's input (the owner's message, JSON the host wrote) while it can still be
     /// requeued. The schema refuses a queued chat run without it (Pattern: durable-intake).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     /// When the holder was about to spawn (`mark_executing`). Absent: nothing ran yet, so a dead
     /// holder's run goes back to the queue instead of being replayed or reported lost.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executing_at: Option<String>,
     /// A delivery's newest shown post, fixed by its first compose (deliveries.rs).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_ord: Option<String>,
     /// Decided at enqueue; see `Admission`.
     pub admission: Admission,
@@ -642,28 +648,28 @@ pub struct RunRow {
     pub id: String,
     pub status: RunStatus,
     pub input: RunInput,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<Actor>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<RunWaiting>,
     /// The thread the run worked in, so a reader can open or resume it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     /// What happened to a run that did not complete (e.g. `lease_expired`: the host or holder died mid-run and the claim gate ended it).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// What the run is FOR: the `purpose` of its post, when the reader may read that post's channel.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_title: Option<String>,
 }
 
@@ -672,7 +678,7 @@ pub struct RunRow {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Responding {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<RunWaiting>,
     pub buddy_id: String,
     pub thread_root_id: String,
@@ -680,7 +686,7 @@ pub struct Responding {
     pub running: bool,
     /// The seat the delivery runs (or is bound to run) in; none for an unbound mention. The host
     /// asks its live turn there what can reach it (channels.ts `reachOf`, task_01a11af2).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     /// It carries the owner's explicit pick (model, effort, provider): it is never steered into a
     /// live turn and runs as its own (deliveries.rs `take_steering`).
@@ -703,15 +709,15 @@ pub struct Event {
     pub at: String,
     pub actor: String,
     pub workspace_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub op: String,
     pub payload: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idem_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<String>,
 }
 
@@ -722,7 +728,7 @@ pub struct Conversation {
     pub id: String,
     pub buddy_id: String,
     pub workspace_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub created_at: String,
 }
@@ -735,7 +741,7 @@ pub struct Conversation {
 #[serde(rename_all = "camelCase")]
 pub struct Mention {
     pub buddy_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
 }
 
@@ -746,24 +752,24 @@ pub struct PostInput {
     /// `Request` needs a direct channel: the other members owe the answer.
     pub kind: PostKind,
     pub body: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     pub evidence: Vec<String>,
     /// A reply in a thread: the post it responds to, in the same channel. Absent = a new top-level post.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// The conversation the post was written from: provenance, and in a direct channel (or any
     /// thread it follows) the conversation later posts by others there are delivered to.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_conversation_id: Option<String>,
     /// The Buddies this post wakes (its @mentions; the Buddies of a DM the owner wrote in), each a
     /// `deliver` run written in the post's own transaction (deliveries.rs `wake`).
     pub mentions: Vec<Mention>,
     /// A `Request` only: its recipients' runs execute with this instead of their profile (a
     /// worker). Every recipient must be the author or report to it (`EnqueueRun`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_config: Option<RunConfig>,
     /// A reply that also appears in the channel feed and its unread count. Invalid without `reply_to_id`.
     pub broadcast: bool,
@@ -778,7 +784,7 @@ pub struct AnswerInput {
     pub body: String,
     pub evidence: Vec<String>,
     /// The conversation that answered: provenance, and it subscribes to the request's thread.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_conversation_id: Option<String>,
     pub key: String,
 }
@@ -821,29 +827,29 @@ pub struct DocWrite {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskChanges {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_criteria: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<TaskStatus>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
     /// 0 unpins; N > 0 pins at order N (lower = earlier). Only a top-level task can be pinned.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
     /// A move (reparent): absent = unchanged. See `ParentRef` and tasks.rs `checked_move`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentRef>,
 }
 
@@ -862,7 +868,7 @@ pub enum ParentRef {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum TaskWrite {
-    Create { owner_id: String, #[serde(default)] parent_id: Option<String>, title: String, done_criteria: String, key: String },
+    Create { owner_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] parent_id: Option<String>, title: String, done_criteria: String, key: String },
     Update { task_id: String, base_revision: i64, changes: TaskChanges, key: String },
 }
 
@@ -881,11 +887,11 @@ pub enum TaskQuery {
 pub struct EnqueueInput {
     pub buddy_id: String,
     pub input: RunInput,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
 }
 
@@ -955,7 +961,7 @@ pub enum PostQuery {
 #[serde(rename_all = "camelCase")]
 pub struct PostPage {
     pub posts: Vec<Post>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Cursor>,
 }
 
@@ -990,7 +996,7 @@ pub struct ChannelUnread {
     /// Posts by others after the reader's cursor (all of them when it has none).
     pub unread: i64,
     /// The reader's cursor: the ordered id it has read through. Absent: it never read the channel.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_read_ord: Option<String>,
 }
 
@@ -1066,10 +1072,10 @@ pub struct ChannelInput {
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleInput {
     /// Absent = create.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub buddy_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub name: String,
     pub cron: String,
@@ -1086,11 +1092,11 @@ pub struct EventInput {
     pub workspace_id: String,
     pub op: String,
     pub payload: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
 }
 
@@ -1100,7 +1106,7 @@ pub struct EventInput {
 pub struct ConversationInput {
     pub id: String,
     pub buddy_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
 }
 
@@ -1132,11 +1138,11 @@ pub struct BuddyCreate {
     pub name: String,
     pub role: String,
     pub manager: ManagerRef,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     pub key: String,
 }
@@ -1166,21 +1172,21 @@ impl Setting {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuddyChanges {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager: Option<ManagerRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Setting>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Setting>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<Setting>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_runs: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<BuddyStatus>,
 }
 
@@ -1197,7 +1203,7 @@ pub struct BuddyUpdate {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceInput {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_identity: Option<String>,
     pub name: String,
     pub root_path: String,
@@ -1253,7 +1259,7 @@ pub enum Delivery {
     /// `unshown` older ones were left out (they are read with channel_read).
     /// `subscribed`: the conversation the Buddy follows the trigger's thread in, for a delivery
     /// that was queued with none (a mention): the host runs it there, not in a new seat.
-    Posts { posts: Vec<Post>, unshown: i64, #[serde(default)] subscribed: Option<String> },
+    Posts { posts: Vec<Post>, unshown: i64, #[serde(default, skip_serializing_if = "Option::is_none")] subscribed: Option<String> },
     /// Everything it would show was read meanwhile: the run settles with no turn.
     Consumed,
 }
@@ -1281,4 +1287,23 @@ pub struct RunBudgets {
     pub lease_ms: i64,
     pub chat_deadline_ms: i64,
     pub turn_deadline_ms: i64,
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    // Fix-guard: a `None` must be absent on the wire, never `null` (see the module doc).
+    #[test]
+    fn none_is_absent_on_the_wire() {
+        let post: Post = serde_json::from_value(serde_json::json!({
+            "id": "post_1", "channelId": "list_1", "author": {"kind": "owner"}, "body": "hi",
+            "evidence": [], "request": {"state": "none"}, "createdAt": "2026-12-14T00:00:00Z",
+            "ord": "0", "broadcast": false
+        }))
+        .unwrap();
+        assert!(post.purpose.is_none());
+        let wire = serde_json::to_string(&post).unwrap();
+        assert!(!wire.contains("null"), "None leaked as null: {wire}");
+    }
 }
