@@ -790,7 +790,9 @@ async fn list_errors(State(state): State<AppState>, Query(query): Query<ErrorsQu
     Ok(Json(json!({ "serverBootId": journal.boot_id(), "groups": groups })))
 }
 
-const CLIENT_ERROR_SOURCES: [&str; 5] = ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught"];
+// `wire-parse`: a response failed its generated wire schema (client hooks/usePolledFetch.ts).
+const CLIENT_ERROR_SOURCES: [&str; 6] =
+    ["browser-error", "unhandled-rejection", "react-boundary", "react-recoverable", "react-uncaught", "wire-parse"];
 const CLIENT_REPORTS_PER_MINUTE: u32 = 20;
 
 /// A crashing page can report in a loop; one window for all clients bounds the journal's growth.

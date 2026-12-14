@@ -1,8 +1,8 @@
 //! Native Rust backend for Unleashd / Buddies (`crates/unleashd-server`).
 //!
-//! Directly links `unleashd-buddies` and `unleashd-ingest` as pure Rust `rlib` crates (no napi
-//! marshaling), serves the HTTP API + protocol v4 WebSocket + loopback Buddy MCP HTTP endpoint +
-//! background Buddy runner + static client SPA.
+//! Links `unleashd-buddies` and `unleashd-ingest` as plain Rust crates and serves the HTTP API +
+//! protocol v4 WebSocket + loopback Buddy MCP HTTP endpoint + background Buddy runner + static
+//! client SPA.
 
 pub mod auth;
 pub mod buddies_channels;

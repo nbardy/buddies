@@ -101,7 +101,7 @@ pub enum RecordsError {
 }
 
 impl RecordsError {
-    /// The napi layer prefixes the JS error message with this, so callers branch on a code.
+    /// A stable code, so callers branch on it rather than on message text.
     pub fn code(&self) -> &'static str {
         match self {
             RecordsError::Sqlite(_) => "sqlite",

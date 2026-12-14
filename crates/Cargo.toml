@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-# The two napi addons, plus the one-time import CLIs as their own crates (S12): an importer edit
-# must not touch an addon crate's build inputs (tools/ensure-addons.mjs). unleashd-fixtures seeds the
-# e2e suite's Buddies store (test/e2e/fixture/seed.mjs).
-members = ["unleashd-buddies", "unleashd-fixtures", "unleashd-ingest", "unleashd-server"]
+# Tools are their own crates, so a tool edit never touches a library's build inputs (S12):
+# unleashd-fixtures seeds the e2e suite's Buddies store (test/e2e/fixture/seed.mjs), unleashd-wire
+# generates shared/src/generated/wire.ts from the Rust wire types.
+members = ["unleashd-buddies", "unleashd-fixtures", "unleashd-ingest", "unleashd-server", "unleashd-wire"]
 
 [profile.release]
 lto = true
