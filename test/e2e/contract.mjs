@@ -10,9 +10,10 @@
  * Three parts:
  *   1. routes   — every client route is served with its method (no 405, no "API endpoint
  *                 unavailable" 404). The table is ROUTES below plus every `buddyMutations` entry.
- *   2. bodies   — every GET (and every mutation the setup performs) is validated: shared zod
- *                 schemas where they exist, otherwise the JSON Schema generated from
- *                 contract-types.ts (crate index.d.ts + client envelopes).
+ *   2. bodies   — every GET (and every mutation the setup performs) is validated: a Rust wire
+ *                 type's generated schema (`ts`: shared/src/generated/wire.ts, the same schemas
+ *                 the client parses with), otherwise a hand-written shared zod schema (`zod`).
+ *                 Keys the type does not name are reported too.
  *   3. socket   — every WS frame (hello/rows/patch/...) goes through the client's
  *                 `classifyServerFrame`.
  *
@@ -20,16 +21,11 @@
  * read-only: no writes, no non-GET probes). On a server the run owns it also writes a small set of
  * Buddy data through the client's own mutation contracts (a post with no purpose among them), so
  * the null bug has something to trip on even with no seed. Every request in a suite runs at once.
- * Env: E2E_NO_REGEN=1 (fail instead of regenerating a stale schema).
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import * as S from '@unleashd/shared';
 import { z } from 'zod';
 import {
@@ -40,13 +36,11 @@ import {
   teardown,
 } from './harness.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-
 // ── 1. The route table ─────────────────────────────────────────────────────
 // One line per client route that is not a `buddyWrite` (those come from `buddyMutations`).
-// `ts`: a type in contract-types.ts (`T`, `T[]`, `T|null`); `zod`: a shared schema. A row with
-// neither is only checked for routing and status. `:params` resolve from the id pool.
+// `ts`: a generated wire type (`T`, `T[]`, `T|null`; `TSchema` in shared/src/generated/wire.ts);
+// `zod`: a hand-written shared schema. A row with neither is only checked for routing and status.
+// `:params` resolve from the id pool.
 const SEATS = z.record(
   z.discriminatedUnion('kind', [
     z.object({
@@ -118,14 +112,14 @@ const ROUTES = [
     use: 'components/ContextBreakdownMeter.tsx',
   },
   // buddies (reads)
-  { m: 'GET', p: '/api/buddies/overview', use: 'hooks/useBuddyData.ts', ts: 'BuddyOverview' },
+  { m: 'GET', p: '/api/buddies/overview', use: 'hooks/useBuddyData.ts', ts: 'WorkspaceRoster[]' },
   { m: 'GET', p: '/api/buddies/unread', use: 'buddies/channel-data.ts', ts: 'OwnerUnread[]' },
   { m: 'GET', p: '/api/buddies/:buddyId', use: 'hooks/useBuddyData.ts', ts: 'BuddyDetail' },
   {
     m: 'GET',
     p: '/api/buddies/:buddyId/direct/chain',
     use: 'buddies/ChannelDm.tsx',
-    ts: 'DirectChainResponse',
+    ts: 'DirectChain',
   },
   {
     m: 'GET',
@@ -174,6 +168,9 @@ const ROUTES = [
     p: '/api/buddies/workspaces/:workspaceId/threads?limit=30',
     use: 'buddies/threads-view.ts',
     ts: 'FollowedThreads',
+    // A Threads card's clipped post carries its full length (client `ClippedPost`,
+    // buddies_mentions.rs `clip_post_value`); `Post` itself has no such field.
+    extra: ['clippedFrom'],
   },
   {
     m: 'GET',
@@ -243,162 +240,46 @@ const ROUTES = [
 const UNROUTED = 'API endpoint unavailable on this server.';
 const MISSING = 'e2e-contract-missing';
 
-// ── Generated schema for the crate + client envelope types ─────────────────
+// ── The generated wire schemas ─────────────────────────────────────────────
 
-const GENERATOR = 'ts-json-schema-generator@2.10.0';
-const TYPES_ENTRY = path.join(HERE, 'contract-types.ts');
-const SCHEMA_FILE = path.join(HERE, 'generated/buddy-types.schema.json');
-const SCHEMA_INPUTS = [
-  TYPES_ENTRY,
-  'crates/unleashd-buddies/index.d.ts',
-  'client/src/components/buddies/types.ts',
-  'client/src/components/buddies/ChannelDm.tsx',
-  'shared/src/buddy-api.ts',
-].map((f) => path.resolve(REPO, f));
+const SHARED = new Map(Object.entries(S));
 
-function inputsHash() {
-  const hash = createHash('sha256').update(GENERATOR);
-  for (const file of SCHEMA_INPUTS)
-    hash.update(path.relative(REPO, file)).update(fs.readFileSync(file));
-  return hash.digest('hex').slice(0, 16);
-}
-
-/** The cached schema, regenerated when any input changed (E2E_NO_REGEN=1 fails instead). */
-function loadSchema() {
-  const want = inputsHash();
-  const cached = fs.existsSync(SCHEMA_FILE)
-    ? JSON.parse(fs.readFileSync(SCHEMA_FILE, 'utf8'))
-    : null;
-  if (cached?.inputsHash === want) return cached;
-  if (process.env.E2E_NO_REGEN === '1')
-    throw new Error(
-      `${path.relative(REPO, SCHEMA_FILE)} is stale; run the test once without E2E_NO_REGEN`
-    );
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-schema-'));
-  const out = path.join(tmp, 'schema.json');
-  // jsx: the client envelopes import from .tsx files, which resolve to `{}` (anything) without it.
-  const tsconfig = path.join(tmp, 'tsconfig.json');
-  const compilerOptions = {
-    strict: true,
-    target: 'es2022',
-    module: 'esnext',
-    moduleResolution: 'bundler',
-    jsx: 'react-jsx',
-    skipLibCheck: true,
-    noEmit: true,
-  };
-  fs.writeFileSync(tsconfig, JSON.stringify({ compilerOptions, files: [TYPES_ENTRY] }));
-  // cwd outside the workspace: pnpm dlx would otherwise read this repo's workspace config.
-  execFileSync(
-    'pnpm',
-    [
-      'dlx',
-      GENERATOR,
-      '--path',
-      TYPES_ENTRY,
-      '--tsconfig',
-      tsconfig,
-      '--type',
-      '*',
-      '--no-type-check',
-      '--expose',
-      'all',
-      '-o',
-      out,
-    ],
-    { cwd: tmp, stdio: ['ignore', 'ignore', 'pipe'] }
-  );
-  const schema = JSON.parse(fs.readFileSync(out, 'utf8'));
-  const empty = Object.entries(schema.definitions).filter(
-    ([, def]) => Object.keys(def).length === 0
-  );
-  // An unresolved import comes out as `{}`, which accepts anything: refuse it.
-  if (empty.length)
-    throw new Error(`unresolved types in the schema: ${empty.map(([k]) => k).join(', ')}`);
-  // The Threads cards' clipped posts carry `clippedFrom` (client `ClippedPost`,
-  // buddies_mentions.rs `clip_post_value`); `Post` itself has no such field.
-  schema.definitions.Post.properties.clippedFrom = { type: 'number' };
-  const result = { inputsHash: want, generator: GENERATOR, ...schema };
-  fs.mkdirSync(path.dirname(SCHEMA_FILE), { recursive: true });
-  fs.writeFileSync(SCHEMA_FILE, `${JSON.stringify(result, null, 2)}\n`);
-  // Checked in, so it must pass `pnpm lint`: Biome's JSON layout differs from JSON.stringify's.
-  execFileSync(path.join(REPO, 'node_modules/.bin/biome'), ['format', '--write', SCHEMA_FILE], {
-    cwd: REPO,
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  return result;
-}
-
-/**
- * Validate `value` against the JSON Schema subset ts-json-schema-generator emits (type, const,
- * enum, properties/required/additionalProperties, items, anyOf, $ref). Errors are
- * `path: message`; a null in a non-required property gets its own message, the bug this file
- * exists for.
- */
-function validate(defs, schema, value, at = '$', errors = []) {
-  if (schema.$ref)
-    return validate(defs, defs[schema.$ref.replace('#/definitions/', '')], value, at, errors);
-  if (schema.anyOf) {
-    let best = null;
-    for (const branch of schema.anyOf) {
-      const found = validate(defs, branch, value, at, []);
-      if (found.length === 0) return errors;
-      if (best === null || found.length < best.length) best = found;
-    }
-    errors.push(...best);
-    return errors;
-  }
-  if ('const' in schema && value !== schema.const) {
-    errors.push(`${at}: expected ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`);
-    return errors;
-  }
-  if (schema.enum && !schema.enum.includes(value)) {
-    errors.push(`${at}: ${JSON.stringify(value)} not in ${JSON.stringify(schema.enum)}`);
-    return errors;
-  }
-  const types = schema.type === undefined ? null : [schema.type].flat();
-  const kind =
-    value === null
-      ? 'null'
-      : Array.isArray(value)
-        ? 'array'
-        : Number.isInteger(value)
-          ? 'integer'
-          : typeof value;
-  if (types && !types.includes(kind) && !(kind === 'integer' && types.includes('number'))) {
-    errors.push(`${at}: expected ${types.join('|')}, got ${kind === 'null' ? 'null' : kind}`);
-    return errors;
-  }
-  if (kind === 'array' && schema.items)
-    for (const [i, v] of value.entries()) validate(defs, schema.items, v, `${at}[${i}]`, errors);
-  if (kind === 'object' && (schema.properties || schema.additionalProperties === false)) {
-    const props = schema.properties ?? {};
-    const required = new Set(schema.required ?? []);
-    for (const key of required) if (!(key in value)) errors.push(`${at}.${key}: required, missing`);
-    for (const [key, v] of Object.entries(value)) {
-      if (!(key in props)) {
-        if (schema.additionalProperties === false) errors.push(`${at}.${key}: not in the type`);
-        continue;
-      }
-      if (v === null && !required.has(key) && validate(defs, props[key], null, '', []).length > 0) {
-        errors.push(`${at}.${key}: optional field is null (must be absent)`);
-        continue;
-      }
-      validate(defs, props[key], v, `${at}.${key}`, errors);
-    }
-  }
-  return errors;
-}
-
-/** `T`, `T[]`, `T|null` over the generated definitions. */
+/** `T`, `T[]`, `T|null` over the generated `TSchema`s the client parses with. */
 function tsSchema(spec) {
   const [base, nullable] = spec.split('|');
   const array = base.endsWith('[]');
   const name = array ? base.slice(0, -2) : base;
-  if (!fx.defs[name]) throw new Error(`contract-types.ts exports no type ${name}`);
-  const ref = { $ref: `#/definitions/${name}` };
-  const one = array ? { type: 'array', items: ref } : ref;
-  return nullable ? { anyOf: [one, { type: 'null' }] } : one;
+  const one = SHARED.get(`${name}Schema`);
+  if (!one?.safeParse) throw new Error(`shared/src/generated/wire.ts exports no ${name}Schema`);
+  const many = array ? z.array(one) : one;
+  return nullable ? many.nullable() : many;
+}
+
+/** Keys in `raw` that the parsed value dropped: fields the wire type does not name. */
+function extraKeys(raw, parsed, allowed, at = '$', out = []) {
+  if (Array.isArray(raw) && Array.isArray(parsed))
+    for (const [i, v] of raw.entries()) extraKeys(v, parsed[i], allowed, `${at}[${i}]`, out);
+  else if (raw && parsed && typeof raw === 'object' && typeof parsed === 'object')
+    for (const [key, v] of Object.entries(raw)) {
+      if (!(key in parsed)) {
+        if (!allowed.includes(key)) out.push(`${at}.${key}: not in the type`);
+      } else extraKeys(v, parsed[key], allowed, `${at}.${key}`, out);
+    }
+  return out;
+}
+
+/** Every way `value` differs from the wire type `spec`. A null where the type allows only absent
+ *  gets its own message: that null is the bug this file exists for. */
+function wireErrors(spec, value, allowed = []) {
+  const parsed = tsSchema(spec).safeParse(value);
+  if (!parsed.success)
+    return parsed.error.issues.map((i) => {
+      const at = `$.${i.path.join('.')}`;
+      return i.code === 'invalid_type' && i.received === 'null'
+        ? `${at}: null (an absent field must be absent, never null)`
+        : `${at}: ${i.message}`;
+    });
+  return extraKeys(value, parsed.data, allowed);
 }
 
 /** Same paths collapse (`posts[3]` → `posts[*]`), so one bad field reads as one line. */
@@ -408,7 +289,7 @@ const summarize = (errors) => [...new Set(errors.map((e) => e.replace(/\[\d+\]/g
 
 after(teardown);
 
-let fx; // { url, token, owned, root, manifest, defs, ids, writes, seedError }
+let fx; // { url, token, owned, root, manifest, ids, writes, seedError }
 
 const auth = () => (fx.token ? { Authorization: `Bearer ${fx.token}` } : {});
 const call = (method, pathname, body) => request(fx, method, pathname, body);
@@ -651,12 +532,11 @@ async function collectFrames({ settleMs = 1500, expect = 0, during = async () =>
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 async function setup() {
-  const schema = loadSchema();
-  fx = { ...(await fixture()), defs: schema.definitions, ids: {}, writes: [] };
+  fx = { ...(await fixture()), ids: {}, writes: [] };
   if (fx.owned) {
     // Mutation results are checked here and asserted in their own test below.
     const check = (label, type, value) => {
-      fx.writes.push({ label, type, errors: summarize(validate(fx.defs, tsSchema(type), value)) });
+      fx.writes.push({ label, type, errors: summarize(wireErrors(type, value)) });
       return value;
     };
     try {
@@ -710,7 +590,7 @@ describe('contract', () => {
           `GET ${p}: not JSON (${res.type}) ${res.text.slice(0, 120)}`
         );
         if (route.ts) {
-          const errors = summarize(validate(fx.defs, tsSchema(route.ts), res.json));
+          const errors = summarize(wireErrors(route.ts, res.json, route.extra));
           assert.deepEqual(
             errors,
             [],

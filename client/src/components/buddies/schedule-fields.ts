@@ -1,5 +1,4 @@
-import type { Schedule } from '@unleashd/buddies-core';
-import type { BuddyMutationInput } from '@unleashd/shared';
+import type { BuddyMutationInput, Schedule } from '@unleashd/shared';
 
 export type ScheduleFields = Omit<BuddyMutationInput<'schedule.update'>, 'key'>;
 

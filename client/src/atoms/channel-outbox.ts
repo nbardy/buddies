@@ -1,4 +1,4 @@
-import type { Post } from '@unleashd/buddies-core';
+import type { Post } from '@unleashd/shared';
 import { atom } from 'jotai';
 import { jotaiStore } from './store';
 

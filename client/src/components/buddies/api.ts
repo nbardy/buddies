@@ -1,4 +1,3 @@
-import type { Post } from '@unleashd/buddies-core';
 import {
   type BuddyMediaResult,
   type BuddyMutation,
@@ -6,6 +5,7 @@ import {
   type BuddyMutationParams,
   type BuddyMutationResults,
   type ConversationConfig,
+  type Post,
   buddyMutations,
 } from '@unleashd/shared';
 import { newId } from '../../utils/ids';

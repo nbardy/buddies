@@ -41,7 +41,7 @@ function fail(message) {
 if (args.has('--win')) {
   // TODO(desktop): Windows. Electrobun cross-builds nothing: run this script on a
   // Windows runner/VM with node-${NODE_VERSION}-win-x64.zip, `win.bundleCEF`, the
-  // addons built for x86_64-pc-windows-msvc, and node.exe in place of node/bin/node.
+  // server built for x86_64-pc-windows-msvc, and node.exe in place of node/bin/node.
   fail('--win is not implemented: Electrobun builds only on its host OS (needs a Windows runner)');
 }
 if (process.platform !== 'darwin') fail(`mac only for now (host is ${process.platform})`);

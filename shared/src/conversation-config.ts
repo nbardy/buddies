@@ -1,6 +1,15 @@
-import type { ConversationKind } from '@unleashd/ingest';
 import { z } from 'zod';
-import { BuddyKnowledgeScopeSchema } from './buddy-knowledge-scope.js';
+import {
+  type BuddyContext,
+  type BuddyVisibility,
+  type ConversationConfig,
+  ConversationConfigSchema,
+  type ConversationKind,
+  ModelSelectionSchema,
+  ReasoningSelectionSchema,
+  type ResolvedExecutionConfig,
+  ResolvedExecutionConfigSchema,
+} from './generated/wire.js';
 import {
   type Provider,
   type ProviderCatalog,
@@ -14,25 +23,30 @@ export type ModelId = z.infer<typeof ModelIdSchema>;
 
 export const ReasoningEffortSchema = z.string().min(1);
 
-export const ModelSelectionSchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('default') }),
-  z.object({ mode: z.literal('explicit'), modelId: ModelIdSchema }),
-]);
-export type ModelSelection = z.infer<typeof ModelSelectionSchema>;
-
-export const ReasoningSelectionSchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('default') }),
-  z.object({ mode: z.literal('disabled') }),
-  z.object({ mode: z.literal('explicit'), effort: ReasoningEffortSchema }),
-]);
-export type ReasoningSelection = z.infer<typeof ReasoningSelectionSchema>;
-
-export const ConversationConfigSchema = z.object({
-  provider: ProviderSchema,
-  model: ModelSelectionSchema,
-  reasoning: ReasoningSelectionSchema,
-});
-export type ConversationConfig = z.infer<typeof ConversationConfigSchema>;
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// Model and reasoning selection, the conversation config, its resolved form, provider usage, the
+// Buddy context and the conversation kind are the records store's Rust types
+// (crates/unleashd-ingest/src/records/types.rs), generated into ./generated/wire.ts.
+export type {
+  BuddyContext,
+  BuddyVisibility,
+  ConversationConfig,
+  ConversationKind,
+  ModelSelection,
+  ProviderTurnUsage,
+  ReasoningSelection,
+  ResolvedExecutionConfig,
+} from './generated/wire.js';
+export {
+  BuddyContextSchema,
+  BuddyVisibilitySchema,
+  ConversationConfigSchema,
+  ModelSelectionSchema,
+  ProviderTurnUsageSchema,
+  ReasoningSelectionSchema,
+  ResolvedExecutionConfigSchema,
+  WorkerRoleSchema,
+} from './generated/wire.js';
 
 export const ConversationConfigPatchSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('replace'), config: ConversationConfigSchema }),
@@ -44,13 +58,6 @@ export const ConversationConfigPatchSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 export type ConversationConfigPatch = z.infer<typeof ConversationConfigPatchSchema>;
-
-export const ResolvedExecutionConfigSchema = z.object({
-  provider: ProviderSchema,
-  modelId: ModelIdSchema,
-  reasoningEffort: ReasoningEffortSchema.optional(),
-});
-export type ResolvedExecutionConfig = z.infer<typeof ResolvedExecutionConfigSchema>;
 
 export const ConfigErrorCodeSchema = z.enum([
   'provider_unavailable',
@@ -95,53 +102,10 @@ export const ConversationConfigStateSchema = z.object({
 });
 export type ConversationConfigState = z.infer<typeof ConversationConfigStateSchema>;
 
-/**
- * Provider-counted tokens for the most recent request on a session. This is
- * measured truth from the harness, NOT our chars/4 estimate: `contextTokens`
- * is the total input the provider actually counted, so a provider-side
- * compaction makes it DROP rather than climb.
- *
- * Each harness reports under a different convention; agent-cli canonicalises
- * them in its parsers (claude sums input + cache_read + cache_creation, codex
- * reports input_tokens alone with cache already inside it). Consumers here see
- * one shape and must not re-derive it.
- *
- * `contextWindow` is present only when the harness reports one (codex does;
- * claude does not). Absent means "ask the model id", not "unknown".
- */
-export const ProviderTurnUsageSchema = z.object({
-  contextTokens: z.number().int().nonnegative(),
-  outputTokens: z.number().int().nonnegative(),
-  cachedInputTokens: z.number().int().nonnegative().optional(),
-  cacheWriteTokens: z.number().int().nonnegative().optional(),
-  contextWindow: z.number().int().positive().optional(),
-  observedAt: z.string().datetime(),
-});
-export type ProviderTurnUsage = z.infer<typeof ProviderTurnUsageSchema>;
-
 // Conversation IDs are opaque: Buddy runs use deterministic prefixed IDs and
 // older provider imports can be non-UUIDs. Use the same contract on disk and
 // across the wire.
 export const ConversationIdSchema = z.string().min(1);
-
-export const BuddyContextSchema = z.object({
-  // `knowledgeScope` (per-chat memory audience) was dropped 2026-09-26; old rows carrying it parse
-  // because this object strips unknown keys.
-  coordinationRunId: z.string().min(1).nullish(),
-  buddyId: z.string().min(1),
-  workspaceId: z.string().min(1),
-  buddyProjectId: z.string().min(1).nullish(),
-  legacyWorkItemId: z.string().min(1).nullish(),
-  automationRunId: z.string().min(1).nullish(),
-  // Set only for Buddy-to-Buddy work. This is employee delegation metadata,
-  // not a provider-native subagent/swarm relationship.
-  delegatedByBuddyId: z.string().min(1).nullish(),
-  parentBuddyConversationId: ConversationIdSchema.nullish(),
-  // Delegated conversations can expose only the Buddy state operations
-  // required by the assignment. Provider-native tools are unaffected.
-  allowedBuddyOperations: z.array(z.string().min(1)).min(1).optional(),
-});
-export type BuddyContext = z.infer<typeof BuddyContextSchema>;
 
 // Pattern: sum-types (docs/patterns.md#sum-types)
 // The ONE encoding of "what is this thread", fixed at creation and stored in
@@ -150,16 +114,10 @@ export type BuddyContext = z.infer<typeof BuddyContextSchema>;
 // `placement` and five nullable worker fields, and hydration picked "the first
 // specific candidate" among them. Records were migrated once
 // (the one-time record migration, deleted after the 2026-09-27 swap (last at 03fc931)); nothing else derives kind.
-export const BuddyVisibilitySchema = z.enum(['foreground', 'background']);
-export type BuddyVisibility = z.infer<typeof BuddyVisibilitySchema>;
-
-export const WorkerRoleSchema = z.enum(['work', 'review', 'fix']);
-
-// The type is the records store's own (crates/unleashd-ingest `ConversationKind`, generated into
-// its index.d.ts): Rust stores and validates it, so TS no longer re-declares it (core review §3).
-// The legacy `worker` variant (old oompa transcripts) is classified once from the oompa tag; null ids mean an
-// untagged `[oompa]`, a null role that the first message did not say.
-export type { ConversationKind };
+// The type is the records store's own (crates/unleashd-ingest `ConversationKind`): Rust stores and
+// validates it, so TS no longer re-declares it (core review §3). The legacy `worker` variant (old
+// oompa transcripts) is classified once from the oompa tag; null ids mean an untagged `[oompa]`, a
+// null role that the first message did not say.
 export type BuddyKind = Extract<ConversationKind, { t: 'buddy' }>;
 export type WorkerKind = Extract<ConversationKind, { t: 'worker' }>;
 
@@ -187,11 +145,6 @@ export function matchConversationKind<T>(
   }
 }
 
-/** A Buddy thread's run data, or null for every other kind. */
-export function kindBuddyContext(kind: ConversationKind): BuddyContext | null {
-  return kind.t === 'buddy' ? kind.context : null;
-}
-
 /**
  * Visibility of a new Buddy thread: runs a Buddy starts on its own
  * (automation, delegation, coordination) are background work, owner chats are
@@ -207,28 +160,6 @@ export function defaultBuddyVisibility(context: BuddyContext): BuddyVisibility {
 export function buddyKind(context: BuddyContext, visibility?: BuddyVisibility): BuddyKind {
   return { t: 'buddy', context, visibility: visibility ?? defaultBuddyVisibility(context) };
 }
-
-export const ConversationBranchSchema = z.object({
-  sourceConversationId: ConversationIdSchema,
-  throughMessageId: z.string().min(1),
-  audience: BuddyKnowledgeScopeSchema,
-  handoff: z.string().max(64000),
-  launches: z.record(z.string(), z.string().max(64000)).optional(),
-});
-export type ConversationBranch = z.infer<typeof ConversationBranchSchema>;
-
-export const ConversationCreationMetadataSchema = z.object({
-  title: z.string().optional(),
-  branch: ConversationBranchSchema.optional(),
-  commandId: z.string().min(1).optional(),
-  fingerprint: z.string().min(1).optional(),
-  initialMessage: z.string().min(1).optional(),
-  initialMessageDispatchClaimedAt: z.string().datetime().optional(),
-  initialMessageDispatchClaimToken: z.string().min(1).optional(),
-  initialMessageDispatchedAt: z.string().datetime().optional(),
-  resumedFromConversationId: ConversationIdSchema.optional(),
-});
-export type ConversationCreationMetadata = z.infer<typeof ConversationCreationMetadataSchema>;
 
 export function createDefaultConversationConfig(provider: Provider = 'claude'): ConversationConfig {
   return {

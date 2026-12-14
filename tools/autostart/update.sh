@@ -49,7 +49,7 @@ if grep -qE '(^|/)(pnpm-lock\.yaml|package\.json)$' <<<"$changed"; then
   if pnpm install --frozen-lockfile; then say "dependencies installed"; else say "pnpm install failed"; fi
   restart=1
 fi
-# Rust addons are rebuilt by `pnpm dev` at start, and the dev tools are this process's own code.
+# The Rust server is rebuilt by `pnpm dev` at start, and the dev tools are this process's own code.
 grep -qE '^(crates/|tools/dev-|tools/lib/|tools/watch-|tools/client-build|client/vite\.config)' <<<"$changed" && restart=1
 
 if [ "$restart" = 1 ]; then

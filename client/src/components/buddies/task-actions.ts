@@ -1,5 +1,4 @@
-import type { TaskSummary } from '@unleashd/buddies-core';
-import type { BuddyMutationInput } from '@unleashd/shared';
+import type { BuddyMutationInput, TaskSummary } from '@unleashd/shared';
 import { buddyWrite } from './api';
 
 /**

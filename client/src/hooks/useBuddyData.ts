@@ -1,5 +1,7 @@
+import { BuddyDetailSchema, WorkspaceRosterSchema } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { useCallback, useRef } from 'react';
+import { z } from 'zod';
 import {
   buddyBackgroundWorkersAtomFamily,
   buddyWorkerReadRowsFamily,
@@ -9,7 +11,7 @@ import { createConversation } from '../atoms/commands';
 import { findWorkspace } from '../components/buddies/roster';
 import type { BuddyDetail, BuddyOverview } from '../components/buddies/types';
 import { isRowRunning } from '../utils/conversation-row';
-import { type UsePolledFetchResult, usePolledFetch } from './usePolledFetch';
+import { type UsePolledFetchResult, usePolledFetch, wire } from './usePolledFetch';
 
 // =============================================================================
 // Buddy read models — the ONE place each Buddy page request is described.
@@ -21,12 +23,14 @@ import { type UsePolledFetchResult, usePolledFetch } from './usePolledFetch';
 // =============================================================================
 
 export const BUDDY_OVERVIEW_URL = '/api/buddies/overview';
+// Every Buddy read is checked against the type the Rust server wrote (shared/src/generated/wire.ts).
+const OVERVIEW = wire(BUDDY_OVERVIEW_URL, z.array(WorkspaceRosterSchema));
 
 export function useBuddyOverview(
   intervalMs = 0,
   enabled = true
 ): UsePolledFetchResult<BuddyOverview> {
-  return usePolledFetch<BuddyOverview>(BUDDY_OVERVIEW_URL, intervalMs, enabled);
+  return usePolledFetch(OVERVIEW, intervalMs, enabled);
 }
 
 export const buddyDetailUrl = (buddyId: string): string =>
@@ -34,7 +38,7 @@ export const buddyDetailUrl = (buddyId: string): string =>
 
 /** One Buddy with its tasks, schedules and recent runs; the URL is the cache key. */
 export function useBuddyDetail(buddyId: string | undefined): UsePolledFetchResult<BuddyDetail> {
-  return usePolledFetch<BuddyDetail>(buddyId ? buddyDetailUrl(buddyId) : null, 0);
+  return usePolledFetch(buddyId ? wire(buddyDetailUrl(buddyId), BuddyDetailSchema) : null, 0);
 }
 
 /**

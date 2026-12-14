@@ -39,6 +39,11 @@ jobs:
         run: cargo build -p unleashd-server
         working-directory: crates
 
+      # shared/src/generated/wire.ts must match the Rust wire types (crates/unleashd-wire).
+      - name: Wire types are current
+        run: cargo test -p unleashd-wire
+        working-directory: crates
+
       - name: Install Chrome
         uses: browser-actions/setup-chrome@v1
         id: chrome

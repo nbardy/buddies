@@ -54,7 +54,7 @@ export function checkDependencies({ env = process.env, log = console.warn } = {}
   if (!available('rustc') || !available('cargo')) {
     let result;
     if (available('brew')) {
-      log('Rust is required to build the native addons. Installing with brew install rust…');
+      log('Rust is required to build the native server. Installing with brew install rust…');
       result = spawnSync('brew', ['install', 'rust'], {
         env: installEnv,
         timeout: 600_000,

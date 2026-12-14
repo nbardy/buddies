@@ -1,4 +1,8 @@
-import type { ConversationConfig, ConversationDetail } from '@unleashd/shared';
+import {
+  type ConversationConfig,
+  type ConversationDetail,
+  DirectChainSchema,
+} from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -24,7 +28,7 @@ import {
 import { useConversationBodies } from '../../hooks/useConversationBodies';
 import { useConversationDraft } from '../../hooks/useConversationDraft';
 import { uploadFilesWithDrainRetry } from '../../hooks/usePendingAttachments';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { useProviderCatalog } from '../../hooks/useProviderCatalog';
 import { rowBuddy } from '../../utils/conversation-row';
 import { ConfigOverlay } from '../../views/config/ConfigOverlay';
@@ -85,10 +89,11 @@ const DM_ROW_WINDOW = 40;
 const CONTINUATION = 'channel-browser-message channel-browser-message--continuation';
 const MORE_ROWS: OlderEdge = { kind: 'more' };
 
-/** GET /api/buddies/:buddyId/direct/chain: live DM generations, oldest first. */
-export type DirectChain = { buddyId: string; generations: string[] };
 export const directChainUrl = (buddyId: string) =>
   `/api/buddies/${encodeURIComponent(buddyId)}/direct/chain`;
+/** GET /api/buddies/:buddyId/direct/chain: live DM generations, oldest first. */
+export const directChainResource = (buddyId: string) =>
+  wire(directChainUrl(buddyId), DirectChainSchema);
 
 // Fix guard: marking the visible DM done before its replacement arrived collapsed the channel
 // while creation was pending (channel-dm.test.tsx); ChannelDm hides older ones once it arrives.
@@ -212,7 +217,7 @@ function ChannelDm({
   const queue = queueOf(transcript);
   // `limit` is in the count so a revealed page restores the held scroll position (hold()).
   const follow = useFollowBottom(messages.length + queue.length + limit, groups, null);
-  const chain = usePolledFetch<DirectChain>(buddy && directChainUrl(buddy.buddyId), 15_000);
+  const chain = usePolledFetch(buddy && directChainResource(buddy.buddyId), 15_000);
   const generations = chain.data?.generations ?? [conversationId];
   const latest = generations.at(-1) ?? conversationId;
   useEffect(() => {

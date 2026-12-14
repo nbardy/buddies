@@ -1,12 +1,16 @@
 // Channel data shared by the desktop browser and the mobile channel screens: resource URLs,
 // transcript rows, the workspace directory, who is replying and the owner's unread state. No JSX,
 // no CSS: mobile may import it (gate G3). Server: server/src/buddies/routes.ts.
-import type { OwnerUnread } from '@unleashd/buddies-core';
 import {
   type BuddyMemberExecution,
+  ChannelPageSchema,
+  ChannelResponseSchema,
   type InstalledAgent,
   type MessageBody,
+  type OwnerUnread,
+  PostPageSchema,
   ProviderSchema,
+  ThreadPageSchema,
   type ThreadSeat,
   type ThreadSeatsResult,
   buddyExecutionPreferences,
@@ -23,12 +27,19 @@ import {
   useRef,
   useState,
 } from 'react';
+import { z } from 'zod';
 import { type OutboxEntry, channelOutboxAtom, outboxDrop } from '../../atoms/channel-outbox';
 import { warmResources } from '../../atoms/prefetch';
 import { invalidateBuddyResources, seedResource } from '../../atoms/resources';
 import { DEPENDENCIES_STATUS } from '../../hooks/dependencies-status';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
-import { type PolledState, resource, usePolledFetch } from '../../hooks/usePolledFetch';
+import {
+  type PolledState,
+  checkWire,
+  resource,
+  usePolledFetch,
+  wire,
+} from '../../hooks/usePolledFetch';
 import { buddyApi, buddyWrite } from './api';
 import {
   type ChannelReference,
@@ -142,7 +153,13 @@ export const createChannel = (workspaceId: string, name: string, purpose: string
 // A feed the owner reads, newest first, keyset-paged: D = Channel ⊕ Thread ⊕ Task. `base` is the
 // URL up to the query (ending in `?`); every per-channel key starts with it (invalidation).
 type FeedPage = { posts: readonly Post[]; next?: Cursor; threads: readonly ThreadStat[] };
-type PostFeed<V> = { base: string; from: string | null; page(value: V): FeedPage };
+type PostFeed<V> = {
+  base: string;
+  from: string | null;
+  /** The page's generated wire schema: every page is checked before a view reads it. */
+  schema: z.ZodType<V>;
+  page(value: V): FeedPage;
+};
 const NO_STATS: readonly ThreadStat[] = [];
 const noStats = <V extends { posts: Post[]; next?: Cursor }>(value: V) => ({
   ...value,
@@ -152,6 +169,7 @@ const noStats = <V extends { posts: Post[]; next?: Cursor }>(value: V) => ({
 export const channelFeed = (channelId: string): PostFeed<ChannelPage> => ({
   base: `/api/buddies/channels/${enc(channelId)}/posts?`,
   from: null,
+  schema: ChannelPageSchema,
   page: (value) => value,
 });
 
@@ -160,6 +178,7 @@ export const channelFeed = (channelId: string): PostFeed<ChannelPage> => ({
 export const threadFeed = (rootId: string, from: string | null): PostFeed<ThreadPage> => ({
   base: `/api/buddies/posts/${enc(rootId)}/thread?`,
   from,
+  schema: ThreadPageSchema,
   page: noStats,
 });
 
@@ -174,6 +193,7 @@ export const wholePostIn = (page: ThreadPage, postId: string): Post | null =>
 export const taskPostsFeed = (taskId: string): PostFeed<PostPage> => ({
   base: `/api/buddies/tasks/${enc(taskId)}/posts?`,
   from: null,
+  schema: PostPageSchema,
   page: noStats,
 });
 
@@ -184,7 +204,9 @@ const openingQuery = (feed: PostFeed<unknown>) => (feed.from ? `&from=${enc(feed
 
 function latestResource<V>(feed: PostFeed<V>) {
   const url = `${feed.base}limit=${CHANNEL_PAGE}${openingQuery(feed)}`;
-  return resource(url, (signal) => buddyApi<V>(url, { signal }));
+  return resource(url, async (signal) =>
+    checkWire(url, feed.schema, await buddyApi<unknown>(url, { signal }))
+  );
 }
 
 // History paged back into: `pages` pages before `start` (where the newest page ended when paging
@@ -197,7 +219,8 @@ function historyResource<V>(feed: PostFeed<V>, history: History) {
     const threads: ThreadStat[] = [];
     let cursor: Cursor | undefined = history.start;
     for (let n = 0; n < history.pages && cursor; n += 1) {
-      const next = feed.page(await buddyApi<V>(pageUrl(feed, cursor), { signal }));
+      const url = pageUrl(feed, cursor);
+      const next = feed.page(checkWire(url, feed.schema, await buddyApi<unknown>(url, { signal })));
       posts.push(...next.posts);
       threads.push(...next.threads);
       cursor = next.next;
@@ -564,6 +587,9 @@ export function useWorkspaceDirectory(workspaceId: string): WorkspaceDirectory {
 
 export const respondingUrl = (channelId: string) =>
   `/api/buddies/channels/${enc(channelId)}/responding`;
+const RESPONDING = z.array(ChannelResponseSchema);
+/** Who is replying in a channel, checked against the generated `ChannelResponse`. */
+export const respondingResource = (channelId: string) => wire(respondingUrl(channelId), RESPONDING);
 
 // task_01a11af2 (owner, 2026-10-08): "we should never see waiting unless it's at the 5 worker
 // max." A post queued behind its Buddy's live turn says what reaches that turn (server `reachOf`).
@@ -625,8 +651,7 @@ export function respondingText(
 
 /** Who is composing a reply, as display text by thread root. */
 export function useChannelResponding(channelId: string, buddyNames: Names) {
-  const url = respondingUrl(channelId);
-  const responding = usePolledFetch<ChannelResponse[]>(url, CHANNEL_BACKSTOP_MS);
+  const responding = usePolledFetch(respondingResource(channelId), CHANNEL_BACKSTOP_MS);
   return useMemo(
     () => respondingText(responding.data ?? [], buddyNames),
     [responding.data, buddyNames]

@@ -1,8 +1,10 @@
 import { z } from 'zod';
+import type { Provider as WireProvider } from './generated/wire.js';
 
 /**
  * Stable provider identity. Provider-native model and effort values deliberately
- * remain opaque strings and are validated against a ProviderCatalog.
+ * remain opaque strings and are validated against a ProviderCatalog. The order is the pickers'
+ * order; the members are the Rust `Provider` enum's (`WireProvider`, checked below).
  */
 export const ProviderSchema = z.enum([
   'claude',
@@ -14,6 +16,10 @@ export const ProviderSchema = z.enum([
   'pi',
 ]);
 export type Provider = z.infer<typeof ProviderSchema>;
+// A provider added on one side only fails the typecheck here, not a parse at run time.
+const sameProviders: [Provider, WireProvider] extends [WireProvider, Provider] ? true : never =
+  true;
+void sameProviders;
 
 export const ModelDefinitionSchema = z.object({
   id: z.string().min(1),

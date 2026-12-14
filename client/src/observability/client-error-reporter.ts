@@ -3,7 +3,9 @@ export type ClientErrorSource =
   | 'unhandled-rejection'
   | 'react-boundary'
   | 'react-recoverable'
-  | 'react-uncaught';
+  | 'react-uncaught'
+  /** A server response failed its generated wire schema (hooks/usePolledFetch.ts `checkWire`). */
+  | 'wire-parse';
 
 export interface ClientErrorDescription {
   message: string;

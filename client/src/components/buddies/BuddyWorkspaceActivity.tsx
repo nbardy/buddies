@@ -26,7 +26,6 @@ const RUN_KIND: Record<RunInput['kind'], string> = {
   post: 'post',
   deliver: 'delivery',
   message: 'message',
-  retired: 'earlier',
 };
 
 /** A live run's state; finished runs never appear in a live listing. */
