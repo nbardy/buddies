@@ -550,6 +550,14 @@ impl Store {
         })
     }
 
+    /// One existing channel the actor may read; `NotFound` for an unknown id. Unlike
+    /// `open_channel` it never creates and needs no write lock (a stale link's poll).
+    pub fn read_channel(&self, actor: &Actor, id: &str) -> Result<Channel> {
+        let channel = get_channel(&self.conn, id)?;
+        require(&self.conn, actor, Op::ReadChannel, &Subject::Channel { id: channel.id.clone() })?;
+        Ok(channel)
+    }
+
     /// Newest first, keyset-paged on the ordered id (never on `created_at`, which ties).
     pub fn list_posts(&self, actor: &Actor, query: PostQuery, before: Option<Cursor>, limit: i64) -> Result<PostPage> {
         let (filter, mut args) = self.readable_feed(actor, &query)?;

@@ -671,6 +671,12 @@ impl Core {
         self.db(move |records, _| Ok(records.get(&id)?)).await
     }
 
+    /// The harness (provider name) of a conversation, if it exists.
+    pub async fn harness_of(&self, id: &str) -> Option<String> {
+        let record = self.record(id).await.ok().flatten()?;
+        serde_json::to_value(record.config.provider).ok()?.as_str().map(String::from)
+    }
+
     fn patch(&self, id: &str, patch: Value) {
         self.events.broadcast_frame(&ServerFrame::Patch { id: id.to_string(), patch });
     }

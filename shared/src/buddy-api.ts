@@ -12,11 +12,6 @@ import type {
 import { z } from 'zod';
 import { OwnerPostMentionConfigSchema } from './buddy-channel-posts.js';
 import { type ConversationConfig, ConversationConfigSchema } from './conversation-config.js';
-import {
-  type ExpeditionDiscussion,
-  ExpeditionProposal,
-  type ExpeditionView,
-} from './expedition.js';
 import type { UpstreamUpdateResult } from './upstream.js';
 
 // Pattern: one-type-source (docs/patterns.md#one-type-source)
@@ -357,33 +352,13 @@ export const buddyMutations = {
     status: 201,
     body: NoBodySchema,
   },
-  'expedition.launch': {
-    method: 'POST',
-    path: '/api/buddies/expeditions/launch',
-    status: 200,
-    body: ExpeditionProposal.partial({ preview: true }).strict(),
-  },
-  'expedition.answer': {
-    method: 'POST',
-    path: '/api/buddies/expeditions/:id/answer',
-    status: 200,
-    body: z.object({ key: z.string(), value: z.union([z.string(), z.boolean()]) }).strict(),
-  },
-  'expedition.discussion': {
-    method: 'POST',
-    path: '/api/buddies/expeditions/:id/discussion',
-    status: 200,
-    body: NoBodySchema,
-  },
 } as const;
 
 export type BuddyMutation = keyof typeof buddyMutations;
-/** The mutations server/src/buddies/routes.ts serves; the rest have their own route owners
- * (server/src/upstream, server/src/expedition). */
-export type BuddyRouteMutation = Exclude<
-  BuddyMutation,
-  'upstream.update' | 'expedition.launch' | 'expedition.answer' | 'expedition.discussion'
->;
+/** The mutations the Rust Buddy routes serve; the rest have their own route owner
+ * (upstream). Expedition owner mutations were removed: no server route, no client caller
+ * (the Rust cutover dropped the Node expedition host's routes). */
+export type BuddyRouteMutation = Exclude<BuddyMutation, 'upstream.update'>;
 type Contract<K extends BuddyMutation> = (typeof buddyMutations)[K];
 export type BuddyMutationBody<K extends BuddyMutation> = z.input<Contract<K>['body']>;
 type WithOptionalKey<T> = T extends { key: string } ? Omit<T, 'key'> & { key?: string } : T;
@@ -439,9 +414,6 @@ export interface BuddyMutationResults {
   'reply.retry': ReplyRetryResult;
   read: { ok: boolean };
   'upstream.update': UpstreamUpdateResult;
-  'expedition.launch': ExpeditionView;
-  'expedition.answer': ExpeditionView;
-  'expedition.discussion': ExpeditionDiscussion;
 }
 export type BuddyMutationRoute<K extends BuddyMutation> =
   `${Contract<K>['method']} ${Contract<K>['status']} ${Contract<K>['path']}`;
