@@ -1,5 +1,5 @@
 {
-  "inputsHash": "f1f22db0c62a4c15",
+  "inputsHash": "b75af8f46a078d5a",
   "generator": "ts-json-schema-generator@2.10.0",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
@@ -206,7 +206,7 @@
     },
     "BuddyDetail": {
       "additionalProperties": false,
-      "description": "GET /api/buddies/:buddyId",
+      "description": "Tasks are summaries (next action clipped) and runs carry no `outcome`: GET /api/buddies/runs/:id.",
       "properties": {
         "buddy": {
           "$ref": "#/definitions/Buddy"
@@ -225,7 +225,7 @@
         },
         "tasks": {
           "items": {
-            "$ref": "#/definitions/Task"
+            "$ref": "#/definitions/TaskSummary"
           },
           "type": "array"
         }
@@ -1796,9 +1796,26 @@
           },
           "required": ["kind", "postId", "to"],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "inputId": {
+              "type": "string"
+            },
+            "inputKind": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "retired",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "inputKind", "inputId"],
+          "type": "object"
         }
       ],
-      "description": "Why a run exists. Columns: (input_kind, input_id); the input_key is derived from it.\n\nThree live kinds (owner decisions H, I; delivery design §3): `chat` (an owner message, or with no conversation a schedule fire, `fire_slot`), `post` (a request the Buddy owes) and `deliver` (a post in a thread a conversation subscribes to, or a request-addressed message)."
+      "description": "Why a run exists. Columns: (input_kind, input_id); the input_key is derived from it.\n\nThree live kinds (owner decisions H, I; delivery design §3): `chat` (an owner message, or with no conversation a schedule fire, `fire_slot`), `post` (a request the Buddy owes) and `deliver` (a post in a thread a conversation subscribes to). `reply`, `failure_notice` and `follow` were folded into `deliver`; `schedule` is a silent `chat` again. Their ended rows stay `Retired` history; the schema CHECK refuses a queued one, so it is never claimed."
     },
     "RunQuery": {
       "anyOf": [
@@ -2405,32 +2422,6 @@
       "required": ["buddyId", "open", "blocked"],
       "type": "object"
     },
-    "TaskDetail": {
-      "additionalProperties": false,
-      "description": "A Task as the workspace directory lists it: everything a card, the @ index and pin ordering read, and none of the free text (`done_criteria`, `evidence`) that lives on `GET /tasks/:id`.",
-      "properties": {
-        "channel": {
-          "$ref": "#/definitions/Channel"
-        },
-        "children": {
-          "items": {
-            "$ref": "#/definitions/Task"
-          },
-          "type": "array"
-        },
-        "comments": {
-          "items": {
-            "$ref": "#/definitions/Post"
-          },
-          "type": "array"
-        },
-        "task": {
-          "$ref": "#/definitions/Task"
-        }
-      },
-      "required": ["task", "channel", "children", "comments"],
-      "type": "object"
-    },
     "TaskDetailResponse": {
       "additionalProperties": false,
       "description": "GET /tasks/:id: the crate's `TaskDetail` plus the task's `runs` (the client's envelope). An interface, not an alias: the alias resolved to the crate's same-named `TaskDetail`.",
@@ -2515,6 +2506,7 @@
     },
     "TaskSummary": {
       "additionalProperties": false,
+      "description": "A Task as the workspace directory lists it: everything a card, the @ index and pin ordering read, and none of the free text (`done_criteria`, `evidence`) that lives on `GET /tasks/:id`.",
       "properties": {
         "blockedReason": {
           "type": "string"
