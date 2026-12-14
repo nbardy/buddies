@@ -647,7 +647,10 @@ impl Live {
 #[derive(Clone, Copy)]
 enum PageAt {
     After(i64),
+    /// The newest `limit` messages.
     Tail,
+    /// The `limit` messages that end just before this seq (older pages, scrolling up).
+    Before(i64),
 }
 
 /// The history a conversation shows: its transcript with the notes (a failed turn's error text,
@@ -675,7 +678,14 @@ fn merged_window(
     let total = transcript_total + notes.len() as u32;
     let after = match at {
         PageAt::After(after) => after,
+        PageAt::Before(before) => (before - i64::from(limit) - 1).max(-1),
         PageAt::Tail => (i64::from(total) - i64::from(limit) - 1).max(-1),
+    };
+    // `Before` ends just before its seq even when fewer than `limit` messages precede it. Both
+    // paging modes count in merged seqs (transcript + notes), the seqs the client holds.
+    let limit = match at {
+        PageAt::Before(before) => (before - 1 - after).clamp(0, i64::from(limit)) as u32,
+        PageAt::After(_) | PageAt::Tail => limit,
     };
     let note_seq = |j: usize| i64::from(anchors[j]) + j as i64;
     // Transcript messages at or before `after`: every merged position up to it is a note or one of them.
@@ -1849,13 +1859,28 @@ async fn messages(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
-    let (Some(after), Some(limit)) = (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT)) else {
-        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+    const BAD: &str = "afterSeq must be an integer >= -1, beforeSeq >= 0, tail and limit >= 1";
+    let (Some(after), Some(limit)) =
+        (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT))
+    else {
+        return Err(ApiError::bad_request(BAD));
+    };
+    // Perceived speed: a long chat paints its newest page first. `tail=N` is the newest N
+    // messages, `beforeSeq=B` the `limit` messages ending just before seq B (backfill on scroll-up);
+    // either way the page names its `afterSeq`, so the client knows where it sits.
+    let tail = query.get("tail").map(|v| v.parse::<i64>().ok().filter(|n| *n >= 1));
+    let before = query.get("beforeSeq").map(|v| v.parse::<i64>().ok().filter(|n| *n >= 0));
+    let (at, limit) = match (tail, before) {
+        (Some(None), _) | (_, Some(None)) => return Err(ApiError::bad_request(BAD)),
+        (Some(Some(n)), None) => (PageAt::Tail, n),
+        (None, Some(Some(b))) => (PageAt::Before(b), limit),
+        (None, None) => (PageAt::After(after), limit),
+        (Some(_), Some(_)) => return Err(ApiError::bad_request("tail and beforeSeq are exclusive")),
     };
     if after < -1 || limit < 1 {
-        return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
+        return Err(ApiError::bad_request(BAD));
     }
-    let page = state.conversations.page(&id, PageAt::After(after), limit.min(PAGE_MAX_LIMIT) as u32).await?;
+    let page = state.conversations.page(&id, at, limit.min(PAGE_MAX_LIMIT) as u32).await?;
     page.map(Json).ok_or_else(|| ApiError::not_found("Conversation not found"))
 }
 
@@ -2114,6 +2139,10 @@ mod tests {
         assert_eq!(all(PageAt::After(2), 50).2, ["t2", "t3", "n-b"]);
         assert_eq!(all(PageAt::After(4), 50).2, ["n-b"]);
         assert_eq!(all(PageAt::Tail, 2), (3, 6, ["t3", "n-b"].map(String::from).to_vec()));
+        // Backfill counts merged seqs too: the 2 before seq 4 are n-a (2) and t2 (3); near the start
+        // it stops short rather than overlapping what the client already holds.
+        assert_eq!(all(PageAt::Before(4), 2), (1, 6, ["n-a", "t2"].map(String::from).to_vec()));
+        assert_eq!(all(PageAt::Before(1), 5), (-1, 6, ["t0"].map(String::from).to_vec()));
         // No transcript at all: the notes are the history.
         let none = |_: i64, _: u32| -> ApiResult<Vec<Value>> { Ok(Vec::new()) };
         let (_, total, messages) = merged_window(&[note(0, "only")], 0, PageAt::After(-1), 50, none).unwrap();

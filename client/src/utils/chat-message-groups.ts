@@ -28,8 +28,8 @@ function fragment(message: Message, part: ContentPart): Message {
 }
 
 /** Provider records stay ordered; one assistant response owns the display and Copy action. */
-export function groupChatMessages(messages: readonly Message[]): MessageGroup[] {
-  return groupMessageRange(messages, 0);
+export function groupChatMessages(messages: readonly Message[], base = 0): MessageGroup[] {
+  return groupMessageRange(messages, base);
 }
 
 function groupMessageRange(messages: readonly Message[], firstIndex: number): MessageGroup[] {
@@ -95,31 +95,44 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
   return groups;
 }
 
-/** Rebuild only the last group while every earlier record keeps identity. */
+/**
+ * Rebuild only the last group while every earlier record keeps identity.
+ * `base` is the seq of messages[0] (the history may start mid-transcript, see LoadedTranscript);
+ * `firstMessageIndex` is a seq, so a group keeps its key when older pages are prepended. A moved
+ * base regroups everything (prepend), same as a replaced record.
+ */
 export function regroupChatMessages(
   previousGroups: readonly MessageGroup[],
   previousMessages: readonly Message[],
-  messages: readonly Message[]
+  messages: readonly Message[],
+  previousBase = 0,
+  base = 0
 ): MessageGroup[] {
   const tail = previousGroups.at(-1);
-  if (!tail || messages.length < tail.firstMessageIndex) return groupChatMessages(messages);
-  const start = tail.firstMessageIndex;
+  // Local index of the last group's first record.
+  const start = tail ? tail.firstMessageIndex - base : 0;
+  if (!tail || previousBase !== base || messages.length < start)
+    return groupChatMessages(messages, base);
   for (let i = 0; i < start; i++)
-    if (messages[i] !== previousMessages[i]) return groupChatMessages(messages);
-  return [...previousGroups.slice(0, -1), ...groupMessageRange(messages.slice(start), start)];
+    if (messages[i] !== previousMessages[i]) return groupChatMessages(messages, base);
+  return [
+    ...previousGroups.slice(0, -1),
+    ...groupMessageRange(messages.slice(start), tail.firstMessageIndex),
+  ];
 }
 
 /** Text frames grow only the last assistant text record; structured frames arrive as records. */
 export function withStreamingTail(
   settled: MessageGroup[],
   messages: readonly Message[],
-  streamingText: string
+  streamingText: string,
+  base = 0
 ): MessageGroup[] {
   const last = messages.at(-1);
   const tail = settled.at(-1);
   if (!streamingText || !last || last.role !== 'assistant' || last.body.t !== 'text' || !tail)
     return settled;
-  const window = messages.slice(tail.firstMessageIndex);
+  const window = messages.slice(tail.firstMessageIndex - base);
   window[window.length - 1] = {
     ...last,
     body: { t: 'text', text: last.body.text + streamingText },

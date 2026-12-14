@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
+import { register } from 'node:module';
 import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DependencyCard } from '../src/views/dependencies/DependenciesPrompt';
+
+// The dialog imports its own stylesheet now (it is a lazy chunk), so CSS needs the stub loader.
+register(
+  `data:text/javascript,${encodeURIComponent(`
+    export async function load(url, context, nextLoad) {
+      if (url.endsWith('.css')) return { format: 'module', source: '', shortCircuit: true };
+      return nextLoad(url, context);
+    }
+  `)}`,
+  import.meta.url
+);
+const { DependencyCard } = await import('../src/views/dependencies/DependenciesPrompt');
 
 test('dependency cards distinguish installed readiness and give usable setup actions', () => {
   const ready = renderToStaticMarkup(

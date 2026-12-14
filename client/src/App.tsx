@@ -1,5 +1,5 @@
 import { WS_PATH } from '@unleashd/shared';
-import { Provider } from 'jotai';
+import { Provider, useAtomValue } from 'jotai';
 import {
   type ComponentType,
   type LazyExoticComponent,
@@ -11,17 +11,15 @@ import {
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { handleMessage } from './atoms/actions';
 import { jotaiStore } from './atoms/store';
-import { useOwnerUnreadTitle } from './components/buddies/channel-data';
+import { setupDismissedAtom } from './atoms/ui';
 import type { ChannelsView } from './components/buddies/channels-view';
+import { useOwnerUnreadTitle } from './components/buddies/owner-unread';
 import { UpstreamUpdatePrompt } from './components/buddies/UpstreamUpdatePrompt';
 import { UpdateBanner } from './components/UpdateBanner';
 import { useWebSocket } from './hooks/useWebSocket';
 import { type DeviceKind, useDeviceKind } from './mobile/hooks/useDeviceKind';
 import { initSettings } from './stores/settingsStore';
-import { ConnectMobile } from './views/dependencies/ConnectMobile';
-import { DependenciesPrompt } from './views/dependencies/DependenciesPrompt';
 import './App.css';
-import './views/dependencies/DependenciesPrompt.css';
 import './components/buddies/BuddyDetail.css';
 
 // =============================================================================
@@ -242,6 +240,15 @@ export function AppRoutes({ device }: { device: DeviceKind }) {
 }
 
 // A phone is the thing being connected, so only desktop Setup offers it.
+// Perf (entry chunk, 2026-12-14): the Setup dialog (checks, install guidance, Connect mobile and
+// their CSS) is open only until the owner dismisses it, so it loads as its own chunk and mounts
+// only while open (~10 kB gz out of the entry that every launch pays for).
+const DependenciesPrompt = lazy(() =>
+  import('./views/dependencies/DependenciesPrompt').then((m) => ({ default: m.DependenciesPrompt }))
+);
+const ConnectMobile = lazy(() =>
+  import('./views/dependencies/ConnectMobile').then((m) => ({ default: m.ConnectMobile }))
+);
 const SETUP_SECTIONS: Record<DeviceKind, ReactElement | null> = {
   desktop: <ConnectMobile />,
   mobile: null,
@@ -251,6 +258,7 @@ function AppInner() {
   const device = useDeviceKind();
   useWebSocketBridge();
   useOwnerUnreadTitle();
+  const setupDismissed = useAtomValue(setupDismissedAtom);
 
   useEffect(() => {
     initSettings().catch(console.error);
@@ -258,7 +266,11 @@ function AppInner() {
 
   return (
     <>
-      <DependenciesPrompt>{SETUP_SECTIONS[device]}</DependenciesPrompt>
+      {setupDismissed ? null : (
+        <Suspense fallback={null}>
+          <DependenciesPrompt>{SETUP_SECTIONS[device]}</DependenciesPrompt>
+        </Suspense>
+      )}
       <UpdateBanner />
       <AppRoutes device={device} />
       {/* App-wide, outside both shells: it shows on every route of either tree. */}

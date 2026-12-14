@@ -7,7 +7,7 @@ import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ConfigDropdown } from '../ConfigDropdown';
 import { BuddySigil, WorkspaceEmblem } from './BuddySigil';
-import { CHANNEL_BACKSTOP_MS, anyUnread, ownerUnreadTotal, useOwnerUnread } from './channel-data';
+import { CHANNEL_BACKSTOP_MS, anyUnread, ownerUnreadTotal, useOwnerUnread } from './owner-unread';
 import { WorkspaceTeamForm } from './WorkspaceTeamForm';
 import {
   type WorkspaceActivity,

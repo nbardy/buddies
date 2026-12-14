@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node ../tools/dev-supervisor.mjs --task dev-client",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node ../tools/precompress-dist.mjs dist",
     "preview": "vite preview"
   },
   "dependencies": {

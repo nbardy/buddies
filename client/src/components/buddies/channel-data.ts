@@ -1,7 +1,6 @@
 // Channel data shared by the desktop browser and the mobile channel screens: resource URLs,
 // transcript rows, the workspace directory, who is replying and the owner's unread state. No JSX,
 // no CSS: mobile may import it (gate G3). Server: server/src/buddies/routes.ts.
-import type { OwnerUnread } from '@unleashd/buddies-core';
 import {
   type BuddyMemberExecution,
   type InstalledAgent,
@@ -36,6 +35,7 @@ import {
   type ThreadSeats,
   channelTasks,
 } from './channel-text';
+import { CHANNEL_BACKSTOP_MS } from './owner-unread';
 import { activeBuddies, buddyNamesOf, findWorkspace } from './roster';
 import type {
   Actor,
@@ -70,9 +70,6 @@ const authorKey = (author: Actor) => (author.kind === 'owner' ? 'owner' : author
 export const authorName = (author: Actor, buddyNames: Names): string =>
   author.kind === 'owner' ? 'You' : (buddyNames[author.id] ?? author.id);
 
-// Channels are pushed (`channel_changed`, `buddies_changed`; atoms/resources.ts); this poll is
-// only a backstop for a lost push.
-export const CHANNEL_BACKSTOP_MS = 30_000;
 /** Posts per page read; the newest page is what every channel warms. */
 export const CHANNEL_PAGE = 50;
 
@@ -696,36 +693,11 @@ export function useFollowBottom(rowCount: number, version: unknown, linkedPostId
   };
 }
 
-// Pattern: patches-not-snapshots (docs/patterns.md#patches-not-snapshots)
-// Navigation loads counts in one request; full inboxes load only in views that display them.
-export const useOwnerUnread = () =>
-  usePolledFetch<readonly OwnerUnread[]>('/api/buddies/unread', CHANNEL_BACKSTOP_MS);
-
 /** Requests awaiting the owner that sit in one of `inbox`'s channels. */
 export function inboxRequests(inbox: Inbox): Post[] {
   const channels = new Set(inbox.channels.map((entry) => entry.channel.id));
   return inbox.requests.filter((post) => channels.has(post.channelId));
 }
-
-/** The workspace badge, or the total across every workspace when `workspaceId` is null. */
-export type OwnerUnreadTotal = Omit<OwnerUnread, 'workspaceId'>;
-export function ownerUnreadTotal(
-  rows: readonly OwnerUnread[] | null,
-  workspaceId: string | null
-): OwnerUnreadTotal {
-  const total: OwnerUnreadTotal = { requests: 0, unreadChannels: 0, unreadThreads: 0 };
-  for (const row of rows ?? []) {
-    if (workspaceId !== null && row.workspaceId !== workspaceId) continue;
-    total.requests += row.requests;
-    total.unreadChannels += row.unreadChannels;
-    total.unreadThreads += row.unreadThreads;
-  }
-  return total;
-}
-
-/** New posts in a channel or new replies in a followed thread: the one "something is new" dot. */
-export const anyUnread = (total: OwnerUnreadTotal) =>
-  total.unreadChannels > 0 || total.unreadThreads > 0;
 
 /** Requests awaiting the owner in one channel: a DM row's badge. */
 export const channelRequestCount = (inbox: Inbox | null, channelId: string) =>
@@ -904,17 +876,6 @@ export function useThreadSeats(
     case 'loading':
       return { seats: { kind: 'loading' }, retry };
   }
-}
-
-/** The tab title carries the owner's unread state: `(3) Unleashd` for requests, `• Unleashd` for
- * new posts only. Mounted once, in AppInner. */
-export function useOwnerUnreadTitle(): void {
-  const total = ownerUnreadTotal(useOwnerUnread().data, null);
-  const baseTitle = useRef(document.title);
-  useEffect(() => {
-    const prefix = total.requests > 0 ? `(${total.requests}) ` : anyUnread(total) ? '• ' : '';
-    document.title = `${prefix}${baseTitle.current}`;
-  }, [total.requests, total.unreadChannels, total.unreadThreads, total]);
 }
 
 /** Archive changes navigation and unread counts on both shells through the shared keyed cache. */

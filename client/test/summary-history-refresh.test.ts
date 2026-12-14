@@ -88,7 +88,7 @@ test('a terminal attempt patch during detail loading survives a slower history r
     terminalAt: '2026-09-25T00:00:01.000Z',
   };
   globalThis.fetch = ((url: string) =>
-    url.endsWith('/messages?afterSeq=-1&limit=500')
+    url.endsWith('/messages?tail=200')
       ? history
       : Promise.resolve({
           ok: true,

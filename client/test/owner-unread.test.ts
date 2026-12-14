@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ownerUnreadTotal } from '../src/components/buddies/channel-data';
+import { ownerUnreadTotal } from '../src/components/buddies/owner-unread';
 
 test('navigation badges read counts for one workspace or the whole team', () => {
   const rows = [

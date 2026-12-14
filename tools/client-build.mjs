@@ -24,9 +24,11 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { precompressDirectory } from './precompress-dist.mjs';
 
 // Bump when the way the bundle is produced changes without any input file changing.
-const RECIPE = 'client-build/1';
+// /2: the bundle ships precompressed `.br`/`.gz` siblings (tools/precompress-dist.mjs).
+const RECIPE = 'client-build/2';
 // Everything the bundle depends on. The shared package is aliased to its SOURCE in
 // client/vite.config.ts, so shared/src (not shared/dist) is the input. Server files imported by
 // vite.config.ts serve the dev server only and are not in the bundle.
@@ -177,6 +179,15 @@ export async function ensureClientBuild({
   if (!result.ok) {
     rmSync(staging, { recursive: true, force: true });
     return { kind: 'failed', message: result.message };
+  }
+  // The live runtime serves THIS dist, so it is precompressed here too, not only by
+  // `pnpm --dir client build` (the server serves `.br`/`.gz` siblings as-is).
+  try {
+    const packed = await precompressDirectory(staging);
+    log(`precompressed ${packed.files} files: ${packed.raw} -> ${packed.brotli} bytes brotli`);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    return { kind: 'failed', message: `precompress: ${error.message}` };
   }
   const previous = `${distDirectory}.previous`;
   rmSync(previous, { recursive: true, force: true });

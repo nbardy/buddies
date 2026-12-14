@@ -60,7 +60,10 @@ async function seed() {
     ])
   );
   const loaded = (id: string, messages: Message[]) =>
-    [id, { tag: 'loaded' as const, epoch: 0, messages, detail: syntheticDetail(id) }] as const;
+    [
+      id,
+      { tag: 'loaded' as const, epoch: 0, base: 0, messages, detail: syntheticDetail(id) },
+    ] as const;
   jotaiStore.set(transcriptStore.patch, {
     set: [
       loaded(OLD, [message('user', 'Old question', 0), message('assistant', 'Old answer', 1)]),
@@ -154,6 +157,7 @@ test('Builder stays in Channels on both shells, with setup controls and saved Bu
         {
           tag: 'loaded',
           epoch: 0,
+          base: 0,
           detail: syntheticDetail(NEW),
           messages: [
             message('user', 'Hire someone to review designs', 30),
@@ -237,6 +241,7 @@ test('a sending DM queue head disappears once its owner message is in the transc
         {
           tag: 'loaded' as const,
           epoch: 0,
+          base: 0,
           messages: [message('user', body, 44)],
           detail: syntheticDetail(NEW, {
             queue: [
@@ -348,6 +353,7 @@ test('the conversation page sends a Buddy DM chat to Channels; other Buddy chats
         {
           tag: 'loaded' as const,
           epoch: 0,
+          base: 0,
           messages: [message('user', 'Seat question', 5)],
           detail: syntheticDetail(SEAT),
         },
@@ -389,6 +395,7 @@ test('the New chat divider says when the harness changed, and stays plain when i
         {
           tag: 'loaded' as const,
           epoch: 0,
+          base: 0,
           messages: [message('user', 'Fresh start', 30)],
           detail: syntheticDetail(NEW, {
             config: { ...syntheticDetail(NEW).config, config: codex },
@@ -413,7 +420,7 @@ test('reset banners follow the date on desktop and in an empty new chat', async 
     ])
   );
   jotaiStore.set(transcriptStore.patch, {
-    set: [[NEW, { tag: 'loaded', epoch: 0, messages: [], detail: syntheticDetail(NEW) }]],
+    set: [[NEW, { tag: 'loaded', epoch: 0, base: 0, messages: [], detail: syntheticDetail(NEW) }]],
     remove: [],
   });
   const html = desktop(NEW);
@@ -467,6 +474,7 @@ test('a restarted backend still shows a missing-CLI failure from the journaled a
           {
             tag: 'loaded' as const,
             epoch: 0,
+            base: 0,
             messages,
             detail: syntheticDetail(NEW, {
               config: { ...syntheticDetail(NEW).config, config: codex },
@@ -495,7 +503,9 @@ test('a long DM draws only its newest rows, opening on a lead, with older ones p
     message(i % 2 ? 'assistant' : 'user', `Line ${i} end`, 30 + Math.floor(i / 10))
   );
   jotaiStore.set(transcriptStore.patch, {
-    set: [[NEW, { tag: 'loaded', epoch: 0, messages: long, detail: syntheticDetail(NEW) }]],
+    set: [
+      [NEW, { tag: 'loaded', epoch: 0, base: 0, messages: long, detail: syntheticDetail(NEW) }],
+    ],
     remove: [],
   });
   const html = desktop(NEW);
@@ -541,7 +551,7 @@ test('DM retry lifecycle replaces reconnect errors and clears the widget on succ
     const row = jotaiStore.get(rowsAtom).get(NEW)!;
     jotaiStore.set(rowsAtom, new Map([...jotaiStore.get(rowsAtom), [NEW, { ...row, run }]]));
     jotaiStore.set(transcriptStore.patch, {
-      set: [[NEW, { tag: 'loaded', epoch: 0, messages, detail: syntheticDetail(NEW) }]],
+      set: [[NEW, { tag: 'loaded', epoch: 0, base: 0, messages, detail: syntheticDetail(NEW) }]],
       remove: [],
     });
   };

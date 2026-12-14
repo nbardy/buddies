@@ -114,6 +114,18 @@ const ROUTES = [
   },
   {
     m: 'GET',
+    p: '/api/conversations/:conversationId/messages?tail=200',
+    use: 'atoms/actions.ts',
+    zod: S.MessagePageSchema,
+  },
+  {
+    m: 'GET',
+    p: '/api/conversations/:conversationId/messages?beforeSeq=100&limit=50',
+    use: 'atoms/actions.ts',
+    zod: S.MessagePageSchema,
+  },
+  {
+    m: 'GET',
     p: '/api/conversations/:conversationId/context-breakdown',
     use: 'components/ContextBreakdownMeter.tsx',
   },
@@ -730,6 +742,50 @@ describe('contract', () => {
         }
       });
     }
+  });
+
+  describe('messages: newest page first, older pages by beforeSeq', () => {
+    // The long seeded chat (300 messages) is the one that pages: `tail` must return its newest
+    // N and `beforeSeq` the N that end just before a seq, each naming `afterSeq` so the client
+    // knows where the page sits. A live server has no manifest, so this needs the seed.
+    const longId = () => fx.manifest?.variants?.chat_claude_3?.ids?.[0];
+    const page = async (id, query) =>
+      (await call('GET', `/api/conversations/${encodeURIComponent(id)}/messages?${query}`)).json;
+    const text = (m) => (m.body.t === 'text' ? m.body.text : '');
+
+    it('tail returns the newest N and the total', async (t) => {
+      if (!longId()) return t.skip('no seeded long chat');
+      const tail = await page(longId(), 'tail=40');
+      assert.equal(tail.messages.length, 40);
+      assert.equal(tail.afterSeq, tail.total - 41);
+      const all = await page(longId(), `afterSeq=${tail.afterSeq}&limit=500`);
+      assert.deepEqual(tail.messages.map(text), all.messages.map(text));
+      assert.equal(tail.afterSeq + 1 + tail.messages.length, tail.total);
+    });
+
+    it('beforeSeq pages end exactly where the page after them begins', async (t) => {
+      if (!longId()) return t.skip('no seeded long chat');
+      const tail = await page(longId(), 'tail=40');
+      const before = tail.afterSeq + 1;
+      const older = await page(longId(), `beforeSeq=${before}&limit=25`);
+      assert.equal(older.messages.length, 25);
+      assert.equal(older.afterSeq + 1 + older.messages.length, before);
+      // The very first page is short, never padded past seq 0.
+      const first = await page(longId(), 'beforeSeq=10&limit=25');
+      assert.equal(first.afterSeq, -1);
+      assert.equal(first.messages.length, 10);
+    });
+
+    it('rejects a bad tail, a bad beforeSeq and both at once', async (t) => {
+      if (!longId()) return t.skip('no seeded long chat');
+      for (const query of ['tail=0', 'tail=x', 'beforeSeq=-1', 'tail=5&beforeSeq=5']) {
+        const res = await call(
+          'GET',
+          `/api/conversations/${encodeURIComponent(longId())}/messages?${query}`
+        );
+        assert.equal(res.status, 400, query);
+      }
+    });
   });
 
   describe('writes: mutation results match BuddyMutationResults', () => {

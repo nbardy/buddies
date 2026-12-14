@@ -1,5 +1,5 @@
 import { useAtomValue } from 'jotai';
-import { useCallback, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { type ConversationListEntry, connectionAtom, listField } from '../atoms/conversations';
 import {
@@ -42,6 +42,15 @@ interface ProjectGroup {
 const CONVERSATIONS_PER_PROJECT = 10;
 const EMPTY_CONVERSATIONS: ConversationListEntry[] = [];
 
+// Fix-guard (perf audit 2026-12-14): every project group was mounted (10 cards each, hundreds of
+// worktree folders). Each section draws its newest GALLERY_GROUP_WINDOW groups; "Show more
+// projects" reveals the next page. Guard: client/test/gallery-window.test.ts.
+export const GALLERY_GROUP_WINDOW = 12;
+/** The groups to draw and how many are held back. */
+export function windowGroups<T>(groups: readonly T[], limit: number) {
+  return { shown: groups.slice(0, limit), hidden: Math.max(0, groups.length - limit) };
+}
+
 type ProjectProjection = 'real' | 'temp' | 'worker' | 'done';
 
 function compareConversationsByCreatedAtDesc(
@@ -71,6 +80,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
   } = useAtomValue(prefsAtom);
   const connected = useAtomValue(connectionAtom).socket.tag === 'open';
   const [showDoneBySection, setShowDoneBySection] = useState<Record<string, boolean>>({});
+  const [groupLimit, setGroupLimit] = useState(GALLERY_GROUP_WINDOW);
 
   // Derived Sets for O(1) lookup
   const expandedProjects = useMemo(
@@ -406,6 +416,28 @@ export function Gallery({ filter }: GalleryProps = {}) {
     ]
   );
 
+  // One section's groups, windowed, with the button that reveals the next page for every section.
+  const windowed = (
+    groups: readonly ProjectGroup[],
+    render: (group: ProjectGroup) => ReactNode
+  ): ReactNode => {
+    const { shown, hidden } = windowGroups(groups, groupLimit);
+    return (
+      <>
+        {shown.map(render)}
+        {hidden > 0 && (
+          <button
+            type="button"
+            className="gallery-show-more-btn ui-control"
+            onClick={() => setGroupLimit((n) => n + GALLERY_GROUP_WINDOW)}
+          >
+            Show more projects... ({hidden} hidden)
+          </button>
+        )}
+      </>
+    );
+  };
+
   const doneHeader = (title: string) => (
     <div className="gallery-done-header ui-row">
       <button
@@ -458,7 +490,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
       <div className="gallery-content ui-stack">
         {/* Regular project groups — hidden in done view */}
         {!isDoneView &&
-          projectGroups.map((group) =>
+          windowed(projectGroups, (group) =>
             renderProjectSection({
               group,
               projection: 'real',
@@ -484,7 +516,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
             </button>
 
             {showTempSessions &&
-              tempGroups.map((group) =>
+              windowed(tempGroups, (group) =>
                 renderProjectSection({
                   group,
                   projection: 'temp',
@@ -514,7 +546,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
             </button>
 
             {showWorkerConversations &&
-              workerGroups.map((group) =>
+              windowed(workerGroups, (group) =>
                 renderProjectSection({
                   group,
                   projection: 'worker',
@@ -544,7 +576,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
             )}
 
             {(isDoneView || showDoneConversations) &&
-              doneGroups.map((group) =>
+              windowed(doneGroups, (group) =>
                 renderProjectSection({
                   group,
                   projection: 'done',

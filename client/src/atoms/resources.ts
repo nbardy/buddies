@@ -101,9 +101,24 @@ function evictRetained(cache: Map<string, ResourceEntry<unknown>>): void {
     if (inFlight.has(key)) continue;
     cache.delete(key);
     loaders.delete(key);
+    settledAt.delete(key);
     // jotai-family memoizes per-key atoms forever; drop ours with the entry.
     resourceAtomFamily.remove(key);
   }
+}
+
+// When each key last loaded successfully (for `loadedWithin`).
+const settledAt = new Map<string, number>();
+
+/**
+ * True when `key` loaded successfully less than `ms` ago. A component mounting on a fresh entry
+ * need not revalidate: a channels page mounts eight readers of /api/buddies/overview within one
+ * render pass, and each used to start its own request once the previous one had settled. Pushes
+ * (`buddies_changed`, `channel_changed`) and the poll interval keep the entry current.
+ */
+export function loadedWithin(key: string, ms: number): boolean {
+  const at = settledAt.get(key);
+  return at !== undefined && Date.now() - at < ms;
 }
 
 /**
@@ -214,6 +229,7 @@ export function loadResource<T>(resource: Resource<T>): Promise<void> {
         resource.key,
         settledEntry(jotaiStore.get(resourceCacheAtom).get(resource.key), value)
       );
+      settledAt.set(resource.key, Date.now());
     })
     .catch((cause) => {
       const error = normalizeError(cause);
@@ -258,6 +274,11 @@ export function seedResource<T>(resource: Resource<T>, value: T): void {
  * resources.
  */
 export function invalidateResources(matches: (key: string) => boolean): void {
+  // Fix-guard (review of finish/perf): a mount skips revalidating a key loaded under 3 s ago
+  // (`loadedWithin`), and the loop below skips unmounted keys, so a push landing between a load and
+  // the next mount was lost until the next poll (forever for `intervalMs` 0). A push makes every
+  // matching key stale for that skip. Guard: client/test/resource-cache.test.ts.
+  for (const key of settledAt.keys()) if (matches(key)) settledAt.delete(key);
   // Fix-guard (2026-10-08 audit: a threads tab reached ~17GB): a hidden tab used to refetch and
   // re-diff every matching mounted key on every push, all night, for a page nobody sees. Skipping
   // loses nothing: usePolledFetch refreshes its key on `visibilitychange` back to visible, and
@@ -326,6 +347,8 @@ export function clearResourceCache(): void {
   inFlight.clear();
   for (const key of jotaiStore.get(resourceCacheAtom).keys()) resourceAtomFamily.remove(key);
   loaders.clear();
+  // Without this a mount within 3 s of the clear skipped its load and showed `loading` for good.
+  settledAt.clear();
   jotaiStore.set(resourceCacheAtom, new Map());
 }
 

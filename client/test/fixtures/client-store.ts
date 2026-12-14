@@ -21,7 +21,7 @@ export function setRows(rows: readonly ConversationRow[]): void {
 /** Install a loaded transcript (bodies + a synthetic detail) for one conversation. */
 export function setLoaded(id: string, messages: readonly Message[], epoch = 0): void {
   jotaiStore.set(transcriptStore.patch, {
-    set: [[id, { tag: 'loaded', epoch, messages, detail: syntheticDetail(id) }]],
+    set: [[id, { tag: 'loaded', epoch, base: 0, messages, detail: syntheticDetail(id) }]],
     remove: [],
   });
 }

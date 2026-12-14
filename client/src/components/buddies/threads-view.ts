@@ -16,7 +16,7 @@
  */
 import { useMemo, useRef, useState } from 'react';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
-import { CHANNEL_BACKSTOP_MS } from './channel-data';
+import { CHANNEL_BACKSTOP_MS } from './owner-unread';
 import type { FollowedThread, FollowedThreads, Post } from './types';
 
 /** Cards per page; "Show more" asks for another page's worth. */

@@ -11,6 +11,7 @@ import {
 import { NEW_WORKSPACE_PATH } from '../../components/buddies/workspace-home';
 import { DEPENDENCIES_STATUS } from '../../hooks/dependencies-status';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
+import './DependenciesPrompt.css';
 import { DependencyCommand, SURFACE, buttonStyle } from './setup-ui';
 
 const STATUS = DEPENDENCIES_STATUS;
@@ -167,10 +168,36 @@ const STEP_PILLS = ['Welcome', 'Setup', 'Workspace'] as const;
 // Pattern: one-write-path (docs/patterns.md#one-write-path)
 // One app-wide prompt, shared by both shells. Polling reads the server's cached checks.
 // `children`: device-specific sections after the checks (desktop: Connect from mobile).
+// Perf audit 2026-12-14: the open dialog fetched /api/dependencies every 2 s forever. It polls only
+// while a check is still running, backing off from 2 s to 15 s; once every check has settled it
+// stops (Re-check and a WS reconnect refetch).
+const POLL_FIRST_MS = 2_000;
+const POLL_MAX_MS = 15_000;
+const stillChecking = (data: { checks: readonly { status: string }[] } | null) =>
+  !data || data.checks.some((c) => c.status === 'checking' || c.status === 'installing');
+
 export function DependenciesPrompt({ children }: { children?: ReactNode }) {
   const navigate = useNavigate();
   const dismissed = useAtomValue(setupDismissedAtom);
-  const status = usePolledFetch(STATUS, 2_000, !dismissed);
+  const status = usePolledFetch(STATUS, 0, !dismissed);
+  const checking = stillChecking(status.data);
+  // One timer per poll. Fix-guard (review of finish/perf): the first backoff lengthened the wait
+  // only when the answer CHANGED, and the resource cache keeps an unchanged answer's identity, so a
+  // check stuck in `checking` polled every 3 s forever. `polls` counts polls, not answers.
+  const [polls, setPolls] = useState(0);
+  const refetch = status.refetch;
+  useEffect(() => {
+    if (dismissed || !checking) return;
+    const timer = window.setTimeout(
+      () => {
+        setPolls((n) => n + 1);
+        // A hidden tab skips the request; usePolledFetch refreshes on becoming visible.
+        if (!document.hidden) void refetch();
+      },
+      Math.min(POLL_FIRST_MS * 1.5 ** polls, POLL_MAX_MS)
+    );
+    return () => window.clearTimeout(timer);
+  }, [dismissed, checking, polls, refetch]);
   const reveal = useAtomValue(setupRevealAtom);
   const [step, setStep] = useState<Step>('welcome');
   // Fix guard: "Connect mobile" opened the wizard on Welcome, where its section is not
@@ -207,6 +234,7 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     try {
       const response = await fetch('/api/dependencies/check', { method: 'POST' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setPolls(0);
       await status.refetch();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -218,11 +246,6 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     setSetupDismissed(true);
     void navigate(NEW_WORKSPACE_PATH);
   };
-  const checking =
-    !status.data ||
-    status.data.checks.some(
-      (check) => check.status === 'checking' || check.status === 'installing'
-    );
   if (dismissed) return null;
   return (
     <dialog

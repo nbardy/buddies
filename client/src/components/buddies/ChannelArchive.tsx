@@ -2,8 +2,9 @@ import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { errorText } from './api';
-import { CHANNEL_BACKSTOP_MS, setChannelArchived } from './channel-data';
+import { setChannelArchived } from './channel-data';
 import { channelLinkPath } from './channel-link';
+import { CHANNEL_BACKSTOP_MS } from './owner-unread';
 import type { Channel } from './types';
 import './ChannelHeaderControls.css';
 

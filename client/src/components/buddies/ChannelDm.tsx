@@ -4,12 +4,14 @@ import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'rea
 import { Link } from 'react-router-dom';
 import {
   interruptAndSend,
+  loadEarlierMessages,
   queueMessage,
   readConversation,
   setConversationDone,
 } from '../../atoms/actions';
 import { setConversationConfig } from '../../atoms/commands';
 import {
+  baseOf,
   commandFor,
   connectionAtom,
   detailOf,
@@ -508,6 +510,7 @@ function DmGeneration({
   );
   const retryText = lastOwnerText(messagesOf(transcript));
   const shown = tailRows(rows, limit);
+  const olderOnServer = baseOf(transcript) > 0;
   const last = rows.at(-1);
   const markdown = (row: Extract<DmRow, { body: unknown }>) => (
     <ChannelMarkdown body={row.body} buddyNames={directory.buddyNames} tasks={directory.taskById} />
@@ -583,6 +586,18 @@ function DmGeneration({
           edge={MORE_ROWS}
           scrollRef={scrollRef}
           onReach={onReachTop}
+        />
+      ) : olderOnServer ? (
+        // Newest page first: the rows we hold are all drawn, and older ones are still on the
+        // server. Reaching the top fetches the page before them (onReachTop holds the scroll).
+        <ChannelHistory
+          key={`earlier-${baseOf(transcript)}`}
+          edge={MORE_ROWS}
+          scrollRef={scrollRef}
+          onReach={() => {
+            onReachTop();
+            void loadEarlierMessages(conversationId);
+          }}
         />
       ) : (
         top
