@@ -202,7 +202,12 @@ fn the_owners_tailnet_devices_get_in_and_others_do_not() {
     let owner_phone = [("host", TS_HOST), ("x-forwarded-proto", "https"), ("tailscale-user-login", OWNER)];
     // The owner is read from `tailscale status` shortly after boot; until then a tailnet device
     // needs the key (fail closed), so wait for the read to land.
-    eventually("the tailnet owner read", Duration::from_secs(15), || backend.http("GET", "/api/provider-catalog", &owner_phone, b"").status, |s| *s == 200);
+    eventually(
+        "the tailnet owner read",
+        Duration::from_secs(15),
+        || backend.http("GET", "/api/provider-catalog", &owner_phone, b"").status,
+        |s| *s == 200,
+    );
     let origin = format!("https://{TS_HOST}");
     let query = format!("?protocol={PROTOCOL}");
     let mut with_origin: Vec<(&str, &str)> = owner_phone.to_vec();
@@ -225,7 +230,12 @@ fn the_owners_tailnet_devices_get_in_and_others_do_not() {
 fn a_pairing_qr_signs_a_phone_in_once_and_never_carries_the_key() {
     let (_stores, backend) = gated();
     let own = format!("http://127.0.0.1:{}", backend.port);
-    let minted = eventually("a mintable pairing", Duration::from_secs(15), || backend.http("POST", "/api/mobile-access/pairing", &[("origin", &own)], b""), |r| r.status != 409);
+    let minted = eventually(
+        "a mintable pairing",
+        Duration::from_secs(15),
+        || backend.http("POST", "/api/mobile-access/pairing", &[("origin", &own)], b""),
+        |r| r.status != 409,
+    );
     assert_eq!(minted.status, 200, "{}", minted.text());
     let pairing = minted.json();
     let url = url::Url::parse(pairing["url"].as_str().unwrap()).unwrap();
@@ -294,7 +304,10 @@ fn the_key_policy_resolves_fresh_short_and_opted_out_installs() {
 
     let empty = Stores::new();
     std::fs::write(empty.root.path().join("empty-key"), "\n").unwrap();
-    let named = Backend::start(&empty, &Options::default().env("UNLEASHD_AUTH_TOKEN_FILE", empty.root.path().join("empty-key").display().to_string()).fresh_install());
+    let named = Backend::start(
+        &empty,
+        &Options::default().env("UNLEASHD_AUTH_TOKEN_FILE", empty.root.path().join("empty-key").display().to_string()).fresh_install(),
+    );
     assert_eq!(named.get("/api/provider-catalog").status, 503, "an empty named key file is an error, not a reason to invent a key");
     assert!(!empty.data().join("auth-token").exists());
 

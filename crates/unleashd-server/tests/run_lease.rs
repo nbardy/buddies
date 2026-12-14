@@ -88,7 +88,8 @@ fn a_silent_turn_outlives_its_lease_because_its_holder_renews() {
     let buddy = start_turn(&stores, &a, "silent", "holder");
     stays_running(&a, &buddy, 3 * LEASE_MS, "a silent, heartbeating turn");
     stores.touch_marker("holder.go");
-    let done = eventually("the silent run to settle", Duration::from_secs(60), || status_of(&a, &buddy), |s| s.as_deref() != Some("running"));
+    let done =
+        eventually("the silent run to settle", Duration::from_secs(60), || status_of(&a, &buddy), |s| s.as_deref() != Some("running"));
     assert_eq!(done.as_deref(), Some("complete"), "{}", a.log());
 }
 

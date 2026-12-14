@@ -14,9 +14,8 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, lease_renew_ms,
-    MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace,
-    TurnPolicyDecision,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger,
+    ReplyGateDecision, ReviewSources, RunFacts, TurnPlace, TurnPolicyDecision, lease_renew_ms,
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};

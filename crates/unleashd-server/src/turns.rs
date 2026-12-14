@@ -877,8 +877,7 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
         (ended, status)
     };
     let pumping = pump(tail_out, &mut fold, ctx, &spec.conversation_id, on_session);
-    let ((ended, status), (), ()) =
-        tokio::join!(lifecycle, tail_file(out_path.clone(), tail_in, Arc::clone(&process_over)), pumping);
+    let ((ended, status), (), ()) = tokio::join!(lifecycle, tail_file(out_path.clone(), tail_in, Arc::clone(&process_over)), pumping);
     let stderr_tail = tail_of(&err_path).await;
     let (termination, error) = match ended {
         Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", spec.max_runtime.as_millis()))),

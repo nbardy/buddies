@@ -1859,9 +1859,7 @@ async fn messages(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     const BAD: &str = "afterSeq must be an integer >= -1, beforeSeq >= 0, tail and limit >= 1";
-    let (Some(after), Some(limit)) =
-        (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT))
-    else {
+    let (Some(after), Some(limit)) = (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT)) else {
         return Err(ApiError::bad_request(BAD));
     };
     // Perceived speed: a long chat paints its newest page first. `tail=N` is the newest N

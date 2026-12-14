@@ -217,14 +217,10 @@ fn typed(object: &Map<String, Value>, ty: &str, at: &str) -> Result<Ty, Vec<Stri
     Ok(match ty {
         "string" => Ty::Str,
         "boolean" => Ty::Bool,
-        "integer" | "number" => Ty::Num {
-            int: ty == "integer",
-            nonnegative: object.get("minimum").and_then(Value::as_f64) == Some(0.0),
-        },
+        "integer" | "number" => Ty::Num { int: ty == "integer", nonnegative: object.get("minimum").and_then(Value::as_f64) == Some(0.0) },
         "array" => match (object.get("prefixItems").and_then(Value::as_array), object.get("items")) {
             (Some(items), _) => {
-                let tys: Result<Vec<Ty>, _> =
-                    items.iter().enumerate().map(|(i, item)| ir(item, &format!("{at}[{i}]"))).collect();
+                let tys: Result<Vec<Ty>, _> = items.iter().enumerate().map(|(i, item)| ir(item, &format!("{at}[{i}]"))).collect();
                 Ty::Tuple(tys?)
             }
             (None, Some(items)) => Ty::Array(Box::new(ir(items, &format!("{at}[]"))?)),
@@ -242,11 +238,8 @@ fn object_ty(object: &Map<String, Value>, at: &str) -> Result<Ty, Vec<String>> {
             _ => Ty::Record(Box::new(Ty::Unknown)),
         });
     };
-    let required: BTreeSet<&str> = object
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let required: BTreeSet<&str> =
+        object.get("required").and_then(Value::as_array).map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let mut fields = Vec::new();
     let mut errors = Vec::new();
     for (name, schema) in properties {
@@ -303,7 +296,13 @@ enum Doc {
     Cat(Vec<Doc>),
     /// `open items close`: on one line when it fits (`{ a; b }` with `pad`), else one item per
     /// line, each followed by `sep`.
-    Group { open: &'static str, items: Vec<Item>, sep: &'static str, close: &'static str, pad: bool },
+    Group {
+        open: &'static str,
+        items: Vec<Item>,
+        sep: &'static str,
+        close: &'static str,
+        pad: bool,
+    },
 }
 
 struct Item {
@@ -462,24 +461,16 @@ impl Zod<'_> {
     }
 
     fn list(&self, open: &'static str, close: &'static str, tys: &[Ty]) -> Doc {
-        Doc::Group {
-            open,
-            items: tys.iter().map(|t| Item { doc: None, body: self.zod(t) }).collect(),
-            sep: ", ",
-            close,
-            pad: false,
-        }
+        Doc::Group { open, items: tys.iter().map(|t| Item { doc: None, body: self.zod(t) }).collect(), sep: ", ", close, pad: false }
     }
 
     fn zod(&self, ty: &Ty) -> Doc {
         match ty {
             Ty::Unknown => text("z.unknown()"),
             Ty::Str => text("z.string()"),
-            Ty::Num { int, nonnegative } => text(format!(
-                "z.number(){}{}",
-                if *int { ".int()" } else { "" },
-                if *nonnegative { ".nonnegative()" } else { "" }
-            )),
+            Ty::Num { int, nonnegative } => {
+                text(format!("z.number(){}{}", if *int { ".int()" } else { "" }, if *nonnegative { ".nonnegative()" } else { "" }))
+            }
             Ty::Bool => text("z.boolean()"),
             Ty::Null => text("z.null()"),
             Ty::Lit(value) => text(format!("z.literal({})", literal(value))),
@@ -527,11 +518,9 @@ impl Zod<'_> {
                     return Self::call("z.enum", items);
                 }
                 match discriminant(members) {
-                    Some(tag) => Doc::Cat(vec![
-                        text(format!("z.discriminatedUnion({}, ", quote(&tag))),
-                        self.list("[", "]", members),
-                        text(")"),
-                    ]),
+                    Some(tag) => {
+                        Doc::Cat(vec![text(format!("z.discriminatedUnion({}, ", quote(&tag))), self.list("[", "]", members), text(")")])
+                    }
                     None => Self::call("z.union", self.list("[", "]", members)),
                 }
             }
@@ -542,8 +531,7 @@ impl Zod<'_> {
 
 /// The property every member object fixes to a distinct literal (serde's `tag`), if any.
 fn discriminant(members: &[Ty]) -> Option<String> {
-    let objects: Option<Vec<&Vec<Field>>> =
-        members.iter().map(|m| if let Ty::Object(fields) = m { Some(fields) } else { None }).collect();
+    let objects: Option<Vec<&Vec<Field>>> = members.iter().map(|m| if let Ty::Object(fields) = m { Some(fields) } else { None }).collect();
     let objects = objects?;
     let first = objects.first()?;
     first.iter().map(|f| f.name.clone()).find(|name| {

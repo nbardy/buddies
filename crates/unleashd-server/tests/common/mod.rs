@@ -327,7 +327,9 @@ pub fn upgrade_status(port: u16, query: &str, headers: &[(&str, &str)]) -> u16 {
     for (key, value) in headers {
         request.push_str(&format!("{key}: {value}\r\n"));
     }
-    request.push_str("upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n");
+    request.push_str(
+        "upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n",
+    );
     stream.write_all(request.as_bytes()).unwrap();
     let mut head = Vec::new();
     let mut byte = [0u8; 1];

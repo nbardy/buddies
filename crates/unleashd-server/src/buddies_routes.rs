@@ -28,11 +28,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
-    ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput,
-    PostKind, PostPage, PostQuery, Responding, Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery,
-    Setting, TaskChanges, TaskCount, TaskDetail, TaskQuery, TaskStatus, TaskSummary, TaskWrite, ThreadStat, Workspace,
-    WorkspaceInput,
+    Actor, AnswerInput, Buddy, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind, ChannelRef, Cursor,
+    DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput, PostKind, PostPage, PostQuery,
+    Responding, Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges, TaskCount, TaskDetail,
+    TaskQuery, TaskStatus, TaskSummary, TaskWrite, ThreadStat, Workspace, WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
 use unleashd_ingest::records::ConversationConfig;
@@ -425,11 +424,7 @@ async fn overview(State(s): State<AppState>) -> ApiResult<Response> {
     let rows = s
         .buddies_read(|st| {
             let rows = st.list_workspaces()?.into_iter().map(|workspace| {
-                Ok(WorkspaceRoster {
-                    buddies: st.list_buddies(&workspace.id)?,
-                    task_counts: st.task_counts(&workspace.id)?,
-                    workspace,
-                })
+                Ok(WorkspaceRoster { buddies: st.list_buddies(&workspace.id)?, task_counts: st.task_counts(&workspace.id)?, workspace })
             });
             rows.collect::<CoreResult<Vec<_>>>()
         })
@@ -859,9 +854,8 @@ fn listed(st: &Store, workspace_id: &str) -> CoreResult<Vec<Channel>> {
 async fn search(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let text = trimmed("q", q.get("q").map_or("", String::as_str), usize::MAX)?;
     let words = text.clone();
-    let (posts, channels) = s
-        .buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?)))
-        .await?;
+    let (posts, channels) =
+        s.buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?))).await?;
     ok(SearchResults { channels: channels_named(channels, &words), posts })
 }
 
@@ -957,11 +951,8 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
     let rows: Vec<Responding> = s.buddies_read(move |st| st.responding(&id)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
-        let reach = if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
-            Some(reach_of(&s, r, &rows).await)
-        } else {
-            None
-        };
+        let reach =
+            if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) { Some(reach_of(&s, r, &rows).await) } else { None };
         out.push(ChannelResponse {
             channel_id: channel_id.clone(),
             thread_root_id: r.thread_root_id.clone(),

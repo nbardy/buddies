@@ -75,7 +75,12 @@ async fn a_turn_outlives_a_sigkilled_backend_and_the_next_backend_adopts_it() {
 
     let b = Backend::start(&stores, &adopting());
     // The adoption line is logged from the watcher task, a beat after the listener is up.
-    eventually("the adoption log line", Duration::from_secs(10), || b.log(), |l| l.contains("[adopt] a previous backend's turn is still running"));
+    eventually(
+        "the adoption log line",
+        Duration::from_secs(10),
+        || b.log(),
+        |l| l.contains("[adopt] a previous backend's turn is still running"),
+    );
     assert_eq!(run_state(&b, CONVERSATION).await, "running", "an adopted turn holds its conversation busy");
 
     // No second writer: a message queued now must wait for the adopted process (2026-09-30

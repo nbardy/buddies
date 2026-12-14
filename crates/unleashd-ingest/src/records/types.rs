@@ -196,7 +196,10 @@ pub struct ConversationCreation {
 #[serde(tag = "t", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ConversationKind {
     Chat,
-    Buddy { context: BuddyContext, visibility: BuddyVisibility },
+    Buddy {
+        context: BuddyContext,
+        visibility: BuddyVisibility,
+    },
     Builder,
     Worker {
         #[schemars(extend("nullable" = true))]
