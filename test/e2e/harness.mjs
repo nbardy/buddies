@@ -22,6 +22,7 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { buddyMutations } from '@unleashd/shared';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -69,6 +70,15 @@ function hashInputs() {
   };
   for (const rel of CLIENT_INPUTS) visit(rel);
   return hash.digest('hex').slice(0, 16);
+}
+
+/**
+ * One server WS frame as JSON. A big hello is ONE gzipped binary frame (the Rust server has no
+ * permessage-deflate: crates/unleashd-server/src/ws.rs `gzip_if_big`). Readers set
+ * `binaryType = 'arraybuffer'` so it inflates synchronously, ahead of the text frames behind it.
+ */
+export function parseWsFrame(data) {
+  return JSON.parse(typeof data === 'string' ? data : gunzipSync(Buffer.from(data)).toString());
 }
 
 /**

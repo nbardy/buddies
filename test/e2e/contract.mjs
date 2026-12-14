@@ -32,7 +32,13 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as S from '@unleashd/shared';
 import { z } from 'zod';
-import { fixture, buddyWrite as harnessBuddyWrite, request, teardown } from './harness.mjs';
+import {
+  fixture,
+  buddyWrite as harnessBuddyWrite,
+  parseWsFrame,
+  request,
+  teardown,
+} from './harness.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -606,6 +612,7 @@ function resolve(route, ids, { dummy }) {
  *  have arrived and none for 150 ms more, or `settleMs` passes. */
 async function collectFrames({ settleMs = 1500, expect = 0, during = async () => {} } = {}) {
   const socket = new WebSocket(`${fx.url.replace(/^http/, 'ws')}${S.WS_PATH}`, { headers: auth() });
+  socket.binaryType = 'arraybuffer';
   const frames = [];
   let lastFrameAt = 0;
   let closed = null;
@@ -621,7 +628,7 @@ async function collectFrames({ settleMs = 1500, expect = 0, during = async () =>
       reject(new Error(`ws failed ${JSON.stringify(closed)}`))
     );
     socket.addEventListener('message', (event) => {
-      const frame = JSON.parse(event.data);
+      const frame = parseWsFrame(event.data);
       frames.push(frame);
       lastFrameAt = Date.now();
       if ((frame.type === 'hello' && !frame.loading) || frame.type === 'ready') {

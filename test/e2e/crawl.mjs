@@ -32,7 +32,7 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WS_PATH } from '@unleashd/shared';
 import { launchBrowser, sleep } from './browser.mjs';
-import { buddyWrite, fixture, teardown } from './harness.mjs';
+import { buddyWrite, fixture, parseWsFrame, teardown } from './harness.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -80,13 +80,14 @@ async function wsConversations() {
   const socket = new WebSocket(`${fx.url.replace(/^http/, 'ws')}${WS_PATH}`, {
     headers: authHeaders,
   });
+  socket.binaryType = 'arraybuffer';
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('no hello in 20s')), 20_000);
     const ids = new Set();
     const dms = new Map(); // conversation id -> workspace id
     socket.addEventListener('error', () => reject(new Error('ws failed')));
     socket.addEventListener('message', (event) => {
-      const message = JSON.parse(event.data);
+      const message = parseWsFrame(event.data);
       if (message.type === 'hello' || message.type === 'rows')
         for (const row of message.rows) {
           ids.add(row.id);
@@ -408,7 +409,7 @@ async function openPopover(page, issues, label) {
 }
 
 /** Type into the page's composer and send. The sandbox has no agent CLIs: refusal is fine, a crash is not. */
-async function compose(page, issues, label) {
+async function compose(page, issues, label, kind) {
   const findComposer = centerOf(
     `[...document.querySelectorAll('textarea, [contenteditable="true"], [role=textbox]')].find((e) => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2 && !e.disabled && !e.readOnly; })`
   );
@@ -430,20 +431,24 @@ async function compose(page, issues, label) {
   await page.type(`e2e crawl ping ${Date.now()}`);
   await page.key('Enter');
   await page.ready({ timeoutMs: 3000 });
+  // A button's name is its aria-label, else its title, else its text: the channel composer's
+  // Send is a plain text button, and `getAttribute('aria-label') ?? b.title` stopped at the
+  // empty title, so on a phone (Return is a newline there) nothing was ever sent.
   const send = await page.evaluate(
     centerOf(
-      `[...document.querySelectorAll('button')].find((b) => /^send/i.test(b.getAttribute('aria-label') ?? b.title ?? '') && !b.disabled)`
+      `[...document.querySelectorAll('button')].find((b) => /^send/i.test((b.getAttribute('aria-label') || b.title || b.textContent || '').trim()) && !b.disabled)`
     )
   );
   if (send) await page.clickAt(send.x, send.y);
   // The server answers a send over the socket after the request settles: a chat's spawn failure
-  // as an `error` frame, a channel post as `channel_changed`. Wait for it (or 3 s), then for the
-  // page to render it.
-  await page.waitForFrame(
-    (frame) => frame.includes('"type":"error"') || frame.includes('"type":"channel_changed"'),
+  // as its own conversation's attempt patch, a channel post as `channel_changed`. Wait for it
+  // (or 3 s), then for the page to render it. A channel post needs no agent CLI, so it must land.
+  const answered = await page.waitForFrame(
+    (frame) => frame.includes('"t":"attempt"') || frame.includes('"type":"channel_changed"'),
     frames,
     3000
   );
+  if (kind === 'channel' && !answered) issues.add(`${label}: the post was never sent`);
   await page.ready({ timeoutMs: 6000 });
   const during = page.problems.splice(mark);
   for (const e of during.filter((p) => p.kind === 'exception'))
@@ -516,16 +521,16 @@ describe('crawl', async () => {
         );
   });
 
-  // Sending starts a turn, and with no agent CLI on PATH the server broadcasts its spawn failure
-  // as an unscoped `error` frame to EVERY socket. Run concurrently, that landed on whichever pages
-  // were open (home, /channels, other chats) and failed them. So sends run alone, after the crawl,
-  // on the page as loaded (the nav clicks used to move a phone off the page before it typed).
+  // Sending starts a turn, and with no agent CLI on PATH the spawn fails. The Node-era port
+  // broadcast that as an unscoped `error` frame to EVERY socket, which failed whichever pages were
+  // open; it is scoped to its conversation now, but sends still run alone, after the crawl, on the
+  // page as loaded (the nav clicks used to move a phone off the page before it typed).
   describe('compose', { concurrency: 1 }, () => {
     for (const sizeName of sizeNames)
       for (const route of routes.filter((r) => r.compose))
         it(`${route.name} @${sizeName}`, { timeout: 60_000 }, () =>
           visit(route, sizeName, (page, issues) =>
-            compose(page, issues, `compose(${route.compose})`)
+            compose(page, issues, `compose(${route.compose})`, route.compose)
           )
         );
   });

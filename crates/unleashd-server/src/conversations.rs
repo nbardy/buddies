@@ -533,6 +533,19 @@ fn catalog_error(config: &ConversationConfig) -> Option<ConfigError> {
     }
 }
 
+/// For a selection nobody picked in this request (a Buddy's profile, a remembered seat): `None`
+/// when the catalog runs it, else the nearest runnable one on the same provider (its effort
+/// dropped, then its model too) and why. `None` too when not even the provider's defaults run:
+/// creating then reports the typed error. Fix-guard: create rejects an unrunnable selection, and a
+/// Buddy whose profile still named a retired model could no longer open its DM at all. Guard:
+/// buddies_channels::tests::a_retired_profile_model_still_opens_the_dm.
+pub fn runnable_fallback(config: &ConversationConfig) -> Option<(ConversationConfig, String)> {
+    let error = catalog_error(config)?;
+    let keep_model = ConversationConfig { reasoning: ReasoningSelection::Default, ..config.clone() };
+    let defaults = ConversationConfig { model: ModelSelection::Default, ..keep_model.clone() };
+    [keep_model, defaults].into_iter().find(|c| catalog_error(c).is_none()).map(|c| (c, error.message))
+}
+
 /// `ConversationConfigStateSchema`. A selection the catalog cannot run is `unavailable` with its
 /// last resolution; a runnable one shows what a turn will execute.
 fn config_state(record: &ConversationRecord) -> Value {
@@ -1032,7 +1045,7 @@ impl Core {
             let prefixes = prefixes(&refs);
             let history_chars = match prefixes.is_empty() {
                 true => 0,
-                false => reader.merged_page(&prefixes, -1, u32::MAX)?.messages.iter().map(|m| body_chars(&body_of(m))).sum(),
+                false => reader.merged_page(&prefixes, -1, u32::MAX)?.messages.iter().map(|m| body_chars(&crate::content::body_of(m))).sum(),
             };
             let session_id = record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default();
             let current = sessions.iter().find(|s| s.session_id == session_id);

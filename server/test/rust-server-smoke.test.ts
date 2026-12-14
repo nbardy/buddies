@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -100,10 +101,16 @@ test('native Rust unleashd-server boots, enforces copied-store guard, serves HTT
   const hello = await new Promise<{ type: string; protocol?: { version: number } }>(
     (resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?protocol=4&token=${token}`);
+      // A hello of 16 KB or more is one gzipped binary frame (crates/unleashd-server/src/ws.rs).
+      ws.binaryType = 'arraybuffer';
       ws.addEventListener(
         'message',
         (ev) => {
-          const msg = JSON.parse(String(ev.data)) as {
+          const raw =
+            typeof ev.data === 'string'
+              ? ev.data
+              : gunzipSync(Buffer.from(ev.data as ArrayBuffer)).toString();
+          const msg = JSON.parse(raw) as {
             type: string;
             protocol?: { version: number };
           };

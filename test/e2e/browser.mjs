@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -38,6 +39,17 @@ const PAGE_SPY = `(() => {
   });
   window.addEventListener('pagehide', () => { spy.unloading = true; });
 })();`;
+
+/** A received frame's text. CDP reports a binary frame (opcode 2, the gzipped big hello:
+ *  crates/unleashd-server/src/ws.rs `gzip_if_big`) as base64. */
+function framePayload(response) {
+  if (response.opcode !== 2) return response.payloadData;
+  try {
+    return gunzipSync(Buffer.from(response.payloadData, 'base64')).toString();
+  } catch {
+    return '';
+  }
+}
 
 /** The app's socket has delivered the conversation list: a `hello` no longer `loading`, or the
  *  `ready` that ends a loading hello (the same rule the contract and discovery use). Until then
@@ -200,8 +212,11 @@ export async function launchBrowser() {
           lastChange = Date.now();
           break;
         case 'Network.webSocketFrameReceived':
-          if (settles(p.response.payloadData)) unsettledSockets.delete(p.requestId);
-          wsFrames.push(p.response.payloadData);
+          {
+            const payload = framePayload(p.response);
+            if (settles(payload)) unsettledSockets.delete(p.requestId);
+            wsFrames.push(payload);
+          }
           lastChange = Date.now();
           break;
         case 'Network.webSocketClosed':

@@ -61,8 +61,8 @@ client/src/atoms/*                 → jotai atoms, derived views, WS actions
 client/src/components/{Sidebar,Chat,ConversationConfigPicker}.tsx → main desktop UI
 client/src/mobile/*                → mobile view tree (second shell, same core)
 client/src/atoms/ui.ts             → device-local UI prefs + NEW-badge seen indexes
-shared/src/expedition.ts           → proposal and view types
-client/src/components/buddies/Expedition*.tsx → proposal, rail and run view in both shells
+shared/src/expedition.ts           → proposal and view types (no client view or owner route
+                                     since the Rust cutover; the shared mutations were removed)
 ```
 
 ## Hard rules (each records an incident; break one only by changing it here, with the reason)
@@ -310,6 +310,13 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
 
 ## Misc
 
+- End to end: `pnpm test:e2e` boots the debug Rust server on temp stores seeded by
+  `crates/unleashd-fixtures` (`test/e2e/fixture/seed.mjs`), checks every client route and WS frame
+  against the shared schemas (`test/e2e/contract.mjs`: its route table is `ROUTES` plus every
+  `buddyMutations` entry), then crawls the SPA in headless Chrome at desktop and phone sizes
+  (`crawl.mjs`; `E2E_CRAWL=smoke|kinds|full`, `pnpm test:e2e:fast` is smoke). CI runs it on every
+  push and the full crawl nightly (`.github/workflows/ci.yml`). A route the client calls and the
+  server does not serve fails it, as does a page that throws, logs an error or 4xx/5xx-es.
 - Token cost: `pnpm token-audit` ranks sessions by EXCESS (context re-sent,
   identical tool output returned twice, warm-cache rewrites), never by volume;
   `--session <id>` drills in, `--tag buddy|channel|swarm|other` narrows.
@@ -670,9 +677,14 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   conversation's kind is ONE stored value (`record.kind`: chat | buddy | builder
   | worker); never derive identity from transcript text. Node-era guard
   `server/test/wire-v3.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
-- HTTP is gzip-compressed (tower-http `CompressionLayer` in `build_router`). The Rust WS has NO
-  permessage-deflate (the Node server's did: its 2.4 MB `init` went out as ~180 KB), so keep WS
-  frames small (patches, not snapshots).
+- HTTP is gzip-compressed (tower-http `CompressionLayer` in `build_router`), and JSON
+  `GET /api/*` carries a weak ETag (`etag.rs`: 304 on `If-None-Match`). The Rust WS has NO
+  permessage-deflate, so a `hello` of 16 KB or more goes out as ONE gzipped BINARY frame
+  (`ws.rs` `gzip_if_big`, guard `ws::tests::big_hello_is_gzipped`); every other frame is text,
+  so keep them small (patches, not snapshots). Every WS reader must inflate a binary frame in
+  order: the client (`useWebSocket.ts`, `DecompressionStream`), `tools/screenshots.mjs`, the
+  e2e suite (`test/e2e/harness.mjs` `parseWsFrame`, `browser.mjs` `framePayload`) and
+  `server/test/rust-server-smoke.test.ts`.
   A new streaming route (SSE, chunked `res.write`) must flush after
   each write or compression buffers it. Hashed `client/dist/assets/*` are
   `immutable`; everything else served statically is `no-cache`. Node-era guards

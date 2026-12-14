@@ -434,8 +434,9 @@ async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
     reply(StatusCode::CREATED, made.map_err(slug_conflict)?)
 }
 
-/// The UNIQUE(workspace_id, slug) violation, said as the owner's mistake it is.
-fn slug_conflict(error: ApiError) -> ApiError {
+/// The UNIQUE(workspace_id, slug) violation, said as the owner's mistake it is (the owner route
+/// and the MCP `team_admin` create both map it).
+pub(crate) fn slug_conflict(error: ApiError) -> ApiError {
     match &error {
         ApiError::Core(CoreError::Sqlite(e)) if e.to_string().contains("buddy.workspace_id, buddy.slug") => {
             ApiError::conflict("slug_taken", "slug already used in this workspace")

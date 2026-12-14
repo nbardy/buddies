@@ -1311,7 +1311,8 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
                     }
                     Ok(buddy)
                 })
-                .await?;
+                .await
+                .map_err(crate::buddies_routes::slug_conflict)?;
             to_json(&buddy)
         }
     }
@@ -1857,7 +1858,6 @@ fn expedition_schema() -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::config::ServerConfig;
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -1865,24 +1865,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
-        let config = ServerConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            buddies_db: buddies.join("buddies-v3.sqlite"),
-            records_db: data.join("records-v1.sqlite"),
-            ingest_db: data.join("ingest-v1.sqlite"),
-            attempts_db: data.join("attempts-v1.sqlite"),
-            uploads_dir: data.join("uploads"),
-            executions_dir: data.join("executions"),
-            client_dist: None,
-            default_cwd: dir.path().to_path_buf(),
-            execution_enabled: false,
-            execution_disabled_reason: Some("test".into()),
-            data_dir: data,
-            buddies_home: buddies,
-        };
-        let state = crate::init_state(config).await.expect("state");
+        let state = crate::test_support::state_in(&dir).await;
         (dir, state)
     }
 

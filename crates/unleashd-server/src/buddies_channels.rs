@@ -10,7 +10,7 @@
 
 use crate::buddies_mentions::mentioned_ids;
 use crate::buddies_policy::stable_conversation_id;
-use crate::conversations::{CommandError, CreateConversation, CreateKind};
+use crate::conversations::{CommandError, CreateConversation, CreateKind, runnable_fallback};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use regex::Regex;
@@ -186,6 +186,14 @@ fn workspace_folder(w: Workspace) -> String {
 
 // ---- the owner's DM chat ----------------------------------------------------------------------
 
+/// Where a new DM generation's config comes from. Only the owner's own pick is held to the
+/// catalog as given; the others degrade to a runnable selection (`runnable_fallback`).
+enum Pick {
+    Owner(ConversationConfig),
+    Remembered(ConversationConfig),
+    Profile,
+}
+
 /// The owner's DM generations with a Buddy (the newest live one is the current chat).
 struct Direct {
     buddy: Buddy,
@@ -214,22 +222,30 @@ async fn direct(state: &AppState, buddy_id: &str, admit: bool) -> ApiResult<Dire
 
 impl Direct {
     /// The current chat, else the first free generation, on its remembered config.
-    fn current(&self) -> ApiResult<(String, Option<ConversationConfig>)> {
+    fn current(&self) -> ApiResult<(String, Pick)> {
         match &self.seats.current {
-            Some((id, config, _)) => Ok((id.clone(), Some(config.clone()))),
-            None => Ok((self.seats.next()?, None)),
+            Some((id, config, _)) => Ok((id.clone(), Pick::Remembered(config.clone()))),
+            None => Ok((self.seats.next()?, Pick::Profile)),
         }
     }
 
     // Pattern: lazy-runtimes (docs/patterns.md#lazy-runtimes): a stored generation is reopened as
     // is; replaying the create over it would rebuild the chat from THIS call's config.
-    async fn open(&self, state: &AppState, id: String, config: Option<ConversationConfig>) -> ApiResult<String> {
+    async fn open(&self, state: &AppState, id: String, pick: Pick) -> ApiResult<String> {
         if self.seats.live.contains(&id) {
             return Ok(id);
         }
-        let config = match config {
-            Some(config) => config,
-            None => profile_config(&self.buddy)?,
+        let owner = matches!(pick, Pick::Owner(_));
+        let config = match pick {
+            Pick::Owner(config) | Pick::Remembered(config) => config,
+            Pick::Profile => profile_config(&self.buddy)?,
+        };
+        let config = match (owner, runnable_fallback(&config)) {
+            (false, Some((runnable, why))) => {
+                tracing::warn!(buddy = %self.buddy.id, conversation = %id, "DM opens on a runnable default: {why}");
+                runnable
+            }
+            _ => config,
         };
         let context = buddy_context(&self.buddy.id, &self.buddy.workspace_id, None);
         let create = CreateConversation {
@@ -248,8 +264,8 @@ impl Direct {
 /// The owner's ongoing chat with a Buddy (not a channel DM): open it.
 pub async fn open_dm(state: &AppState, buddy_id: &str) -> ApiResult<String> {
     let direct = direct(state, buddy_id, true).await?;
-    let (id, config) = direct.current()?;
-    direct.open(state, id, config).await
+    let (id, pick) = direct.current()?;
+    direct.open(state, id, pick).await
 }
 
 /// Queue the wake-up check in that chat, after any turn already running there.
@@ -279,7 +295,12 @@ pub async fn new_dm(
         let failed = config.as_ref().map_or("undefined", |c| c.provider.as_str());
         return Err(ApiError::bad_request(format!("Pick a different harness. {failed} is the one that failed.")));
     }
-    let id = direct.open(state, direct.seats.next()?, config.or(current)).await?;
+    let pick = match (config, current) {
+        (Some(config), _) => Pick::Owner(config),
+        (None, Some(current)) => Pick::Remembered(current),
+        (None, None) => Pick::Profile,
+    };
+    let id = direct.open(state, direct.seats.next()?, pick).await?;
     if let Some(message) = message {
         state.conversations.queue_message(&id, message, false).await.map_err(command_error)?;
     }
@@ -469,6 +490,47 @@ pub async fn open_owner_branch(state: &AppState, buddy_id: &str, owner_conversat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Guard for `runnable_fallback`: a Buddy profile naming a retired model (or an effort its model
+    // lost) still opens its DM, on the provider's default, while the owner's own pick stays strict.
+    #[tokio::test]
+    async fn a_retired_profile_model_still_opens_the_dm() {
+        let (dir, state) = crate::buddies_mcp::tests::test_state().await;
+        let root = dir.path().to_string_lossy().into_owned();
+        let buddy_id = state
+            .buddies_write(move |st| {
+                let ws = st.create_workspace(&OWNER, unleashd_buddies::types::WorkspaceInput { repository_identity: None, name: "W".into(), root_path: root })?;
+                let input = unleashd_buddies::types::BuddyCreate {
+                    workspace_id: ws.id,
+                    slug: "old".into(),
+                    name: "Old".into(),
+                    role: "r".into(),
+                    manager: unleashd_buddies::types::ManagerRef::Nobody,
+                    provider: Some("claude".into()),
+                    model: Some("claude-retired-0".into()),
+                    reasoning_effort: Some("no-such-effort".into()),
+                    key: "k".into(),
+                };
+                Ok(st.create_buddy(&OWNER, input)?.id)
+            })
+            .await
+            .expect("buddy");
+        let id = open_dm(&state, &buddy_id).await.expect("the DM opens despite the retired model");
+        let lookup = id.clone();
+        let record = with_records(&state, move |r| Ok(r.get(&lookup)?)).await.unwrap().expect("record");
+        assert_eq!(record.config.provider, Provider::Claude);
+        assert_eq!(record.config.model, ModelSelection::Default);
+        assert_eq!(record.config.reasoning, ReasoningSelection::Default);
+        assert_eq!(open_dm(&state, &buddy_id).await.unwrap(), id, "reopening reuses the chat");
+
+        let retired = ConversationConfig {
+            provider: Provider::Claude,
+            model: ModelSelection::Explicit { model_id: "claude-retired-0".into() },
+            reasoning: ReasoningSelection::Default,
+        };
+        let refused = new_dm(&state, &buddy_id, Some(retired), None).await.expect_err("the owner's pick is strict");
+        assert_eq!(refused.status_and_code(), (axum::http::StatusCode::CONFLICT, "model_unavailable"));
+    }
 
     #[test]
     fn only_harness_failures_are_retryable() {
