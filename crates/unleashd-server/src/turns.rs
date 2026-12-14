@@ -803,6 +803,9 @@ pub async fn run_turn(
     let (stdout_file, stderr_file) = match (std::fs::File::create(&out_path), std::fs::File::create(&err_path)) {
         (Ok(out), Ok(err)) => (out, err),
         (Err(error), _) | (_, Err(error)) => {
+            // Never leave the half that was created: no journal names it, so nothing would remove it.
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
             let message = format!("Couldn't start {}: its output files could not be created: {error}", spec.harness.provider().as_str());
             return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
