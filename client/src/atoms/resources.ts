@@ -274,6 +274,11 @@ export function seedResource<T>(resource: Resource<T>, value: T): void {
  * resources.
  */
 export function invalidateResources(matches: (key: string) => boolean): void {
+  // Fix-guard (review of finish/perf): a mount skips revalidating a key loaded under 3 s ago
+  // (`loadedWithin`), and the loop below skips unmounted keys, so a push landing between a load and
+  // the next mount was lost until the next poll (forever for `intervalMs` 0). A push makes every
+  // matching key stale for that skip. Guard: client/test/resource-cache.test.ts.
+  for (const key of settledAt.keys()) if (matches(key)) settledAt.delete(key);
   // Fix-guard (2026-10-08 audit: a threads tab reached ~17GB): a hidden tab used to refetch and
   // re-diff every matching mounted key on every push, all night, for a page nobody sees. Skipping
   // loses nothing: usePolledFetch refreshes its key on `visibilitychange` back to visible, and
@@ -342,6 +347,8 @@ export function clearResourceCache(): void {
   inFlight.clear();
   for (const key of jotaiStore.get(resourceCacheAtom).keys()) resourceAtomFamily.remove(key);
   loaders.clear();
+  // Without this a mount within 3 s of the clear skipped its load and showed `loading` for good.
+  settledAt.clear();
   jotaiStore.set(resourceCacheAtom, new Map());
 }
 

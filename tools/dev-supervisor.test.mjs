@@ -110,6 +110,33 @@ test('a failed client build keeps the previous dist and stays stale', async (t) 
   assert.equal((await ensureClientBuild(failing)).kind, 'failed', 'still stale, so it retries');
 });
 
+// The live runtime serves the dev runtime's client/dist, not `pnpm --dir client build`'s, so the
+// precompressed siblings the server prefers must come from this build too (review of finish/perf).
+test('client bundle: the dev build ships precompressed siblings of its text assets', async (t) => {
+  const { root, cache, dist } = clientFixture(t);
+  const withAsset = (clientRoot, outDirectory) => ({
+    command: process.execPath,
+    cwd: clientRoot,
+    env: { NODE_ENV: 'production' },
+    args: [
+      '-e',
+      `const fs = require('fs'), path = require('path');
+       fs.mkdirSync(path.join(${JSON.stringify(outDirectory)}, 'assets'), { recursive: true });
+       fs.writeFileSync(path.join(${JSON.stringify(outDirectory)}, 'index.html'), 'x');
+       fs.writeFileSync(path.join(${JSON.stringify(outDirectory)}, 'assets', 'app.js'), 'let a = 1; '.repeat(400));`,
+    ],
+  });
+  const outcome = await ensureClientBuild({
+    repositoryRoot: root,
+    cacheDirectory: cache,
+    buildCommand: withAsset,
+  });
+  assert.equal(outcome.kind, 'built');
+  assert.ok(existsSync(path.join(dist, 'assets', 'app.js.br')));
+  assert.ok(existsSync(path.join(dist, 'assets', 'app.js.gz')));
+  assert.ok(!existsSync(path.join(dist, 'index.html.br')), 'files under 1 KiB stay plain');
+});
+
 test('client watcher: a burst of edits is one build, an edit during a build is one follow-up', async (t) => {
   const { root, cache } = clientFixture(t);
   const buildLog = path.join(root, 'builds.log');

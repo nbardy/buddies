@@ -99,8 +99,8 @@ export function usePolledFetch<T>(
   }, []);
 
   // Retain + initial load + interval + visibilitychange pause/resume.
-  // A changed interval restarts the timer only. Refetching on it too made a caller that backs
-  // off (DependenciesPrompt) fetch again at every step.
+  // A changed interval restarts the timer only: a caller that varies its interval must not
+  // fetch again at every change.
   const loadedKey = useRef('');
   useEffect(() => {
     loadedKey.current = key ? loadedKey.current : '';

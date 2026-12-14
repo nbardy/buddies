@@ -179,15 +179,25 @@ const stillChecking = (data: { checks: readonly { status: string }[] } | null) =
 export function DependenciesPrompt({ children }: { children?: ReactNode }) {
   const navigate = useNavigate();
   const dismissed = useAtomValue(setupDismissedAtom);
-  const [delay, setDelay] = useState(POLL_FIRST_MS);
-  const [running, setRunning] = useState(true);
-  const status = usePolledFetch(STATUS, running ? delay : 0, !dismissed);
-  // Each answer that still shows a running check lengthens the next wait.
+  const status = usePolledFetch(STATUS, 0, !dismissed);
+  const checking = stillChecking(status.data);
+  // One timer per poll. Fix-guard (review of finish/perf): the first backoff lengthened the wait
+  // only when the answer CHANGED, and the resource cache keeps an unchanged answer's identity, so a
+  // check stuck in `checking` polled every 3 s forever. `polls` counts polls, not answers.
+  const [polls, setPolls] = useState(0);
+  const refetch = status.refetch;
   useEffect(() => {
-    const checking = stillChecking(status.data);
-    setRunning(checking);
-    if (checking) setDelay((ms) => Math.min(ms * 1.5, POLL_MAX_MS));
-  }, [status.data]);
+    if (dismissed || !checking) return;
+    const timer = window.setTimeout(
+      () => {
+        setPolls((n) => n + 1);
+        // A hidden tab skips the request; usePolledFetch refreshes on becoming visible.
+        if (!document.hidden) void refetch();
+      },
+      Math.min(POLL_FIRST_MS * 1.5 ** polls, POLL_MAX_MS)
+    );
+    return () => window.clearTimeout(timer);
+  }, [dismissed, checking, polls, refetch]);
   const reveal = useAtomValue(setupRevealAtom);
   const [step, setStep] = useState<Step>('welcome');
   // Fix guard: "Connect mobile" opened the wizard on Welcome, where its section is not
@@ -224,7 +234,7 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     try {
       const response = await fetch('/api/dependencies/check', { method: 'POST' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      setDelay(POLL_FIRST_MS);
+      setPolls(0);
       await status.refetch();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -236,7 +246,6 @@ export function DependenciesPrompt({ children }: { children?: ReactNode }) {
     setSetupDismissed(true);
     void navigate(NEW_WORKSPACE_PATH);
   };
-  const checking = stillChecking(status.data);
   if (dismissed) return null;
   return (
     <dialog

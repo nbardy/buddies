@@ -8,6 +8,7 @@ import {
   invalidateResources,
   isResourceCached,
   loadResource,
+  loadedWithin,
   resourceAtomFamily,
   resourceCacheSize,
   retainResourceKey,
@@ -364,4 +365,22 @@ test('a push while the tab is hidden does not refetch mounted keys', async () =>
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(loads, 2, 'visible: refetched');
   release();
+});
+
+// A mount skips revalidating a key loaded under 3 s ago. A push between that load and the mount
+// must still count: the loop in invalidateResources skips unmounted keys, so without dropping the
+// freshness mark the pushed change waited for the next poll (forever with no interval). A cleared
+// cache likewise must not leave a fresh mark behind, or the next mount never loads.
+test('a push or a clear makes a recently loaded key stale for the mount skip', async () => {
+  const key = '/api/buddies/overview';
+  await loadResource({ key, load: async () => 'v1' });
+  assert.equal(loadedWithin(key, 3_000), true);
+  invalidateResources((k) => k.startsWith('/api/other'));
+  assert.equal(loadedWithin(key, 3_000), true, 'an unrelated push keeps it fresh');
+  invalidateResources((k) => k.startsWith('/api/buddies'));
+  assert.equal(loadedWithin(key, 3_000), false, 'a matching push marks it stale');
+
+  await loadResource({ key, load: async () => 'v2' });
+  clearResourceCache();
+  assert.equal(loadedWithin(key, 3_000), false, 'a cleared cache holds no fresh marks');
 });
