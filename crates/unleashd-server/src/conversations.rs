@@ -1384,6 +1384,7 @@ impl Core {
     async fn retire(&self, journal: Journal) {
         let attempts = self.attempts.clone();
         let path = journal.path.clone();
+        let (executions_dir, execution_id) = (self.config.executions_dir.clone(), journal.execution_id.clone());
         let conversation_id = journal.conversation_id.clone();
         let retired = tokio::task::spawn_blocking(move || {
             let snapshot = turns::interrupt_attempt(&attempts, &journal.execution_id, &journal.conversation_id);
@@ -1400,6 +1401,8 @@ impl Core {
         if !removed {
             tracing::warn!(path = %path.display(), "[adopt] could not remove an execution journal");
         }
+        // The turn's output files (turns.rs `run_turn`) go with its journal.
+        turns::remove_execution_files(&executions_dir, &execution_id).await;
     }
 
     // ── the public surface (lib.rs, buddies_*) ──

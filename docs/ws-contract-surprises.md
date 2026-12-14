@@ -238,3 +238,10 @@ late tick is our fault), or a slow link is still downloading a large frame and o
 behind it (a shrinking send buffer means bytes flow). A half-open socket shows neither. Guards:
 `liveness terminates a half-open peer and keeps a responsive one`, `liveness does not terminate a
 responsive peer when the server loop stalls`.
+
+**Rust port.** `ws.rs` `session` pings every 20 s (`UNLEASHD_WS_LIVENESS_MS` shortens it for the
+guard) and drops a peer that sent no frame since the previous ping, unless the tick itself was
+late (the stall case; Tokio is multi-threaded, so a stalled worker is the same hazard). The port
+shipped without it until `tests/websocket.rs` `a_half_open_peer_is_dropped_and_a_responsive_one_kept`
+was written. The large-send-buffer exemption is not ported: a ping is queued behind the hello, and
+the send awaits it.

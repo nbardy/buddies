@@ -14,6 +14,9 @@ use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 /// `ClientMessageSchema` (shared/src/index.ts).
@@ -99,6 +102,19 @@ async fn hello_message(text: String) -> Message {
     tokio::task::spawn_blocking(move || gzip_if_big(text)).await.unwrap_or_else(|_| Message::Text(String::new().into()))
 }
 
+/// Ping every interval; a peer that has not answered since the last ping is dropped, so a
+/// half-open socket (a slept laptop, a dead link behind a proxy) closes and the client reconnects
+/// from a fresh `hello`. Fix-guard: the Rust port never pinged, so a half-open peer held its
+/// session task and bus subscription until the OS gave up on the TCP connection (hours).
+/// Guard: `tests/websocket.rs` `a_half_open_peer_is_dropped_and_a_responsive_one_kept`.
+const LIVENESS_INTERVAL_MS: u64 = 20_000;
+
+/// `UNLEASHD_WS_LIVENESS_MS` overrides the interval so the guard runs in milliseconds.
+fn liveness_interval() -> Duration {
+    let ms = std::env::var("UNLEASHD_WS_LIVENESS_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|ms| *ms > 0);
+    Duration::from_millis(ms.unwrap_or(LIVENESS_INTERVAL_MS))
+}
+
 async fn session(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     // Subscribe before `hello` is built, so no change between the two is lost.
@@ -108,9 +124,34 @@ async fn session(socket: WebSocket, state: AppState) {
     if sink.send(hello_message(hello(&state).await).await).await.is_err() {
         return;
     }
+    // Any frame from the peer proves it is alive; the reader sets this, the writer's tick reads it.
+    let alive = Arc::new(AtomicBool::new(true));
+    let writer_alive = Arc::clone(&alive);
+    let interval = liveness_interval();
+    // The writer's end (a missed pong, a lagged bus) must end the SESSION, or the reader waits on a
+    // peer that will never speak and the TCP connection is never dropped. Fix-guard: dropping the
+    // sender wakes the reader's select; the in-flight command is never cancelled, only the wait.
+    let (gone_tx, mut gone_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
+        let _gone = gone_tx;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_tick = Instant::now();
         loop {
             let text = tokio::select! {
+                _ = tick.tick() => {
+                    // A live peer can miss a pong when this process stalled (a late tick: its
+                    // pong is queued unread behind us); a half-open socket shows no stall.
+                    let late = last_tick.elapsed() > interval.mul_f64(1.5);
+                    last_tick = Instant::now();
+                    if !writer_alive.swap(false, Ordering::AcqRel) && !late {
+                        break;
+                    }
+                    if sink.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 own = out_rx.recv() => match own { Some(text) => text, None => break },
                 shared = bus.recv() => match shared {
                     Ok(text) => text,
@@ -123,9 +164,18 @@ async fn session(socket: WebSocket, state: AppState) {
                 break;
             }
         }
-        let _ = sink.close().await;
+        // A half-open peer may never drain the close frame: bounded, then the socket is dropped.
+        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     });
-    while let Some(Ok(message)) = stream.next().await {
+    loop {
+        let message = tokio::select! {
+            next = stream.next() => match next {
+                Some(Ok(message)) => message,
+                _ => break,
+            },
+            _ = &mut gone_rx => break,
+        };
+        alive.store(true, Ordering::Release);
         match message {
             Message::Text(text) => {
                 if let Some(reply) = handle(&state, text.as_str()).await

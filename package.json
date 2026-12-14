@@ -29,7 +29,7 @@
     "check": "node tools/check.mjs",
     "test": "pnpm typecheck && pnpm test:package && pnpm test:rust && pnpm test:server && pnpm test:client && pnpm test:dev-supervisor && pnpm test:tools && pnpm test:cli",
     "test:server": "node tools/ensure-rust-server.mjs && node tools/test-server.mjs",
-    "test:rust": "cargo test --manifest-path crates/Cargo.toml -p unleashd-server",
+    "test:rust": "node tools/test-rust.mjs",
     "test:client": "pnpm exec tsx --tsconfig client/tsconfig.test.json --test client/test/*.test.ts client/test/*.test.tsx",
     "screenshot:mobile": "node tools/screenshot-mobile.mjs",
     "screenshots": "node tools/screenshots.mjs",

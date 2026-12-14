@@ -9,7 +9,7 @@
 //! - `should_reply_in_channel` / `gate_verdict`: the thread follow-up gate, fast path and model answer.
 //! - `MemoryReviewTrigger` / `memory_review_prompt`: which settled turns owe a review, and its prompt.
 
-use crate::config::{BUDDY_BACKGROUND_TURN_MS, BUDDY_RUN_LEASE_MS, TURN_MAX_RUNTIME_MS};
+use crate::config::{BUDDY_BACKGROUND_TURN_MS, BUDDY_RUN_LEASE_MS, TURN_MAX_RUNTIME_MS, run_lease_ms};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -32,12 +32,14 @@ use unleashd_buddies::types::{
 // term, so one failed renewal still leaves four. Guards: `clocks_are_separate` below and the
 // crate's `a_held_run_is_renewed_by_the_gate_before_it_can_expire`.
 const _: () = assert!(BUDDY_RUN_LEASE_MS < TURN_MAX_RUNTIME_MS);
-pub const LEASE_RENEW_MS: u64 = BUDDY_RUN_LEASE_MS / 5;
+pub fn lease_renew_ms() -> u64 {
+    run_lease_ms() / 5
+}
 
 /// The three clocks a claim starts, each passed explicitly (AGENTS.md: never a default).
 pub fn run_budgets() -> RunBudgets {
     RunBudgets {
-        lease_ms: BUDDY_RUN_LEASE_MS as i64,
+        lease_ms: run_lease_ms() as i64,
         chat_deadline_ms: TURN_MAX_RUNTIME_MS as i64,
         turn_deadline_ms: BUDDY_BACKGROUND_TURN_MS as i64,
     }
@@ -846,7 +848,7 @@ mod tests {
         assert_eq!(b.chat_deadline_ms, TURN_MAX_RUNTIME_MS as i64, "a chat's deadline is exactly TURN_MAX_RUNTIME_MS");
         assert_eq!(b.turn_deadline_ms, BUDDY_BACKGROUND_TURN_MS as i64);
         assert!(BUDDY_RUN_LEASE_MS < TURN_MAX_RUNTIME_MS);
-        assert!(LEASE_RENEW_MS * 4 < BUDDY_RUN_LEASE_MS, "a failed renewal leaves the lease alive");
+        assert!(lease_renew_ms() * 4 < run_lease_ms(), "a failed renewal leaves the lease alive");
         let chat = run(RunInput::Chat { turn_id: "t".into() }, Some("conv"));
         assert_eq!(turn_deadline_ms(&chat), TURN_MAX_RUNTIME_MS);
         assert_ne!(turn_deadline_ms(&chat), BUDDY_RUN_LEASE_MS, "the deadline is never the lease");

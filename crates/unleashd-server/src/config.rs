@@ -19,6 +19,21 @@ pub const BUDDY_RUN_LEASE_MS: u64 = 5 * 60 * 1000;
 /// Runner backstop poll interval (5s; wake-on-write handles normal traffic).
 pub const BUDDY_RUNNER_BACKSTOP_MS: u64 = 5 * 1000;
 
+fn env_ms(name: &str, default: u64) -> u64 {
+    env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).filter(|ms| *ms > 0).unwrap_or(default)
+}
+
+/// The run lease. `UNLEASHD_BUDDY_RUN_LEASE_MS` shortens it so `tests/run_lease.rs` can watch a
+/// holder die and a lease expire in seconds; production never sets it.
+pub fn run_lease_ms() -> u64 {
+    env_ms("UNLEASHD_BUDDY_RUN_LEASE_MS", BUDDY_RUN_LEASE_MS)
+}
+
+/// The runner's claim-gate tick (`UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS`, a test knob like the lease).
+pub fn runner_backstop_ms() -> u64 {
+    env_ms("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", BUDDY_RUNNER_BACKSTOP_MS)
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,

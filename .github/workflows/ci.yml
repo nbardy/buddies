@@ -7,6 +7,26 @@ on:
     - cron: "17 7 * * *" # nightly: the full crawl (every id, every Buddy x every tab)
 
 jobs:
+  rust:
+    # Every crate's tests, including the regression guards in crates/unleashd-server/tests (real
+    # backend processes, a real WebSocket client, SIGKILL adoption, the run lease). `--no-default-features`
+    # drops the napi bindings: the test binaries must link without Node, and the Linux runner has
+    # no Node addon loader to resolve their symbols.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - name: Test the workspace
+        run: cargo test --workspace --no-default-features
+        working-directory: crates
+
   e2e:
     # Real SPA against the real Rust server: catches wire-shape crashes (null vs absent)
     # that no unit test sees. Debug server binary, headless Chrome on the runner.
