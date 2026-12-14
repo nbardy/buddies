@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 7 * * *" # nightly: the full crawl (every id, every Buddy x every tab)
+
+jobs:
+  e2e:
+    # Real SPA against the real Rust server: catches wire-shape crashes (null vs absent)
+    # that no unit test sees. Debug server binary, headless Chrome on the runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm --dir shared run build
+
+      - name: Build the Rust server
+        run: cargo build -p unleashd-server
+        working-directory: crates
+
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v1
+        id: chrome
+
+      # One seeded server: the contract, then one page per kind x {desktop, phone}. Nightly crawls
+      # every id instead (E2E_CRAWL=full). Pre-push locally: pnpm test:e2e:fast.
+      - name: End-to-end contract and crawl tests
+        run: pnpm test:e2e
+        env:
+          E2E_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          E2E_CRAWL: ${{ github.event_name == 'schedule' && 'full' || 'kinds' }}
+
+      - name: Upload failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: output/e2e

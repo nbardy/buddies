@@ -41,6 +41,8 @@
     "test:tools": "node --test tools/ensure-agent-cli.test.mjs tools/typecheck.test.mjs tools/diagnostics.test.mjs tools/preflight.test.mjs tools/lib/pixel-diff.test.mjs tools/ensure-addons.test.mjs tools/agent-build.test.mjs tools/screenshots.test.mjs",
     "test:cli": "pnpm --dir vendor/agent-cli-tool test",
     "test:api": "node test/api.test.js",
+    "test:e2e": "node tools/ensure-rust-server.mjs && node --test test/e2e/e2e.test.mjs",
+    "test:e2e:fast": "node tools/ensure-rust-server.mjs && E2E_CRAWL=smoke node --test test/e2e/e2e.test.mjs",
     "test:package": "pnpm build && node test/package-smoke.js",
     "sub:latest": "git submodule update --remote --merge vendor/agent-cli-tool && git -C vendor/agent-cli-tool log --oneline -1",
     "check:catalog": "pnpm --filter @unleashd/shared check:catalog",

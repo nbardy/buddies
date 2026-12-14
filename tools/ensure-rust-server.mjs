@@ -59,15 +59,19 @@ export function ensureRustServer(
   const agentBuild = path.join(os.homedir(), '.local', 'bin', 'agent-build');
   const useScheduler = fs.existsSync(agentBuild) && process.env.UNLEASHD_SKIP_AGENT_BUILD !== '1';
   const cmd = useScheduler ? agentBuild : 'cargo';
+  // agent-build queues; exit 69 = it gave up waiting for a slot (not a build failure): retry.
   const args = useScheduler
-    ? ['--light', '--cpu-cores', '2', '--', 'cargo', ...cargoArgs]
+    ? ['--light', '--max-wait', '60', '--cpu-cores', '2', '--', 'cargo', ...cargoArgs]
     : cargoArgs;
   log(`[rust-server] building unleashd-server (${release ? 'release' : 'debug'})...`);
-  const res = spawnSync(cmd, args, { cwd: repositoryRoot, stdio: 'inherit' });
-  if (res.status !== 0) {
-    throw new Error(`cargo build unleashd-server failed with exit ${res.status ?? res.signal}`);
+  for (let attempt = 1; ; attempt++) {
+    const res = spawnSync(cmd, args, { cwd: repositoryRoot, stdio: 'inherit' });
+    if (res.status === 0) return binary;
+    if (!(useScheduler && res.status === 69 && attempt < 3)) {
+      throw new Error(`cargo build unleashd-server failed with exit ${res.status ?? res.signal}`);
+    }
+    log(`[rust-server] agent-build queue busy (exit 69), retrying (${attempt + 1}/3)...`);
   }
-  return binary;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

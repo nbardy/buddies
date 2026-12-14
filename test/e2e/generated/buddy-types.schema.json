@@ -1,0 +1,2866 @@
+{
+  "inputsHash": "f1f22db0c62a4c15",
+  "generator": "ts-json-schema-generator@2.10.0",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Actor": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        }
+      ],
+      "description": "Who acts. Stored as NULL (post author / channel creator) or the key `'owner'` (events, read cursors, channel members)."
+    },
+    "AddressedMessage": {
+      "additionalProperties": false,
+      "description": "A request-addressed message still waiting for its conversation (messages.rs `pending`): the live turn's tool boundary shows it, then settles `run_id` (`acknowledge`).",
+      "properties": {
+        "post": {
+          "$ref": "#/definitions/Post"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "to": {
+          "$ref": "#/definitions/RequestEndpoint"
+        }
+      },
+      "required": ["runId", "to", "post"],
+      "type": "object"
+    },
+    "Admission": {
+      "enum": ["owner", "capped"],
+      "type": "string"
+    },
+    "AnswerInput": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fromConversationId": {
+          "description": "The conversation that answered: provenance, and it subscribes to the request's thread.",
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "required": ["requestId", "body", "evidence", "key"],
+      "type": "object"
+    },
+    "BuddiesCore": {
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "Buddy": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "managerId": {
+          "type": "string"
+        },
+        "maxActiveRuns": {
+          "type": "number"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "soulPath": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/BuddyStatus"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "slug",
+        "name",
+        "role",
+        "status",
+        "maxActiveRuns",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "BuddyChanges": {
+      "additionalProperties": false,
+      "description": "A patch: every absent field is unchanged.",
+      "properties": {
+        "manager": {
+          "$ref": "#/definitions/ManagerRef"
+        },
+        "maxActiveRuns": {
+          "type": "number"
+        },
+        "model": {
+          "$ref": "#/definitions/Setting"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/definitions/Setting"
+        },
+        "reasoningEffort": {
+          "$ref": "#/definitions/Setting"
+        },
+        "role": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/BuddyStatus"
+        }
+      },
+      "type": "object"
+    },
+    "BuddyCreate": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "manager": {
+          "$ref": "#/definitions/ManagerRef"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["workspaceId", "slug", "name", "role", "manager", "key"],
+      "type": "object"
+    },
+    "BuddyDetail": {
+      "additionalProperties": false,
+      "description": "GET /api/buddies/:buddyId",
+      "properties": {
+        "buddy": {
+          "$ref": "#/definitions/Buddy"
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/definitions/Run"
+          },
+          "type": "array"
+        },
+        "schedules": {
+          "items": {
+            "$ref": "#/definitions/Schedule"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/definitions/Task"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["buddy", "tasks", "schedules", "runs"],
+      "type": "object"
+    },
+    "BuddyOverview": {
+      "items": {
+        "$ref": "#/definitions/WorkspaceRoster"
+      },
+      "type": "array"
+    },
+    "BuddyStatus": {
+      "enum": ["active", "archived"],
+      "type": "string"
+    },
+    "BuddyUpdate": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "changes": {
+          "$ref": "#/definitions/BuddyChanges"
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": ["buddyId", "changes", "key"],
+      "type": "object"
+    },
+    "Channel": {
+      "additionalProperties": false,
+      "properties": {
+        "archivedAt": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "createdBy": {
+          "$ref": "#/definitions/Actor"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ChannelKind"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "workspaceId", "kind", "createdBy", "createdAt"],
+      "type": "object"
+    },
+    "ChannelInput": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["workspaceId", "name", "purpose", "key"],
+      "type": "object"
+    },
+    "ChannelKind": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "type": {
+              "const": "public",
+              "type": "string"
+            }
+          },
+          "required": ["type", "name", "purpose"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "members": {
+              "items": {
+                "$ref": "#/definitions/Actor"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": ["type", "members"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "taskId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "task",
+              "type": "string"
+            }
+          },
+          "required": ["type", "taskId"],
+          "type": "object"
+        }
+      ],
+      "description": "What a channel is. Columns: `kind` plus (name, purpose) | member_key | task_id."
+    },
+    "ChannelPage": {
+      "additionalProperties": false,
+      "description": "GET /api/buddies/channels/:channelId/posts — top-level posts, each root's reply stats beside.",
+      "properties": {
+        "next": {
+          "$ref": "#/definitions/Cursor"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/definitions/ThreadStat"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["posts", "threads"],
+      "type": "object"
+    },
+    "ChannelRef": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "id",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "direct",
+              "type": "string"
+            },
+            "members": {
+              "items": {
+                "$ref": "#/definitions/Actor"
+              },
+              "type": "array"
+            }
+          },
+          "required": ["kind", "members"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "task",
+              "type": "string"
+            },
+            "taskId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "taskId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "request",
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/definitions/RequestEndpoint"
+            }
+          },
+          "required": ["kind", "requestId", "to"],
+          "type": "object"
+        }
+      ],
+      "description": "Where a post goes. A direct or task channel is found, or created on first use."
+    },
+    "ChannelResponse": {
+      "additionalProperties": false,
+      "description": "A channel delivery with the same waiting reason the claim gate reports.",
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "channelId": {
+          "type": "string"
+        },
+        "reach": {
+          "$ref": "#/definitions/LiveReach",
+          "description": "For a delivery queued behind its Buddy's live turn (`conversation_busy`): what reaches that turn. Absent otherwise, and from backends before task_01a11af2."
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "state": {
+          "description": "`background`: the model is idle while its own background jobs run (task_01a11aa8).",
+          "enum": ["replying", "background", "queued"],
+          "type": "string"
+        },
+        "threadRootId": {
+          "type": "string"
+        },
+        "waiting": {
+          "$ref": "#/definitions/RunWaiting"
+        }
+      },
+      "required": ["channelId", "threadRootId", "buddyId", "startedAt", "state"],
+      "type": "object"
+    },
+    "ChannelUnread": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "$ref": "#/definitions/Channel"
+        },
+        "lastReadOrd": {
+          "description": "The reader's cursor: the ordered id it has read through. Absent: it never read the channel.",
+          "type": "string"
+        },
+        "unread": {
+          "description": "Posts by others after the reader's cursor (all of them when it has none).",
+          "type": "number"
+        }
+      },
+      "required": ["channel", "unread"],
+      "type": "object"
+    },
+    "ChatEnqueue": {
+      "additionalProperties": false,
+      "description": "A foreground chat input, with its text: the queued run IS the owner's message.",
+      "properties": {
+        "body": {
+          "description": "The message as the host serialized it; never read by the crate.",
+          "type": "string"
+        },
+        "buddyId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": ["buddyId", "conversationId", "turnId", "body"],
+      "type": "object"
+    },
+    "Claim": {
+      "additionalProperties": false,
+      "properties": {
+        "leaseToken": {
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/definitions/Run"
+        }
+      },
+      "required": ["run", "leaseToken"],
+      "type": "object"
+    },
+    "Conversation": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "buddyId", "workspaceId", "createdAt"],
+      "type": "object"
+    },
+    "ConversationInput": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "buddyId"],
+      "type": "object"
+    },
+    "Cursor": {
+      "additionalProperties": false,
+      "description": "Keyset position: posts strictly older than this ordered id.",
+      "properties": {
+        "ord": {
+          "description": "The ordered id of the last post of the previous page.",
+          "type": "string"
+        }
+      },
+      "required": ["ord"],
+      "type": "object"
+    },
+    "Decision": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "allowed",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "denied",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "reason"],
+          "type": "object"
+        }
+      ]
+    },
+    "Delivery": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "posts",
+              "type": "string"
+            },
+            "posts": {
+              "items": {
+                "$ref": "#/definitions/Post"
+              },
+              "type": "array"
+            },
+            "subscribed": {
+              "type": "string"
+            },
+            "unshown": {
+              "type": "number"
+            }
+          },
+          "required": ["kind", "posts", "unshown"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "consumed",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ],
+      "description": "What a claimed delivery shows (deliveries.rs `compose`)."
+    },
+    "DeliveryScope": {
+      "enum": ["thread", "to_worker", "to_parent"],
+      "type": "string"
+    },
+    "DirectChainResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "generations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["buddyId", "generations"],
+      "type": "object"
+    },
+    "Doc": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/DocKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "scope": {
+          "$ref": "#/definitions/DocScope"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "buddyId",
+        "workspaceId",
+        "scope",
+        "kind",
+        "name",
+        "revision",
+        "content",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "DocKind": {
+      "enum": ["soul", "working", "long_term", "shared"],
+      "type": "string"
+    },
+    "DocRef": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/DocKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/DocScope"
+        }
+      },
+      "required": ["buddyId", "scope", "kind", "name"],
+      "type": "object"
+    },
+    "DocRevision": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "docId": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "docId",
+        "revision",
+        "content",
+        "reason",
+        "author",
+        "provenance",
+        "sha256",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "DocScope": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "workspace",
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "workspaceId"],
+          "type": "object"
+        }
+      ],
+      "description": "Doc audience. Columns (scope_kind, scope_id); Buddy scope's id is the buddy, Workspace's the workspace. Memory kinds (soul, working, long_term) are always Buddy-scoped: one per Buddy, read by every turn kind and the owner's Memory tab. Only shared docs may be Workspace-scoped."
+    },
+    "DocWrite": {
+      "additionalProperties": false,
+      "properties": {
+        "baseRevision": {
+          "description": "The revision the writer read; 0 when the doc does not exist yet.",
+          "type": "number"
+        },
+        "content": {
+          "type": "string"
+        },
+        "doc": {
+          "$ref": "#/definitions/DocRef"
+        },
+        "key": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": ["doc", "content", "baseRevision", "reason", "key"],
+      "type": "object"
+    },
+    "EnqueueInput": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/definitions/RunConfig"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/RunInput"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": ["buddyId", "input"],
+      "type": "object"
+    },
+    "Event": {
+      "additionalProperties": false,
+      "properties": {
+        "actor": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
+        },
+        "buddyId": {
+          "type": "string"
+        },
+        "idemKey": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "resultRef": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["seq", "at", "actor", "workspaceId", "op", "payload"],
+      "type": "object"
+    },
+    "EventInput": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["workspaceId", "op", "payload"],
+      "type": "object"
+    },
+    "FollowedThread": {
+      "additionalProperties": false,
+      "description": "One card of the Threads view: a thread with at least one reply that the actor follows.",
+      "properties": {
+        "channel": {
+          "$ref": "#/definitions/Channel"
+        },
+        "participants": {
+          "description": "Distinct authors, root author first.",
+          "items": {
+            "$ref": "#/definitions/Actor"
+          },
+          "type": "array"
+        },
+        "replies": {
+          "type": "number"
+        },
+        "root": {
+          "$ref": "#/definitions/Post"
+        },
+        "tail": {
+          "$ref": "#/definitions/ThreadTail"
+        }
+      },
+      "required": ["channel", "root", "replies", "participants", "tail"],
+      "type": "object"
+    },
+    "FollowedThreads": {
+      "additionalProperties": false,
+      "description": "Unread threads first, then by newest post. `more`: followed threads beyond `limit`.",
+      "properties": {
+        "more": {
+          "type": "boolean"
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/definitions/FollowedThread"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["threads", "more"],
+      "type": "object"
+    },
+    "Inbox": {
+      "additionalProperties": false,
+      "properties": {
+        "channels": {
+          "description": "The actor's channels in the workspace: every public one, its direct ones, and any it has read.",
+          "items": {
+            "$ref": "#/definitions/ChannelUnread"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "description": "Requests addressed to the actor that still await its answer.",
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "unreadThreads": {
+          "description": "Followed threads in the workspace with a reply by someone else after the actor's thread cursor.",
+          "type": "number"
+        },
+        "waitingOn": {
+          "description": "The actor's own requests still awaiting someone else's answer.",
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["requests", "waitingOn", "channels", "unreadThreads"],
+      "type": "object"
+    },
+    "ListScope": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "buddyId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "buddyId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "task",
+              "type": "string"
+            },
+            "taskId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "taskId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "workspace",
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "workspaceId"],
+          "type": "object"
+        }
+      ]
+    },
+    "LiveReach": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "next_step",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "harness": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy_tool_only",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "harness"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "spawned_before_live_delivery",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "model_pick",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "turn_not_live",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ],
+      "description": "What reaches the live turn a queued owner post waits behind (server channels.ts `reachOf`). task_01a11af2 (owner, 2026-10-08): \"we should never see waiting unless it's at the 5 worker max.\" Each case is one cause, said as such, never a generic \"waiting\":\n- `next_step`: the turn takes it at its next tool use, a sub-agent's return, or at once when its   model is idle on background work.\n- `buddy_tool_only`: the harness has no per-turn hook; it lands at a Buddy tool call, or after.\n- `spawned_before_live_delivery`: the process predates its hook set being recorded.\n- `model_pick`: the owner picked a model; that pick needs its own turn.\n- `turn_not_live`: no live turn here (starting, or a dead holder until its lease ends). Table of every waiting path: agent_notes/2026-10-08_waiting-paths.md."
+    },
+    "ManagerRef": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "nobody",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        }
+      ],
+      "description": "Who a buddy reports to. `Nobody` makes it a top-level buddy."
+    },
+    "Mention": {
+      "additionalProperties": false,
+      "description": "A Buddy a post wakes. `config`: the owner's mention-chip pick, which the delivery turn runs on.",
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/definitions/RunConfig"
+        }
+      },
+      "required": ["buddyId"],
+      "type": "object"
+    },
+    "Op": {
+      "enum": [
+        "read_doc",
+        "write_doc",
+        "post",
+        "read_channel",
+        "search_posts",
+        "create_channel",
+        "archive_channel",
+        "rename_channel",
+        "write_task",
+        "enqueue_run",
+        "cancel_run",
+        "retry_run",
+        "write_schedule",
+        "admin"
+      ],
+      "type": "string"
+    },
+    "Outcome": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "complete",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "text"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "code", "error"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "cancelled",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "reason"],
+          "type": "object"
+        }
+      ],
+      "description": "How a run ended, reported by the runner."
+    },
+    "OwnerUnread": {
+      "additionalProperties": false,
+      "description": "The owner's navigation badges: counts only, never post bodies or channel detail.",
+      "properties": {
+        "requests": {
+          "type": "number"
+        },
+        "unreadChannels": {
+          "type": "number"
+        },
+        "unreadThreads": {
+          "type": "number"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["workspaceId", "requests", "unreadChannels", "unreadThreads"],
+      "type": "object"
+    },
+    "ParentRef": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "top",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "task",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        }
+      ],
+      "description": "Where a task sits in its tree: `Top` (an initiative, the only kind Home pins) or under a task. Named, not `Option<String>`, so \"top level\" and \"unchanged\" stay distinct (as `ManagerRef`)."
+    },
+    "Post": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "$ref": "#/definitions/Actor"
+        },
+        "body": {
+          "type": "string"
+        },
+        "broadcast": {
+          "description": "A reply also shown in its channel's feed (\"Also send to #channel\"). Always false at top level.",
+          "type": "boolean"
+        },
+        "channelId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "editRevision": {
+          "type": "number"
+        },
+        "editedAt": {
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ord": {
+          "description": "The post's ordered id (UUIDv7): threads, pages and read cursors order by it.",
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "reactions": {
+          "items": {
+            "$ref": "#/definitions/PostReaction"
+          },
+          "type": "array"
+        },
+        "replyToId": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/definitions/RequestState"
+        },
+        "returnChannelId": {
+          "type": "string"
+        },
+        "returnThreadId": {
+          "type": "string"
+        },
+        "rootId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "workerParentRunId": {
+          "type": "string"
+        },
+        "workerStatuses": {
+          "items": {
+            "$ref": "#/definitions/RunStatus"
+          },
+          "type": "array"
+        },
+        "clippedFrom": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "channelId",
+        "author",
+        "body",
+        "evidence",
+        "request",
+        "createdAt",
+        "ord",
+        "broadcast"
+      ],
+      "type": "object"
+    },
+    "PostInput": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "broadcast": {
+          "description": "A reply that also appears in the channel feed and its unread count. Invalid without `reply_to_id`.",
+          "type": "boolean"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fromConversationId": {
+          "description": "The conversation the post was written from: provenance, and in a direct channel (or any thread it follows) the conversation later posts by others there are delivered to.",
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/PostKind",
+          "description": "`Request` needs a direct channel: the other members owe the answer."
+        },
+        "mentions": {
+          "description": "The Buddies this post wakes (its",
+          "items": {
+            "$ref": "#/definitions/Mention"
+          },
+          "type": "array"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "replyToId": {
+          "description": "A reply in a thread: the post it responds to, in the same channel. Absent = a new top-level post.",
+          "type": "string"
+        },
+        "runConfig": {
+          "$ref": "#/definitions/RunConfig",
+          "description": "A `Request` only: its recipients' runs execute with this instead of their profile (a worker). Every recipient must be the author or report to it (`EnqueueRun`)."
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": ["kind", "body", "evidence", "mentions", "broadcast", "key"],
+      "type": "object"
+    },
+    "PostKind": {
+      "enum": ["inform", "request"],
+      "type": "string"
+    },
+    "PostPage": {
+      "additionalProperties": false,
+      "properties": {
+        "next": {
+          "$ref": "#/definitions/Cursor"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["posts"],
+      "type": "object"
+    },
+    "PostQuery": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "channelId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "channel",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "channelId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "thread",
+              "type": "string"
+            },
+            "rootId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "rootId"],
+          "type": "object"
+        }
+      ]
+    },
+    "PostReaction": {
+      "additionalProperties": false,
+      "properties": {
+        "actorKey": {
+          "type": "string"
+        },
+        "emoji": {
+          "type": "string"
+        }
+      },
+      "required": ["emoji", "actorKey"],
+      "type": "object"
+    },
+    "PostWrite": {
+      "additionalProperties": false,
+      "properties": {
+        "created": {
+          "type": "boolean"
+        },
+        "launchParentId": {
+          "type": "string"
+        },
+        "post": {
+          "$ref": "#/definitions/Post"
+        },
+        "receipt": {
+          "$ref": "#/definitions/Post"
+        }
+      },
+      "required": ["post", "created"],
+      "type": "object"
+    },
+    "RequestEndpoint": {
+      "enum": ["worker", "parent"],
+      "type": "string"
+    },
+    "RequestState": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": ["state"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "const": "awaiting",
+              "type": "string"
+            }
+          },
+          "required": ["state"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answerId": {
+              "type": "string"
+            },
+            "state": {
+              "const": "answered",
+              "type": "string"
+            }
+          },
+          "required": ["state", "answerId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "const": "cancelled",
+              "type": "string"
+            }
+          },
+          "required": ["state"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": ["state"],
+          "type": "object"
+        }
+      ],
+      "description": "A post's request lifecycle. Column `request` NULL is `None`; `Answered` names the answer post."
+    },
+    "Responding": {
+      "additionalProperties": false,
+      "description": "A queued or running delivery: \"X is replying…\" for a channel (deliveries.rs `responding`).",
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "description": "The seat the delivery runs (or is bound to run) in; none for an unbound mention. The host asks its live turn there what can reach it (channels.ts `reachOf`, task_01a11af2).",
+          "type": "string"
+        },
+        "picked": {
+          "description": "It carries the owner's explicit pick (model, effort, provider): it is never steered into a live turn and runs as its own (deliveries.rs `take_steering`).",
+          "type": "boolean"
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "threadRootId": {
+          "type": "string"
+        },
+        "waiting": {
+          "$ref": "#/definitions/RunWaiting"
+        }
+      },
+      "required": ["buddyId", "threadRootId", "startedAt", "running", "picked"],
+      "type": "object"
+    },
+    "Run": {
+      "additionalProperties": false,
+      "properties": {
+        "admission": {
+          "$ref": "#/definitions/Admission",
+          "description": "Decided at enqueue; see `Admission`."
+        },
+        "afterRunId": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "number"
+        },
+        "body": {
+          "description": "A chat run's input (the owner's message, JSON the host wrote) while it can still be requeued. The schema refuses a queued chat run without it (Pattern: durable-intake).",
+          "type": "string"
+        },
+        "buddyId": {
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/definitions/RunConfig",
+          "description": "Absent: the run executes on its buddy's profile."
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "deadline": {
+          "type": "string"
+        },
+        "endedAt": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "errorCode": {
+          "type": "string"
+        },
+        "executingAt": {
+          "description": "When the holder was about to spawn (`mark_executing`). Absent: nothing ran yet, so a dead holder's run goes back to the queue instead of being replayed or reported lost.",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/RunInput"
+        },
+        "inputKey": {
+          "type": "string"
+        },
+        "leaseExpiresAt": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "readyAt": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/RunStatus"
+        },
+        "taskEpoch": {
+          "type": "number"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "throughOrd": {
+          "description": "A delivery's newest shown post, fixed by its first compose (deliveries.rs).",
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "inputKey",
+        "attempt",
+        "input",
+        "buddyId",
+        "workspaceId",
+        "status",
+        "readyAt",
+        "createdAt",
+        "admission"
+      ],
+      "type": "object"
+    },
+    "RunBudgets": {
+      "additionalProperties": false,
+      "description": "The two clocks a claim starts, kept apart because one number serving both killed owner chats at 600 s (2026-09-10) and left dead holders' runs `running` for 24 h (2026-09-30). `lease_ms`: how long the holder may go without renewing before the claim gate ends the run. `chat_deadline_ms` / `turn_deadline_ms`: the absolute runtime budget of a foreground chat run and of every other run, written to the run's `deadline` column. All three are required: the host passes TURN_MAX_RUNTIME_MS for chats explicitly, never a default (AGENTS.md). A zero turn_deadline_ms disables the background cutoff (deadline is NULL), not the lease.",
+      "properties": {
+        "chatDeadlineMs": {
+          "type": "number"
+        },
+        "leaseMs": {
+          "type": "number"
+        },
+        "turnDeadlineMs": {
+          "type": "number"
+        }
+      },
+      "required": ["leaseMs", "chatDeadlineMs", "turnDeadlineMs"],
+      "type": "object"
+    },
+    "RunConfig": {
+      "additionalProperties": false,
+      "description": "How a run executes when it must not use its buddy's saved profile: a worker the buddy (or its manager) spawned with a model of its choosing. Absent on a run = the profile. Values pass through verbatim (provider-bespoke); the server checks them against its catalog before posting.",
+      "properties": {
+        "model": {
+          "description": "Absent: the provider's default model, resolved by the host when the run is claimed and written back onto the run (`record_run_model`), so the run says which model answered (owner decision J, 2026-10-06). A \"default\" chip pick could not ride a run before this.",
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "description": "Absent: the provider's default effort.",
+          "type": "string"
+        }
+      },
+      "required": ["provider"],
+      "type": "object"
+    },
+    "RunHold": {
+      "additionalProperties": false,
+      "description": "A run the caller's live turn executes; the claim gate renews it before expiring leases.",
+      "properties": {
+        "leaseToken": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        }
+      },
+      "required": ["runId", "leaseToken"],
+      "type": "object"
+    },
+    "RunInput": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "chat",
+              "type": "string"
+            },
+            "turnId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "turnId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "post",
+              "type": "string"
+            },
+            "postId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "postId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "deliver",
+              "type": "string"
+            },
+            "postId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "postId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            },
+            "postId": {
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/definitions/RequestEndpoint"
+            }
+          },
+          "required": ["kind", "postId", "to"],
+          "type": "object"
+        }
+      ],
+      "description": "Why a run exists. Columns: (input_kind, input_id); the input_key is derived from it.\n\nThree live kinds (owner decisions H, I; delivery design §3): `chat` (an owner message, or with no conversation a schedule fire, `fire_slot`), `post` (a request the Buddy owes) and `deliver` (a post in a thread a conversation subscribes to, or a request-addressed message)."
+    },
+    "RunQuery": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "buddyId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "buddyId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "conversation",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "conversationId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "task",
+              "type": "string"
+            },
+            "taskId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "taskId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "live",
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "workspaceId"],
+          "type": "object"
+        }
+      ]
+    },
+    "RunRow": {
+      "additionalProperties": false,
+      "description": "The bounded list projection. Full execution state and outcomes stay on `get_run`.",
+      "properties": {
+        "conversationId": {
+          "description": "The thread the run worked in, so a reader can open or resume it.",
+          "type": "string"
+        },
+        "endedAt": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "errorCode": {
+          "description": "What happened to a run that did not complete (e.g. `lease_expired`: the host or holder died mid-run and the claim gate ended it).",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/RunInput"
+        },
+        "purpose": {
+          "description": "What the run is FOR: the `purpose` of its post, when the reader may read that post's channel.",
+          "type": "string"
+        },
+        "requester": {
+          "$ref": "#/definitions/Actor"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/RunStatus"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "taskTitle": {
+          "type": "string"
+        },
+        "waiting": {
+          "$ref": "#/definitions/RunWaiting"
+        }
+      },
+      "required": ["id", "status", "input"],
+      "type": "object"
+    },
+    "RunStatus": {
+      "enum": ["queued", "running", "cancel_requested", "complete", "failed", "cancelled"],
+      "type": "string"
+    },
+    "RunWaiting": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "not_before",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "at"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "buddy_archived",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "conversation_busy",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "active": {
+              "type": "number"
+            },
+            "kind": {
+              "const": "pool_full",
+              "type": "string"
+            },
+            "max": {
+              "type": "number"
+            }
+          },
+          "required": ["kind", "active", "max"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "task_paused",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ],
+      "description": "Why a queued run cannot be claimed yet. This is derived from the claim predicate on every read; it is never stored."
+    },
+    "Schedule": {
+      "additionalProperties": false,
+      "properties": {
+        "archivedAt": {
+          "type": "string"
+        },
+        "buddyId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "cron": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nextRunAt": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "buddyId",
+        "workspaceId",
+        "name",
+        "cron",
+        "timezone",
+        "prompt",
+        "enabled",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "ScheduleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "buddyId": {
+          "type": "string"
+        },
+        "cron": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Absent = create.",
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        }
+      },
+      "required": ["buddyId", "name", "cron", "timezone", "prompt", "enabled", "key"],
+      "type": "object"
+    },
+    "SearchQuery": {
+      "additionalProperties": false,
+      "description": "A structured post search. `text` is the grammar in `search.rs`; every filter narrows the candidate set BEFORE paging and can only narrow it: readability is checked separately. Empty `channels`/`from` = no filter (the lists are alternatives, ORed within a filter).",
+      "properties": {
+        "after": {
+          "description": "Inclusive lower bound: `YYYY-MM-DD` or an RFC 3339 timestamp.",
+          "type": "string"
+        },
+        "before": {
+          "description": "Exclusive upper bound, same formats.",
+          "type": "string"
+        },
+        "channels": {
+          "description": "Channel ids or public channel names (a leading `#` is ignored).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from": {
+          "description": "Buddy ids, or `owner`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "inThread": {
+          "description": "A thread's root post id: the root and its replies.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["text", "channels", "from"],
+      "type": "object"
+    },
+    "SearchResults": {
+      "additionalProperties": false,
+      "description": "GET /workspaces/:id/search (ChannelSearch.tsx keeps its `SearchResults` private).",
+      "properties": {
+        "channels": {
+          "items": {
+            "$ref": "#/definitions/Channel"
+          },
+          "type": "array"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["channels", "posts"],
+      "type": "object"
+    },
+    "Setting": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "set",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "value"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "default",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ],
+      "description": "A profile field's new value: a named choice, or back to the server's default (column NULL). A plain `Option<String>` patch could not say \"clear\" — absent already means \"unchanged\"."
+    },
+    "SteerBoundary": {
+      "enum": ["buddy_tool", "native_tool", "held_stop"],
+      "type": "string"
+    },
+    "Steering": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "taken",
+              "type": "string"
+            },
+            "posts": {
+              "items": {
+                "$ref": "#/definitions/Post"
+              },
+              "type": "array"
+            },
+            "unshown": {
+              "type": "number"
+            }
+          },
+          "required": ["kind", "posts", "unshown"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "pick_queued",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "quiet",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ],
+      "description": "What one tool boundary of a live thread turn got (deliveries.rs `take_steering`)."
+    },
+    "Subject": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "buddy",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "channel",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "run",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "id"],
+          "type": "object"
+        }
+      ],
+      "description": "Whose resource an operation touches (the `target` of `authorize`)."
+    },
+    "Task": {
+      "additionalProperties": false,
+      "properties": {
+        "blockedReason": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "doneCriteria": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "number"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "nextAction": {
+          "type": "string"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pin": {
+          "description": "Workspace-home pin: 0 = not pinned, N > 0 = pinned, shown in ascending N. Top-level tasks only.",
+          "type": "number"
+        },
+        "position": {
+          "type": "number"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "title",
+        "doneCriteria",
+        "status",
+        "paused",
+        "epoch",
+        "evidence",
+        "position",
+        "pin",
+        "revision",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "TaskChanges": {
+      "additionalProperties": false,
+      "properties": {
+        "blockedReason": {
+          "type": "string"
+        },
+        "doneCriteria": {
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "nextAction": {
+          "type": "string"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "parent": {
+          "$ref": "#/definitions/ParentRef",
+          "description": "A move (reparent): absent = unchanged. See `ParentRef` and tasks.rs `checked_move`."
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pin": {
+          "description": "0 unpins; N > 0 pins at order N (lower = earlier). Only a top-level task can be pinned.",
+          "type": "number"
+        },
+        "position": {
+          "type": "number"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "TaskCount": {
+      "additionalProperties": false,
+      "description": "One Buddy's unfinished top-level tasks: `open` counts every one (blocked included).",
+      "properties": {
+        "blocked": {
+          "type": "number"
+        },
+        "buddyId": {
+          "type": "string"
+        },
+        "open": {
+          "type": "number"
+        }
+      },
+      "required": ["buddyId", "open", "blocked"],
+      "type": "object"
+    },
+    "TaskDetail": {
+      "additionalProperties": false,
+      "description": "A Task as the workspace directory lists it: everything a card, the @ index and pin ordering read, and none of the free text (`done_criteria`, `evidence`) that lives on `GET /tasks/:id`.",
+      "properties": {
+        "channel": {
+          "$ref": "#/definitions/Channel"
+        },
+        "children": {
+          "items": {
+            "$ref": "#/definitions/Task"
+          },
+          "type": "array"
+        },
+        "comments": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "task": {
+          "$ref": "#/definitions/Task"
+        }
+      },
+      "required": ["task", "channel", "children", "comments"],
+      "type": "object"
+    },
+    "TaskDetailResponse": {
+      "additionalProperties": false,
+      "description": "GET /tasks/:id: the crate's `TaskDetail` plus the task's `runs` (the client's envelope). An interface, not an alias: the alias resolved to the crate's same-named `TaskDetail`.",
+      "properties": {
+        "channel": {
+          "$ref": "#/definitions/Channel"
+        },
+        "children": {
+          "items": {
+            "$ref": "#/definitions/Task"
+          },
+          "type": "array"
+        },
+        "comments": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/definitions/Run"
+          },
+          "type": "array"
+        },
+        "task": {
+          "$ref": "#/definitions/Task"
+        }
+      },
+      "required": ["channel", "children", "comments", "runs", "task"],
+      "type": "object"
+    },
+    "TaskQuery": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "buddyId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            }
+          },
+          "required": ["kind", "buddyId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "workspace",
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "workspaceId"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "children",
+              "type": "string"
+            },
+            "parentId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "parentId"],
+          "type": "object"
+        }
+      ]
+    },
+    "TaskStatus": {
+      "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"],
+      "type": "string"
+    },
+    "TaskSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "blockedReason": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "nextAction": {
+          "type": "string"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pin": {
+          "type": "number"
+        },
+        "position": {
+          "type": "number"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "status": {
+          "$ref": "#/definitions/TaskStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "ownerId",
+        "title",
+        "status",
+        "paused",
+        "position",
+        "pin",
+        "revision",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "TaskWrite": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "doneCriteria": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "create",
+              "type": "string"
+            },
+            "ownerId": {
+              "type": "string"
+            },
+            "parentId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "ownerId", "title", "doneCriteria", "key"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "baseRevision": {
+              "type": "number"
+            },
+            "changes": {
+              "$ref": "#/definitions/TaskChanges"
+            },
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "update",
+              "type": "string"
+            },
+            "taskId": {
+              "type": "string"
+            }
+          },
+          "required": ["kind", "taskId", "baseRevision", "changes", "key"],
+          "type": "object"
+        }
+      ],
+      "description": "A task write. Every field of `TaskChanges` is a patch: absent = unchanged."
+    },
+    "ThreadPage": {
+      "additionalProperties": false,
+      "description": "GET /api/buddies/posts/:postId/thread — replies newest first. No seats: an older backend still sends them and nothing reads them; the composer asks `threads/seats` on",
+      "properties": {
+        "next": {
+          "$ref": "#/definitions/Cursor"
+        },
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "root": {
+          "$ref": "#/definitions/Post"
+        }
+      },
+      "required": ["root", "posts"],
+      "type": "object"
+    },
+    "ThreadStat": {
+      "additionalProperties": false,
+      "description": "A thread root's replies at a glance: the channel row's \"3 replies · last reply 2m ago\".",
+      "properties": {
+        "lastReplyAt": {
+          "type": "string"
+        },
+        "lastReplyAuthor": {
+          "$ref": "#/definitions/Actor"
+        },
+        "lastReplyOrd": {
+          "description": "The newest reply's ordered id: after the reader's cursor, the thread has something new.",
+          "type": "string"
+        },
+        "replies": {
+          "type": "number"
+        },
+        "rootId": {
+          "type": "string"
+        }
+      },
+      "required": ["rootId", "replies", "lastReplyAt", "lastReplyOrd", "lastReplyAuthor"],
+      "type": "object"
+    },
+    "ThreadTail": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "hidden": {
+              "type": "number"
+            },
+            "kind": {
+              "const": "unread",
+              "type": "string"
+            },
+            "posts": {
+              "items": {
+                "$ref": "#/definitions/Post"
+              },
+              "type": "array"
+            }
+          },
+          "required": ["kind", "hidden", "posts"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "hidden": {
+              "type": "number"
+            },
+            "kind": {
+              "const": "caught_up",
+              "type": "string"
+            },
+            "posts": {
+              "items": {
+                "$ref": "#/definitions/Post"
+              },
+              "type": "array"
+            }
+          },
+          "required": ["kind", "hidden", "posts"],
+          "type": "object"
+        }
+      ],
+      "description": "What a followed thread's card shows after its root: the fold (`hidden` replies) then `posts`, oldest first. D = Unread (the replies after the cursor, at most 20) ⊕ CaughtUp (the last 2)."
+    },
+    "ThreadUnread": {
+      "additionalProperties": false,
+      "description": "A thread's unread posts for one Buddy, oldest first: the newest `limit`, and how many older unread ones were left out.",
+      "properties": {
+        "posts": {
+          "items": {
+            "$ref": "#/definitions/Post"
+          },
+          "type": "array"
+        },
+        "unshown": {
+          "type": "number"
+        }
+      },
+      "required": ["posts", "unshown"],
+      "type": "object"
+    },
+    "WorkerLaunch": {
+      "additionalProperties": false,
+      "description": "Owner-facing projection of the latest attempt for one launched request.",
+      "properties": {
+        "channelId": {
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/definitions/RunConfig"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "errorCode": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "rootId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/RunStatus"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "purpose", "requestId", "channelId", "rootId", "workspaceId", "status"],
+      "type": "object"
+    },
+    "Workspace": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "folders": {
+          "description": "Registered folders, oldest first. Optional on the wire for older servers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repositoryIdentity": {
+          "type": "string"
+        },
+        "rootPath": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "name", "rootPath", "createdAt"],
+      "type": "object"
+    },
+    "WorkspaceInput": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "repositoryIdentity": {
+          "type": "string"
+        },
+        "rootPath": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "rootPath"],
+      "type": "object"
+    },
+    "WorkspaceRoster": {
+      "additionalProperties": false,
+      "description": "GET /api/buddies/overview: one entry per workspace, archived Buddies included. `taskCounts` names only Buddies with unfinished top-level tasks (the crate's `taskCounts`).",
+      "properties": {
+        "buddies": {
+          "items": {
+            "$ref": "#/definitions/Buddy"
+          },
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "folders": {
+          "description": "Registered folders, oldest first. Optional on the wire for older servers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repositoryIdentity": {
+          "type": "string"
+        },
+        "rootPath": {
+          "type": "string"
+        },
+        "taskCounts": {
+          "items": {
+            "$ref": "#/definitions/TaskCount"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["buddies", "createdAt", "id", "name", "rootPath", "taskCounts"],
+      "type": "object"
+    }
+  }
+}

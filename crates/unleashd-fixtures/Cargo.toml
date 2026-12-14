@@ -1,0 +1,11 @@
+[package]
+name = "unleashd-fixtures"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The e2e fixture seeder (test/e2e/fixture/seed.mjs runs it). A tool, so its own crate: an edit
+# here never changes an addon crate's build-cache key (CLAUDE.md "Build cache").
+[dependencies]
+unleashd-buddies = { path = "../unleashd-buddies", default-features = false }
+serde_json = "1"

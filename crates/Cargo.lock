@@ -2029,6 +2029,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleashd-fixtures"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "unleashd-buddies",
+]
+
+[[package]]
 name = "unleashd-ingest"
 version = "0.1.0"
 dependencies = [
