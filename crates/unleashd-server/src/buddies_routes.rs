@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
     Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
     ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput,
-    PostKind, PostPage, PostQuery, RunConfig, RunQuery, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
+    PostKind, PostPage, PostQuery, Run, RunConfig, RunQuery, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
     TaskQuery, TaskStatus, TaskWrite, WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
@@ -432,12 +432,15 @@ async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<R
         .buddies_read(move |st| {
             Ok((
                 st.get_buddy(&buddy_id)?,
-                st.list_tasks(TaskQuery::Owner { buddy_id: buddy_id.clone() })?,
+                st.list_owner_task_summaries(&buddy_id)?,
                 st.list_schedules(ListScope::Buddy { buddy_id: buddy_id.clone() })?,
                 st.list_runs(RunQuery::Buddy { buddy_id }, 30)?,
             ))
         })
         .await?;
+    // Fix-guard: this page read 440 KB of full tasks + 40 KB of run outcomes it never shows
+    // (132 KB gz, 1.7 s). Tasks are summaries; a run's outcome is GET /api/buddies/runs/:id.
+    let runs: Vec<_> = runs.into_iter().map(|run| Run { outcome: None, ..run }).collect();
     ok(json!({ "buddy": buddy, "tasks": tasks, "schedules": schedules, "runs": runs }))
 }
 

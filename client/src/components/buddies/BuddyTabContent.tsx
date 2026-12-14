@@ -14,7 +14,13 @@ import { BuddySettings } from './BuddySettings';
 import { BuddyWork } from './BuddyWork';
 import './ChannelLanding.css';
 import { buddyNamesOf, isActive } from './roster';
-import type { BuddyDetail, BuddyOverview, EmployeeTab, Task, WorkspaceRoster } from './types';
+import type {
+  BuddyDetail,
+  BuddyOverview,
+  EmployeeTab,
+  TaskSummary,
+  WorkspaceRoster,
+} from './types';
 import { taskStatusView } from './ui-contract';
 
 /** What every tab reads: the detail bundle, the overview it names people from, and actions. */
@@ -86,7 +92,7 @@ const TABS: { [K in EmployeeTab]: (page: BuddyPageModel) => ReactElement } = {
 };
 
 /** A quick activity read: titles and status only, from the Buddy's existing task read. */
-function RecentTasks({ tasks }: { tasks: readonly Task[] }) {
+function RecentTasks({ tasks }: { tasks: readonly TaskSummary[] }) {
   const recent = [...tasks]
     .filter((task) => task.parentId === undefined && task.status !== 'cancelled')
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))

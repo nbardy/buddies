@@ -17,6 +17,7 @@ import type {
   Schedule,
   Task,
   TaskCount,
+  TaskSummary,
   ThreadStat,
   Workspace,
 } from '@unleashd/buddies-core';
@@ -72,9 +73,10 @@ export type WorkspaceRoster = Workspace & { buddies: Buddy[]; taskCounts: TaskCo
 export type BuddyOverview = WorkspaceRoster[];
 
 /** GET /api/buddies/:buddyId */
+/** Tasks are summaries (next action clipped) and runs carry no `outcome`: GET /api/buddies/runs/:id. */
 export interface BuddyDetail {
   buddy: Buddy;
-  tasks: Task[];
+  tasks: TaskSummary[];
   schedules: Schedule[];
   runs: Run[];
 }

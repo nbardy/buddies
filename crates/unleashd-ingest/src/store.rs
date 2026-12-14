@@ -765,6 +765,7 @@ impl Reader {
         let sql = match query.group_by {
             UsageGroupBy::Session => USAGE_BY_SESSION,
             UsageGroupBy::Day => USAGE_BY_DAY,
+            UsageGroupBy::DaySession => USAGE_BY_DAY_SESSION,
             UsageGroupBy::Model => USAGE_BY_MODEL,
         };
         let groups = {
@@ -824,6 +825,7 @@ impl Reader {
             EXTRAS_OF.replace("?1", "'x'"),
             USAGE_BY_SESSION.replace("?1", "0").replace("?2", "1"),
             USAGE_BY_DAY.replace("?1", "0").replace("?2", "1"),
+            USAGE_BY_DAY_SESSION.replace("?1", "0").replace("?2", "1"),
             USAGE_BY_MODEL.replace("?1", "0").replace("?2", "1"),
         ];
         explain(&self.conn, queries.into_iter())
@@ -892,6 +894,11 @@ const USAGE_BY_SESSION: &str = concat!(
 );
 const USAGE_BY_DAY: &str =
     concat!("SELECT strftime('%Y-%m-%d', t.at / 1000, 'unixepoch') AS day, NULL, NULL, NULL, NULL, NULL, ", usage_totals!(), " GROUP BY day");
+const USAGE_BY_DAY_SESSION: &str = concat!(
+    "SELECT strftime('%Y-%m-%d', t.at / 1000, 'unixepoch') AS day, NULL, s.provider, NULL, NULL, NULL, ",
+    usage_totals!(),
+    " GROUP BY day, t.source_id"
+);
 const USAGE_BY_MODEL: &str = concat!("SELECT NULL, NULL, s.provider, NULL, t.model, NULL, ", usage_totals!(), " GROUP BY s.provider, t.model");
 
 fn usage_key(
@@ -920,6 +927,7 @@ fn usage_key(
             }
         }
         UsageGroupBy::Day => UsageKey::Day { day: a.unwrap_or_default() },
+        UsageGroupBy::DaySession => UsageKey::DaySession { day: a.unwrap_or_default(), provider: provider()? },
         UsageGroupBy::Model => UsageKey::Model { provider: provider()?, model },
     })
 }

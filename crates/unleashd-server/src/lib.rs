@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod config;
 pub mod conversations;
 pub mod error;
+pub mod etag;
 pub mod events;
 pub mod http_core;
 pub mod state;
@@ -101,6 +102,8 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(auth::public_routes())
         .merge(protected)
+        // Inside compression, so the tag hashes the body before it is gzipped.
+        .layer(middleware::from_fn(etag::etag))
         .layer(CompressionLayer::new())
         .layer(RequestBodyLimitLayer::new(50 * 1024 * 1024))
         .with_state(state)

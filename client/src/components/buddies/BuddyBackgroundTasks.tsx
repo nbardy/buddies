@@ -14,10 +14,10 @@ import {
 } from '../../utils/turn-diagnostics';
 import { BuddyRunList } from './BuddyRunList';
 import { conversationPath } from './buddy-tabs';
-import type { Run, Task } from './types';
+import type { Run, TaskSummary } from './types';
 import './BuddyBackgroundTasks.css';
 
-const NO_TASKS: readonly Task[] = [];
+const NO_TASKS: readonly TaskSummary[] = [];
 const STATUS: Record<BuddyWorkerStatus, string> = {
   running: 'Running',
   queued: 'Queued',
@@ -39,7 +39,7 @@ export function BuddyBackgroundTasks({
   runs: readonly Run[];
   refresh: () => Promise<void>;
   fixedWorkspaceId?: string;
-  tasks?: readonly Task[];
+  tasks?: readonly TaskSummary[];
 }) {
   const { workers, read } = useBuddyWorkers(buddyId, fixedWorkspaceId ?? null);
   const loaded = loadCompleteOf(useAtomValue(connectionAtom).server);
@@ -100,7 +100,7 @@ function WorkerRow({
 }: {
   worker: BuddyBackgroundWorker;
   run?: Run;
-  tasks: readonly Task[];
+  tasks: readonly TaskSummary[];
 }) {
   const { row, parent, agent } = worker;
   const available = useAtomValue(listField('idSet'));

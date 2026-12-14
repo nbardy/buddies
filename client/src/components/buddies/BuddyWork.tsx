@@ -6,7 +6,7 @@ import { BuddyRunList } from './BuddyRunList';
 import { BuddyTaskCommentForm, BuddyTaskCommentList } from './BuddyTaskComments';
 import { channelsHref } from './channels-view';
 import { byPosition, patchTask, reorderTasks } from './task-actions';
-import type { Task, TaskDetail, TaskStatus } from './types';
+import type { Task, TaskDetail, TaskStatus, TaskSummary } from './types';
 import { TASK_STATUS, isTaskOpen } from './ui-contract';
 import { ActionError, useBuddyAction } from './useBuddyAction';
 
@@ -23,7 +23,7 @@ function TaskControls({
   index,
   refresh,
 }: {
-  ordered: readonly Task[];
+  ordered: readonly TaskSummary[];
   index: number;
   refresh: () => Promise<void>;
 }) {
@@ -250,7 +250,7 @@ export function TaskRows({
   refresh,
   taskHref,
 }: {
-  tasks: readonly Task[];
+  tasks: readonly TaskSummary[];
   refresh: () => Promise<void>;
   taskHref?: (id: string) => string;
 }) {
@@ -305,7 +305,7 @@ export function BuddyWork({
   refresh,
 }: {
   buddyId: string;
-  tasks: readonly Task[];
+  tasks: readonly TaskSummary[];
   names: Readonly<Record<string, string>>;
   refresh: () => Promise<void>;
 }) {

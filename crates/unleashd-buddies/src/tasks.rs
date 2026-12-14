@@ -41,6 +41,10 @@ pub(crate) fn get_task(conn: &Connection, id: &str) -> Result<Task> {
         .ok_or_else(|| CoreError::not_found("task", id))
 }
 
+/// Characters of `next_action` / `blocked_reason` a task summary carries; the full text is
+/// `get_task` (the task page).
+pub const SUMMARY_TEXT_CHARS: usize = 160;
+
 impl Store {
     pub fn upsert_task(&mut self, actor: &Actor, write: TaskWrite) -> Result<Task> {
         self.write(|tx| {
@@ -76,12 +80,27 @@ impl Store {
         collect(self.conn.prepare_cached(&sql)?.query_map([arg], task_row)?)
     }
 
-    /// The workspace directory's Task list: `list_tasks(Workspace)` without the free-text columns.
-    /// Same WHERE and ORDER BY as that query, so it plans identically.
+    /// The workspace directory's Task list: `list_tasks(Workspace)` with the free text clipped to
+    /// `SUMMARY_TEXT_CHARS`. Same WHERE and ORDER BY as that query, so it plans identically.
     pub fn list_task_summaries(&self, workspace_id: &str) -> Result<Vec<TaskSummary>> {
-        let sql = "SELECT id, workspace_id, owner_id, parent_id, title, status, paused, next_action, blocked_reason, \
-            position, pin, revision, created_at, updated_at FROM task WHERE workspace_id = ?1 ORDER BY updated_at DESC";
-        collect(self.conn.prepare_cached(sql)?.query_map([workspace_id], |r| {
+        self.summaries("workspace_id", workspace_id)
+    }
+
+    /// A Buddy's page list: `list_tasks(Owner)` as summaries (the page reads titles and status).
+    pub fn list_owner_task_summaries(&self, buddy_id: &str) -> Result<Vec<TaskSummary>> {
+        self.summaries("owner_id", buddy_id)
+    }
+
+    // Fix-guard: next_action was 37% of an 821 KB directory polled every 15 s although the doc
+    // said "no free text"; clipping it in SQL keeps the bytes out of the row read too
+    // (guard: tests/task_summaries.rs).
+    fn summaries(&self, column: &str, arg: &str) -> Result<Vec<TaskSummary>> {
+        let sql = format!(
+            "SELECT id, workspace_id, owner_id, parent_id, title, status, paused, \
+             substr(next_action, 1, {SUMMARY_TEXT_CHARS}), substr(blocked_reason, 1, {SUMMARY_TEXT_CHARS}), \
+             position, pin, revision, created_at, updated_at FROM task WHERE {column} = ?1 ORDER BY updated_at DESC"
+        );
+        collect(self.conn.prepare_cached(&sql)?.query_map([arg], |r| {
             Ok(TaskSummary {
                 id: r.get(0)?,
                 workspace_id: r.get(1)?,

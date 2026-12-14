@@ -2059,6 +2059,7 @@ dependencies = [
  "chrono",
  "clap",
  "croner",
+ "flate2",
  "futures-util",
  "http-body-util",
  "mime_guess",

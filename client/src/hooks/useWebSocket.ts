@@ -67,10 +67,15 @@ export function useWebSocket(url: string, onMessage: (data: ServerMessage) => vo
       }
     };
 
-    ws.onmessage = (event) => {
+    // A large hello arrives as ONE gzipped binary frame (the Rust server has no permessage-deflate).
+    // Inflating is async, so every frame goes through one chain to keep arrival order: a patch
+    // must never be applied before the hello it follows.
+    ws.binaryType = 'arraybuffer';
+    let inbound: Promise<void> = Promise.resolve();
+    const dispatch = (raw: string) => {
       if (wsRef.current !== ws) return;
       try {
-        const frame = parseServerFrame(JSON.parse(event.data));
+        const frame = parseServerFrame(JSON.parse(raw));
         switch (frame.t) {
           case 'message':
             onMessageRef.current(frame.message);
@@ -88,6 +93,25 @@ export function useWebSocket(url: string, onMessage: (data: ServerMessage) => vo
       } catch (e) {
         console.error('Failed to parse WebSocket message:', e);
       }
+    };
+    ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
+      const data: unknown = event.data;
+      if (typeof data === 'string') {
+        // Text frames queue behind any pending inflate.
+        inbound = inbound.then(() => dispatch(data));
+        return;
+      }
+      inbound = inbound.then(async () => {
+        try {
+          const stream = new Blob([data as ArrayBuffer])
+            .stream()
+            .pipeThrough(new DecompressionStream('gzip'));
+          dispatch(await new Response(stream).text());
+        } catch (e) {
+          console.error('Failed to inflate WebSocket frame:', e);
+        }
+      });
     };
 
     ws.onclose = (event) => {

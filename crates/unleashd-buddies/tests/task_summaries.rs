@@ -25,6 +25,18 @@ fn task_summaries_match_full_list_rows_without_free_text() {
         )
         .unwrap();
     }
+    // Free text must be clipped, not just done_criteria dropped.
+    let long = s.list_tasks(TaskQuery::Workspace { workspace_id: WS.into() }).unwrap();
+    s.upsert_task(
+        &mid,
+        TaskWrite::Update {
+            task_id: long[0].id.clone(),
+            base_revision: long[0].revision,
+            key: "kn".into(),
+            changes: TaskChanges { next_action: Some("n".repeat(5_000)), ..Default::default() },
+        },
+    )
+    .unwrap();
     let full = s.list_tasks(TaskQuery::Workspace { workspace_id: WS.into() }).unwrap();
     let summaries = s.list_task_summaries(WS).unwrap();
     assert_eq!(full.len(), 3);
@@ -35,4 +47,7 @@ fn task_summaries_match_full_list_rows_without_free_text() {
     }
     // The point of the type: nothing here can hold done_criteria, so the row is small.
     assert!(format!("{summaries:?}").len() < 3 * 1_000);
+    assert!(summaries.iter().all(|t| t.next_action.as_ref().is_none_or(|n| n.chars().count() <= 160)));
+    assert!(summaries.iter().any(|t| t.next_action.as_ref().is_some_and(|n| n.chars().count() == 160)));
+    assert_eq!(s.list_owner_task_summaries("ic").unwrap().len(), 3);
 }

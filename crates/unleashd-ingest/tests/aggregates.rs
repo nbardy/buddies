@@ -66,6 +66,19 @@ fn claude_turns_count_each_request_once_and_the_meter_skips_sidechains() {
     let [d] = second_day.groups.as_slice() else { panic!("{second_day:?}") };
     assert_eq!((&d.key, d.turns, d.input + d.output), (&UsageKey::Day { day: "2026-08-30".into() }, 2, 12.0));
 
+    // One group per (day, session): the daily report's single scan, replacing a Session query per day.
+    let by_day_session = reader.usage(&UsageQuery { since: 0.0, until: None, group_by: UsageGroupBy::DaySession }).unwrap();
+    let mut days: Vec<_> = by_day_session
+        .groups
+        .iter()
+        .map(|g| match &g.key {
+            UsageKey::DaySession { day, provider } => (day.clone(), *provider, g.turns, g.sessions),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    days.sort();
+    assert_eq!(days, vec![("2026-08-29".into(), Provider::Claude, 1, 1), ("2026-08-30".into(), Provider::Claude, 2, 1)]);
+
     let context = reader.latest_context("s1").unwrap().unwrap();
     assert_eq!(context.context_tokens, 3.0 + 900.0);
     assert_eq!(context.context_window, None);
