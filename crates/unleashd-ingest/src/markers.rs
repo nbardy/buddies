@@ -349,9 +349,8 @@ impl Visible {
 
 /// Wrapper tags a provider puts around a prompt: Cursor's `<timestamp>…</timestamp>` block and
 /// `<user_query>` tags, Codex's `<image …>` / `</image>` attachment markers.
-static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?s)<timestamp>.*?</timestamp>|</?user_query>|<image\b[^>]*>|</image>").unwrap()
-});
+static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<timestamp>.*?</timestamp>|</?user_query>|<image\b[^>]*>|</image>").unwrap());
 
 #[cfg(test)]
 mod tests {

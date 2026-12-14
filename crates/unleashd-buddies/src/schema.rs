@@ -338,9 +338,7 @@ fn ensure_post_search(conn: &Connection) -> Result<()> {
         Some(sql) if sql.contains("porter") => Ok(()),
         // The index predates the stemming tokenizer. It is derived data (`post` is the source of
         // truth), so replace it in one transaction and let POST_SEARCH refill it: nothing is lost.
-        Some(_) => Ok(conn.execute_batch(&format!(
-            "BEGIN; {DISCARD_POST_SEARCH} {POST_SEARCH} COMMIT;"
-        ))?),
+        Some(_) => Ok(conn.execute_batch(&format!("BEGIN; {DISCARD_POST_SEARCH} {POST_SEARCH} COMMIT;"))?),
         None => Ok(conn.execute_batch(&format!("BEGIN; {POST_SEARCH} COMMIT;"))?),
     }
 }
@@ -357,7 +355,8 @@ fn configure(conn: &Connection) -> Result<()> {
 /// make a write through it fail loudly; it sets no journal mode (it cannot, and WAL is persistent).
 pub fn open_reader(path: &str) -> Result<Connection> {
     use rusqlite::OpenFlags;
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
     conn.execute_batch("PRAGMA checkpoint_fullfsync = ON; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
     Ok(conn)
 }
@@ -377,9 +376,11 @@ pub fn open(path: &str) -> Result<Connection> {
             conn.execute_batch(WORKSPACE_FOLDERS)?;
             ensure_column(&conn, "post", "edit_revision", "INTEGER NOT NULL DEFAULT 1")?;
             ensure_column(&conn, "post", "edited_at", "TEXT")?;
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS post_reaction (
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS post_reaction (
                 post_id TEXT NOT NULL REFERENCES post(id), actor TEXT NOT NULL, emoji TEXT NOT NULL,
-                PRIMARY KEY(post_id, actor, emoji)) STRICT, WITHOUT ROWID;")?;
+                PRIMARY KEY(post_id, actor, emoji)) STRICT, WITHOUT ROWID;",
+            )?;
 
             ensure_column(&conn, "channel", "archived_at", "TEXT")?;
             // Workspace-home pins (2026-09-30): additive, so an older build still opens the file.
@@ -398,17 +399,16 @@ pub fn open(path: &str) -> Result<Connection> {
             if classify_admission {
                 let tx = conn.unchecked_transaction()?;
                 ensure_column(&tx, "run", "admission", "TEXT NOT NULL DEFAULT 'capped' CHECK(admission IN ('owner','capped'))")?;
-                tx.execute_batch("UPDATE run SET admission = 'owner' WHERE (input_kind = 'chat' AND conversation_id IS NOT NULL)
-                    OR (input_kind IN ('post','deliver') AND input_id IN (SELECT id FROM post WHERE author_id IS NULL));")?;
+                tx.execute_batch(
+                    "UPDATE run SET admission = 'owner' WHERE (input_kind = 'chat' AND conversation_id IS NOT NULL)
+                    OR (input_kind IN ('post','deliver') AND input_id IN (SELECT id FROM post WHERE author_id IS NULL));",
+                )?;
                 tx.commit()?;
             }
             // Clean-break normalization (2026-12-10): fold historical retired run kinds into their
             // live equivalents (deliver/chat) and drop the unused `legacy` columns once.
-            let has_retired: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run WHERE input_kind NOT IN ('chat','post','deliver'))",
-                [],
-                |r| r.get(0),
-            )?;
+            let has_retired: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM run WHERE input_kind NOT IN ('chat','post','deliver'))", [], |r| r.get(0))?;
             if has_retired {
                 conn.execute_batch(
                     "BEGIN IMMEDIATE;
@@ -417,13 +417,20 @@ pub fn open(path: &str) -> Result<Connection> {
                      COMMIT;",
                 )?;
             }
-            for table in ["workspace", "buddy", "task", "post", "post_read", "doc", "doc_revision", "schedule", "conversation", "event", "run"] {
+            for table in
+                ["workspace", "buddy", "task", "post", "post_read", "doc", "doc_revision", "schedule", "conversation", "event", "run"]
+            {
                 drop_column(&conn, table, "legacy")?;
             }
             // Additive columns, in the order they shipped (the same order RUN_TABLE lists them, so a
             // migrated file and a fresh one agree): delivery_scope (4fcc0be), steered_at, noticed_ord,
             // steered_boundary.
-            ensure_column(&conn, "run", "delivery_scope", "TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent'))")?;
+            ensure_column(
+                &conn,
+                "run",
+                "delivery_scope",
+                "TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent'))",
+            )?;
             // When a live turn last took an owner post at a tool boundary (2026-10-08, task_01a11a68
             // 6c; deliveries.rs `redeliver_unanswered`). Additive: an older build still opens the file.
             ensure_column(&conn, "run", "steered_at", "TEXT")?;
@@ -437,7 +444,9 @@ pub fn open(path: &str) -> Result<Connection> {
             Ok(conn)
         }
         (false, 0) => {
-            conn.execute_batch(&format!("BEGIN; {DDL} {RUN_TABLE} {WORKSPACE_FOLDERS} {INDEXES} PRAGMA application_id = {APPLICATION_ID}; COMMIT;"))?;
+            conn.execute_batch(&format!(
+                "BEGIN; {DDL} {RUN_TABLE} {WORKSPACE_FOLDERS} {INDEXES} PRAGMA application_id = {APPLICATION_ID}; COMMIT;"
+            ))?;
             ensure_post_search(&conn)?;
             Ok(conn)
         }
@@ -542,7 +551,8 @@ mod tests {
         conn.execute_batch("CREATE TABLE channel(id TEXT PRIMARY KEY); INSERT INTO channel VALUES ('kept');").unwrap();
         ensure_column(&conn, "channel", "archived_at", "TEXT").unwrap();
         ensure_column(&conn, "channel", "archived_at", "TEXT").unwrap();
-        let row: (String, Option<String>) = conn.query_row("SELECT id, archived_at FROM channel", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let row: (String, Option<String>) =
+            conn.query_row("SELECT id, archived_at FROM channel", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(row, ("kept".into(), None));
     }
 
@@ -566,7 +576,8 @@ mod tests {
         let conn = open(path).unwrap();
         assert!(!has_column(&conn, "workspace", "legacy").unwrap());
         assert!(!has_column(&conn, "post", "legacy").unwrap());
-        let fts_hits: i64 = conn.query_row("SELECT count(*) FROM post_search WHERE post_search MATCH 'searchable'", [], |r| r.get(0)).unwrap();
+        let fts_hits: i64 =
+            conn.query_row("SELECT count(*) FROM post_search WHERE post_search MATCH 'searchable'", [], |r| r.get(0)).unwrap();
         assert_eq!(fts_hits, 1);
     }
 }

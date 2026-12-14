@@ -22,8 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use unleashd_buddies::types::{
-    Actor, Buddy, BuddyCreate, BuddyStatus, ChannelInput, ChannelKind, DocKind, DocRef, DocScope, DocWrite, ManagerRef,
-    WorkspaceInput,
+    Actor, Buddy, BuddyCreate, BuddyStatus, ChannelInput, ChannelKind, DocKind, DocRef, DocScope, DocWrite, ManagerRef, WorkspaceInput,
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -48,7 +47,11 @@ pub struct Upstream {
 
 impl Upstream {
     pub fn new() -> Self {
-        Self { check: Mutex::new(json!({ "kind": "pending" })), home: Mutex::new(json!({ "kind": "pending" })), update: tokio::sync::Mutex::new(()) }
+        Self {
+            check: Mutex::new(json!({ "kind": "pending" })),
+            home: Mutex::new(json!({ "kind": "pending" })),
+            update: tokio::sync::Mutex::new(()),
+        }
     }
 
     fn set(slot: &Mutex<Value>, value: Value) {
@@ -221,7 +224,10 @@ fn ensure_seat(st: &mut unleashd_buddies::Store, workspace_id: &str, seat: &Seat
         },
     )?;
     let doc = DocRef { buddy_id: hired.id.clone(), scope: DocScope::Buddy, kind: DocKind::Soul, name: String::new() };
-    st.write_doc(&Actor::Owner, DocWrite { doc, content: seat.soul.into(), base_revision: 0, reason: "hired".into(), key: format!("{key}:soul") })?;
+    st.write_doc(
+        &Actor::Owner,
+        DocWrite { doc, content: seat.soul.into(), base_revision: 0, reason: "hired".into(), key: format!("{key}:soul") },
+    )?;
     Ok(hired.id)
 }
 
@@ -234,9 +240,12 @@ pub async fn bootstrap_home(s: &AppState, repo_root: &Path) -> ApiResult<Value> 
     let home = s
         .buddies_write(move |st| {
             let workspace = st.create_workspace(&Actor::Owner, input)?;
-            let existing = st.inbox(&Actor::Owner, &workspace.id)?.channels.into_iter().map(|row| row.channel).find(|c| {
-                matches!(&c.kind, ChannelKind::Public { name, .. } if name.eq_ignore_ascii_case(UPSTREAM_CHANNEL))
-            });
+            let existing = st
+                .inbox(&Actor::Owner, &workspace.id)?
+                .channels
+                .into_iter()
+                .map(|row| row.channel)
+                .find(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name.eq_ignore_ascii_case(UPSTREAM_CHANNEL)));
             let channel_id = match existing {
                 Some(channel) => channel.id,
                 None => {
@@ -321,7 +330,10 @@ async fn request_update(State(s): State<AppState>) -> ApiResult<(StatusCode, Jso
     let _one_at_a_time = s.upstream.update.lock().await;
     let (home, check) = (Upstream::get(&s.upstream.home), Upstream::get(&s.upstream.check));
     if home["kind"] != "ready" {
-        return Err(ApiError::conflict("upstream_refused", format!("The unleashd workspace is {}", home["kind"].as_str().unwrap_or("unknown"))));
+        return Err(ApiError::conflict(
+            "upstream_refused",
+            format!("The unleashd workspace is {}", home["kind"].as_str().unwrap_or("unknown")),
+        ));
     }
     if check["kind"] != "behind" {
         let message = format!("Upstream is not ahead of this checkout ({})", check["kind"].as_str().unwrap_or("unknown"));
@@ -342,8 +354,7 @@ async fn request_update(State(s): State<AppState>) -> ApiResult<(StatusCode, Jso
         "evidence": [marker],
         "key": format!("upstream-update:{remote}:{sha}"),
     });
-    let posted =
-        crate::buddies_routes::post_create(State(s.clone()), UrlPath(channel_id.clone()), Bytes::from(body.to_string())).await?;
+    let posted = crate::buddies_routes::post_create(State(s.clone()), UrlPath(channel_id.clone()), Bytes::from(body.to_string())).await?;
     let bytes = axum::body::to_bytes(posted.into_body(), usize::MAX).await.map_err(|e| ApiError::Internal(e.to_string()))?;
     let post: Value = serde_json::from_slice(&bytes)?;
     let post_id = post["post"]["id"].as_str().ok_or_else(|| ApiError::Internal("the owner post carried no id".into()))?;
@@ -382,7 +393,10 @@ mod tests {
         assert_eq!(check_upstream(&checkout).await["kind"], "current");
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "two"]);
         let behind = check_upstream(&checkout).await;
-        assert_eq!((behind["kind"].clone(), behind["behind"].clone(), behind["remote"].clone()), (json!("behind"), json!(1), json!("origin")));
+        assert_eq!(
+            (behind["kind"].clone(), behind["behind"].clone(), behind["remote"].clone()),
+            (json!("behind"), json!(1), json!("origin"))
+        );
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let unavailable = check_upstream(&resolve_checkout(&plain).await).await;

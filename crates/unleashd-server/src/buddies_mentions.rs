@@ -10,10 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
-use unleashd_buddies::types::{
-    Actor, BuddyStatus, Channel, ChannelKind, FollowedThread, FollowedThreads, Post, PostKind,
-    ThreadTail,
-};
+use unleashd_buddies::types::{Actor, BuddyStatus, Channel, ChannelKind, FollowedThread, FollowedThreads, Post, PostKind, ThreadTail};
 use unleashd_buddies::{CoreError, Store};
 
 pub const REQUEST_PREVIEW_CHARS: usize = 600;
@@ -50,18 +47,10 @@ pub fn post_preview(mut post: Post) -> Post {
 /// Every post body of the Threads cards clipped (fix-guard: they sent whole bodies, 144 KB a page).
 pub fn clip_followed_threads(followed: FollowedThreads) -> FollowedThreads {
     let clip = |tail: ThreadTail| match tail {
-        ThreadTail::Unread { hidden, posts } => {
-            ThreadTail::Unread { hidden, posts: posts.into_iter().map(post_preview).collect() }
-        }
-        ThreadTail::CaughtUp { hidden, posts } => {
-            ThreadTail::CaughtUp { hidden, posts: posts.into_iter().map(post_preview).collect() }
-        }
+        ThreadTail::Unread { hidden, posts } => ThreadTail::Unread { hidden, posts: posts.into_iter().map(post_preview).collect() },
+        ThreadTail::CaughtUp { hidden, posts } => ThreadTail::CaughtUp { hidden, posts: posts.into_iter().map(post_preview).collect() },
     };
-    let threads = followed
-        .threads
-        .into_iter()
-        .map(|t| FollowedThread { root: post_preview(t.root), tail: clip(t.tail), ..t })
-        .collect();
+    let threads = followed.threads.into_iter().map(|t| FollowedThread { root: post_preview(t.root), tail: clip(t.tail), ..t }).collect();
     FollowedThreads { threads, ..followed }
 }
 
@@ -91,11 +80,8 @@ fn clip_post_value(post: &mut Value) {
 
 // ---- references ------------------------------------------------------------------------------
 
-static SPAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\[([^\]]*)\]\(([^)]*)\)").unwrap()
-});
-static SCHEME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(buddy|task):([A-Za-z0-9_-]+)$").unwrap());
+static SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\[([^\]]*)\]\(([^)]*)\)").unwrap());
+static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(buddy|task):([A-Za-z0-9_-]+)$").unwrap());
 // `@` at the start or after a character that cannot make it part of an e-mail/word/path. ASCII
 // classes: JS `\w` is ASCII, Rust's is Unicode.
 static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^A-Za-z0-9_@./\-])@").unwrap());
@@ -104,7 +90,11 @@ enum Piece<'a> {
     Text(&'a str),
     /// Code, other links and task tokens: never rewritten, never read for names.
     Opaque(&'a str),
-    Buddy { raw: &'a str, id: &'a str, label: &'a str },
+    Buddy {
+        raw: &'a str,
+        id: &'a str,
+        label: &'a str,
+    },
 }
 
 fn body_pieces(body: &str) -> Vec<Piece<'_>> {
@@ -183,13 +173,9 @@ fn find_names(text: &str, names: &[(&str, &str)]) -> Vec<(usize, usize, usize)> 
         let candidate = quoted.map(|q| rest[1..q].to_lowercase());
         let matched = |name: &str| match &candidate {
             Some(c) => (*c == name.to_lowercase()).then(|| quoted.expect("quoted") + 1),
-            None => prefix_ci(rest, name).filter(|&len| {
-                !rest[len..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            }),
+            None => prefix_ci(rest, name).filter(|&len| !rest[len..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')),
         };
-        let Some((index, length)) =
-            names.iter().enumerate().find_map(|(i, (_, name))| matched(name).map(|len| (i, len)))
-        else {
+        let Some((index, length)) = names.iter().enumerate().find_map(|(i, (_, name))| matched(name).map(|len| (i, len))) else {
             continue;
         };
         let lower = names[index].1.to_lowercase();
@@ -265,17 +251,10 @@ pub fn resolve_references(body: &str, roster: &[(&str, &str)]) -> Resolution {
 
 /// A post body against the workspace's live roster: `(stored body, mentioned Buddy ids)`.
 /// A `buddy:<id>` off the roster refuses the post. Guard: `rejects_off_roster_token`.
-pub fn resolve_post_mentions(
-    store: &Store,
-    workspace_id: &str,
-    body: &str,
-) -> unleashd_buddies::Result<(String, Vec<String>)> {
+pub fn resolve_post_mentions(store: &Store, workspace_id: &str, body: &str) -> unleashd_buddies::Result<(String, Vec<String>)> {
     let roster = store.list_buddies(workspace_id)?;
-    let live: Vec<(&str, &str)> = roster
-        .iter()
-        .filter(|b| b.status != BuddyStatus::Archived)
-        .map(|b| (b.id.as_str(), b.name.as_str()))
-        .collect();
+    let live: Vec<(&str, &str)> =
+        roster.iter().filter(|b| b.status != BuddyStatus::Archived).map(|b| (b.id.as_str(), b.name.as_str())).collect();
     let resolved = resolve_references(body, &live);
     if !resolved.rejected.is_empty() {
         let labels: Vec<String> = resolved.rejected.iter().map(|l| format!("@{l}")).collect();
@@ -292,13 +271,7 @@ pub fn resolve_post_mentions(
 /// The Buddies a post wakes. Public/task channels: the body's @mentions (plus `mentioned_ids`),
 /// minus a Buddy author itself. Direct channels: only an owner `inform` wakes, and it wakes every
 /// Buddy member; a request in a DM is answered through its own run, never a wake.
-pub fn compute_wakes(
-    channel: &Channel,
-    author: &Actor,
-    kind: PostKind,
-    body: &str,
-    mentioned: &[String],
-) -> Vec<String> {
+pub fn compute_wakes(channel: &Channel, author: &Actor, kind: PostKind, body: &str, mentioned: &[String]) -> Vec<String> {
     match (&channel.kind, author, kind) {
         (ChannelKind::Direct { members }, Actor::Owner, PostKind::Inform) => {
             members.iter().filter_map(|m| m.buddy_id().map(str::to_string)).collect()
@@ -320,14 +293,11 @@ pub fn compute_wakes(
 // ---- channel media ---------------------------------------------------------------------------
 
 const PREVIEW_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mov"];
-static FILE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(!?)\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)(\s+"[^"]*")?\s*\)"#).unwrap()
-});
-static APP_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^/(?:api|chat|chats|buddies|channels|workers|done|search)(?:[/?#]|$)").unwrap()
-});
-static CHANNEL_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[a-z]+_[0-9a-z_-]+$").unwrap());
+static FILE_REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(!?)\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)(\s+"[^"]*")?\s*\)"#).unwrap());
+static APP_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/(?:api|chat|chats|buddies|channels|workers|done|search)(?:[/?#]|$)").unwrap());
+static CHANNEL_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]+_[0-9a-z_-]+$").unwrap());
 
 /// Channel ids are `<kind>_<id>`; anything else never becomes a path segment.
 pub fn checked_channel_id(channel_id: &str) -> Result<&str, CoreError> {
@@ -338,15 +308,11 @@ pub fn checked_channel_id(channel_id: &str) -> Result<&str, CoreError> {
 }
 
 pub fn is_preview_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| PREVIEW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| PREVIEW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 pub fn sanitize_file_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-        .collect()
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
 }
 
 fn local_target(target: &str) -> Option<PathBuf> {
@@ -455,8 +421,7 @@ mod tests {
             created_at: "now".into(),
         }
     }
-    const ROSTER: [(&str, &str); 3] =
-        [("b_lead", "Lead"), ("b_ceo", "Wave_sim CEO"), ("b_wave", "Wave_sim")];
+    const ROSTER: [(&str, &str); 3] = [("b_lead", "Lead"), ("b_ceo", "Wave_sim CEO"), ("b_wave", "Wave_sim")];
 
     #[test]
     fn preview_cuts_on_utf16_units_without_splitting_a_character() {
@@ -473,10 +438,7 @@ mod tests {
     #[test]
     fn plain_names_become_tokens_longest_first_and_code_is_never_read() {
         let r = resolve_references("hi @wave_sim ceo and @Lead, not `@Lead` or a@Lead.com", &ROSTER);
-        assert_eq!(
-            r.body,
-            "hi [@Wave_sim CEO](buddy:b_ceo) and [@Lead](buddy:b_lead), not `@Lead` or a@Lead.com"
-        );
+        assert_eq!(r.body, "hi [@Wave_sim CEO](buddy:b_ceo) and [@Lead](buddy:b_lead), not `@Lead` or a@Lead.com");
         assert_eq!(r.mentioned, vec!["b_ceo", "b_lead"]);
         assert!(r.rejected.is_empty());
         // Idempotent, and a token is renamed to the roster's current name.

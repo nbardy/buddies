@@ -9,8 +9,8 @@
 
 use crate::buddies_mcp::TurnGrantRole;
 use crate::catalog;
-use crate::context_meter;
 use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
+use crate::context_meter;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
@@ -31,10 +31,9 @@ use unleashd_ingest::model::{Cwd, Format, Identity, Message, Provider, Root, Ses
 use unleashd_ingest::records::store::Records;
 use unleashd_ingest::records::validate::parse_ms;
 use unleashd_ingest::records::{
-    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind,
-    ConversationRecord, CreateOutcome, ModelSelection, NewRecord, Provenance, ReasoningSelection,
-    RecordStatus, RecordSummary, ResolvedExecutionConfig, SessionBinding, SessionKey, SetConfig,
-    SetConfigOutcome,
+    BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ConversationRecord, CreateOutcome,
+    ModelSelection, NewRecord, Provenance, ReasoningSelection, RecordStatus, RecordSummary, ResolvedExecutionConfig, SessionBinding,
+    SessionKey, SetConfig, SetConfigOutcome,
 };
 use unleashd_ingest::store::{Committed, MergePrefix, Reader as IngestReader};
 use unleashd_ingest::watch::{self, IngestEvent};
@@ -155,9 +154,7 @@ pub fn encode_rows(rows: &[Row]) -> Value {
 }
 
 fn iso(ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms as i64)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    chrono::DateTime::from_timestamp_millis(ms as i64).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn now_ms() -> i64 {
@@ -241,10 +238,7 @@ fn first_text<'a>(options: impl IntoIterator<Item = Option<&'a str>>) -> Option<
 }
 
 fn prefixes(sessions: &[&SessionRow]) -> Vec<MergePrefix> {
-    sessions
-        .iter()
-        .map(|s| MergePrefix { session_id: s.session_id.clone(), created_at: s.created_at, count: s.message_count })
-        .collect()
+    sessions.iter().map(|s| MergePrefix { session_id: s.session_id.clone(), created_at: s.created_at, count: s.message_count }).collect()
 }
 
 /// `listingFor` / `bareRowOf`: one record and its bound sessions (oldest first). `None` = not
@@ -264,15 +258,10 @@ fn listing(
         return Some(row);
     }
     let created = row.created_at;
-    let current = rec
-        .current_session
-        .as_ref()
-        .and_then(|key| sessions.iter().find(|s| s.session_id == key.session_id))
-        .or(sessions.last());
+    let current = rec.current_session.as_ref().and_then(|key| sessions.iter().find(|s| s.session_id == key.session_id)).or(sessions.last());
     let titles = [rec.title.as_deref(), current.and_then(|s| s.title.as_deref())];
-    row.label = first_text(titles.into_iter().chain(sessions.iter().map(|s| Some(s.label.as_str()))))
-        .unwrap_or(NEW_CONVERSATION)
-        .to_string();
+    row.label =
+        first_text(titles.into_iter().chain(sessions.iter().map(|s| Some(s.label.as_str())))).unwrap_or(NEW_CONVERSATION).to_string();
     // A discovered record was stamped at import; the transcript's own birth is the truth.
     if rec.provenance == Provenance::ExternalDiscovered {
         row.created_at = sessions.iter().map(|s| s.created_at).fold(created, f64::min);
@@ -280,14 +269,9 @@ fn listing(
     row.activity_at = sessions.iter().map(|s| s.activity_at).fold(row.created_at, f64::max);
     row.message_count = match sessions {
         [only] => only.message_count,
-        _ => reader
-            .merged_count(&prefixes(sessions))
-            .unwrap_or_else(|_| sessions.iter().map(|s| s.message_count).sum()),
+        _ => reader.merged_count(&prefixes(sessions)).unwrap_or_else(|_| sessions.iter().map(|s| s.message_count).sum()),
     };
-    row.parent = sessions
-        .iter()
-        .find_map(|s| s.parent_session_id.as_deref())
-        .map(|p| conversation_of(p).unwrap_or_else(|| p.to_string()));
+    row.parent = sessions.iter().find_map(|s| s.parent_session_id.as_deref()).map(|p| conversation_of(p).unwrap_or_else(|| p.to_string()));
     // The record's own lineage wins; a bound transcript's (Muse) is the fallback.
     row.resumed_from =
         rec.resumed_from_conversation_id.clone().or_else(|| sessions.iter().find_map(|s| s.resumed_from_conversation_id.clone()));
@@ -822,8 +806,7 @@ impl Core {
                 let mut summaries = records.list_summaries()?;
                 let claimed: std::collections::HashSet<&str> =
                     summaries.iter().flat_map(|s| s.sessions.iter().map(|k| k.session_id.as_str())).collect();
-                let unclaimed: Vec<&SessionRow> =
-                    sessions.iter().filter(|s| !claimed.contains(s.session_id.as_str())).collect();
+                let unclaimed: Vec<&SessionRow> = sessions.iter().filter(|s| !claimed.contains(s.session_id.as_str())).collect();
                 let discovered: Vec<RecordSummary> =
                     unclaimed.into_iter().filter_map(|s| discover(records, s)).map(|r| summary_of(&r)).collect();
                 summaries.extend(discovered);
@@ -1000,8 +983,7 @@ impl Core {
 
     /// `ConversationDetailSchema`.
     async fn detail(&self, id: &str) -> ApiResult<Option<Value>> {
-        let queue: Vec<Queued> =
-            self.live.lock().await.get(id).map(|l| l.queue.iter().cloned().collect()).unwrap_or_default();
+        let queue: Vec<Queued> = self.live.lock().await.get(id).map(|l| l.queue.iter().cloned().collect()).unwrap_or_default();
         let owned = id.to_string();
         let Some((record, current)) = self
             .db(move |records, reader| {
@@ -1045,7 +1027,9 @@ impl Core {
             let prefixes = prefixes(&refs);
             let history_chars = match prefixes.is_empty() {
                 true => 0,
-                false => reader.merged_page(&prefixes, -1, u32::MAX)?.messages.iter().map(|m| body_chars(&crate::content::body_of(m))).sum(),
+                false => {
+                    reader.merged_page(&prefixes, -1, u32::MAX)?.messages.iter().map(|m| body_chars(&crate::content::body_of(m))).sum()
+                }
             };
             let session_id = record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default();
             let current = sessions.iter().find(|s| s.session_id == session_id);
@@ -1127,8 +1111,7 @@ impl Core {
                 role: "user".into(),
                 body: json!({ "t": "text", "text": item.content }),
             });
-            let outcome =
-                core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, None, Some(item.id.clone()), stop).await;
+            let outcome = core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, None, Some(item.id.clone()), stop).await;
             tracing::info!(conversation = %id, reason = %outcome.reason, "owner turn settled");
             let input = item.id.clone();
             if let Err(error) = core.db(move |records, _| Ok(records.settle_input(&input)?)).await {
@@ -1237,8 +1220,7 @@ impl Core {
         let harness = Harness::for_provider(provider)
             .ok_or_else(|| ApiError::bad_request(format!("{} turns cannot run on this server", provider.as_str())))?;
         let resolved = resolve(&record.config, record.last_resolved_config.as_ref());
-        let resume_session_id =
-            record.current_session.as_ref().filter(|s| s.provider == provider).map(|s| s.session_id.clone());
+        let resume_session_id = record.current_session.as_ref().filter(|s| s.provider == provider).map(|s| s.session_id.clone());
         // Claude and Pi take a caller-chosen id for a new session: bind it before the process
         // writes a transcript, so the ingest watcher never discovers it as a stranger's.
         let new_session_id = match (harness, &resume_session_id) {
@@ -1510,13 +1492,7 @@ impl Core {
         Ok(CommandReply::Created(rows))
     }
 
-    pub async fn set_conversation_config(
-        &self,
-        command_id: &str,
-        id: &str,
-        expected_revision: i64,
-        patch: ConfigPatch,
-    ) -> CommandResult {
+    pub async fn set_conversation_config(&self, command_id: &str, id: &str, expected_revision: i64, patch: ConfigPatch) -> CommandResult {
         let record = self.record(id).await?.ok_or_else(|| CommandError::not_found(id))?;
         let next = apply_patch(&record.config, patch);
         // As config-service.ts `update`: a selection the catalog cannot run is never stored.
@@ -1662,8 +1638,7 @@ impl Core {
 
     pub async fn clear_queue(&self, id: &str) -> CommandResult {
         self.edit_queue(id, |l| {
-            let (pending, kept): (Vec<Queued>, Vec<Queued>) =
-                l.queue.drain(..).partition(|q| q.status == QueueStatus::Pending);
+            let (pending, kept): (Vec<Queued>, Vec<Queued>) = l.queue.drain(..).partition(|q| q.status == QueueStatus::Pending);
             l.queue = kept.into();
             pending.into_iter().map(|q| q.id).collect()
         })
@@ -1754,9 +1729,7 @@ async fn messages(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
-    let (Some(after), Some(limit)) =
-        (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT))
-    else {
+    let (Some(after), Some(limit)) = (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT)) else {
         return Err(ApiError::bad_request("afterSeq must be an integer >= -1, limit >= 1"));
     };
     if after < -1 || limit < 1 {
@@ -1852,10 +1825,7 @@ mod tests {
     }
 
     /// Bus frames (what every socket's writer forwards) until `done` says stop.
-    async fn frames_until(
-        bus: &mut tokio::sync::broadcast::Receiver<String>,
-        done: impl Fn(&[Value]) -> bool,
-    ) -> Vec<Value> {
+    async fn frames_until(bus: &mut tokio::sync::broadcast::Receiver<String>, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
         let mut seen = Vec::new();
         while !done(&seen) {
             let text = tokio::time::timeout(Duration::from_secs(10), bus.recv()).await.expect("frame in time").expect("bus open");
@@ -2014,10 +1984,7 @@ mod tests {
     fn worker_rows_keep_nullable_fields() {
         let kind = RowKind::Worker { swarm_id: None, worker_id: Some("w".into()), role: Some(WorkerRole::Review) };
         let encoded = encode_rows(&[row("c1", kind, "/a")]);
-        assert_eq!(
-            encoded["rows"][0]["kind"],
-            json!({ "t": "worker", "swarmId": null, "workerId": "w", "role": "review" })
-        );
+        assert_eq!(encoded["rows"][0]["kind"], json!({ "t": "worker", "swarmId": null, "workerId": "w", "role": "review" }));
     }
 
     #[test]

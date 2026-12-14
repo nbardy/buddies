@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tower::Service;
 use tower_http::services::{ServeDir, ServeFile};
-use unleashd_ingest::records::ConversationKind;
 use unleashd_ingest::model::{Cwd, Provider, UsageGroup, UsageGroupBy, UsageKey, UsageQuery};
+use unleashd_ingest::records::ConversationKind;
 use unleashd_ingest::store::Reader as IngestReader;
 
 const UPLOAD_MAX_BYTES: usize = 50 * 1024 * 1024;
@@ -142,7 +142,10 @@ fn is_executable(path: &Path) -> bool {
 fn search_dirs() -> Vec<PathBuf> {
     let home = home_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).chain([home.join(".cargo/bin"), home.join(".local/bin")]).filter(|dir| !dir.as_os_str().is_empty()).collect()
+    std::env::split_paths(&path)
+        .chain([home.join(".cargo/bin"), home.join(".local/bin")])
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
 }
 
 fn which_in(binary: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -826,7 +829,13 @@ async fn client_error(State(state): State<AppState>, Json(body): Json<Value>) ->
     let text_of = |key: &str| body.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
     let context = Context { origin: Some("client".into()), route: text_of("route").map(str::to_string), ..Context::default() };
     let component = format!("client.{source}");
-    let group = state.error_journal.lock().map_err(poisoned)?.capture(Severity::Error, Some(&component), message, text_of("stack"), Some(context))?;
+    let group = state.error_journal.lock().map_err(poisoned)?.capture(
+        Severity::Error,
+        Some(&component),
+        message,
+        text_of("stack"),
+        Some(context),
+    )?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true, "fingerprint": group.fingerprint }))).into_response())
 }
 
@@ -947,7 +956,10 @@ mod tests {
         assert_eq!((status, accepted["accepted"].clone()), (StatusCode::ACCEPTED, json!(true)));
         let (_, listed) = call(&state, "GET", "/api/diagnostics/errors", "").await;
         let group = &listed["groups"][0];
-        assert_eq!((group["component"].clone(), group["status"].clone(), group["count"].clone()), (json!("client.react-boundary"), json!("unresolved"), json!(1)));
+        assert_eq!(
+            (group["component"].clone(), group["status"].clone(), group["count"].clone()),
+            (json!("client.react-boundary"), json!("unresolved"), json!(1))
+        );
         assert_eq!((group["severity"].clone(), group["context"]["route"].clone()), (json!("error"), json!("/chat")));
         // Reopened from the file: the journal survives a restart.
         let reopened = crate::error_journal::ErrorJournal::open(&state.config.data_dir.join("observability"), "later");
@@ -955,11 +967,17 @@ mod tests {
         let fingerprint = accepted["fingerprint"].as_str().unwrap();
         let ack = format!("/api/diagnostics/errors/{fingerprint}/acknowledge");
         let (status, acked) = call(&state, "POST", &ack, r#"{"note":"fixed"}"#).await;
-        assert_eq!((status, acked["group"]["status"].clone(), acked["group"]["acknowledgementNote"].clone()), (StatusCode::OK, json!("acknowledged"), json!("fixed")));
+        assert_eq!(
+            (status, acked["group"]["status"].clone(), acked["group"]["acknowledgementNote"].clone()),
+            (StatusCode::OK, json!("acknowledged"), json!("fixed"))
+        );
         assert_eq!(call(&state, "GET", "/api/diagnostics/errors", "").await.1["groups"], json!([]));
         assert_eq!(call(&state, "GET", "/api/diagnostics/errors?status=all", "").await.1["groups"].as_array().unwrap().len(), 1);
         assert_eq!(call(&state, "POST", "/api/diagnostics/errors/nope/acknowledge", "{}").await.0, StatusCode::NOT_FOUND);
-        assert_eq!(call(&state, "POST", "/api/diagnostics/errors/client", r#"{"source":"other","message":"m"}"#).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            call(&state, "POST", "/api/diagnostics/errors/client", r#"{"source":"other","message":"m"}"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -973,13 +991,17 @@ mod tests {
             std::fs::write(folder.join("1_shot.png"), b"png").unwrap();
         }
         for folder in [&old, &new] {
-            let uri = format!("/api/files?path={}", url::form_urlencoded::byte_serialize(folder.join("1_shot.png").to_string_lossy().as_bytes()).collect::<String>());
+            let uri = format!(
+                "/api/files?path={}",
+                url::form_urlencoded::byte_serialize(folder.join("1_shot.png").to_string_lossy().as_bytes()).collect::<String>()
+            );
             let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
             let response = router(None).with_state(state.clone()).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri}");
         }
         let gone = old.join("2_gone.png");
-        let uri = format!("/api/files?path={}", url::form_urlencoded::byte_serialize(gone.to_string_lossy().as_bytes()).collect::<String>());
+        let uri =
+            format!("/api/files?path={}", url::form_urlencoded::byte_serialize(gone.to_string_lossy().as_bytes()).collect::<String>());
         assert_eq!(call(&state, "GET", &uri, "").await.0, StatusCode::NOT_FOUND);
     }
 
@@ -988,7 +1010,8 @@ mod tests {
         let context = |id: &str| -> unleashd_ingest::records::BuddyContext {
             serde_json::from_value(json!({ "buddyId": id, "workspaceId": "w" })).unwrap()
         };
-        let kind = |id: &str| ConversationKind::Buddy { context: context(id), visibility: unleashd_ingest::records::BuddyVisibility::Foreground };
+        let kind =
+            |id: &str| ConversationKind::Buddy { context: context(id), visibility: unleashd_ingest::records::BuddyVisibility::Foreground };
         let archived: HashSet<String> = ["b_old".to_string()].into();
         assert!(hides_hits(&kind("b_old"), &archived));
         assert!(!hides_hits(&kind("b_live"), &archived));

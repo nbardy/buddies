@@ -71,12 +71,8 @@ impl ApiError {
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "records_error"),
             },
             Self::Ingest(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ingest_error"),
-            Self::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (StatusCode::NOT_FOUND, "not_found")
-            }
-            Self::Io(_) | Self::Internal(_) | Self::Join(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            Self::Io(e) if e.kind() == std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::Io(_) | Self::Internal(_) | Self::Join(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
 }

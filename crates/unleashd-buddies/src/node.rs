@@ -3,10 +3,10 @@
 //! surfaces as a rejected promise. Errors carry their typed code as a `[code] message` prefix.
 
 use crate::error::CoreError;
+use crate::pool::Database;
 use crate::store::Store;
 use crate::types::*;
 use napi_derive::napi;
-use crate::pool::Database;
 use std::sync::Arc;
 
 #[napi]
@@ -35,9 +35,7 @@ async fn on_reader<T: Send + 'static>(
     f: impl FnOnce(&Store) -> crate::error::Result<T> + Send + 'static,
 ) -> napi::Result<T> {
     let db = db.clone();
-    tokio::task::spawn_blocking(move || db.read(f).map_err(js_error))
-        .await
-        .map_err(|e| napi::Error::from_reason(format!("[panic] {e}")))?
+    tokio::task::spawn_blocking(move || db.read(f).map_err(js_error)).await.map_err(|e| napi::Error::from_reason(format!("[panic] {e}")))?
 }
 
 #[napi]
@@ -52,7 +50,13 @@ impl BuddiesCore {
     }
 
     #[napi]
-    pub async fn post(&self, actor: Actor, channel: ChannelRef, input: PostInput, parent_run_id: Option<String>) -> napi::Result<PostWrite> {
+    pub async fn post(
+        &self,
+        actor: Actor,
+        channel: ChannelRef,
+        input: PostInput,
+        parent_run_id: Option<String>,
+    ) -> napi::Result<PostWrite> {
         on_writer(&self.store, move |s| s.write_post_from_run(&actor, channel, input, parent_run_id.as_deref())).await
     }
 
@@ -107,7 +111,14 @@ impl BuddiesCore {
     }
 
     #[napi]
-    pub async fn search_posts(&self, actor: Actor, workspace_id: String, query: SearchQuery, before: Option<Cursor>, limit: i64) -> napi::Result<PostPage> {
+    pub async fn search_posts(
+        &self,
+        actor: Actor,
+        workspace_id: String,
+        query: SearchQuery,
+        before: Option<Cursor>,
+        limit: i64,
+    ) -> napi::Result<PostPage> {
         on_reader(&self.store, move |s| s.search_posts(&actor, &workspace_id, &query, before, limit)).await
     }
 
@@ -233,7 +244,13 @@ impl BuddiesCore {
     /// `channel_read {threadId, follow}`: subscribe (or, with no conversation, unsubscribe) this
     /// Buddy's conversation to a thread and return its unread posts, marked read (deliveries.rs).
     #[napi]
-    pub async fn follow_thread(&self, actor: Actor, root_id: String, conversation_id: Option<String>, limit: i64) -> napi::Result<ThreadUnread> {
+    pub async fn follow_thread(
+        &self,
+        actor: Actor,
+        root_id: String,
+        conversation_id: Option<String>,
+        limit: i64,
+    ) -> napi::Result<ThreadUnread> {
         on_writer(&self.store, move |s| s.follow_thread(&actor, &root_id, conversation_id, limit)).await
     }
 
@@ -246,7 +263,14 @@ impl BuddiesCore {
     /// One tool boundary of a live thread turn: its unread page, taken unless a queued delivery
     /// there carries an explicit pick (deliveries.rs `take_steering`; one transaction).
     #[napi]
-    pub async fn take_steering(&self, actor: Actor, run_id: String, root_id: String, boundary: SteerBoundary, limit: i64) -> napi::Result<Steering> {
+    pub async fn take_steering(
+        &self,
+        actor: Actor,
+        run_id: String,
+        root_id: String,
+        boundary: SteerBoundary,
+        limit: i64,
+    ) -> napi::Result<Steering> {
         on_writer(&self.store, move |s| s.take_steering(&actor, &run_id, &root_id, boundary, limit)).await
     }
 

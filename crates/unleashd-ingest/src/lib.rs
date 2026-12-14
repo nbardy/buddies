@@ -2,8 +2,8 @@
 //! incremental parser per provider format, and one SQLite store written only by this crate.
 //! Replaces server/src/adapters (jsonl.ts, the session cache, the 5 s poller).
 
-pub mod discover;
 pub mod attempts;
+pub mod discover;
 pub mod engine;
 pub mod filewatch;
 pub mod lines;

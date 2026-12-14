@@ -200,9 +200,7 @@ pub(crate) fn hydrate_posts(conn: &Connection, posts: &mut [Post]) -> Result<()>
             p.return_channel_id = channel_id.clone();
         }
         let eff_receipt = match (&p.request, &p.reply_to_id) {
-            (RequestState::None, Some(reply_to)) => {
-                req_info.get(reply_to).and_then(|(rid, _, _)| rid.as_deref()).unwrap_or(&p.id)
-            }
+            (RequestState::None, Some(reply_to)) => req_info.get(reply_to).and_then(|(rid, _, _)| rid.as_deref()).unwrap_or(&p.id),
             _ => &p.id,
         };
         if let Some(st) = statuses.get(eff_receipt) {
@@ -224,7 +222,8 @@ pub(crate) fn get_post(conn: &Connection, id: &str) -> Result<Post> {
     Ok(post)
 }
 
-const CHANNEL_COLS: &str = "c.id, c.workspace_id, c.kind, c.name, c.purpose, c.member_key, c.task_id, c.created_by, c.created_at, c.archived_at";
+const CHANNEL_COLS: &str =
+    "c.id, c.workspace_id, c.kind, c.name, c.purpose, c.member_key, c.task_id, c.created_by, c.created_at, c.archived_at";
 
 fn channel_row(r: &Row) -> rusqlite::Result<Channel> {
     let kind = match (r.get::<_, String>(2)?.as_str(), r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?, r.get(6)?) {
@@ -233,7 +232,14 @@ fn channel_row(r: &Row) -> rusqlite::Result<Channel> {
         ("task", None, None, None, Some(task_id)) => ChannelKind::Task { task_id },
         (kind, ..) => return Err(corrupt(CoreError::Corrupt(format!("channel kind {kind:?} with the columns of another kind")))),
     };
-    Ok(Channel { id: r.get(0)?, workspace_id: r.get(1)?, kind, created_by: Actor::from_nullable(r.get(7)?), created_at: r.get(8)?, archived_at: r.get(9)? })
+    Ok(Channel {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        kind,
+        created_by: Actor::from_nullable(r.get(7)?),
+        created_at: r.get(8)?,
+        archived_at: r.get(9)?,
+    })
 }
 
 pub(crate) fn get_channel(conn: &Connection, id: &str) -> Result<Channel> {
@@ -374,15 +380,28 @@ impl Store {
             if *actor != Actor::Owner || post.author != Actor::Owner {
                 return Err(CoreError::Denied("only the owner can edit their own messages".into()));
             }
-            if body.trim().is_empty() || body.len() > 128_000 { return Err(CoreError::Invalid("empty or oversized post".into())); }
+            if body.trim().is_empty() || body.len() > 128_000 {
+                return Err(CoreError::Invalid("empty or oversized post".into()));
+            }
             let channel = get_channel(tx, &post.channel_id)?;
-            let m = Mutation { actor, workspace_id: &channel.workspace_id, buddy_id: None,
-                task_id: post.task_id.as_deref(), op: "post.edit",
-                payload: json!({"post": id, "body": body, "baseRevision": base_revision}), key: Some(key) };
+            let m = Mutation {
+                actor,
+                workspace_id: &channel.workspace_id,
+                buddy_id: None,
+                task_id: post.task_id.as_deref(),
+                op: "post.edit",
+                payload: json!({"post": id, "body": body, "baseRevision": base_revision}),
+                key: Some(key),
+            };
             idempotent(tx, &m, |tx| {
                 let revision = post.edit_revision.unwrap_or(1);
-                if revision != base_revision { return Err(CoreError::RevisionConflict { expected: base_revision, current: revision }); }
-                tx.execute("UPDATE post SET body = ?2, edit_revision = edit_revision + 1, edited_at = ?3 WHERE id = ?1", params![id, body, now_iso()])?;
+                if revision != base_revision {
+                    return Err(CoreError::RevisionConflict { expected: base_revision, current: revision });
+                }
+                tx.execute(
+                    "UPDATE post SET body = ?2, edit_revision = edit_revision + 1, edited_at = ?3 WHERE id = ?1",
+                    params![id, body, now_iso()],
+                )?;
                 Ok(id.into())
             })?;
             get_post(tx, id)
@@ -399,12 +418,27 @@ impl Store {
                 return Err(CoreError::Invalid("reaction must be an emoji".into()));
             }
             let channel = get_channel(tx, &post.channel_id)?;
-            let m = Mutation { actor, workspace_id: &channel.workspace_id, buddy_id: actor.buddy_id(),
-                task_id: post.task_id.as_deref(), op: "post.react",
-                payload: json!({"post": id, "emoji": emoji, "active": active}), key: Some(key) };
+            let m = Mutation {
+                actor,
+                workspace_id: &channel.workspace_id,
+                buddy_id: actor.buddy_id(),
+                task_id: post.task_id.as_deref(),
+                op: "post.react",
+                payload: json!({"post": id, "emoji": emoji, "active": active}),
+                key: Some(key),
+            };
             idempotent(tx, &m, |tx| {
-                if active { tx.execute("INSERT OR IGNORE INTO post_reaction (post_id, actor, emoji) VALUES (?1, ?2, ?3)", params![id, actor.key(), emoji])?; }
-                else { tx.execute("DELETE FROM post_reaction WHERE post_id = ?1 AND actor = ?2 AND emoji = ?3", params![id, actor.key(), emoji])?; }
+                if active {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO post_reaction (post_id, actor, emoji) VALUES (?1, ?2, ?3)",
+                        params![id, actor.key(), emoji],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM post_reaction WHERE post_id = ?1 AND actor = ?2 AND emoji = ?3",
+                        params![id, actor.key(), emoji],
+                    )?;
+                }
                 Ok(id.into())
             })?;
             get_post(tx, id)
@@ -422,14 +456,22 @@ impl Store {
         self.write_post_from_run(actor, channel_ref, input, None)
     }
 
-    pub fn write_post_from_run(&mut self, actor: &Actor, channel_ref: ChannelRef, input: PostInput, parent_id: Option<&str>) -> Result<PostWrite> {
+    pub fn write_post_from_run(
+        &mut self,
+        actor: &Actor,
+        channel_ref: ChannelRef,
+        input: PostInput,
+        parent_id: Option<&str>,
+    ) -> Result<PostWrite> {
         self.write(|tx| {
             let channel = open_channel(tx, actor, &channel_ref)?;
             require(tx, actor, Op::Post, &Subject::Channel { id: channel.id.clone() })?;
             require_one_to_one(&channel)?;
             let task_id = match &channel_ref {
                 ChannelRef::Request { request_id, .. } => get_post(tx, request_id)?.task_id,
-                ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => task_id_for_channel(&channel, input.task_id.as_deref())?,
+                ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => {
+                    task_id_for_channel(&channel, input.task_id.as_deref())?
+                }
             };
             let m = Mutation {
                 actor,
@@ -446,17 +488,21 @@ impl Store {
             // endpoint is an idempotency conflict, never a second message.
             let (id, created) = idempotent_write(tx, &m, |tx| match &channel_ref {
                 ChannelRef::Request { request_id, to } => crate::messages::write(tx, actor, request_id, *to, &input),
-                ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => insert_post(tx, actor, &channel, &input, task_id.as_deref()),
+                ChannelRef::Id { .. } | ChannelRef::Direct { .. } | ChannelRef::Task { .. } => {
+                    insert_post(tx, actor, &channel, &input, task_id.as_deref())
+                }
             })?;
             if let (true, PostKind::Request, Some(parent)) = (created, input.kind, parent_id) {
                 // Requests to the owner have no worker run.
-                let launched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM run WHERE input_kind='post' AND input_id=?1)", [&id], |r| r.get(0))?;
-                if launched { record_launch(tx, actor, parent, &id)?; }
+                let launched: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM run WHERE input_kind='post' AND input_id=?1)", [&id], |r| r.get(0))?;
+                if launched {
+                    record_launch(tx, actor, parent, &id)?;
+                }
             }
-            let launch: Option<(String, Option<String>)> = tx.query_row(
-                "SELECT parent_id, receipt_id FROM worker_launch WHERE request_id=?1", [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional()?;
+            let launch: Option<(String, Option<String>)> = tx
+                .query_row("SELECT parent_id, receipt_id FROM worker_launch WHERE request_id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
             let receipt = launch.as_ref().and_then(|(_, receipt)| receipt.as_deref()).map(|id| get_post(tx, id)).transpose()?;
             Ok(PostWrite { post: get_post(tx, &id)?, created, receipt, launch_parent_id: launch.map(|(parent, _)| parent) })
         })
@@ -482,8 +528,20 @@ impl Store {
                 // Insert, then flip only an awaiting request. A request that is no longer awaiting fails
                 // the flip, and the error rolls the answer back with the transaction: one answer each.
                 let (body, evidence, conversation_id) = (&input.body, &input.evidence, input.from_conversation_id.as_deref());
-                let id = write_post(tx, NewPost { channel_id: &request.channel_id, author: actor.buddy_id(), root_id: Some(request.root()),
-                    reply_to_id: Some(&request.id), task_id: request.task_id.as_deref(), body, evidence, conversation_id, ..NewPost::default() })?;
+                let id = write_post(
+                    tx,
+                    NewPost {
+                        channel_id: &request.channel_id,
+                        author: actor.buddy_id(),
+                        root_id: Some(request.root()),
+                        reply_to_id: Some(&request.id),
+                        task_id: request.task_id.as_deref(),
+                        body,
+                        evidence,
+                        conversation_id,
+                        ..NewPost::default()
+                    },
+                )?;
                 let flipped = tx.execute(
                     "UPDATE post SET request = 'answered', answer_id = ?2 WHERE id = ?1 AND request = 'awaiting'",
                     params![request.id, id],
@@ -611,7 +669,9 @@ impl Store {
             PostQuery::Channel { channel_id } => {
                 (channel_id.clone(), format!("p.channel_id = ? AND {IN_CHANNEL_FEED}"), vec![channel_id.clone().into()])
             }
-            PostQuery::Thread { root_id } => (get_post(&self.conn, root_id)?.channel_id, "p.root_id = ?".into(), vec![root_id.clone().into()]),
+            PostQuery::Thread { root_id } => {
+                (get_post(&self.conn, root_id)?.channel_id, "p.root_id = ?".into(), vec![root_id.clone().into()])
+            }
         };
         require(&self.conn, actor, Op::ReadChannel, &Subject::Channel { id: channel_id })?;
         Ok((filter, args))
@@ -671,8 +731,10 @@ impl Store {
     // Badges fetched 18 full inboxes (293 KB even after scoping). One counts-only read replaces
     // that fan-out; EXISTS stops at the first unread post. Guard: owner_unread_matches_inboxes.
     pub fn owner_unread(&self) -> Result<Vec<OwnerUnread>> {
-        collect(self.conn.prepare_cached(&format!(
-            "SELECT workspace.id,
+        collect(
+            self.conn
+                .prepare_cached(&format!(
+                    "SELECT workspace.id,
               (SELECT count(*) FROM channel c JOIN channel_member m ON m.channel_id = c.id AND m.member = 'owner'
                JOIN post p ON p.channel_id = c.id AND p.request = 'awaiting'
                WHERE c.workspace_id = workspace.id AND c.archived_at IS NULL AND (p.author_id IS NOT NULL OR c.member_key = 'owner')),
@@ -686,9 +748,11 @@ impl Store {
                WHERE t.reader = 'owner' AND c.workspace_id = workspace.id AND EXISTS
                  (SELECT 1 FROM post p WHERE p.root_id = t.root_id AND p.ord > t.last_ord AND p.author_id IS NOT NULL))
              FROM workspace ORDER BY workspace.id"
-        ))?.query_map([], |r| Ok(OwnerUnread {
-            workspace_id: r.get(0)?, requests: r.get(1)?, unread_channels: r.get(2)?, unread_threads: r.get(3)?,
-        }))?)
+                ))?
+                .query_map([], |r| {
+                    Ok(OwnerUnread { workspace_id: r.get(0)?, requests: r.get(1)?, unread_channels: r.get(2)?, unread_threads: r.get(3)? })
+                })?,
+        )
     }
 
     pub fn inbox(&self, actor: &Actor, workspace_id: &str) -> Result<Inbox> {
@@ -732,13 +796,15 @@ impl Store {
                     Ok(ChannelUnread { channel: channel_row(r)?, unread: r.get(10)?, last_read_ord: r.get(11)? })
                 })?,
         )?;
-        let unread_threads = self.conn.prepare_cached(&format!(
-            "SELECT count(*) FROM thread_read t JOIN post root ON root.id = t.root_id JOIN channel c ON c.id = root.channel_id
+        let unread_threads = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT count(*) FROM thread_read t JOIN post root ON root.id = t.root_id JOIN channel c ON c.id = root.channel_id
              WHERE t.reader = ?1 AND c.workspace_id = ?2 AND {}
                AND EXISTS (SELECT 1 FROM post r WHERE r.root_id = t.root_id AND r.ord > t.last_ord AND r.author_id IS NOT ?3)",
-            readable_by("?1")
-        ))?
-        .query_row(params![me, workspace_id, my_buddy], |r| r.get(0))?;
+                readable_by("?1")
+            ))?
+            .query_row(params![me, workspace_id, my_buddy], |r| r.get(0))?;
         Ok(Inbox { requests, waiting_on, channels, unread_threads })
     }
 
@@ -753,7 +819,14 @@ impl Store {
     /// prefix and stem form finds nothing (ignoring the page cursor) is re-run with one-edit typo
     /// terms. Mixed in always, typos of "market" (`marker`, `marked`) buried the real hits, and a
     /// typo hit never outranks an exact one because the two never share a result list.
-    pub fn search_posts(&self, actor: &Actor, workspace_id: &str, query: &SearchQuery, before: Option<Cursor>, limit: i64) -> Result<PostPage> {
+    pub fn search_posts(
+        &self,
+        actor: &Actor,
+        workspace_id: &str,
+        query: &SearchQuery,
+        before: Option<Cursor>,
+        limit: i64,
+    ) -> Result<PostPage> {
         require(&self.conn, actor, Op::SearchPosts, &Subject::Owner)?;
         let exact = crate::search::parse(&query.text, &|_| Ok(vec![]))?;
         let parsed = match exact.fts.is_some() && self.search_with(actor, workspace_id, query, &exact, None, 1)?.posts.is_empty() {
@@ -764,7 +837,15 @@ impl Store {
     }
 
     /// One run of a parsed search: the match expression, the filters and the readability rule.
-    fn search_with(&self, actor: &Actor, workspace_id: &str, query: &SearchQuery, parsed: &crate::search::Parsed, before: Option<Cursor>, limit: i64) -> Result<PostPage> {
+    fn search_with(
+        &self,
+        actor: &Actor,
+        workspace_id: &str,
+        query: &SearchQuery,
+        parsed: &crate::search::Parsed,
+        before: Option<Cursor>,
+        limit: i64,
+    ) -> Result<PostPage> {
         let mut args: Vec<Value> = vec![workspace_id.to_string().into(), actor.key().to_string().into()];
         let mut clauses = String::new();
         fn bind(args: &mut Vec<Value>, v: Value) -> String {
@@ -855,7 +936,8 @@ impl Store {
                 .prepare_cached("SELECT term, doc FROM post_search_vocab WHERE term >= ?1 AND term < ?2")?
                 .query_map([range.0, range.1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?,
         )?;
-        let mut terms: Vec<_> = vocab.into_iter().filter(|(t, _)| crate::search::is_typo_of(&word, &t.chars().collect::<Vec<_>>())).collect();
+        let mut terms: Vec<_> =
+            vocab.into_iter().filter(|(t, _)| crate::search::is_typo_of(&word, &t.chars().collect::<Vec<_>>())).collect();
         terms.sort_by(|a, b| b.1.cmp(&a.1));
         Ok(terms.into_iter().take(crate::search::TYPO_MAX_TERMS).map(|(t, _)| t).collect())
     }
@@ -979,8 +1061,15 @@ impl Store {
                 (ChannelKind::Public { .. }, _) | (ChannelKind::Direct { .. }, Actor::Owner) => {}
                 _ => return Err(CoreError::Invalid("only public channels (and, for the owner, direct channels) may be archived".into())),
             }
-            let m = Mutation { actor, workspace_id: &channel.workspace_id, buddy_id: actor.buddy_id(), task_id: None,
-                op: "channel.archive", payload: json!({"channel": channel_id, "archived": archived}), key: Some(key) };
+            let m = Mutation {
+                actor,
+                workspace_id: &channel.workspace_id,
+                buddy_id: actor.buddy_id(),
+                task_id: None,
+                op: "channel.archive",
+                payload: json!({"channel": channel_id, "archived": archived}),
+                key: Some(key),
+            };
             let id = idempotent(tx, &m, |tx| {
                 let timestamp = if archived { channel.archived_at.clone().or_else(|| Some(now_iso())) } else { None };
                 tx.execute("UPDATE channel SET archived_at = ?2 WHERE id = ?1", params![channel_id, timestamp])?;
@@ -1046,9 +1135,7 @@ fn task_id_for_channel(channel: &Channel, explicit: Option<&str>) -> Result<Opti
     match &channel.kind {
         ChannelKind::Task { task_id } => {
             if explicit.is_some_and(|id| id != task_id) {
-                return Err(CoreError::Invalid(format!(
-                    "post task_id does not match task channel {task_id}"
-                )));
+                return Err(CoreError::Invalid(format!("post task_id does not match task channel {task_id}")));
             }
             Ok(Some(task_id.clone()))
         }
@@ -1056,13 +1143,7 @@ fn task_id_for_channel(channel: &Channel, explicit: Option<&str>) -> Result<Opti
     }
 }
 
-fn insert_post(
-    tx: &Transaction,
-    actor: &Actor,
-    channel: &Channel,
-    input: &PostInput,
-    task_id: Option<&str>,
-) -> Result<String> {
+fn insert_post(tx: &Transaction, actor: &Actor, channel: &Channel, input: &PostInput, task_id: Option<&str>) -> Result<String> {
     if channel.archived_at.is_some() {
         return Err(CoreError::Invalid("channel is archived; restore it before posting".into()));
     }
@@ -1074,9 +1155,22 @@ fn insert_post(
     if input.broadcast && root_id.is_none() {
         return Err(CoreError::Invalid("only a reply can also be sent to the channel".into()));
     }
-    let id = write_post(tx, NewPost { channel_id: &channel.id, author: actor.buddy_id(), root_id: root_id.as_deref(),
-        reply_to_id: input.reply_to_id.as_deref(), task_id, purpose: input.purpose.as_deref(), body: &input.body, evidence: &input.evidence,
-        request: ask.column(), conversation_id: input.from_conversation_id.as_deref(), broadcast: input.broadcast })?;
+    let id = write_post(
+        tx,
+        NewPost {
+            channel_id: &channel.id,
+            author: actor.buddy_id(),
+            root_id: root_id.as_deref(),
+            reply_to_id: input.reply_to_id.as_deref(),
+            task_id,
+            purpose: input.purpose.as_deref(),
+            body: &input.body,
+            evidence: &input.evidence,
+            request: ask.column(),
+            conversation_id: input.from_conversation_id.as_deref(),
+            broadcast: input.broadcast,
+        },
+    )?;
     let owed: Vec<String> = ask.owed_by().iter().filter_map(Actor::buddy_id).map(str::to_owned).collect();
     let woken: Vec<String> = input.mentions.iter().map(|m| m.buddy_id.clone()).collect();
     let skip: Vec<String> = owed.iter().chain(&woken).cloned().collect();
@@ -1086,13 +1180,16 @@ fn insert_post(
         crate::deliveries::wake(tx, channel, &post, mention)?;
     }
     for recipient in &owed {
-        enqueue(tx, EnqueueInput {
-            buddy_id: recipient.to_string(),
-            input: RunInput::Post { post_id: id.clone() },
-            conversation_id: None,
-            task_id: task_id.map(str::to_owned),
-            config: input.run_config.clone(),
-        })?;
+        enqueue(
+            tx,
+            EnqueueInput {
+                buddy_id: recipient.to_string(),
+                input: RunInput::Post { post_id: id.clone() },
+                conversation_id: None,
+                task_id: task_id.map(str::to_owned),
+                config: input.run_config.clone(),
+            },
+        )?;
     }
     Ok(id)
 }
@@ -1101,9 +1198,11 @@ fn insert_post(
 // the count, and the receipt itself never dispatches another turn or copies a private answer.
 fn record_launch(tx: &Transaction, actor: &Actor, parent: &str, request: &str) -> Result<()> {
     let run = crate::runs::get_run(tx, parent)?;
-    if actor.buddy_id() != Some(run.buddy_id.as_str()) { return Err(CoreError::Invalid("launch belongs to another Buddy".into())); }
-    let mut receipt: Option<String> = tx.query_row("SELECT receipt_id FROM worker_launch WHERE parent_id=?1 LIMIT 1",
-        [parent], |r| r.get(0)).optional()?.flatten();
+    if actor.buddy_id() != Some(run.buddy_id.as_str()) {
+        return Err(CoreError::Invalid("launch belongs to another Buddy".into()));
+    }
+    let mut receipt: Option<String> =
+        tx.query_row("SELECT receipt_id FROM worker_launch WHERE parent_id=?1 LIMIT 1", [parent], |r| r.get(0)).optional()?.flatten();
     if receipt.is_none() {
         if let RunInput::Deliver { post_id } = &run.input {
             let trigger = get_post(tx, post_id)?;
@@ -1112,16 +1211,29 @@ fn record_launch(tx: &Transaction, actor: &Actor, parent: &str, request: &str) -
                 None => trigger,
             };
             if matches!(get_channel(tx, &origin.channel_id)?.kind, ChannelKind::Public { .. } | ChannelKind::Task { .. }) {
-                receipt = Some(write_post(tx, NewPost { channel_id: &origin.channel_id, author: actor.buddy_id(),
-                    root_id: Some(origin.root()), reply_to_id: Some(&origin.id), task_id: origin.task_id.as_deref(),
-                    conversation_id: run.conversation_id.as_deref(), body: "I started 1 worker", ..NewPost::default() })?);
+                receipt = Some(write_post(
+                    tx,
+                    NewPost {
+                        channel_id: &origin.channel_id,
+                        author: actor.buddy_id(),
+                        root_id: Some(origin.root()),
+                        reply_to_id: Some(&origin.id),
+                        task_id: origin.task_id.as_deref(),
+                        conversation_id: run.conversation_id.as_deref(),
+                        body: "I started 1 worker",
+                        ..NewPost::default()
+                    },
+                )?);
             }
         }
     }
-    tx.execute("INSERT INTO worker_launch(request_id,parent_id,receipt_id) VALUES(?1,?2,?3)", params![request,parent,receipt])?;
+    tx.execute("INSERT INTO worker_launch(request_id,parent_id,receipt_id) VALUES(?1,?2,?3)", params![request, parent, receipt])?;
     if let Some(id) = receipt {
-        tx.execute("UPDATE post SET body='I started ' || (SELECT count(*) FROM worker_launch WHERE parent_id=?1) || ' workers'
-            WHERE id=?2 AND (SELECT count(*) FROM worker_launch WHERE parent_id=?1)>1", params![parent,id])?;
+        tx.execute(
+            "UPDATE post SET body='I started ' || (SELECT count(*) FROM worker_launch WHERE parent_id=?1) || ' workers'
+            WHERE id=?2 AND (SELECT count(*) FROM worker_launch WHERE parent_id=?1)>1",
+            params![parent, id],
+        )?;
     }
     Ok(())
 }
@@ -1154,7 +1266,15 @@ fn require_worker_authority(tx: &Transaction, actor: &Actor, ask: &Ask, config: 
 ///    gate answers (deliveries.rs `fan_out`).
 /// A Buddy's self-spawned worker writing in its request's thread does neither 1 nor 2: the thread's
 /// subscription and mark are its spawner's (deliveries.rs `from_own_worker`).
-fn after_write(tx: &Transaction, actor: &Actor, channel: &Channel, post: &Post, from: Option<&str>, skip: &[String], spawner_owns: bool) -> Result<()> {
+fn after_write(
+    tx: &Transaction,
+    actor: &Actor,
+    channel: &Channel,
+    post: &Post,
+    from: Option<&str>,
+    skip: &[String],
+    spawner_owns: bool,
+) -> Result<()> {
     let root = post.root();
     if !spawner_owns && !crate::deliveries::from_own_worker(tx, actor, post, from)? {
         crate::deliveries::catch_up(tx, actor, root, &post.ord)?;
@@ -1169,13 +1289,31 @@ fn after_write(tx: &Transaction, actor: &Actor, channel: &Channel, post: &Post, 
 /// fire. The Buddy did not write it in a turn, so its read mark and subscriptions stay as they
 /// were (its own mark moving past the post would fence the post's own delivery). Delivered to
 /// every subscriber but the author, like any post.
-pub(crate) fn system_post(tx: &Transaction, author: &str, channel: &Channel, reply_to: Option<&Post>, purpose: &str, body: &str) -> Result<Post> {
+pub(crate) fn system_post(
+    tx: &Transaction,
+    author: &str,
+    channel: &Channel,
+    reply_to: Option<&Post>,
+    purpose: &str,
+    body: &str,
+) -> Result<Post> {
     let task_id = match &channel.kind {
         ChannelKind::Task { task_id } => Some(task_id.as_str()),
         ChannelKind::Public { .. } | ChannelKind::Direct { .. } => reply_to.and_then(|p| p.task_id.as_deref()),
     };
-    let id = write_post(tx, NewPost { channel_id: &channel.id, author: Some(author), root_id: reply_to.map(Post::root),
-        reply_to_id: reply_to.map(|p| p.id.as_str()), task_id, purpose: Some(purpose), body, ..NewPost::default() })?;
+    let id = write_post(
+        tx,
+        NewPost {
+            channel_id: &channel.id,
+            author: Some(author),
+            root_id: reply_to.map(Post::root),
+            reply_to_id: reply_to.map(|p| p.id.as_str()),
+            task_id,
+            purpose: Some(purpose),
+            body,
+            ..NewPost::default()
+        },
+    )?;
     let post = get_post(tx, &id)?;
     crate::deliveries::fan_out(tx, &post, &[])?;
     Ok(post)
@@ -1208,8 +1346,22 @@ pub(crate) fn write_post(tx: &Transaction, p: NewPost) -> Result<String> {
            conversation_id, created_at, ord, broadcast)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?
-    .execute(params![id, p.channel_id, p.author, p.root_id, p.reply_to_id, p.task_id, p.purpose, p.body, evidence_json(p.evidence),
-        p.request, p.conversation_id, now_iso(), ord, p.broadcast])?;
+    .execute(params![
+        id,
+        p.channel_id,
+        p.author,
+        p.root_id,
+        p.reply_to_id,
+        p.task_id,
+        p.purpose,
+        p.body,
+        evidence_json(p.evidence),
+        p.request,
+        p.conversation_id,
+        now_iso(),
+        ord,
+        p.broadcast
+    ])?;
     Ok(id)
 }
 

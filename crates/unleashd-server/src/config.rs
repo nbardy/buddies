@@ -56,32 +56,21 @@ impl ServerConfig {
         let uploads_dir = data_dir.join("uploads");
         let executions_dir = data_dir.join("executions");
 
-        let non_default_store =
-            custom_data.is_some() || custom_buddies_home.is_some() || custom_buddies_db.is_some();
+        let non_default_store = custom_data.is_some() || custom_buddies_home.is_some() || custom_buddies_db.is_some();
         let explicit_exec = env::var(BUDDY_EXECUTION_ENV).ok().as_deref() == Some("1");
         let (execution_enabled, execution_disabled_reason) = if non_default_store && !explicit_exec {
-            (
-                false,
-                Some("non-default store path without UNLEASHD_BUDDY_EXECUTION=1".to_string()),
-            )
+            (false, Some("non-default store path without UNLEASHD_BUDDY_EXECUTION=1".to_string()))
         } else {
             (true, None)
         };
 
         let dev_default_port = if env::var("NODE_ENV").ok().as_deref() == Some("development") {
-            env::var("UNLEASHD_DEV_API_PORT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(7499)
+            env::var("UNLEASHD_DEV_API_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7499)
         } else {
             3001
         };
-        let port = port
-            .or_else(|| env::var("PORT").ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(dev_default_port);
-        let host = host
-            .or_else(|| env::var("HOST").ok())
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = port.or_else(|| env::var("PORT").ok().and_then(|s| s.parse().ok())).unwrap_or(dev_default_port);
+        let host = host.or_else(|| env::var("HOST").ok()).unwrap_or_else(|| "127.0.0.1".to_string());
         let default_cwd = env::current_dir().unwrap_or_else(|_| home.clone());
 
         Self {
@@ -104,12 +93,7 @@ impl ServerConfig {
 
     /// Ensure required parent directories exist before opening SQLite files.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        for dir in [
-            &self.data_dir,
-            &self.buddies_home,
-            &self.uploads_dir,
-            &self.executions_dir,
-        ] {
+        for dir in [&self.data_dir, &self.buddies_home, &self.uploads_dir, &self.executions_dir] {
             std::fs::create_dir_all(dir)?;
         }
         if let Some(parent) = self.buddies_db.parent() {

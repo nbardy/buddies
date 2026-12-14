@@ -25,8 +25,7 @@ pub fn is_claude_spawn_tool(name: &str) -> bool {
 }
 
 pub fn is_spawn_tool(provider: Provider, name: &str) -> bool {
-    is_claude_spawn_tool(name)
-        || (provider == Provider::Gemini && gemini_label(name).is_some())
+    is_claude_spawn_tool(name) || (provider == Provider::Gemini && gemini_label(name).is_some())
 }
 
 fn first_string(input: &Value, keys: &[&str]) -> Option<String> {

@@ -219,7 +219,9 @@ impl Ingest {
         blocking(move || {
             let groups: Vec<Vec<MergePrefix>> = groups
                 .into_iter()
-                .map(|group| group.into_iter().map(|s| MergePrefix { session_id: s.session_id, created_at: s.created_at, count: s.count }).collect())
+                .map(|group| {
+                    group.into_iter().map(|s| MergePrefix { session_id: s.session_id, created_at: s.created_at, count: s.count }).collect()
+                })
                 .collect();
             let lanes = MERGE_READERS.min(groups.len()).max(1);
             let mut out = vec![0u32; groups.len()];
@@ -229,14 +231,14 @@ impl Ingest {
                         let (db, groups) = (&db, &groups);
                         scope.spawn(move || -> Result<Vec<(usize, u32)>> {
                             let reader = Reader::open(db).map_err(to_js)?;
-                            (lane..groups.len())
-                                .step_by(lanes)
-                                .map(|i| Ok((i, reader.merged_count(&groups[i]).map_err(to_js)?)))
-                                .collect()
+                            (lane..groups.len()).step_by(lanes).map(|i| Ok((i, reader.merged_count(&groups[i]).map_err(to_js)?))).collect()
                         })
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::from_reason("[panic] merged_counts lane".to_string())))).collect()
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(Error::from_reason("[panic] merged_counts lane".to_string()))))
+                    .collect()
             });
             for lane in results {
                 for (i, n) in lane? {

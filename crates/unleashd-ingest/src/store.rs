@@ -116,11 +116,8 @@ CREATE INDEX IF NOT EXISTS removed_by_rev ON removed(rev);
 /// (their tier was never read) and the usage totals price them at the 1-hour rate. An older build
 /// names its columns in every statement, so it reads and writes a store that has the column.
 fn add_cache_write_1h(conn: &Connection) -> Result<()> {
-    let has: bool = conn.query_row(
-        "SELECT count(*) > 0 FROM pragma_table_info('usage_turn') WHERE name = 'cache_write_1h'",
-        [],
-        |r| r.get(0),
-    )?;
+    let has: bool =
+        conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('usage_turn') WHERE name = 'cache_write_1h'", [], |r| r.get(0))?;
     if !has {
         conn.execute_batch("ALTER TABLE usage_turn ADD COLUMN cache_write_1h REAL")?;
     }
@@ -273,7 +270,18 @@ impl Writer {
                 for (i, t) in outcome.turns.iter().enumerate() {
                     let u = &t.usage;
                     let n = outcome.first_turn + i as u32;
-                    insert_turn.execute(params![id, n, t.at, t.model, u.input, u.output, u.cache_read, u.cache_write, t.reported_cost, t.cache_write_1h])?;
+                    insert_turn.execute(params![
+                        id,
+                        n,
+                        t.at,
+                        t.model,
+                        u.input,
+                        u.output,
+                        u.cache_read,
+                        u.cache_write,
+                        t.reported_cost,
+                        t.cache_write_1h
+                    ])?;
                 }
                 let previous: Option<(String, bool)> = old_row.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
                 match (&outcome.row, previous) {
@@ -634,7 +642,8 @@ impl Reader {
             .query_row(params![source, start as i64], |r| r.get::<_, f64>(0))
             .optional()?
             .unwrap_or(prefix.created_at);
-        let mut stmt = self.conn.prepare_cached(&format!("{MESSAGE_SELECT} WHERE source_id = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq"))?;
+        let mut stmt =
+            self.conn.prepare_cached(&format!("{MESSAGE_SELECT} WHERE source_id = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq"))?;
         let rows = stmt.query_map(params![source, start as i64, end as i64], decode_message)?;
         let mut messages = Vec::with_capacity(end - start);
         for row in rows {
@@ -738,12 +747,32 @@ impl Reader {
         let rows = stmt.query_map(params![format!("%{escaped}%"), limit], |r| {
             let role: String = r.get(2)?;
             let tool_name: Option<String> = r.get(6)?;
-            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, role, r.get(3)?, r.get(4)?, r.get::<_, String>(5)?, tool_name, r.get::<_, Option<String>>(7)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                role,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, String>(5)?,
+                tool_name,
+                r.get::<_, Option<String>>(7)?,
+            ))
         })?;
         rows.map(|row| {
             let (session_id, seq, role, at, completed_at, content, tool_name, tool_input) = row?;
             let role = Role::parse(&role).ok_or_else(|| StoreError::Corrupt(format!("role {role}")))?;
-            Ok(SearchHit { session_id, message: Message { seq, role, at, completed_at, content, parts_json: (tool_name.as_deref() == Some(PARTS_RECORD)).then(|| tool_input.clone()).flatten(), tool_call: tool_name.filter(|name| name != PARTS_RECORD).map(|name| ToolCall { name, input: tool_input }) } })
+            Ok(SearchHit {
+                session_id,
+                message: Message {
+                    seq,
+                    role,
+                    at,
+                    completed_at,
+                    content,
+                    parts_json: (tool_name.as_deref() == Some(PARTS_RECORD)).then(|| tool_input.clone()).flatten(),
+                    tool_call: tool_name.filter(|name| name != PARTS_RECORD).map(|name| ToolCall { name, input: tool_input }),
+                },
+            })
         })
         .collect()
     }
@@ -892,14 +921,18 @@ const USAGE_BY_SESSION: &str = concat!(
     usage_totals!(),
     " GROUP BY t.source_id"
 );
-const USAGE_BY_DAY: &str =
-    concat!("SELECT strftime('%Y-%m-%d', t.at / 1000, 'unixepoch') AS day, NULL, NULL, NULL, NULL, NULL, ", usage_totals!(), " GROUP BY day");
+const USAGE_BY_DAY: &str = concat!(
+    "SELECT strftime('%Y-%m-%d', t.at / 1000, 'unixepoch') AS day, NULL, NULL, NULL, NULL, NULL, ",
+    usage_totals!(),
+    " GROUP BY day"
+);
 const USAGE_BY_DAY_SESSION: &str = concat!(
     "SELECT strftime('%Y-%m-%d', t.at / 1000, 'unixepoch') AS day, NULL, s.provider, NULL, NULL, NULL, ",
     usage_totals!(),
     " GROUP BY day, t.source_id"
 );
-const USAGE_BY_MODEL: &str = concat!("SELECT NULL, NULL, s.provider, NULL, t.model, NULL, ", usage_totals!(), " GROUP BY s.provider, t.model");
+const USAGE_BY_MODEL: &str =
+    concat!("SELECT NULL, NULL, s.provider, NULL, t.model, NULL, ", usage_totals!(), " GROUP BY s.provider, t.model");
 
 fn usage_key(
     by: UsageGroupBy,

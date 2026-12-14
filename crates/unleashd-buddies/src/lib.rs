@@ -1,8 +1,8 @@
 //! Lean Buddies core (DESIGN.md Part B, D1): the SQLite file, the schema, `authorize` and the
 //! Buddy functions. The one-time v33 importer was deleted after the 2026-09-27 swap (last at 03fc931).
 
-pub mod docs;
 pub mod deliveries;
+pub mod docs;
 pub mod error;
 mod folder_probe;
 pub mod ids;
@@ -12,8 +12,8 @@ pub mod node;
 pub mod pool;
 pub mod posts;
 pub mod runs;
-pub mod search;
 pub mod schema;
+pub mod search;
 pub mod store;
 pub mod tasks;
 pub mod team;

@@ -61,13 +61,10 @@ async fn close_mismatch(mut socket: WebSocket) {
 
 async fn hello(state: &AppState) -> String {
     let (rows, loading) = state.conversations.hello_rows().await;
-    let archived = state
-        .archived_buddy_ids()
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "archived Buddy ids unavailable for hello");
-            Vec::new()
-        });
+    let archived = state.archived_buddy_ids().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "archived Buddy ids unavailable for hello");
+        Vec::new()
+    });
     let mut frame = rows;
     frame["type"] = json!("hello");
     frame["protocol"] = json!({ "version": PROTOCOL_VERSION });
@@ -199,9 +196,7 @@ async fn dispatch(state: &AppState, message: ClientMessage) -> Result<CommandRep
             Ok(CommandReply::Silent)
         }
         ClientMessage::DeleteConversation { conversation_id } => conversations.delete_conversation(&conversation_id).await,
-        ClientMessage::SetConversationDone { conversation_id, done } => {
-            conversations.set_conversation_done(&conversation_id, done).await
-        }
+        ClientMessage::SetConversationDone { conversation_id, done } => conversations.set_conversation_done(&conversation_id, done).await,
         ClientMessage::QueueMessage { conversation_id, content, .. } => {
             nonempty(&content)?;
             conversations.queue_message(&conversation_id, content, false).await
@@ -226,8 +221,8 @@ pub fn router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
     use super::*;
+    use std::io::Read;
 
     fn parse(value: Value) -> ClientMessage {
         serde_json::from_value(value).expect("valid client message")

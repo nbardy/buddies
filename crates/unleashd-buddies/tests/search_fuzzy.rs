@@ -28,7 +28,10 @@ fn seeded() -> Fixture {
     let mut f = fixture();
     let general = f
         .store
-        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() })
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: WS.into(), name: "general".into(), purpose: "p".into(), key: "g".into() },
+        )
         .unwrap();
     for (who, body) in [
         (buddy("lead"), "we should go to market in November"),

@@ -71,8 +71,11 @@ impl Fold for CursorFold {
         }
         self.messages += 1;
         self.prev.set(role, &identity, None);
-        if let Some(parts) = parts { sink.push_parts(role, None, None, body, parts); }
-        else { sink.push(role, None, None, body, None)?; }
+        if let Some(parts) = parts {
+            sink.push_parts(role, None, None, body, parts);
+        } else {
+            sink.push(role, None, None, body, None)?;
+        }
         Ok(Line::Used)
     }
 

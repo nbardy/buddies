@@ -282,7 +282,8 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
 /// that includes the WAL. A failed copy (a full disk) fails the open. A new or current file takes
 /// no copy. Guard: `a_v2_file_is_copied_then_migrated_with_its_records_intact`.
 fn backup_v2(conn: &Connection, path: &Path) -> Result<()> {
-    let has_meta: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')", [], |r| r.get(0))?;
+    let has_meta: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta')", [], |r| r.get(0))?;
     if !has_meta {
         return Ok(());
     }
@@ -530,12 +531,15 @@ impl Records {
             if !r.current_session.as_ref().is_some_and(|c| c.session_id == session_id) {
                 return Edit::Keep(());
             }
-            Edit::Write(ConversationRecord {
-                session_bindings: r.all_bindings().into_iter().cloned().collect(),
-                current_session: None,
-                updated_at: validate::iso(at),
-                ..r.clone()
-            }, ())
+            Edit::Write(
+                ConversationRecord {
+                    session_bindings: r.all_bindings().into_iter().cloned().collect(),
+                    current_session: None,
+                    updated_at: validate::iso(at),
+                    ..r.clone()
+                },
+                (),
+            )
         })?;
         Ok(found.record())
     }
@@ -657,7 +661,8 @@ impl Records {
 
     /// The turn is about to spawn. A second call keeps the first stamp. false = unknown.
     pub fn mark_input_executing(&mut self, id: &str, at: &str) -> Result<bool> {
-        let n = self.conn.execute("UPDATE conversation_input SET executing_at = coalesce(executing_at, ?2) WHERE id = ?1", params![id, at])?;
+        let n =
+            self.conn.execute("UPDATE conversation_input SET executing_at = coalesce(executing_at, ?2) WHERE id = ?1", params![id, at])?;
         Ok(n == 1)
     }
 
@@ -673,7 +678,13 @@ impl Records {
             "SELECT id, conversation_id, body, queued_at, executing_at FROM conversation_input WHERE conversation_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map([conversation_id], |r| {
-            Ok(ConversationInput { id: r.get(0)?, conversation_id: r.get(1)?, body: r.get(2)?, queued_at: r.get(3)?, executing_at: r.get(4)? })
+            Ok(ConversationInput {
+                id: r.get(0)?,
+                conversation_id: r.get(1)?,
+                body: r.get(2)?,
+                queued_at: r.get(3)?,
+                executing_at: r.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

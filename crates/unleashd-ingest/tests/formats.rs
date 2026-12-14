@@ -60,10 +60,7 @@ fn codex_history_keeps_tool_calls_in_event_and_response_modes() {
         let path = dir.path().join(format!("rollout-2026-09-10T07-00-00-{with_events}.jsonl"));
         write(&path, &codex_tool_history(with_events));
         let (messages, row) = parse(Format::Codex, &path);
-        assert_eq!(
-            contents(&messages),
-            ["Inspect the project", "", "", "", "", "Inspection complete"]
-        );
+        assert_eq!(contents(&messages), ["Inspect the project", "", "", "", "", "Inspection complete"]);
         assert_eq!(parts(&messages[1]), vec![json!({ "t": "tool", "name": "exec_command", "input": { "cmd": "pwd" } })]);
         assert_eq!(parts(&messages[2])[0]["name"], "exec");
         assert_eq!(parts(&messages[3])[0]["name"], "exec");
@@ -307,7 +304,10 @@ fn gemini_document_with_tool_calls_and_sub_agents() {
     write(&path, &doc.to_string());
     let (messages, row) = parse(Format::Gemini, &path);
     assert_eq!(contents(&messages), ["find it", "Looking"]);
-    assert_eq!(parts(&messages[1]).iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect::<Vec<_>>(), ["codebase_investigator", "read_file"]);
+    assert_eq!(
+        parts(&messages[1]).iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect::<Vec<_>>(),
+        ["codebase_investigator", "read_file"]
+    );
     let row = row.unwrap();
     assert_eq!(row.facts.cwd, Cwd::Transcript { path: "/g/project".into() });
     assert_eq!(row.facts.sub_agents.len(), 1);

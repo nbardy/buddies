@@ -21,8 +21,20 @@ use unleashd_ingest::model::Provider;
 /// `PALETTE_GENERATION_TIMEOUT_MS`.
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(90);
 const KEYS: [&str; 14] = [
-    "bgCanvas", "bgSurface", "textMuted", "textSubtle", "textBody", "textBright", "primary", "user", "ai", "success",
-    "warning", "queue", "danger", "meta",
+    "bgCanvas",
+    "bgSurface",
+    "textMuted",
+    "textSubtle",
+    "textBody",
+    "textBright",
+    "primary",
+    "user",
+    "ai",
+    "success",
+    "warning",
+    "queue",
+    "danger",
+    "meta",
 ];
 
 /// One writer at a time: numbering scans the directory, and delete/write must not interleave.
@@ -115,7 +127,11 @@ fn parse_reply(reply: &str) -> Result<Value, String> {
     Ok(palette)
 }
 
-async fn generate(State(state): State<AppState>, Query(query): Query<HashMap<String, String>>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn generate(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let description = body["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
     let Some(description) = description else { return Err(ApiError::bad_request("description is required")) };
     let name = query.get("provider").map_or("claude", String::as_str);
@@ -127,8 +143,7 @@ async fn generate(State(state): State<AppState>, Query(query): Query<HashMap<Str
             ApiError::BadRequest(_) => e,
             other => ApiError::Internal(format!("Palette generation failed: {other}")),
         })?;
-    let palette = parse_reply(&reply)
-        .map_err(|e| ApiError::Internal(format!("Failed to parse palette from {name} response: {e}")))?;
+    let palette = parse_reply(&reply).map_err(|e| ApiError::Internal(format!("Failed to parse palette from {name} response: {e}")))?;
     let _serial = PALETTES_LOCK.lock().await;
     let dir = state.config.palettes_dir();
     let number = read_all(&dir).await?.1 + 1;
@@ -250,8 +265,24 @@ fn build_prompt(description: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w));
     let light = has(&["light", "bright", "pastel", "white", "cream", "latte", "day", "snow", "paper", "chalk", "morning"]);
     let wild = has(&[
-        "rainbow", "neon", "chaos", "wild", "crazy", "fun", "vaporwave", "psychedelic", "glitch", "acid", "funky", "party", "matrix",
-        "cyberpunk", "retro", "80s", "90s", "unreadable",
+        "rainbow",
+        "neon",
+        "chaos",
+        "wild",
+        "crazy",
+        "fun",
+        "vaporwave",
+        "psychedelic",
+        "glitch",
+        "acid",
+        "funky",
+        "party",
+        "matrix",
+        "cyberpunk",
+        "retro",
+        "80s",
+        "90s",
+        "unreadable",
     ]);
     let head = HEAD.replace("{description}", description.trim()).replace("{examples}", EXAMPLES);
     let wild = if wild { WILD } else { "" };

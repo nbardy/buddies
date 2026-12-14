@@ -346,9 +346,8 @@ pub fn redact_and_bound(value: &str, maximum: usize) -> String {
 // Run ids in component names split identical capacity failures into seven live groups, so volatile
 // ids, numbers and positions are normalized before hashing. Guard: `volatile_text_shares_a_group`.
 fn fingerprint_error(component: &str, message: &str, stack: Option<&str>) -> String {
-    let top_frame = stack
-        .and_then(|s| s.lines().find(|line| line.trim_start().starts_with("at ") && !line.contains("error-journal")))
-        .unwrap_or("");
+    let top_frame =
+        stack.and_then(|s| s.lines().find(|line| line.trim_start().starts_with("at ") && !line.contains("error-journal"))).unwrap_or("");
     let normalized = [component, message, top_frame].map(normalize_volatile_text).join("\n").to_lowercase();
     let digest = Sha256::digest(normalized.as_bytes());
     digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
@@ -410,12 +409,20 @@ mod tests {
     fn volatile_text_shares_a_group_and_credentials_never_reach_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = open(&dir);
-        let first = journal.capture(Severity::Error, None, "[run-1] capacity 429 after 30s for 0a1b2c3d-0000-4000-8000-000000000001", None, None).unwrap();
-        let second = journal.capture(Severity::Error, None, "[run-2] capacity 500 after 45s for 0a1b2c3d-0000-4000-8000-000000000002", None, None).unwrap();
+        let first = journal
+            .capture(Severity::Error, None, "[run-1] capacity 429 after 30s for 0a1b2c3d-0000-4000-8000-000000000001", None, None)
+            .unwrap();
+        let second = journal
+            .capture(Severity::Error, None, "[run-2] capacity 500 after 45s for 0a1b2c3d-0000-4000-8000-000000000002", None, None)
+            .unwrap();
         assert_eq!(first.component, "run-1");
         assert_eq!((first.fingerprint.clone(), second.count), (second.fingerprint, 2), "run ids and numbers normalize to one group");
-        let a = journal.capture(Severity::Warn, Some("client.browser-error"), "boom at 12ms id 0a1b2c3d-0000-4000-8000-000000000001", None, None).unwrap();
-        let b = journal.capture(Severity::Warn, Some("client.browser-error"), "boom at 99ms id 0a1b2c3d-0000-4000-8000-000000000002", None, None).unwrap();
+        let a = journal
+            .capture(Severity::Warn, Some("client.browser-error"), "boom at 12ms id 0a1b2c3d-0000-4000-8000-000000000001", None, None)
+            .unwrap();
+        let b = journal
+            .capture(Severity::Warn, Some("client.browser-error"), "boom at 99ms id 0a1b2c3d-0000-4000-8000-000000000002", None, None)
+            .unwrap();
         assert_eq!((a.fingerprint.clone(), b.count), (b.fingerprint, 2));
         journal.capture(Severity::Error, Some("x"), "failed with Bearer abc123 and token=hunter2 at /a?key=zzz", None, None).unwrap();
         let on_disk = std::fs::read_to_string(dir.path().join("observability/errors.jsonl")).unwrap();
@@ -428,7 +435,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fingerprint = {
             let mut journal = open(&dir);
-            let group = journal.capture(Severity::Error, Some("client.react-boundary"), "render failed", Some("Error\n    at f (a.js:1:2)"), Some(Context { origin: Some("client".into()), route: Some("/chat".into()), ..Context::default() })).unwrap();
+            let group = journal
+                .capture(
+                    Severity::Error,
+                    Some("client.react-boundary"),
+                    "render failed",
+                    Some("Error\n    at f (a.js:1:2)"),
+                    Some(Context { origin: Some("client".into()), route: Some("/chat".into()), ..Context::default() }),
+                )
+                .unwrap();
             journal.acknowledge(&group.fingerprint, "fixed in abc").unwrap();
             group.fingerprint
         };
@@ -437,7 +452,10 @@ mod tests {
         assert_eq!((group.status, group.acknowledgement_note.as_deref(), group.count), (Status::Acknowledged, Some("fixed in abc"), 1));
         assert!(journal.query(StatusFilter::Unresolved, None, 100).is_empty());
         let wire = serde_json::to_value(&group).unwrap();
-        assert_eq!((wire["component"].clone(), wire["context"]["route"].clone(), wire["status"].clone()), ("client.react-boundary".into(), "/chat".into(), "acknowledged".into()));
+        assert_eq!(
+            (wire["component"].clone(), wire["context"]["route"].clone(), wire["status"].clone()),
+            ("client.react-boundary".into(), "/chat".into(), "acknowledged".into())
+        );
         assert!(wire["stack"].as_str().unwrap().contains("a.js"), "the old ErrorGroup fields");
         journal.capture(Severity::Error, Some("client.react-boundary"), "render failed", Some("Error\n    at f (a.js:9:9)"), None).unwrap();
         let reopened = journal.query(StatusFilter::Unresolved, None, 100);

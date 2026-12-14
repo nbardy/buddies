@@ -94,10 +94,16 @@ impl Actor {
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Subject {
     Owner,
-    Buddy { id: String },
-    Channel { id: String },
+    Buddy {
+        id: String,
+    },
+    Channel {
+        id: String,
+    },
     /// A run, for `RetryRun`: its Buddy and managers, or the author of the request it answers.
-    Run { id: String },
+    Run {
+        id: String,
+    },
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
@@ -144,12 +150,21 @@ pub fn members_of(member_key: &str) -> Vec<Actor> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum ChannelRef {
-    Id { id: String },
-    Direct { members: Vec<Actor> },
-    Task { task_id: String },
+    Id {
+        id: String,
+    },
+    Direct {
+        members: Vec<Actor>,
+    },
+    Task {
+        task_id: String,
+    },
     /// A request's other live endpoint (messages.rs): the post lands in the request's thread and is
     /// delivered to that one conversation only, never through the thread's read mark.
-    Request { request_id: String, to: RequestEndpoint },
+    Request {
+        request_id: String,
+        to: RequestEndpoint,
+    },
 }
 
 /// A post's request lifecycle. Column `request` NULL is `None`; `Answered` names the answer post.
@@ -868,8 +883,20 @@ pub enum ParentRef {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum TaskWrite {
-    Create { owner_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] parent_id: Option<String>, title: String, done_criteria: String, key: String },
-    Update { task_id: String, base_revision: i64, changes: TaskChanges, key: String },
+    Create {
+        owner_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<String>,
+        title: String,
+        done_criteria: String,
+        key: String,
+    },
+    Update {
+        task_id: String,
+        base_revision: i64,
+        changes: TaskChanges,
+        key: String,
+    },
 }
 
 #[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "lowercase"))]
@@ -1259,7 +1286,12 @@ pub enum Delivery {
     /// `unshown` older ones were left out (they are read with channel_read).
     /// `subscribed`: the conversation the Buddy follows the trigger's thread in, for a delivery
     /// that was queued with none (a mention): the host runs it there, not in a new seat.
-    Posts { posts: Vec<Post>, unshown: i64, #[serde(default, skip_serializing_if = "Option::is_none")] subscribed: Option<String> },
+    Posts {
+        posts: Vec<Post>,
+        unshown: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscribed: Option<String>,
+    },
     /// Everything it would show was read meanwhile: the run settles with no turn.
     Consumed,
 }

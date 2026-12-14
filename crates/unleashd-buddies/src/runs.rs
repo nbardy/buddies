@@ -3,8 +3,8 @@
 //! run per input key and one running run per conversation. The run table IS the durable queue of
 //! a Buddy conversation: its key is `conversation_id` (decision H2), no lanes.
 
-use crate::error::{CoreError, Result};
 use crate::deliveries;
+use crate::error::{CoreError, Result};
 use crate::posts::{get_channel, get_post, system_post};
 use crate::store::{Mutation, Store, collect, corrupt, get_buddy, idempotent, new_id, now_iso, require};
 use crate::tasks::get_task;
@@ -175,10 +175,14 @@ fn admission_of(conn: &Connection, input: &EnqueueInput) -> Result<Admission> {
     match (&input.input, &input.conversation_id) {
         (RunInput::Chat { .. }, Some(_)) => Ok(Admission::Owner),
         (RunInput::Chat { .. }, None) => Ok(Admission::Capped),
-        (RunInput::Post { post_id } | RunInput::Deliver { post_id } | RunInput::Message { post_id, .. }, _) => match conn.query_row("SELECT EXISTS(SELECT 1 FROM post WHERE id = ?1 AND author_id IS NULL)", [post_id], |r| r.get::<_, bool>(0))? {
-            true => Ok(Admission::Owner),
-            false => Ok(Admission::Capped),
-        },
+        (RunInput::Post { post_id } | RunInput::Deliver { post_id } | RunInput::Message { post_id, .. }, _) => {
+            match conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM post WHERE id = ?1 AND author_id IS NULL)", [post_id], |r| r.get::<_, bool>(0))?
+            {
+                true => Ok(Admission::Owner),
+                false => Ok(Admission::Capped),
+            }
+        }
     }
 }
 
@@ -202,16 +206,19 @@ impl Store {
     pub fn enqueue_chat(&mut self, actor: &Actor, input: ChatEnqueue) -> Result<Run> {
         self.write(|tx| {
             require(tx, actor, Op::EnqueueRun, &Subject::Buddy { id: input.buddy_id.clone() })?;
-            insert_run(tx, NewRun {
-                input: EnqueueInput {
-                    buddy_id: input.buddy_id,
-                    input: RunInput::Chat { turn_id: input.turn_id },
-                    conversation_id: Some(input.conversation_id),
-                    task_id: None,
-                    config: None,
+            insert_run(
+                tx,
+                NewRun {
+                    input: EnqueueInput {
+                        buddy_id: input.buddy_id,
+                        input: RunInput::Chat { turn_id: input.turn_id },
+                        conversation_id: Some(input.conversation_id),
+                        task_id: None,
+                        config: None,
+                    },
+                    body: Some(input.body),
                 },
-                body: Some(input.body),
-            })
+            )
         })
     }
 
@@ -278,8 +285,10 @@ impl Store {
         self.write(|tx| {
             let until = plus_ms(now, budgets.lease_ms)?;
             for hold in held {
-                tx.prepare_cached("UPDATE run SET lease_expires_at = ?3 WHERE id = ?1 AND lease_token = ?2 AND status IN ('running','cancel_requested')")?
-                    .execute(params![hold.run_id, hold.lease_token, until])?;
+                tx.prepare_cached(
+                    "UPDATE run SET lease_expires_at = ?3 WHERE id = ?1 AND lease_token = ?2 AND status IN ('running','cancel_requested')",
+                )?
+                .execute(params![hold.run_id, hold.lease_token, until])?;
             }
             expire_leases(tx, now, budgets.lease_ms)?;
             // Ready, conversation free, capped work under its Buddy limit, task not paused.
@@ -299,7 +308,9 @@ impl Store {
                 (RunInput::Chat { .. }, Some(_)) => budgets.chat_deadline_ms,
                 // A chat run with no conversation is a schedule fire (`fire_slot`): a background
                 // turn, so it gets the background budget, never an owner chat's 24 h.
-                (RunInput::Chat { .. }, None) | (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _) => budgets.turn_deadline_ms,
+                (RunInput::Chat { .. }, None) | (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _) => {
+                    budgets.turn_deadline_ms
+                }
             };
             let token = uuid::Uuid::new_v4().to_string();
             // No `executing_at` here: the holder stamps it with `mark_executing` just before its
@@ -310,7 +321,13 @@ impl Store {
                 "UPDATE run SET status = 'running', lease_token = ?2, lease_expires_at = ?3, started_at = ?4,
                    deadline = ?5
                  WHERE id = ?1 AND status = 'queued'",
-                params![id, token, plus_ms(now, budgets.lease_ms)?, now, if deadline_ms > 0 { Some(plus_ms(now, deadline_ms)?) } else { None }],
+                params![
+                    id,
+                    token,
+                    plus_ms(now, budgets.lease_ms)?,
+                    now,
+                    if deadline_ms > 0 { Some(plus_ms(now, deadline_ms)?) } else { None }
+                ],
             )?;
             match claimed {
                 1 => Ok(Some(Claim { run: get_run(tx, &id)?, lease_token: token })),
@@ -539,13 +556,19 @@ impl Store {
                 match run.status {
                     RunStatus::Failed | RunStatus::Cancelled => {}
                     RunStatus::Queued | RunStatus::Running | RunStatus::CancelRequested => {
-                        return Err(CoreError::Invalid(format!("run {run_id} is {} and still live; cancel it first or wait", run.status.as_str())));
+                        return Err(CoreError::Invalid(format!(
+                            "run {run_id} is {} and still live; cancel it first or wait",
+                            run.status.as_str()
+                        )));
                     }
                     RunStatus::Complete => return Err(CoreError::Invalid(format!("run {run_id} completed; there is nothing to retry"))),
                 }
                 let latest: i64 = tx.query_row("SELECT max(attempt) FROM run WHERE input_key = ?1", [&run.input_key], |r| r.get(0))?;
                 if latest != run.attempt {
-                    return Err(CoreError::Invalid(format!("run {run_id} is attempt {}; attempt {latest} of its input exists, retry that one", run.attempt)));
+                    return Err(CoreError::Invalid(format!(
+                        "run {run_id} is attempt {}; attempt {latest} of its input exists, retry that one",
+                        run.attempt
+                    )));
                 }
                 let conversation_id = match (&run.input, &config, &run.config) {
                     // Never revived: its request may have closed, and its conversation is fixed.
@@ -554,7 +577,9 @@ impl Store {
                     }
                     (RunInput::Chat { .. }, ..) => run.conversation_id.clone(),
                     (RunInput::Post { .. } | RunInput::Deliver { .. }, None, _) => run.conversation_id.clone(),
-                    (RunInput::Post { .. } | RunInput::Deliver { .. }, Some(new), Some(old)) if new.provider == old.provider => run.conversation_id.clone(),
+                    (RunInput::Post { .. } | RunInput::Deliver { .. }, Some(new), Some(old)) if new.provider == old.provider => {
+                        run.conversation_id.clone()
+                    }
                     (RunInput::Post { .. } | RunInput::Deliver { .. }, Some(_), _) => None,
                 };
                 if let RunInput::Post { post_id } = &run.input {
@@ -724,16 +749,19 @@ impl Store {
 /// panel. Guard: `a_schedule_fire_posts_nothing_and_queues_one_silent_run` (tests/core.rs).
 pub(crate) fn fire_slot(tx: &Transaction, s: &Schedule, slot: &str) -> Result<Run> {
     let body = format!("Scheduled run \"{}\" ({}, {}), slot {slot}:\n{}", s.name, s.cron, s.timezone, s.prompt);
-    insert_run(tx, NewRun {
-        input: EnqueueInput {
-            buddy_id: s.buddy_id.clone(),
-            input: RunInput::Chat { turn_id: format!("schedule:{}:{slot}", s.id) },
-            conversation_id: None,
-            task_id: s.task_id.clone(),
-            config: None,
+    insert_run(
+        tx,
+        NewRun {
+            input: EnqueueInput {
+                buddy_id: s.buddy_id.clone(),
+                input: RunInput::Chat { turn_id: format!("schedule:{}:{slot}", s.id) },
+                conversation_id: None,
+                task_id: s.task_id.clone(),
+                config: None,
+            },
+            body: Some(body),
         },
-        body: Some(body),
-    })
+    )
 }
 
 /// The first cron slot strictly after `after`, in the schedule's timezone, as UTC ISO.
@@ -846,10 +874,8 @@ pub(crate) fn next_attempt(tx: &Transaction, run: &Run, conversation_id: Option<
 /// runs). A stop requested before anything ran is not requeued: it ends cancelled below through
 /// `end_run`, so its request closes. Guard: `a_dead_holder_requeues_an_unexecuted_run_and_fails_an_executed_one`.
 fn expire_leases(tx: &Transaction, now: &str, lease_ms: i64) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE run SET lease_expires_at = ?1 WHERE status IN ('running','cancel_requested') AND lease_expires_at > ?1",
-    )?
-    .execute([plus_ms(now, lease_ms)?])?;
+    tx.prepare_cached("UPDATE run SET lease_expires_at = ?1 WHERE status IN ('running','cancel_requested') AND lease_expires_at > ?1")?
+        .execute([plus_ms(now, lease_ms)?])?;
     // The `status IN (...)` term repeats `run_lease`'s partial-index condition so the planner can
     // use it (a bare `status = 'running'` scanned the table; guard: query_plan.rs). A chat run with
     // no stored text (only a pre-rebuild row could be one) cannot go back to the queue: the schema
@@ -861,10 +887,8 @@ fn expire_leases(tx: &Transaction, now: &str, lease_ms: i64) -> Result<()> {
     )?
     .execute([now])?;
     let expired = collect(
-        tx.prepare_cached(&format!(
-            "SELECT {RUN_COLS} FROM run WHERE status IN ('running','cancel_requested') AND lease_expires_at < ?1"
-        ))?
-        .query_map([now], run_row)?,
+        tx.prepare_cached(&format!("SELECT {RUN_COLS} FROM run WHERE status IN ('running','cancel_requested') AND lease_expires_at < ?1"))?
+            .query_map([now], run_row)?,
     )?;
     for run in &expired {
         let outcome = match run.status {
@@ -896,8 +920,7 @@ fn after_settle(tx: &Transaction, run: &Run, outcome: &Outcome) -> Result<()> {
         // A live thread turn's steered owner posts that it never answered run again (decision 6c).
         (RunInput::Post { post_id } | RunInput::Deliver { post_id }, Outcome::Complete { .. })
         | (RunInput::Deliver { post_id }, Outcome::Failed { .. }) => crate::deliveries::redeliver_unanswered(tx, run, post_id),
-        (RunInput::Deliver { .. }, Outcome::Cancelled { .. })
-        | (RunInput::Chat { .. } | RunInput::Message { .. }, _) => Ok(()),
+        (RunInput::Deliver { .. }, Outcome::Cancelled { .. }) | (RunInput::Chat { .. } | RunInput::Message { .. }, _) => Ok(()),
     }
 }
 

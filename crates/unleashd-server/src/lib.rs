@@ -34,8 +34,8 @@ use crate::buddies_mcp::GrantStore;
 use crate::config::ServerConfig;
 use crate::conversations::ConversationManager;
 use crate::error::ApiResult;
-use crate::events::EventBus;
 use crate::error_journal::ErrorJournal;
+use crate::events::EventBus;
 use crate::state::{AppState, StateInner};
 use axum::Router;
 use axum::middleware;
@@ -77,13 +77,8 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
     let auth = Arc::new(AuthRuntime::from_env(&config));
     let events = Arc::new(EventBus::new());
     let grants = Arc::new(GrantStore::new());
-    let conversations = Arc::new(ConversationManager::new(
-        config.clone(),
-        events.clone(),
-        records.clone(),
-        ingest_reader.clone(),
-        attempts.clone(),
-    ));
+    let conversations =
+        Arc::new(ConversationManager::new(config.clone(), events.clone(), records.clone(), ingest_reader.clone(), attempts.clone()));
 
     Ok(AppState(Arc::new(StateInner {
         config,
@@ -204,10 +199,7 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
     if state.config.execution_enabled {
         buddies_runner::spawn_runner(state.clone());
     } else {
-        tracing::info!(
-            reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"),
-            "[buddies] Execution disabled"
-        );
+        tracing::info!(reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"), "[buddies] Execution disabled");
     }
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
@@ -216,11 +208,7 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "unleashd-server listening");
 
-    axum::serve(
-        listener,
-        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    axum::serve(listener, build_router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -239,11 +227,8 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         {
             let mut legacy = Records::open(&data.join("conversation-records.sqlite")).unwrap();
-            let config = ConversationConfig {
-                provider: Provider::Claude,
-                model: ModelSelection::Default,
-                reasoning: ReasoningSelection::Default,
-            };
+            let config =
+                ConversationConfig { provider: Provider::Claude, model: ModelSelection::Default, reasoning: ReasoningSelection::Default };
             legacy
                 .create(
                     NewRecord {

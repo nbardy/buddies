@@ -6,8 +6,8 @@
 
 use crate::buddies_channels as channels;
 use crate::buddies_mentions::{
-    CHANNEL_MEDIA_MAX_BYTES, checked_channel_id, compute_wakes, followed_threads_json, post_preview,
-    require_canonical_post_media, resolve_post_mentions, sanitize_file_name, utf16_len,
+    CHANNEL_MEDIA_MAX_BYTES, checked_channel_id, compute_wakes, followed_threads_json, post_preview, require_canonical_post_media,
+    resolve_post_mentions, sanitize_file_name, utf16_len,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
@@ -28,11 +28,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
-    ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput,
-    PostKind, PostPage, PostQuery, Responding, Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery,
-    Setting, TaskChanges,
-    TaskQuery, TaskStatus, TaskWrite, WorkspaceInput,
+    Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind, ChannelRef, Cursor,
+    DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput, PostKind, PostPage, PostQuery, Responding,
+    Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges, TaskQuery, TaskStatus, TaskWrite,
+    WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
 use unleashd_ingest::records::ConversationConfig;
@@ -379,8 +378,7 @@ async fn git(root: &FsPath, args: &[&str]) -> ApiResult<Option<String>> {
 /// Git history plus repo-relative folder, as `workspace-registration.ts` writes it (the crate
 /// compares the string, so it is the same compact JSON).
 pub(crate) async fn repository_identity(root: &FsPath) -> ApiResult<Option<String>> {
-    let (roots, prefix) =
-        tokio::join!(git(root, &["rev-list", "--max-parents=0", "HEAD"]), git(root, &["rev-parse", "--show-prefix"]));
+    let (roots, prefix) = tokio::join!(git(root, &["rev-list", "--max-parents=0", "HEAD"]), git(root, &["rev-parse", "--show-prefix"]));
     let (Some(roots), Some(prefix)) = (roots?, prefix?) else { return Ok(None) };
     let mut roots: Vec<&str> = roots.trim().split('\n').collect();
     roots.sort_unstable();
@@ -499,10 +497,8 @@ async fn buddy_archive(State(s): State<AppState>, Path(id): Id) -> ApiResult<Res
 /// post route (there is no separate direct-post route).
 async fn direct_open(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
     let members = vec![OWNER, Actor::Buddy { id: buddy_id.clone() }];
-    let (chat, channel) = tokio::join!(
-        channels::open_dm(&s, &buddy_id),
-        s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Direct { members }))
-    );
+    let (chat, channel) =
+        tokio::join!(channels::open_dm(&s, &buddy_id), s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Direct { members })));
     ok(json!({ "conversationId": chat?, "channelId": channel?.id }))
 }
 
@@ -752,15 +748,17 @@ fn listed(st: &Store, workspace_id: &str) -> CoreResult<Vec<Channel>> {
 async fn search(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let text = trimmed("q", q.get("q").map_or("", String::as_str), usize::MAX)?;
     let words = text.clone();
-    let (posts, channels) = s
-        .buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?)))
-        .await?;
+    let (posts, channels) =
+        s.buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?))).await?;
     ok(json!({ "channels": channels_named(channels, &words), "posts": posts }))
 }
 
 async fn channels_list(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let archived = q.get("archived").map(String::as_str) == Some("1");
-    ok(s.buddies_read(move |st| if archived { known_workspace(st, &id).and_then(|()| st.archived_channels(&OWNER, &id)) } else { listed(st, &id) }).await?)
+    ok(s.buddies_read(
+        move |st| if archived { known_workspace(st, &id).and_then(|()| st.archived_channels(&OWNER, &id)) } else { listed(st, &id) },
+    )
+    .await?)
 }
 
 async fn channel_create(State(s): State<AppState>, Path(workspace_id): Id, body: Bytes) -> ApiResult<Response> {
@@ -927,8 +925,7 @@ pub(crate) async fn post_create(State(s): State<AppState>, Path(channel_id): Id,
     let author = p.as_buddy_id.map_or(Actor::Owner, |id| Actor::Buddy { id });
     let target = s.buddies_write(move |st| st.open_channel(&OWNER, ChannelRef::Id { id: channel_id })).await?;
     let text = canonical_media(&s, &target.id, text).await?;
-    let picks: Vec<(String, RunConfig)> =
-        p.mention_configs.into_iter().map(|m| (m.buddy_id, channels::run_config_of(&m.config))).collect();
+    let picks: Vec<(String, RunConfig)> = p.mention_configs.into_iter().map(|m| (m.buddy_id, channels::run_config_of(&m.config))).collect();
     let (reply_to_id, task_id, evidence) = (p.reply_to_id, p.task_id, p.evidence);
     let (written, channel) = s
         .buddies_write(move |st| {
@@ -1021,9 +1018,8 @@ async fn post_edit(State(s): State<AppState>, Path(post_id): Id, body: Bytes) ->
     ok(post)
 }
 
-static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\x{FE0F}?\x{20E3})").unwrap()
-});
+static EMOJI: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\x{FE0F}?\x{20E3})").unwrap());
 
 async fn post_react(State(s): State<AppState>, Path(id): Id, body: Bytes) -> ApiResult<Response> {
     let b: ReactionBody = parse(&body)?;
