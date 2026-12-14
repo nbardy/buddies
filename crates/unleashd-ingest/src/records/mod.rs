@@ -17,9 +17,11 @@
 
 #[cfg(feature = "node")]
 pub mod node;
+pub mod legacy_import;
 pub mod store;
 pub mod types;
 pub mod validate;
 
+pub use legacy_import::{LegacyImport, LegacyImportCounts};
 pub use store::{Records, RecordsError};
 pub use types::*;

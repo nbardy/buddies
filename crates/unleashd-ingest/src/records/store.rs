@@ -1,6 +1,7 @@
 //! Pattern: one-write-path (docs/patterns.md#one-write-path) — `put` is the only statement that
 //! writes a record row, and it rebuilds the record's session index rows in the same transaction.
-//! Create and every mutation go through it.
+//! Create and every mutation go through it. The one exception is `import_legacy`
+//! (legacy_import.rs), which restores rows verbatim from a same-schema file this crate wrote.
 //!
 //! Pattern: one-store-one-index (docs/patterns.md#one-store-one-index) — `conversation_record`
 //! holds the records; `conversation_session` is the one derived index (provider, session id) →
@@ -95,6 +96,8 @@ pub enum RecordsError {
     Invalid(String, Vec<String>),
     #[error("{0} holds conversation records of schema {1}; this build reads schema {RECORDS_SCHEMA_VERSION}")]
     Schema(String, i64),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl RecordsError {
@@ -105,6 +108,7 @@ impl RecordsError {
             RecordsError::Corrupt(..) => "corrupt",
             RecordsError::Invalid(..) => "invalid",
             RecordsError::Schema(..) => "schema",
+            RecordsError::Io(_) => "io",
         }
     }
 }
@@ -127,7 +131,7 @@ const COLUMNS: &str = "conversation_id, status, deleted_at, done, provenance, wo
   record_revision, last_resolved, current_session, session_bindings, creation, created_at, updated_at, kind";
 
 pub struct Records {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -173,7 +177,7 @@ fn decode(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ConversationRecord>>
     })())
 }
 
-fn load(tx: &Connection, id: &str) -> Result<Option<ConversationRecord>> {
+pub(super) fn load(tx: &Connection, id: &str) -> Result<Option<ConversationRecord>> {
     let mut stmt = tx.prepare_cached(&format!("SELECT {COLUMNS} FROM conversation_record WHERE conversation_id = ?1"))?;
     stmt.query_row([id], decode).optional()?.transpose()
 }

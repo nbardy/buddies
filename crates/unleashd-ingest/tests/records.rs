@@ -274,7 +274,10 @@ fn a_v2_file_is_copied_then_migrated_with_its_records_intact() {
     assert_eq!((old, count(&copy, "conversation_record")), (2, 5), "the copy is the old schema with every record");
     drop(r);
     Records::open(&db).unwrap();
-    let copies = std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().path().to_string_lossy().ends_with(".sqlite") && e.as_ref().unwrap().path() != db).count();
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().to_string_lossy().ends_with(".sqlite") && e.as_ref().unwrap().path() != db)
+        .count();
     assert_eq!(copies, 1, "a current file takes no further copy");
 }
 
@@ -295,4 +298,119 @@ fn invalidating_a_missing_session_survives_reopen_and_preserves_history() {
     r.set_current_session("c1", binding("c1-s2"), T0).unwrap();
     let current = r.invalidate_current_session("c1", "c1-s1", T0).unwrap().unwrap();
     assert_eq!(current.current_session, Some(binding("c1-s2")));
+}
+
+fn buddy_kind() -> ConversationKind {
+    let context: BuddyContext = serde_json::from_value(serde_json::json!({ "buddyId": "b1", "workspaceId": "w1" })).unwrap();
+    ConversationKind::Buddy { context, visibility: BuddyVisibility::Foreground }
+}
+
+fn discovered(id: &str, session: &str) -> NewRecord {
+    NewRecord { current_session: Some(binding(session)), provenance: Provenance::ExternalDiscovered, ..new_record(id) }
+}
+
+fn bytes_of(path: &std::path::Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let wal = std::fs::read(format!("{}-wal", path.display())).ok();
+    (std::fs::read(path).unwrap(), wal)
+}
+
+/// A Node-era store (same crate, same schema) and the Rust server's fresh one after discovery.
+fn legacy_and_current(dir: &std::path::Path) -> (std::path::PathBuf, Records, std::path::PathBuf, Records) {
+    let legacy_path = dir.join("conversation-records.sqlite");
+    let mut legacy = Records::open(&legacy_path).unwrap();
+    legacy.create(new_record("done-chat"), T0).unwrap();
+    legacy.set_done("done-chat", true, T0 + 1).unwrap();
+    legacy.create(NewRecord { kind: buddy_kind(), current_session: Some(binding("buddy-s")), ..new_record("buddy-conv") }, T0).unwrap();
+    legacy.create(new_record("gone"), T0).unwrap();
+    legacy.mark_deleted("gone", T0 + 1).unwrap();
+    legacy.create(new_record("queued"), T0).unwrap();
+    assert!(legacy.put_input("queued", "in-1", "{}", "2026-01-01T00:00:00.000Z").unwrap());
+    legacy.create(new_record("owner-collides"), T0).unwrap();
+
+    let current_path = dir.join("records-v1.sqlite");
+    let mut current = Records::open(&current_path).unwrap();
+    // Discovery re-listed the Buddy conversation under its session id, and the deleted one too.
+    current.create(discovered("buddy-s", "buddy-s"), T0 + 5).unwrap();
+    current.create(discovered("gone", "gone-s1"), T0 + 5).unwrap();
+    current.create(discovered("unrelated", "unrelated-s"), T0 + 5).unwrap();
+    current.create(new_record("owner-collides"), T0 + 5).unwrap();
+    current.set_done("owner-collides", true, T0 + 6).unwrap();
+    (legacy_path, legacy, current_path, current)
+}
+
+#[test]
+fn legacy_records_import_once_with_done_kinds_and_discovered_duplicates_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    // `_legacy` stays open: its writes sit in the WAL, so the import must read a clone of both.
+    let (legacy_path, _legacy, current_path, mut current) = legacy_and_current(dir.path());
+    let before = bytes_of(&legacy_path);
+    assert!(before.1.is_some(), "the legacy writes are in its WAL");
+
+    let LegacyImport::Imported(counts) = current.import_legacy(&current_path, &legacy_path).unwrap() else {
+        panic!("first boot imports");
+    };
+    assert_eq!((counts.records, counts.folded, counts.inputs), (4, 2, 1));
+    assert_eq!(counts.kept_existing, vec!["owner-collides".to_string()]);
+    assert!(counts.rejected.is_empty());
+    assert!(counts.backup.exists() && counts.backup.to_string_lossy().contains("records-v1.pre-legacy-import-"));
+    let backup = Records::open(&counts.backup).unwrap();
+    assert_eq!(backup.list_summaries().unwrap().len(), 4, "the pre-import copy holds the store as it was");
+
+    let summaries = current.list_summaries().unwrap();
+    let by_id = |id: &str| summaries.iter().find(|s| s.conversation_id == id);
+    assert!(by_id("done-chat").unwrap().done, "a legacy done record is listed done");
+    assert_eq!(by_id("buddy-conv").unwrap().kind, buddy_kind(), "the legacy Buddy kind survives");
+    assert!(by_id("buddy-s").is_none(), "the discovered duplicate is folded into the legacy id");
+    assert_eq!(current.find_by_session(Provider::Codex, "buddy-s").unwrap().unwrap().conversation_id, "buddy-conv");
+    assert_eq!(by_id("gone").unwrap().status, RecordStatus::Deleted, "a deletion is not resurrected");
+    assert_eq!(by_id("gone").unwrap().provenance, Provenance::User);
+    assert!(by_id("unrelated").is_some(), "a discovered record no legacy record claims stays");
+    assert!(by_id("owner-collides").unwrap().done, "an owner-made record keeps its id over a legacy one");
+    assert_eq!(current.list_inputs("queued").unwrap().len(), 1, "queued owner messages come along");
+    assert_eq!(bytes_of(&legacy_path), before, "the legacy file is never written");
+    assert!(!dir.path().join("records-v1.legacy-import").exists(), "the scratch clone is removed");
+
+    // Second boot: a no-op, no second copy, even with a new discovered duplicate around.
+    current.create(discovered("late", "late-s"), T0 + 9).unwrap();
+    assert_eq!(current.import_legacy(&current_path, &legacy_path).unwrap(), LegacyImport::AlreadyImported);
+    drop(current);
+    let mut reopened = Records::open(&current_path).unwrap();
+    assert_eq!(reopened.import_legacy(&current_path, &legacy_path).unwrap(), LegacyImport::AlreadyImported);
+    assert_eq!(reopened.list_summaries().unwrap().len(), summaries.len() + 1);
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name().to_string_lossy().into_owned();
+            name.contains("pre-legacy-import") && name.ends_with(".sqlite")
+        })
+        .count();
+    assert_eq!(copies, 1, "one pre-import copy");
+    assert_eq!(bytes_of(&legacy_path), before);
+}
+
+#[test]
+fn an_absent_legacy_file_imports_nothing_and_a_foreign_schema_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let current_path = dir.path().join("records-v1.sqlite");
+    let mut current = Records::open(&current_path).unwrap();
+    let legacy_path = dir.path().join("conversation-records.sqlite");
+    assert_eq!(current.import_legacy(&current_path, &legacy_path).unwrap(), LegacyImport::Absent);
+
+    let foreign = Connection::open(&legacy_path).unwrap();
+    foreign
+        .execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL); INSERT INTO meta VALUES ('records_schema', 9);")
+        .unwrap();
+    drop(foreign);
+    assert!(matches!(current.import_legacy(&current_path, &legacy_path), Err(RecordsError::Schema(_, 9))));
+    let meta: i64 = Connection::open(&current_path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM meta WHERE key = 'legacy_records_imported'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(meta, 0, "a failed import is retried next boot");
+    assert!(matches!(current.import_legacy(&current_path, &legacy_path), Err(RecordsError::Schema(_, 9))));
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("pre-legacy-import"))
+        .count();
+    assert_eq!(copies, 0, "a failed import leaves no pre-import copy behind, boot after boot");
 }
