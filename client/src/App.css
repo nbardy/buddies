@@ -27,6 +27,7 @@ body {
 }
 
 .main-content {
+  --top-bar-clearance: 56px; /* .top-bar's right offset + the gear's width + a gap */
   flex: 1;
   overflow: hidden;
   position: relative;

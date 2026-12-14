@@ -220,7 +220,7 @@ export function UsagePanel({ onClose }: Props) {
             <>
               {/* Provider toggle */}
               <div className="usage-tab-row ui-card">
-                {(['all', ...providerTabs] as ProviderTab[]).map((t) => (
+                {providerTabs.map((t) => (
                   <button
                     key={t}
                     type="button"

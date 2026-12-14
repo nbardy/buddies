@@ -444,3 +444,6 @@
   display: block;
   font-size: var(--fs-2);
 }
+
+/* Fix-guard: summary name and meta ran together ("...mergeDisabled · 20 * * * *"). */
+.buddy-work-disclosure > summary > span { margin-inline-start: var(--sp-5); color: var(--text-muted); }

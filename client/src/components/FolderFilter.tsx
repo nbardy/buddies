@@ -211,7 +211,7 @@ export function FolderFilter({
         {visibleFolders.map(({ folder, matches, matchedFormatted }) => {
           const isSelected = selected.has(folder);
           const isActive = selected.size === 0 || isSelected;
-          const displayText = matchedFormatted ? format(folder) : folder;
+          const displayText = format(folder);
 
           return (
             <button
@@ -221,9 +221,9 @@ export function FolderFilter({
               onClick={() => onToggle(folder)}
               title={folder}
             >
-              {isSearching && matches.length > 0
+              {isSearching && matches.length > 0 && matchedFormatted
                 ? renderHighlighted(displayText, matches)
-                : format(folder)}
+                : displayText}
             </button>
           );
         })}

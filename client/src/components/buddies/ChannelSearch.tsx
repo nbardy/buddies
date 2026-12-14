@@ -163,7 +163,7 @@ export function ChannelSearch({
                       <span className="search-view__head">
                         <span className="search-view__kind search-view__kind--buddy">Channel</span>
                         <span className="search-view__title ui-truncate">
-                          {channelNames.get(channel.id) ?? '#channel'}
+                          {channelNames.get(channel.id) ?? 'Channel'}
                         </span>
                       </span>
                     </Link>
@@ -178,7 +178,8 @@ export function ChannelSearch({
                     >
                       <span className="search-view__head">
                         <span className="search-view__kind search-view__kind--chat">
-                          {channelNames.get(post.channelId) ?? '#channel'}
+                          {channelNames.get(post.channelId) ??
+                            (post.channelId.startsWith('tc_') ? 'Task discussion' : 'Channel')}
                         </span>
                         <span className="search-view__title ui-truncate">
                           {authorName(post.author, buddyNames)}
