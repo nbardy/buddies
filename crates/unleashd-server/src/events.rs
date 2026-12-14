@@ -37,7 +37,7 @@ impl ChannelThreads {
     }
 }
 
-/// Outbound server → client WS protocol v4 frames.
+/// Outbound server → client WS protocol v4 frames that every socket receives.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
@@ -70,9 +70,11 @@ pub enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    Error {
-        message: String,
-    },
+    // No `error` variant: `error` is the per-socket protocol-error reply (`ws::protocol_error`).
+    // Fix-guard: the port broadcast it for every failed turn, and every client's `handleError`
+    // rejected ALL its in-flight sends with another conversation's failure text. A turn's end is
+    // `message_complete` plus its `attempt` patch and system message. Guard:
+    // conversations::tests::a_failed_turn_is_a_scoped_attempt_not_a_broadcast_error.
     BuddyArchived {
         #[serde(rename = "buddyId")]
         buddy_id: String,

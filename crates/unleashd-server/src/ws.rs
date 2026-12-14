@@ -4,7 +4,7 @@
 //! that parses `ClientMessage` and answers correlated commands with one `ack`.
 
 use crate::conversations::{CommandError, CommandReply, ConfigPatch, CreateConversation};
-use crate::events::{PROTOCOL_MISMATCH_CLOSE_CODE, PROTOCOL_VERSION, ServerFrame};
+use crate::events::{PROTOCOL_MISMATCH_CLOSE_CODE, PROTOCOL_VERSION};
 use crate::state::AppState;
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -125,8 +125,10 @@ fn rejected(command_id: &str, conversation_id: Option<&str>, error: &CommandErro
     ack(command_id, json!({ "t": "rejected", "conversationId": conversation_id, "error": error }))
 }
 
+/// `ErrorMessageSchema`: a malformed frame from THIS socket. It goes to this socket only (the
+/// client rejects its pending sends on it), so it is not a bus `ServerFrame`.
 fn protocol_error(message: String) -> String {
-    serde_json::to_string(&ServerFrame::Error { message }).unwrap_or_default()
+    json!({ "type": "error", "message": message }).to_string()
 }
 
 /// The correlation of a command: (commandId, conversationId), read before full parsing so an

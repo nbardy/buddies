@@ -13,6 +13,7 @@ pub mod buddies_routes;
 pub mod buddies_runner;
 pub mod catalog;
 pub mod config;
+pub mod content;
 pub mod context_meter;
 pub mod conversations;
 pub mod error;
