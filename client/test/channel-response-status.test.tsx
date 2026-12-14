@@ -59,7 +59,10 @@ test('a Buddy with many waiting posts is named once, with the count', () => {
     startedAt: '',
     state,
     ...(state === 'queued'
-      ? { waiting: { kind: 'conversation_busy' as const }, reach: { kind: 'turn_not_live' as const } }
+      ? {
+          waiting: { kind: 'conversation_busy' as const },
+          reach: { kind: 'turn_not_live' as const },
+        }
       : {}),
   });
   const rows = [
