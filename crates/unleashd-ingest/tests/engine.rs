@@ -235,8 +235,12 @@ fn a_rollout_compressed_in_place_is_read_and_stays_one_session() {
     let row = |kind: &str, payload: serde_json::Value| {
         format!("{}\n", json!({ "timestamp": "2026-09-10T07:00:00.000Z", "type": kind, "payload": payload }))
     };
-    let text = row("session_meta", json!({ "id": id, "cwd": "/w" }))
-        + &row("response_item", json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hello zst" }] }));
+    let user = |text: &str| {
+        row("response_item", json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] }))
+    };
+    let head = row("session_meta", json!({ "id": id, "cwd": "/w" })) + &user("hello zst");
+    let tail = user("second frame");
+    let text = head.clone() + &tail;
     let plain = dir.path().join(format!("codex/2026/09/10/rollout-2026-09-10T07-00-00-{id}.jsonl"));
     write(&plain, &text);
     let codex = vec![Root { format: Format::Codex, path: dir.path().join("codex").to_string_lossy().into_owned() }];
@@ -245,15 +249,19 @@ fn a_rollout_compressed_in_place_is_read_and_stays_one_session() {
     engine.scan(&mut |_| {});
 
     let zst = plain.with_extension("jsonl.zst");
-    let packed = ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+    // Two data frames with a skippable frame between them: a decoder that stops after the first
+    // frame (ruzstd's StreamingDecoder) loses "second frame".
+    let frame = |t: &str| ruzstd::encoding::compress_to_vec(t.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+    let skippable = [0x50u8, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+    let packed = [frame(&head), skippable.to_vec(), frame(&tail)].concat();
     std::fs::write(&zst, packed).unwrap();
     std::fs::remove_file(&plain).unwrap();
     engine.changed([plain.clone(), zst.clone()].into(), &mut |_| {});
 
     let reader = Reader::open(&db).unwrap();
     let (_, rows, _) = reader.list_sessions(0).unwrap();
-    assert_eq!(rows.iter().map(|r| (r.session_id.as_str(), r.message_count)).collect::<Vec<_>>(), [(id, 1)]);
-    assert_eq!(contents(&reader.messages(id, -1, 10).unwrap()), ["hello zst"]);
+    assert_eq!(rows.iter().map(|r| (r.session_id.as_str(), r.message_count)).collect::<Vec<_>>(), [(id, 2)]);
+    assert_eq!(contents(&reader.messages(id, -1, 10).unwrap()), ["hello zst", "second frame"]);
 
     // A cold scan of a root holding only the compressed file finds it too.
     let db2 = dir.path().join("z2.sqlite");
