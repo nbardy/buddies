@@ -7,7 +7,7 @@ use common::*;
 use serde_json::{Value, json};
 use std::path::Path;
 use unleashd_ingest::engine::Engine;
-use unleashd_ingest::model::{Format, Root, UsageGroupBy, UsageKey, UsageQuery};
+use unleashd_ingest::model::{Format, Provider, Root, UsageGroupBy, UsageKey, UsageQuery};
 use unleashd_ingest::store::Reader;
 
 const T0: f64 = 1_788_000_000_000.0; // 2026-08-29T10:40:00Z
