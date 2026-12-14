@@ -73,6 +73,8 @@ test('Codex picker shows the latest version of each family, including minor rele
   );
   assert.match(html, /GPT-6\.2 Sol/);
   assert.doesNotMatch(html, /GPT-6\.1 Sol|GPT-6 Sol|GPT-5\.6 Sol|GPT-6 Astra/);
+  assert.match(html, /GPT-6\.3 Astra/);
+  // The provider default stays listed (and selected) even when a newer family member exists.
   assert.match(html, /GPT-6\.2 Astra/);
   assert.match(html, /GPT-6 Luna/);
   const selectedAstra = html.match(/<input[^>]*value="explicit:gpt-6\.2-astra"[^>]*>/)?.[0] ?? '';
@@ -93,7 +95,7 @@ test('Codex picker shows the latest version of each family, including minor rele
   )!.choices;
   assert.deepEqual(
     choices.map((choice) => choice.key),
-    ['explicit:gpt-6.2-astra', 'explicit:gpt-6-luna', 'explicit:gpt-6.10-sol']
+    ['explicit:gpt-6.3-astra', 'explicit:gpt-6-luna', 'explicit:gpt-6.10-sol']
   );
   assert.equal(choices.find((choice) => choice.selected)?.key, 'explicit:gpt-6.10-sol');
 });

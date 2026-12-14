@@ -137,10 +137,14 @@ function modelGroup(
     });
   }
   for (const model of provider?.models ?? []) {
-    // One latest choice per Codex family; retain an explicitly saved older model.
+    // One latest choice per Codex family; retain an explicitly saved older model, and the
+    // provider default. Fix-guard: the catalog added GPT-6.3 Astra while the default stayed
+    // GPT-6.2 Astra, so the default's radio was filtered out and a default-mode chat showed no
+    // selected model (config-picker.test.tsx, "Codex picker shows the latest version...").
     if (
       provider?.id === 'codex' &&
       !latestIds?.has(model.id) &&
+      model.id !== provider.defaultModelId &&
       !(value.model.mode === 'explicit' && value.model.modelId === model.id)
     )
       continue;
