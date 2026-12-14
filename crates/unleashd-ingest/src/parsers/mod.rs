@@ -59,6 +59,8 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     pub fn stem(&self, ext: &str) -> String {
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // A rollout renamed to `.jsonl.zst` keeps the same stem, so it stays the same session.
+        let name = name.strip_suffix(".zst").unwrap_or(name);
         name.strip_suffix(ext).unwrap_or(name).to_string()
     }
     pub fn parent_name(&self) -> String {

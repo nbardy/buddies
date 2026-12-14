@@ -15,9 +15,25 @@ pub const FINGERPRINT_BYTES: u64 = 64;
 /// byte offset just past the line (past its `\n` when terminated). The final unterminated
 /// fragment is offered with `terminated = false`; a writer may be mid-append, so the caller
 /// decides whether it is a record. Stops early when `each` returns `false`.
-pub fn for_each_line(path: &Path, start: u64, mut each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
+pub fn for_each_line(path: &Path, start: u64, each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
     let mut file = File::open(path)?;
+    if is_compressed(path) {
+        // Offsets are positions in the decompressed stream; a compressed source is only ever
+        // read whole (`start` 0), since a zstd file is not appendable.
+        debug_assert_eq!(start, 0);
+        let decoder = ruzstd::decoding::StreamingDecoder::new(file).map_err(io::Error::other)?;
+        return for_each_line_in(decoder, 0, each);
+    }
     file.seek(SeekFrom::Start(start))?;
+    for_each_line_in(file, start, each)
+}
+
+/// A source that is stored zstd-compressed (Codex rolls old rollouts to `.jsonl.zst`).
+pub fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+fn for_each_line_in(mut file: impl Read, start: u64, mut each: impl FnMut(&[u8], u64, bool) -> bool) -> io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
     let mut base = start; // file offset of buf[0]
     let mut chunk = vec![0u8; CHUNK];

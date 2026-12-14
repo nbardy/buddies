@@ -269,7 +269,7 @@ fn finish<F: Fold + Into<FoldState>>(
     let checkpoint = Checkpoint {
         content_version: 1,
         offset: pass.offset,
-        fingerprint: fingerprint(path, pass.offset)?,
+        fingerprint: if crate::lines::is_compressed(path) { Vec::new() } else { fingerprint(path, pass.offset)? },
         hints,
         next_seq,
         next_turn: pass.sink.first_turn + pass.sink.turns.len() as u32,
@@ -327,6 +327,10 @@ fn read_jsonl<F: Fold + Into<FoldState>>(
     prior: Option<(Stamp, Checkpoint)>,
     unwrap: fn(FoldState) -> Option<F>,
 ) -> io::Result<Outcome> {
+    // A compressed source is not appendable: every change is a whole read, with no checkpoint.
+    if crate::lines::is_compressed(path) {
+        return full::<F>(path, ctx, stamp, Hints::default(), FullReason::Document);
+    }
     let reason = match plan(path, &stamp, &prior)? {
         Err(reason) => reason,
         Ok(()) => {
