@@ -7,8 +7,6 @@ pub mod error;
 mod folder_probe;
 pub mod ids;
 pub mod messages;
-#[cfg(feature = "node")]
-pub mod node;
 pub mod pool;
 pub mod posts;
 pub mod runs;

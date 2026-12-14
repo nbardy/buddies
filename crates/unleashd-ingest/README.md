@@ -1,6 +1,6 @@
 # unleashd-ingest
 
-Transcript ingestion (DESIGN.md Part D2) as an in-process Rust addon built with napi-rs. It
+Transcript ingestion (DESIGN.md Part D2), a Rust library the server links. It
 replaces `server/src/adapters` (jsonl.ts, the session cache, the 5 s poller): an FSEvents watcher
 over the provider roots, one incremental parser per provider format, and one SQLite store that
 only this crate writes.
@@ -8,12 +8,12 @@ only this crate writes.
 ## Build and test
 
 ```bash
-cd crates/unleashd-ingest
-pnpm run build          # release: ingest.node + index.d.ts (generated from the Rust types)
-pnpm test               # cargo tests (--no-default-features), the release build, the Node test
+cargo test --manifest-path crates/Cargo.toml -p unleashd-ingest
 ```
 
-`ingest.node` and `crates/target/` are build output. Commit `index.d.ts` when the API changes.
+The napi addon was deleted on 2026-12-14. The records types that reach the client
+(`ConversationKind`, `ConversationConfig`, ...) are generated into `shared/src/generated/wire.ts`
+by `crates/unleashd-wire`; the JS calls below describe the Node-era API.
 
 ## API
 
@@ -69,7 +69,6 @@ re-read whole when their stamp moves.
   POSIX locks are per process: closing that copy's descriptor drops the crate's locks, and it
   may truncate the WAL index the crate has mapped. The parity harness did this and died with
   SIGBUS. Use the crate's API, or the `sqlite3` CLI (another process).
-- Node cannot unload an addon: a Rust change means rebuild, then restart the backend.
 
 ## Where it differs from the TS parsers (on purpose)
 
@@ -103,7 +102,7 @@ await records.setConfig({ conversationId, expectedConfigRevision, config, lastRe
 // {t:'committed'} | {t:'revision_conflict', current} | {t:'tombstoned', current} | {t:'missing'}
 ```
 
-`ConversationRecord` is the Rust-owned stored contract, generated into `index.d.ts`.
+`ConversationRecord` is the Rust-owned stored contract.
 The old JSON file's `version` was not a stored field. Shared Zod schemas still validate
 active input and wire values; Rust validates semantic constraints at the SQLite write.
 The server (`server/src/conversations/config-records.ts`)

@@ -32,6 +32,7 @@
     "remark-math": "^6.0.0",
     "remark-parse": "^11.0.0",
     "remark-rehype": "^11.1.2",
+    "zod": "^3.24.0",
     "zustand": "^5.0.10"
   },
   "devDependencies": {
@@ -41,7 +42,6 @@
     "@types/node": "^22.20.5",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",
-    "@unleashd/buddies-core": "workspace:*",
     "@vitejs/plugin-react": "^5.2.0",
     "compression": "^1.8.1",
     "typescript": "7.0.2",

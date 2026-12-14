@@ -31,8 +31,7 @@ function filesUnder(directory, prefix = '') {
 
 /**
  * What a dependency contributes to the build: its installed location and manifest (the version),
- * and for a workspace package (outside any node_modules) its declared types file, which shared
- * imports types from (`@unleashd/buddies-core`, `@unleashd/ingest`: generated `index.d.ts`).
+ * and for a workspace package (outside any node_modules) its declared types file.
  */
 function dependencyIdentity(sharedRoot, name) {
   let directory;

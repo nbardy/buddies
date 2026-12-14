@@ -1,4 +1,4 @@
-import type { OwnerUnread } from '@unleashd/buddies-core';
+import type { OwnerUnread } from '@unleashd/shared';
 import { useEffect, useRef } from 'react';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 

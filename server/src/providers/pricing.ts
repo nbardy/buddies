@@ -1,5 +1,4 @@
 import type { UnifiedAgentEvent } from '@nbardy/agent-cli';
-import type { UsageGroup } from '@unleashd/ingest';
 import type { Provider as ProviderName } from '@unleashd/shared';
 
 // What provider-counted tokens cost, in one place: the usage panel (http/usage-routes.ts) and an
@@ -42,12 +41,16 @@ export interface Rates {
   readonly cacheWrite1h: number;
 }
 
-/** Tokens of one usage group: `input` is the UNCACHED part (the crate splits cached input out);
- * `cacheWrite1H` is the part of `cacheWrite` written at the 1-hour tier. */
-export type Tokens = Pick<
-  UsageGroup,
-  'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cacheWrite1H'
->;
+/** Tokens of one usage group (the ingest crate's `UsageGroup` fields): `input` is the UNCACHED
+ * part (the crate splits cached input out); `cacheWrite1H` is the part of `cacheWrite` written at
+ * the 1-hour tier. */
+export interface Tokens {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1H: number;
+}
 
 const usdOf = (t: Tokens, r: Rates): number =>
   (t.input * r.input +
@@ -83,7 +86,7 @@ const PROVIDER_ESTIMATE: Record<ProviderName, EstimateRates> = {
  * is 0 when none was recorded). */
 export function estimateUsd(
   provider: ProviderName,
-  g: Pick<UsageGroup, 'input' | 'output' | 'cacheRead' | 'cacheWrite'> & { reportedCostUsd: number }
+  g: Omit<Tokens, 'cacheWrite1H'> & { reportedCostUsd: number }
 ): number {
   if (g.reportedCostUsd > 0) return g.reportedCostUsd;
   const r = PROVIDER_ESTIMATE[provider];

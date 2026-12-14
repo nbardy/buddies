@@ -9,8 +9,6 @@ pub mod filewatch;
 pub mod lines;
 pub mod markers;
 pub mod model;
-#[cfg(feature = "node")]
-pub mod node;
 pub mod parsers;
 pub mod paths;
 pub mod read;

@@ -95,8 +95,8 @@ If you want exactly three tests:
   assesses each new executable on first exec, serially machine-wide. Liveness waits are budgets,
   not measurements; size them for a loaded machine.
 - `TSX_DISABLE_CACHE=1 pnpm test:server` measures cold TypeScript transforms. This does
-  not evict OS caches, reinstall dependencies, or force an addon rebuild. `pnpm run bootstrap`
-  prepares a worktree first; addons rebuild only when their own input key misses.
+  not evict OS caches or reinstall dependencies. `pnpm run bootstrap` prepares a worktree
+  first.
 
 Measurements and failure controls: [2026-10-08 speed evidence](../agent_notes/2026-10-08_test-feedback-speed/README.md).
 The 40× message race experiment remains separate evidence when changing that race path; a

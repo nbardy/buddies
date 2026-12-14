@@ -27,9 +27,14 @@ export * from './config-mapping.js';
 export { bodyText } from './content-schema.js';
 export * from './conversation.js';
 export * from './conversation-config.js';
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// The Rust wire types (crates/unleashd-wire). `Provider` stays the catalog's (its order is the
+// pickers' order); provider-catalog.ts checks the two name the same providers.
+export * from './generated/wire.js';
 export * from './legacy-content.js';
 export * from './model-catalog.js';
 export * from './provider-catalog.js';
+export { type Provider, ProviderSchema } from './provider-catalog.js';
 export * from './tool-content.js';
 export * from './turn-attempt.js';
 export { unreachable } from './unreachable.js';

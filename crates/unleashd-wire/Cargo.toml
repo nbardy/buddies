@@ -1,0 +1,15 @@
+[package]
+name = "unleashd-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Generates shared/src/generated/wire.ts from the Rust wire types (docs/patterns.md#one-type-source).
+# A tool, so its own crate: an edit here never changes a library crate's build inputs.
+[dependencies]
+unleashd-buddies = { path = "../unleashd-buddies" }
+unleashd-ingest = { path = "../unleashd-ingest" }
+unleashd-server = { path = "../unleashd-server" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

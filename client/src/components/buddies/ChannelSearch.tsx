@@ -1,28 +1,26 @@
-import { bodyText } from '@unleashd/shared';
+import { SearchResultsSchema, bodyText } from '@unleashd/shared';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { resource, usePolledFetch } from '../../hooks/usePolledFetch';
+import { checkWire, resource, usePolledFetch } from '../../hooks/usePolledFetch';
 import { BuddyApiError, buddyApi } from './api';
 import { authorName, channelPostBody } from './channel-data';
 import { channelLinkPath, postLink } from './channel-link';
 import { SearchExcerpt } from './SearchExcerpt';
 import { searchTerms } from './search-excerpt';
-import type { Channel, Post } from './types';
+import type { Post } from './types';
 import '../../views/search/SearchView.css';
 
 const MIN_QUERY_LENGTH = 2;
 const RESULT_LIMIT = 50;
 
-/** GET .../search: the channels the words name (above the posts) and the newest matching posts. */
-interface SearchResults {
-  channels: readonly Channel[];
-  posts: readonly Post[];
-}
-
 function searchResource(workspaceId: string, query: string) {
   const params = new URLSearchParams({ q: query, limit: String(RESULT_LIMIT) });
   const url = `/api/buddies/workspaces/${encodeURIComponent(workspaceId)}/search?${params}`;
-  return resource<SearchResults>(url, (signal) => buddyApi<SearchResults>(url, { signal }));
+  // GET .../search: the channels the words name (above the posts) and the newest matching posts.
+  // buddyApi, not a bare fetch: a 400's text is the answer (`rejection`).
+  return resource(url, async (signal) =>
+    checkWire(url, SearchResultsSchema, await buddyApi<unknown>(url, { signal }))
+  );
 }
 
 /** The server rejects a malformed or unknown-author search with a 400 whose text is for the owner

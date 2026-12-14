@@ -28,9 +28,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind, ChannelRef, Cursor,
-    DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput, PostKind, PostPage, PostQuery, Responding,
-    Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges, TaskQuery, TaskStatus, TaskWrite,
+    Actor, AnswerInput, Buddy, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
+    ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput,
+    PostKind, PostPage, PostQuery, Responding, Run, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery,
+    Setting, TaskChanges, TaskCount, TaskDetail, TaskQuery, TaskStatus, TaskSummary, TaskWrite, ThreadStat, Workspace,
     WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
@@ -87,6 +88,120 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/{buddyId}/schedules/{scheduleId}/run", post(schedule_run))
 }
 
+// ---- read envelopes ---------------------------------------------------------------------------
+
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// The owner API's read envelopes, typed here instead of `json!` so crates/unleashd-wire emits them
+// into shared/src/generated/wire.ts: the client and the e2e contract read these definitions, not
+// hand-written copies (client/src/components/buddies/types.ts declared them until 2026-12-14).
+
+/// GET /api/buddies/overview: one entry per workspace, archived Buddies included. `taskCounts`
+/// names only Buddies with unfinished top-level tasks.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRoster {
+    #[serde(flatten)]
+    pub workspace: Workspace,
+    pub buddies: Vec<Buddy>,
+    pub task_counts: Vec<TaskCount>,
+}
+
+/// GET /api/buddies/:buddyId. Tasks are summaries and runs carry no `outcome`
+/// (GET /api/buddies/runs/:id has it).
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BuddyDetail {
+    pub buddy: Buddy,
+    pub tasks: Vec<TaskSummary>,
+    pub schedules: Vec<Schedule>,
+    pub runs: Vec<Run>,
+}
+
+/// GET /api/buddies/tasks/:taskId: the crate's `TaskDetail` (comments are the task channel's
+/// posts, newest first) plus the task's runs.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetailResponse {
+    #[serde(flatten)]
+    pub detail: TaskDetail,
+    pub runs: Vec<Run>,
+}
+
+/// GET /api/buddies/channels/:channelId/posts: top-level posts, each root's reply stats beside.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPage {
+    #[serde(flatten)]
+    pub page: PostPage,
+    pub threads: Vec<ThreadStat>,
+}
+
+/// GET /api/buddies/posts/:postId/thread: replies newest first.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPage {
+    pub root: Post,
+    #[serde(flatten)]
+    pub page: PostPage,
+}
+
+/// GET /api/buddies/:buddyId/direct/chain: the DM's conversations, oldest first.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectChain {
+    pub buddy_id: String,
+    pub generations: Vec<String>,
+}
+
+/// GET /api/buddies/channels/:channelId/responding: one channel delivery, with the same waiting
+/// reason the claim gate reports.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelResponse {
+    pub channel_id: String,
+    pub thread_root_id: String,
+    pub buddy_id: String,
+    pub started_at: String,
+    pub state: ResponseState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<RunWaiting>,
+    /// For a delivery queued behind its Buddy's live turn (`conversation_busy`): what reaches
+    /// that turn. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<LiveReach>,
+}
+
+/// The Node host also reported `background` (the model idle while its own jobs ran); this host has
+/// no activity hooks, so that state was deleted from the wire (2026-12-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseState {
+    Replying,
+    Queued,
+}
+
+// Pattern: sum-types (docs/patterns.md#sum-types)
+/// What reaches the live turn a queued owner post waits behind. task_01a11af2 (owner,
+/// 2026-10-08): "we should never see waiting unless it's at the 5 worker max." Each case is one
+/// cause: `buddy_tool_only` (the harness has no per-turn hook; it lands at a Buddy tool call),
+/// `model_pick` (the owner's pick needs its own turn), `turn_not_live` (no live turn here). The
+/// Node-only `next_step` and `spawned_before_live_delivery` reaches were deleted (2026-12-14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LiveReach {
+    BuddyToolOnly { harness: String },
+    ModelPick,
+    TurnNotLive,
+}
+
+/// GET /api/buddies/workspaces/:workspaceId/search.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResults {
+    pub channels: Vec<Channel>,
+    pub posts: Vec<Post>,
+}
+
 // ---- plumbing --------------------------------------------------------------------------------
 
 fn reply<T: Serialize>(status: StatusCode, value: T) -> ApiResult<Response> {
@@ -99,15 +214,6 @@ fn ok<T: Serialize>(value: T) -> ApiResult<Response> {
 
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::bad_request(message)
-}
-
-/// `value` as a JSON object with `extra`'s fields added (the TS `{ ...value, extra }`).
-fn merged<T: Serialize>(value: &T, extra: Value) -> ApiResult<Value> {
-    let mut base = serde_json::to_value(value)?;
-    if let (Some(fields), Value::Object(more)) = (base.as_object_mut(), extra) {
-        fields.extend(more);
-    }
-    Ok(base)
 }
 
 /// A JSON body; an empty one reads as `{}` (the TS `req.body ?? {}`). Bad input is a 400.
@@ -318,12 +424,17 @@ async fn unread(State(s): State<AppState>) -> ApiResult<Response> {
 async fn overview(State(s): State<AppState>) -> ApiResult<Response> {
     let rows = s
         .buddies_read(|st| {
-            let rows = st.list_workspaces()?.into_iter().map(|w| Ok((st.list_buddies(&w.id)?, st.task_counts(&w.id)?, w)));
+            let rows = st.list_workspaces()?.into_iter().map(|workspace| {
+                Ok(WorkspaceRoster {
+                    buddies: st.list_buddies(&workspace.id)?,
+                    task_counts: st.task_counts(&workspace.id)?,
+                    workspace,
+                })
+            });
             rows.collect::<CoreResult<Vec<_>>>()
         })
         .await?;
-    let out = rows.iter().map(|(buddies, counts, w)| merged(w, json!({ "buddies": buddies, "taskCounts": counts })));
-    ok(out.collect::<ApiResult<Vec<_>>>()?)
+    ok(rows)
 }
 
 /// κ for "New workspace": the real path, so `~/x`, `/x/` and a symlink find the one workspace.
@@ -457,7 +568,7 @@ async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<R
     // Fix-guard: this page read 440 KB of full tasks + 40 KB of run outcomes it never shows
     // (132 KB gz, 1.7 s). Tasks are summaries; a run's outcome is GET /api/buddies/runs/:id.
     let runs: Vec<_> = runs.into_iter().map(|run| Run { outcome: None, ..run }).collect();
-    ok(json!({ "buddy": buddy, "tasks": tasks, "schedules": schedules, "runs": runs }))
+    ok(BuddyDetail { buddy, tasks, schedules, runs })
 }
 
 async fn update_buddy(s: &AppState, buddy_id: String, changes: BuddyChanges, key: String) -> ApiResult<Response> {
@@ -504,7 +615,7 @@ async fn direct_open(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult
 
 async fn direct_chain(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
     let generations = channels::dm_chain(&s, &buddy_id).await?;
-    ok(json!({ "buddyId": buddy_id, "generations": generations }))
+    ok(DirectChain { buddy_id, generations })
 }
 
 /// `key` is accepted, not used: each call opens a chat (buddyWrite stamps every body with one).
@@ -606,7 +717,7 @@ async fn task_get(State(s): State<AppState>, Path(task_id): Id) -> ApiResult<Res
             Ok((detail, st.list_runs(RunQuery::Task { task_id }, 20)?))
         })
         .await?;
-    ok(merged(&detail, json!({ "runs": runs }))?)
+    ok(TaskDetailResponse { detail, runs })
 }
 
 async fn task_posts(State(s): State<AppState>, Path(task_id): Id, Query(q): Q) -> ApiResult<Response> {
@@ -748,9 +859,10 @@ fn listed(st: &Store, workspace_id: &str) -> CoreResult<Vec<Channel>> {
 async fn search(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let text = trimmed("q", q.get("q").map_or("", String::as_str), usize::MAX)?;
     let words = text.clone();
-    let (posts, channels) =
-        s.buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?))).await?;
-    ok(json!({ "channels": channels_named(channels, &words), "posts": posts }))
+    let (posts, channels) = s
+        .buddies_read(move |st| Ok((st.search_posts(&OWNER, &id, &SearchQuery::text(&text), None, 50)?.posts, listed(st, &id)?)))
+        .await?;
+    ok(SearchResults { channels: channels_named(channels, &words), posts })
 }
 
 async fn channels_list(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
@@ -808,7 +920,7 @@ async fn channel_posts(State(s): State<AppState>, Path(channel_id): Id, Query(q)
             Ok((page, threads))
         })
         .await?;
-    ok(merged(&page, json!({ "threads": threads }))?)
+    ok(ChannelPage { page, threads })
 }
 
 // Fix-guard: no seats (request storm 2026-10-23). Guard: "thread route carries no seats".
@@ -821,7 +933,7 @@ async fn thread(State(s): State<AppState>, Path(post_id): Id, Query(q): Q) -> Ap
             Ok((root, page))
         })
         .await?;
-    ok(merged(&page, json!({ "root": root }))?)
+    ok(ThreadPage { root, page })
 }
 
 /// `?roots=a,b`: the composers' model chips for up to 50 threads in one request.
@@ -845,15 +957,20 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
     let rows: Vec<Responding> = s.buddies_read(move |st| st.responding(&id)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
-        let state = if r.running { "replying" } else { "queued" };
-        let mut row = json!({ "channelId": channel_id, "threadRootId": r.thread_root_id, "buddyId": r.buddy_id, "startedAt": r.started_at, "state": state });
-        if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
-            row["reach"] = reach_of(&s, r, &rows).await;
-        }
-        if let Some(waiting) = &r.waiting {
-            row["waiting"] = json!(waiting);
-        }
-        out.push(row);
+        let reach = if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
+            Some(reach_of(&s, r, &rows).await)
+        } else {
+            None
+        };
+        out.push(ChannelResponse {
+            channel_id: channel_id.clone(),
+            thread_root_id: r.thread_root_id.clone(),
+            buddy_id: r.buddy_id.clone(),
+            started_at: r.started_at.clone(),
+            state: if r.running { ResponseState::Replying } else { ResponseState::Queued },
+            waiting: r.waiting.clone(),
+            reach,
+        });
     }
     ok(out)
 }
@@ -865,9 +982,9 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
 /// queued post lost its explanation (task_01a11af2).
 /// As Node `reachOf` did, the queued delivery's own seat is asked first, then any running seat of
 /// the same Buddy and thread (a second seat of one thread).
-async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> Value {
+async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> LiveReach {
     if queued.picked {
-        return json!({ "kind": "model_pick" });
+        return LiveReach::ModelPick;
     }
     // Collected before any await: a borrowing iterator chain held across it is not Send (axum).
     let mut seats: Vec<String> = queued.conversation_id.iter().cloned().collect();
@@ -879,11 +996,11 @@ async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> Val
     for id in &seats {
         if s.grants.is_live(id) {
             if let Some(harness) = s.conversations.harness_of(id).await {
-                return json!({ "kind": "buddy_tool_only", "harness": harness });
+                return LiveReach::BuddyToolOnly { harness };
             }
         }
     }
-    json!({ "kind": "turn_not_live" })
+    LiveReach::TurnNotLive
 }
 
 // ---- posts -----------------------------------------------------------------------------------
@@ -1229,7 +1346,7 @@ mod tests {
         };
         let queued = row(None, false, false);
         let seat = row(Some(&live), true, false);
-        assert_eq!(reach_of(&state, &queued, &[seat.clone()]).await, json!({ "kind": "turn_not_live" }));
+        assert_eq!(reach_of(&state, &queued, &[seat.clone()]).await, LiveReach::TurnNotLive);
         state.grants.issue(TurnGrantRole::Buddy {
             buddy_id: "b".into(),
             workspace_id: "w".into(),
@@ -1239,8 +1356,8 @@ mod tests {
         });
         // The queued row is unbound; the running seat of the same thread holds the live turn.
         let rows = [queued.clone(), seat];
-        assert_eq!(reach_of(&state, &queued, &rows).await, json!({ "kind": "buddy_tool_only", "harness": "claude" }));
-        assert_eq!(reach_of(&state, &row(Some(&live), false, true), &rows).await, json!({ "kind": "model_pick" }));
+        assert_eq!(reach_of(&state, &queued, &rows).await, LiveReach::BuddyToolOnly { harness: "claude".into() });
+        assert_eq!(reach_of(&state, &row(Some(&live), false, true), &rows).await, LiveReach::ModelPick);
     }
 
     // Guard: the Builder with no workspace opens on the install checkout (UNLEASHD_CHECKOUT_ROOT),

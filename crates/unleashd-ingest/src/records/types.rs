@@ -1,7 +1,7 @@
 //! Pattern: one-type-source (docs/patterns.md#one-type-source)
 //!
-//! The conversation record is typed here and napi generates `index.d.ts`. Shared Zod schemas
-//! describe live input/wire values, not a second stored-record shape. Field names,
+//! The conversation record is typed here; crates/unleashd-wire generates the TS wire types
+//! (shared/src/generated/wire.ts) from these definitions. Field names,
 //! discriminants and literals stay aligned so app inputs cross without translation.
 //!
 //! Pattern: sum-types (docs/patterns.md#sum-types) — every Zod union is a Rust enum here:
@@ -17,12 +17,10 @@ use crate::model::{Provider, WorkerRole};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
-// Doc comments are not forwarded through the macro: napi's typegen prints a forwarded `#[doc]`
-// as `r" …` in index.d.ts. Document these enums with `//` comments at the call site.
+// Document these enums with `//` comments at the call site (the macro forwards no `#[doc]`).
 macro_rules! snake_enum {
     ($name:ident { $($variant:ident = $s:literal),+ $(,)? }) => {
-        #[cfg_attr(feature = "node", napi_derive::napi(string_enum = "snake_case"))]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
         pub enum $name { $(#[serde(rename = $s)] $variant),+ }
 
         impl $name {
@@ -49,16 +47,14 @@ fn nullish<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     Option::<T>::deserialize(d).map(Some)
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "mode", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ModelSelection {
     Default,
     Explicit { model_id: String },
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "mode", discriminant_case = "lowercase"))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ReasoningSelection {
     Default,
@@ -66,8 +62,7 @@ pub enum ReasoningSelection {
     Explicit { effort: String },
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationConfig {
     pub provider: Provider,
@@ -75,8 +70,7 @@ pub struct ConversationConfig {
     pub reasoning: ReasoningSelection,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolvedExecutionConfig {
     pub provider: Provider,
@@ -86,8 +80,7 @@ pub struct ResolvedExecutionConfig {
 }
 
 /// Provider-counted tokens of the latest request on one session (`ProviderTurnUsageSchema`).
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderTurnUsage {
     pub context_tokens: i64,
@@ -102,8 +95,7 @@ pub struct ProviderTurnUsage {
     pub observed_at: String,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionBinding {
     pub provider: Provider,
@@ -121,8 +113,7 @@ impl SessionBinding {
 }
 
 /// `BuddyKnowledgeScopeSchema` (strict objects).
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "kind", discriminant_case = "snake_case"))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum KnowledgeScope {
     OwnerThread { conversation_id: String },
@@ -130,32 +121,36 @@ pub enum KnowledgeScope {
     Workspace { workspace_id: String },
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BuddyContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knowledge_scope: Option<KnowledgeScope>,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub coordination_run_id: Option<Option<String>>,
     pub buddy_id: String,
     pub workspace_id: String,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub buddy_project_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub legacy_work_item_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub automation_run_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub delegated_by_buddy_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullish", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("nullable" = true))]
     pub parent_buddy_conversation_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_buddy_operations: Option<Vec<String>>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationBranch {
     pub source_conversation_id: String,
@@ -168,8 +163,7 @@ pub struct ConversationBranch {
     pub launches: Option<BTreeMap<String, String>>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationCreation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,16 +189,23 @@ pub struct ConversationCreation {
 }
 
 /// `ConversationKind`: what the thread is, fixed at creation. The worker ids and role are
-/// nullable (never absent), so they serialize as `null` — `use_nullable` makes napi do the
-/// same (without it `None` crosses as an absent key).
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "lowercase", use_nullable = true))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// nullable (never absent), so they serialize as `null`. `extend("nullable")` tells the wire
+/// generator (crates/unleashd-wire) that this null is the contract, not a forgotten
+/// `skip_serializing_if`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "t", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ConversationKind {
     Chat,
     Buddy { context: BuddyContext, visibility: BuddyVisibility },
     Builder,
-    Worker { swarm_id: Option<String>, worker_id: Option<String>, role: Option<WorkerRole> },
+    Worker {
+        #[schemars(extend("nullable" = true))]
+        swarm_id: Option<String>,
+        #[schemars(extend("nullable" = true))]
+        worker_id: Option<String>,
+        #[schemars(extend("nullable" = true))]
+        role: Option<WorkerRole>,
+    },
 }
 
 impl ConversationKind {
@@ -221,8 +222,7 @@ impl ConversationKind {
 
 /// One durable conversation record. `version` is not a field: every stored record is version 2
 /// (T09's `kind`); v1 files were migrated by the one-time import, deleted after the 2026-09-27 swap (last at 03fc931).
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationRecord {
     pub conversation_id: String,
@@ -273,7 +273,6 @@ pub fn unique_bindings<'a>(bindings: impl Iterator<Item = &'a SessionBinding>) -
 }
 
 /// A (provider, session id) key.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionKey {
     pub provider: Provider,
@@ -282,7 +281,6 @@ pub struct SessionKey {
 
 /// The startup list row: what hydration joins against ingest's session rows. The full record is
 /// one `get` away.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSummary {
     pub title: Option<String>,
@@ -304,7 +302,6 @@ pub struct RecordSummary {
 }
 
 /// `create`'s input: a record at revision 0, stamped by the store.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRecord {
     pub conversation_id: String,
@@ -318,7 +315,6 @@ pub struct NewRecord {
     pub provenance: Provenance,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "snake_case"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateOutcome {
     Created {
@@ -331,7 +327,6 @@ pub enum CreateOutcome {
 }
 
 /// `set_config`: compare-and-set on `configRevision`.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetConfig {
     pub conversation_id: String,
@@ -342,7 +337,6 @@ pub struct SetConfig {
     pub provenance: Option<Provenance>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "snake_case"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetConfigOutcome {
     /// Written at `expected + 1`; provenance defaults to `user`.
@@ -361,7 +355,6 @@ pub enum SetConfigOutcome {
 
 /// One owner message that has been sent and has not finished its turn (`conversation_input`).
 /// `body` is the server's JSON, opaque here.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationInput {
     pub id: String,

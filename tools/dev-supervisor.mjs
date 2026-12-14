@@ -69,8 +69,6 @@ export function taskPlan(task, env = process.env) {
   const buildCli = pnpm('--dir', 'vendor/agent-cli-tool', 'build');
   // The native server. Debug for dev (the backend runner rebuilds it when a Rust source is saved,
   // tools/watch-server.mjs); release for `build`, which `pnpm start` and the desktop app run.
-  // The napi addons are not built here: nothing loads them at runtime (they only generate the
-  // committed index.d.ts type files; `pnpm addons` regenerates those).
   const ensureRust = { command: process.execPath, args: ['tools/ensure-rust-server.mjs'] };
   const ensureRustRelease = {
     command: process.execPath,

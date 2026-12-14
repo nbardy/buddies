@@ -3,5 +3,3 @@ packages:
   - "server"
   - "client"
   - "vendor/agent-cli-tool"
-  - "crates/unleashd-buddies"
-  - "crates/unleashd-ingest"

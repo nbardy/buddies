@@ -115,7 +115,6 @@
       "!**/agent_notes",
       "!**/shared/src/generated",
       "!**/crates/target",
-      "!**/crates/*/index.d.ts",
       "!**/client/src/components/buddies/emoji-data.json",
       "!**/server/test/fixtures/tool-contracts/input-schemas.json"
     ]

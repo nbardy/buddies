@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { detailOf, transcriptFamily } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import type { BuddyRowKind } from '../../utils/conversation-row';
-import { type DirectChain, directChainUrl, startNewDirectChat } from './ChannelDm';
+import { directChainResource, startNewDirectChat } from './ChannelDm';
 import { channelLinkPath } from './channel-link';
 import { HarnessPicker } from './HarnessPicker';
 
@@ -26,7 +26,7 @@ export function DmChannelsNotice({
 }) {
   const navigate = useNavigate();
   const seed = detailOf(useAtomValue(transcriptFamily(conversationId)))?.config.config ?? null;
-  const chain = usePolledFetch<DirectChain>(directChainUrl(buddy.buddyId), 15_000);
+  const chain = usePolledFetch(directChainResource(buddy.buddyId), 15_000);
   const generations = chain.data?.generations ?? [];
   if (!generations.includes(conversationId)) return null;
   const dmPath = (id: string) =>

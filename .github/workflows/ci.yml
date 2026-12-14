@@ -9,9 +9,7 @@ on:
 jobs:
   rust:
     # Every crate's tests, including the regression guards in crates/unleashd-server/tests (real
-    # backend processes, a real WebSocket client, SIGKILL adoption, the run lease). `--no-default-features`
-    # drops the napi bindings: the test binaries must link without Node, and the Linux runner has
-    # no Node addon loader to resolve their symbols.
+    # backend processes, a real WebSocket client, SIGKILL adoption, the run lease).
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -24,7 +22,7 @@ jobs:
           workspaces: crates
 
       - name: Test the workspace
-        run: cargo test --workspace --no-default-features
+        run: cargo test --workspace
         working-directory: crates
 
   e2e:
@@ -57,6 +55,11 @@ jobs:
 
       - name: Build the Rust server
         run: cargo build -p unleashd-server
+        working-directory: crates
+
+      # shared/src/generated/wire.ts must match the Rust wire types (crates/unleashd-wire).
+      - name: Wire types are current
+        run: cargo test -p unleashd-wire
         working-directory: crates
 
       - name: Install Chrome

@@ -1,4 +1,4 @@
-import type { RunStatus, WorkerLaunch } from '@unleashd/buddies-core';
+import type { RunStatus, WorkerLaunch } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';

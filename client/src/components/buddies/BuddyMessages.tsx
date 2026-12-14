@@ -1,17 +1,10 @@
+import { ChannelPageSchema, ThreadPageSchema } from '@unleashd/shared';
 import { type ReactNode, useEffect, useState } from 'react';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { buddyWrite, postToBuddyDm } from './api';
 import { actorName } from './BuddyTaskComments';
 import { inboxUrl } from './channel-data';
-import type {
-  Actor,
-  ChannelPage,
-  ChannelUnread,
-  Inbox,
-  Post,
-  ThreadPage,
-  ThreadStat,
-} from './types';
+import type { Actor, ChannelUnread, Inbox, Post, ThreadStat } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
 
 const channelPostsUrl = (channelId: string): string =>
@@ -214,7 +207,7 @@ function PostBody({ post, names }: { post: Post; names: Readonly<Record<string, 
 
 /** A DM thread's replies (oldest first) and the owner's reply form; read only while open. */
 function ThreadReplies({ root, names }: { root: Post; names: Readonly<Record<string, string>> }) {
-  const page = usePolledFetch<ThreadPage>(threadUrl(root.id), 0);
+  const page = usePolledFetch(wire(threadUrl(root.id), ThreadPageSchema), 0);
   return (
     <>
       {page.kind === 'failed' && <Failed error={page.error} />}
@@ -355,7 +348,7 @@ function DirectChannel({
   refreshInbox: () => Promise<void>;
 }) {
   const channelId = direct.channel.id;
-  const page = usePolledFetch<ChannelPage>(channelPostsUrl(channelId), 30_000);
+  const page = usePolledFetch(wire(channelPostsUrl(channelId), ChannelPageSchema), 30_000);
   const newest = page.data?.posts[0]?.id;
   // Seeing the DM reads it through the newest post rendered; a later post stays unread.
   useEffect(() => {

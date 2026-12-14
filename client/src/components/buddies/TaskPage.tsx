@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { BuddyRunList } from './BuddyRunList';
-import { NewTaskForm, TaskEditForm, TaskRows, taskDetailUrl } from './BuddyWork';
+import { NewTaskForm, TaskEditForm, TaskRows, taskDetailResource } from './BuddyWork';
 import { ChannelComposer, type ComposerSubmit } from './ChannelComposer';
 import { ChannelMarkdown } from './ChannelMarkdown';
 import { LeadRow, type RowContext } from './ChannelRows';
@@ -13,7 +13,6 @@ import { channelsHref } from './channels-view';
 import { projectProgress } from './home-view';
 import { CHANNEL_BACKSTOP_MS } from './owner-unread';
 import { TaskProgress } from './TaskProgress';
-import type { TaskDetail } from './types';
 import { isTaskOpen, taskStatusView } from './ui-contract';
 import './ChannelBrowser.css';
 import './TaskPage.css';
@@ -42,7 +41,7 @@ export function TaskPage({
 }) {
   const navigate = useNavigate();
   const availableConversationIds = useAtomValue(listField('idSet'));
-  const detail = usePolledFetch<TaskDetail>(taskDetailUrl(taskId), CHANNEL_BACKSTOP_MS);
+  const detail = usePolledFetch(taskDetailResource(taskId), CHANNEL_BACKSTOP_MS);
   const feed = useChannelFeed(taskPostsFeed(taskId));
   const [replyTo, setReplyTo] = useState<{ rootId: string; channelId: string } | null>(null);
   const href = (id: string) => channelsHref(workspaceId, { kind: 'task', channelId, taskId: id });

@@ -1,6 +1,7 @@
+import { TaskDetailResponseSchema } from '@unleashd/shared';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { buddyWrite } from './api';
 import { BuddyRunList } from './BuddyRunList';
 import { BuddyTaskCommentForm, BuddyTaskCommentList } from './BuddyTaskComments';
@@ -12,6 +13,9 @@ import { ActionError, useBuddyAction } from './useBuddyAction';
 
 export const taskDetailUrl = (taskId: string): string =>
   `/api/buddies/tasks/${encodeURIComponent(taskId)}`;
+/** GET /api/buddies/tasks/:taskId, checked against the generated `TaskDetailResponse`. */
+export const taskDetailResource = (taskId: string) =>
+  wire(taskDetailUrl(taskId), TaskDetailResponseSchema);
 
 const STATUSES = Object.keys(TASK_STATUS) as TaskStatus[];
 
@@ -230,7 +234,7 @@ export function BuddyTaskPanel({
   taskId: string;
   names: Readonly<Record<string, string>>;
 }) {
-  const detail = usePolledFetch<TaskDetail>(taskDetailUrl(taskId), 0);
+  const detail = usePolledFetch(taskDetailResource(taskId), 0);
   switch (detail.kind) {
     case 'idle':
     case 'loading':

@@ -1,7 +1,7 @@
 //! Pattern: one-type-source (docs/patterns.md#one-type-source)
 //!
-//! The rows the crate hands to TS. Every type here is also the generated `index.d.ts` type
-//! (napi-rs derives it from these definitions), so this file is the one source of the contract.
+//! The rows the crate reads from transcripts. The enums that reach the client (`Provider`,
+//! `WorkerRole`) are wire types: crates/unleashd-wire generates their TS from these definitions.
 //!
 //! Times are epoch milliseconds (`f64`, what JS `Date.getTime()` returns). A time is `null`
 //! only where the transcript does not record one (Cursor lines carry no timestamps); it is never
@@ -12,9 +12,7 @@ use serde::{Deserialize, Serialize};
 
 macro_rules! str_enum {
     ($name:ident { $($variant:ident = $s:literal),+ $(,)? }) => {
-        // The napi case rule and the literals must agree; the node test reads them back.
-        #[cfg_attr(feature = "node", napi_derive::napi(string_enum = "camelCase"))]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
         pub enum $name { $(#[serde(rename = $s)] $variant),+ }
 
         impl $name {
@@ -44,7 +42,6 @@ str_enum!(WorkerRole { Work = "work", Review = "review", Fix = "fix" });
 str_enum!(TimeFrom { Transcript = "transcript", FileMtime = "fileMtime" });
 
 /// One provider root to ingest. Absent roots are reported by `start`, not guessed.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub format: Format,
@@ -52,7 +49,6 @@ pub struct Root {
 }
 
 /// The working directory of a session and how it was learned.
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "camelCase"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum Cwd {
@@ -77,7 +73,6 @@ impl Cwd {
 }
 
 /// Who a session belongs to, recovered from in-band markers (and Muse's durable creation record).
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "camelCase"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum Identity {
@@ -98,7 +93,6 @@ pub enum Identity {
 
 /// Provider-reported token totals. Claude: summed per request id; Codex: the last cumulative
 /// `token_count`; OpenCode: summed per assistant message. Other providers record none.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: f64,
@@ -126,7 +120,6 @@ pub struct UsageTurn {
 
 /// The latest request's provider-counted context for a session: what the context meter shows.
 /// Never a sum (usage is); the two diverge at every compaction.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextReading {
     /// Claude and OpenCode: input + cache read + cache write; Codex and Muse: input (their cached
@@ -139,7 +132,6 @@ pub struct ContextReading {
 }
 
 /// A compaction the harness recorded with its own marker record (never inferred from numbers).
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Compaction {
     pub count: u32,
@@ -150,7 +142,6 @@ pub struct Compaction {
     pub trigger: Option<String>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubAgent {
     pub id: String,
@@ -161,7 +152,6 @@ pub struct SubAgent {
     pub completed_at: Option<f64>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub name: String,
@@ -169,7 +159,6 @@ pub struct ToolCall {
     pub input: Option<String>,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     /// 0-based position in the session's visible history. Stable while the file only grows.
@@ -181,12 +170,11 @@ pub struct Message {
     pub completed_at: Option<f64>,
     pub content: String,
     pub tool_call: Option<ToolCall>,
-    /// Ordered provider blocks. JSON is the napi transport for raw provider arguments/results.
+    /// Ordered provider blocks, as JSON (raw provider arguments/results).
     pub parts_json: Option<String>,
 }
 
 /// The list row for one session: everything the sidebar needs, nothing per message.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {
     pub session_id: String,
@@ -226,7 +214,6 @@ str_enum!(UsageGroupBy { Session = "session", Day = "day", DaySession = "daySess
 
 /// A usage query: turns whose transcript time is in `[since, until)` (epoch ms). `since` is
 /// required: every query is a range on the turn-time index, never a scan of all turns.
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageQuery {
     pub since: f64,
@@ -235,7 +222,6 @@ pub struct UsageQuery {
 }
 
 /// What one usage group is.
-#[cfg_attr(feature = "node", napi_derive::napi(discriminant = "t", discriminant_case = "camelCase"))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum UsageKey {
     /// One source file. `model` is the first model its turns name (usage-routes.ts took the first).
@@ -267,7 +253,6 @@ pub enum UsageKey {
 
 /// Token totals of the turns in one group. Pricing stays with the caller, except the cost a
 /// provider recorded itself (OpenCode), summed as `reportedCostUsd` (0 when none did).
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageGroup {
     pub key: UsageKey,
@@ -285,7 +270,6 @@ pub struct UsageGroup {
     pub last_at: f64,
 }
 
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageReport {
     pub groups: Vec<UsageGroup>,

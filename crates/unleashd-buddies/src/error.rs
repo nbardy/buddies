@@ -1,5 +1,5 @@
-//! Typed errors. Every failure the core can report is a variant here; the napi layer turns
-//! `code()` into the JS error's `code` so callers branch on it, never on message text.
+//! Typed errors. Every failure the core can report is a variant here; `code()` is what callers
+//! (the server's HTTP error mapping) branch on, never message text.
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

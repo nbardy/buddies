@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// `pnpm test:rust`: every crate's tests, on the same footing as CI (`--no-default-features`: the
-// napi bindings are off, so the test binaries link without Node). The suite starts real backends
+// `pnpm test:rust`: every crate's tests, on the same footing as CI. The suite starts real backends
 // and fake CLIs, so on a machine with `agent-build` it queues as a heavy job instead of racing the
 // other agents' builds. Extra arguments go to `cargo test` (`pnpm test:rust -p unleashd-server`).
 import { spawnSync } from 'node:child_process';
@@ -27,7 +26,7 @@ export function findAgentBuild(env = process.env, home = os.homedir()) {
 
 export function testCommand(extra, agentBuild) {
   const cargo = ['cargo', 'test', '--manifest-path', path.join(ROOT, 'crates', 'Cargo.toml')];
-  cargo.push(...(extra.length ? extra : ['--workspace', '--no-default-features']));
+  cargo.push(...(extra.length ? extra : ['--workspace']));
   return agentBuild
     ? { command: agentBuild, args: ['--max-wait', '90', '--', ...cargo], scheduled: true }
     : { command: cargo[0], args: cargo.slice(1), scheduled: false };

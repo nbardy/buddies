@@ -1,5 +1,6 @@
 import { useAtomValue } from 'jotai';
 import { useCallback, useEffect, useRef } from 'react';
+import type { z } from 'zod';
 import { connectionAtom, loadCompleteOf } from '../atoms/conversations';
 import {
   IDLE_ENTRY,
@@ -10,6 +11,7 @@ import {
   resourceAtomFamily,
   retainResourceKey,
 } from '../atoms/resources';
+import { reportClientError } from '../observability/client-error-reporter';
 
 /**
  * The cache variant, with `data` on every variant. `failed`: the error IS the view; `stale`: `data`
@@ -41,6 +43,42 @@ async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return (await response.json()) as T;
 }
+
+/** A server response that does not match its generated wire type (shared/src/generated/wire.ts). */
+export class WireError extends Error {
+  readonly url: string;
+  readonly issues: string;
+  constructor(url: string, issues: string) {
+    super(`${url} answered a shape its wire type does not allow: ${issues}`);
+    this.name = 'WireError';
+    this.url = url;
+    this.issues = issues;
+  }
+}
+
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// Fix-guard: the Rust server once wrote an absent `Post.purpose` as null and
+// `post.purpose.replaceAll` crashed every channel (2026-12-14). A response is checked against the
+// schema generated from the Rust type that wrote it; a mismatch is a `WireError` in the error
+// journal (`client.wire-parse`) and the resource's failed/stale state, never a value a view
+// crashes on. The raw value is returned, so fields a newer server added survive.
+export function checkWire<T>(url: string, schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (parsed.success) return raw as T;
+  const issues = parsed.error.issues
+    .slice(0, 5)
+    .map((issue) => `${issue.path.join('.') || '$'}: ${issue.message}`)
+    .join('; ');
+  const error = new WireError(url, issues);
+  reportClientError({ source: 'wire-parse', error });
+  throw error;
+}
+
+/** A URL whose JSON must match `schema` (a generated `XSchema`) before any view reads it. */
+export const wire = <T>(url: string, schema: z.ZodType<T>): Resource<T> => ({
+  key: url,
+  load: async (signal) => checkWire(url, schema, await fetchJson<unknown>(url, signal)),
+});
 
 /** κ — the single point where a loose call-site form becomes canonical. */
 const toResource = <T>(source: PolledSource<T>): Resource<T> =>

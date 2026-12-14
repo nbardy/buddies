@@ -400,8 +400,7 @@ fn discover(records: &mut Records, session: &SessionRow) -> Option<ConversationR
     }
 }
 
-/// The standard provider roots under `$HOME` (`default_roots` in the ingest crate's napi layer,
-/// which this server does not link).
+/// The standard provider roots under `$HOME`.
 fn default_roots() -> Vec<Root> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let at = |format: Format, rel: &str| Root { format, path: home.join(rel).to_string_lossy().into_owned() };

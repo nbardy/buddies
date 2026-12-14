@@ -1,17 +1,16 @@
+import { z } from 'zod';
+import { OwnerPostMentionConfigSchema } from './buddy-channel-posts.js';
+import { type ConversationConfig, ConversationConfigSchema } from './conversation-config.js';
 import type {
   Buddy,
   Channel,
   Doc,
   Post,
   Run,
-  RunWaiting,
   Schedule,
   Task,
   Workspace,
-} from '@unleashd/buddies-core';
-import { z } from 'zod';
-import { OwnerPostMentionConfigSchema } from './buddy-channel-posts.js';
-import { type ConversationConfig, ConversationConfigSchema } from './conversation-config.js';
+} from './generated/wire.js';
 import type { UpstreamUpdateResult } from './upstream.js';
 
 // Pattern: one-type-source (docs/patterns.md#one-type-source)
@@ -30,7 +29,7 @@ export const ChannelRenameSchema = z
 
 export const evidence = z.array(z.string().min(1).max(4000)).max(32).default([]);
 
-export const TaskChangesSchema = z.object({
+const TaskChangesSchema = z.object({
   title: z.string().optional(),
   doneCriteria: z.string().optional(),
   status: z.enum(['open', 'in_progress', 'blocked', 'review', 'done', 'cancelled']).optional(),
@@ -68,7 +67,7 @@ export const BuddyCreateFieldsSchema = z.object({
   model: z.string().min(1).optional(),
   reasoningEffort: z.string().min(1).optional(),
 });
-export const BuddyChangesSchema = z.object({
+const BuddyChangesSchema = z.object({
   name: z.string().min(1).optional(),
   role: z.string().min(1).optional(),
   managerId: z.string().min(1).nullable().optional().describe('null: reports to nobody'),
@@ -80,7 +79,7 @@ export const BuddyChangesSchema = z.object({
 });
 
 export const BuddyPatchSchema = BuddyChangesSchema.extend({ key }).strict();
-export const BuddyCreateSchema = BuddyCreateFieldsSchema.extend({ key }).strict();
+const BuddyCreateSchema = BuddyCreateFieldsSchema.extend({ key }).strict();
 export const TaskCreateSchema = z
   .object({
     ownerId: z.string().min(1),
@@ -121,7 +120,7 @@ export const PostEditSchema = z
     key,
   })
   .strict();
-export const PostReactionSchema = z
+const PostReactionSchema = z
   .object({
     emoji: z
       .string()
@@ -132,7 +131,7 @@ export const PostReactionSchema = z
     key,
   })
   .strict();
-export const DocWriteSchema = z
+const DocWriteSchema = z
   .object({
     scope: z.enum(['buddy', 'workspace']).default('buddy'),
     scopeId: z.string().min(1).optional(),
@@ -143,8 +142,8 @@ export const DocWriteSchema = z
     key,
   })
   .strict();
-export const ScheduleSchema = ScheduleFieldsSchema.extend({ key }).strict();
-export const WorkspaceSchema = z
+const ScheduleSchema = ScheduleFieldsSchema.extend({ key }).strict();
+const WorkspaceSchema = z
   .object({
     name: z.string().trim().min(1).max(120).optional(),
     rootPath: z.string().trim().min(1),
@@ -156,7 +155,7 @@ export const WorkspaceSchema = z
 // "builder opened from a workspace uses that workspace root".
 export const BuilderOpenSchema = z.object({ workspaceId: z.string().min(1).optional() }).strict();
 
-export const ChannelSchema = z
+const ChannelSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
     purpose: z.string().trim().min(1).max(500),
@@ -208,6 +207,9 @@ export const WAKE_MESSAGE = [
 ].join('\n');
 
 const NoBodySchema = z.undefined();
+// The request bodies above that share a wire type's name (`ScheduleSchema` is the generated
+// `Schedule` row's schema in shared/src/generated/wire.ts) stay module-private: this table is
+// their one reader.
 export const BuddyDocKindSchema = z.enum(['soul', 'working', 'long_term', 'shared']);
 // Pattern: table-driven (docs/patterns.md#table-driven)
 // This table owns the wire: client paths, methods and bodies; server routes and success statuses.
@@ -433,33 +435,3 @@ export type ThreadSeat = { buddyId: string; config: ConversationConfig };
 export type ThreadSeatsResult =
   | { kind: 'seats'; seats: ThreadSeat[] }
   | { kind: 'failed'; message: string };
-
-/** A channel delivery with the same waiting reason the claim gate reports. */
-export type ChannelResponse = {
-  channelId: string;
-  threadRootId: string;
-  buddyId: string;
-  startedAt: string;
-  state: 'replying' | 'queued';
-  waiting?: RunWaiting;
-  /** For a delivery queued behind its Buddy's live turn (`conversation_busy`): what reaches that
-   * turn. Absent otherwise, and from backends before task_01a11af2. */
-  reach?: LiveReach;
-};
-
-/**
- * What reaches the live turn a queued owner post waits behind (server channels.ts `reachOf`).
- * task_01a11af2 (owner, 2026-10-08): "we should never see waiting unless it's at the 5 worker
- * max." Each case is one cause, said as such, never a generic "waiting":
- * - `buddy_tool_only`: the harness has no per-turn hook; it lands at a Buddy tool call, or after.
- * - `model_pick`: the owner picked a model; that pick needs its own turn.
- * - `turn_not_live`: no live turn here (starting, or a dead holder until its lease ends).
- * The Rust host has one live-delivery path (the Buddy tool boundary), so the Node-only `next_step`
- * and `spawned_before_live_delivery` reaches and the `background` state were deleted (2026-12-14).
- * Table of every waiting path: agent_notes/2026-10-08_waiting-paths.md.
- */
-// Pattern: sum-types (docs/patterns.md#sum-types)
-export type LiveReach =
-  | { kind: 'buddy_tool_only'; harness: string }
-  | { kind: 'model_pick' }
-  | { kind: 'turn_not_live' };

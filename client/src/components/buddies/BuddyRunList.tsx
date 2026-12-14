@@ -13,7 +13,6 @@ const RUN_INPUT_LABEL: { [K in RunInput['kind']]: string } = {
   post: 'Answering a post',
   deliver: 'New posts in a thread',
   message: 'A message on a request',
-  retired: 'Earlier run',
 };
 
 const RUN_STATUS_LABEL: Record<RunStatus, string> = {
