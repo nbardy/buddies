@@ -14,7 +14,8 @@
 .chat-header {
   min-height: var(--app-toolbar-height, 56px);
   flex-shrink: 0;
-  padding: var(--sp-4) var(--sp-9);
+  /* Fix-guard: reserve room for the floating gear (.top-bar); the failure badge ran under it. */
+  padding: var(--sp-4) var(--top-bar-clearance, var(--sp-9)) var(--sp-4) var(--sp-9);
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-default);
   justify-content: space-between;

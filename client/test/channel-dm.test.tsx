@@ -26,7 +26,7 @@ const { channelsView, channelsHref } = await import('../src/components/buddies/c
 const { Provider } = await import('jotai');
 const { jotaiStore } = await import('../src/atoms/store');
 const { loadResource } = await import('../src/atoms/resources');
-const { rowsAtom, transcriptStore } = await import('../src/atoms/conversations');
+const { connectionAtom, rowsAtom, transcriptStore } = await import('../src/atoms/conversations');
 
 // 493c1c7: a Buddy DM opened in Channels showed the conversation page, and "New chat" / the
 // out-of-tokens retry did not exist. The DM is now drawn as a thread, every chat generation in
@@ -594,4 +594,25 @@ test('channel reply status recovery keeps one failure per trigger and removes it
     channelRows(posts).flatMap((row) => (row.kind === 'day' ? [] : [row.post.id]));
   assert.deepEqual(ids([second, first]), ['b']);
   assert.deepEqual(ids([answer, other, second, first]), ['c', 'd']);
+});
+
+test('unknown DM id: loader until the list loads, then "not found" instead of a forever spinner', async () => {
+  await seed();
+  const previous = jotaiStore.get(connectionAtom);
+  try {
+    jotaiStore.set(connectionAtom, {
+      socket: { tag: 'closed' },
+      server: { tag: 'v3', defaultCwd: '/', loadComplete: false },
+    });
+    assert.match(desktop('dm_unknown'), /Opening DM/);
+    jotaiStore.set(connectionAtom, {
+      socket: { tag: 'closed' },
+      server: { tag: 'v3', defaultCwd: '/', loadComplete: true },
+    });
+    const html = desktop('dm_unknown');
+    assert.match(html, /Conversation not found/);
+    assert.doesNotMatch(html, /Opening DM/);
+  } finally {
+    jotaiStore.set(connectionAtom, previous);
+  }
 });

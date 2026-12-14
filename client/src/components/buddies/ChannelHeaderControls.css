@@ -30,6 +30,11 @@
 .channel-header-info__text[data-open] {
   display: block;
 }
+/* Fix-guard: a 340px popover right-anchored to the (i) hung 85px off a 390px screen. */
+[data-device="mobile"] .channel-header-info { position: static; }
+[data-device="mobile"] .channel-header-info__text {
+  position: fixed; top: auto; left: var(--sp-8); right: var(--sp-8); width: auto; max-width: none;
+}
 .channel-header-controls > *,
 .channel-header-copy {
   opacity: 0;

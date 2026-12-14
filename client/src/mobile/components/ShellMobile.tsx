@@ -1,5 +1,5 @@
 import { useAtomValue } from 'jotai';
-import { NavLink, Outlet, matchPath, useLocation } from 'react-router-dom';
+import { Link, Outlet, matchPath, useLocation } from 'react-router-dom';
 import { rowFamily } from '../../atoms/conversations';
 import { anyUnread, ownerUnreadTotal, useOwnerUnread } from '../../components/buddies/channel-data';
 import {
@@ -23,7 +23,6 @@ type TabDef = {
   section: MobilePrimarySection;
   label: string;
   to: string;
-  end?: boolean;
   icon: string;
   ariaLabel: string;
 };
@@ -33,7 +32,7 @@ type TabDef = {
 // No Buddies tab: Buddies are rows in a workspace's channel list, as on desktop's rail
 // (owner, 2026-10-12). /buddies stays reachable from Home's page links.
 const TABS: readonly TabDef[] = [
-  { section: 'chats', label: 'Home', to: '/', end: true, icon: '◈', ariaLabel: 'Home' },
+  { section: 'chats', label: 'Home', to: '/', icon: '◈', ariaLabel: 'Home' },
   { section: 'channels', label: 'Channels', to: '/channels', icon: '#', ariaLabel: 'Channels' },
   { section: 'search', label: 'Search', to: '/search', icon: '⌕', ariaLabel: 'Search' },
 ] as const;
@@ -79,10 +78,11 @@ export function ShellMobile() {
       </div>
       <nav className="mobile-tab-bar ui-row" aria-label="Primary" hidden={isImmersiveChannel}>
         {TABS.map((tab) => (
-          <NavLink
+          // Fix-guard: NavLink overwrites aria-current with its own route match, which is wrong for
+          // Home (`/` also serves /chats and /chat/:id). A plain Link keeps activeSection's answer.
+          <Link
             key={tab.to}
             to={tab.to}
-            end={tab.end}
             aria-label={tab.ariaLabel}
             aria-current={activeSection === tab.section ? 'page' : undefined}
             className={
@@ -99,7 +99,7 @@ export function ShellMobile() {
               {tab.icon}
             </span>
             <span className="mobile-tab__label">{tab.label}</span>
-          </NavLink>
+          </Link>
         ))}
       </nav>
       <HomeScreenGuide />

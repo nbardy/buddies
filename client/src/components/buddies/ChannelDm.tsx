@@ -11,8 +11,10 @@ import {
 import { setConversationConfig } from '../../atoms/commands';
 import {
   commandFor,
+  connectionAtom,
   detailOf,
   groupsFamily,
+  loadCompleteOf,
   messagesOf,
   queueOf,
   rowFamily,
@@ -127,7 +129,18 @@ export function ChannelDmRoute(props: {
 }) {
   const { conversationId, directory } = props;
   const row = useAtomValue(rowFamily(conversationId));
+  const listLoaded = loadCompleteOf(useAtomValue(connectionAtom).server);
   const buddy = rowBuddy(row);
+  // Fix-guard: an id absent from a fully loaded list (a channel id in ?dm=, a deleted chat)
+  // spun on "Opening DM…" forever. Guard: channel-dm.test.tsx "unknown DM id".
+  if (row === null && listLoaded) {
+    return (
+      <div className="empty-state ui-muted" role="alert">
+        <p>Conversation not found.</p>
+        {props.backTo !== null && <Link to={props.backTo}>Back</Link>}
+      </div>
+    );
+  }
   if (!props.available || row === null) return <ChannelLoader label="Opening DM…" />;
   // Pattern: fix-guards (docs/patterns.md#fix-guards)
   // Builder was routed to the legacy chat on both shells. It shares DM history and composition

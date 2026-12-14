@@ -239,7 +239,6 @@ export function useConversationDraft(
 
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('beforeunload', onBeforeUnload);
-    window.addEventListener('unload', onPageHide);
     document.addEventListener('visibilitychange', onVisibility);
     type ViteHMR = { addEventListener?: (e: string, cb: () => void) => void };
     (import.meta as unknown as { hot?: ViteHMR }).hot?.addEventListener?.(
@@ -249,7 +248,6 @@ export function useConversationDraft(
     return () => {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('beforeunload', onBeforeUnload);
-      window.removeEventListener('unload', onPageHide);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [flush, syncFromStorage]);
