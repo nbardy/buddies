@@ -82,7 +82,12 @@ impl ServerConfig {
         let host = host
             .or_else(|| env::var("HOST").ok())
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        let default_cwd = env::current_dir().unwrap_or_else(|_| home.clone());
+        // Fix-guard: a Builder opened without a workspaceId used the process cwd, so it only found
+        // its workspace when the server ran from a registered root. Same root as upstream_status.
+        let default_cwd = env::var_os("UNLEASHD_CHECKOUT_ROOT")
+            .map(PathBuf::from)
+            .or_else(|| env::current_dir().ok())
+            .unwrap_or_else(|| home.clone());
 
         Self {
             host,

@@ -99,6 +99,11 @@ impl GrantStore {
         self.map().remove(token);
     }
 
+    /// A Buddy turn is live in this conversation (its grant is revoked at settle).
+    pub fn is_live(&self, conversation_id: &str) -> bool {
+        self.map().values().any(|g| matches!(&g.role, TurnGrantRole::Buddy { conversation_id: c, .. } if c == conversation_id))
+    }
+
     pub fn active_count(&self) -> usize {
         self.map().len()
     }
@@ -302,9 +307,11 @@ static TOOLS: &[Tool] = &[
     tool!("team", SEAT | BUILDER, false, team_schema, "List workspace and Buddy rows, or get one full workspace or Buddy."),
     tool!("team_admin", OWNER | BUILDER, true, team_admin_schema,
         "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive)."),
-    // The description is EXPEDITION_TOOL's (server/src/expedition/buddies.ts), sent on every Buddy turn.
+    // Sent on every Buddy turn. `propose` is not advertised: the Rust host cannot check a workflow
+    // file or post a Launch card, and no owner route or UI could launch one (fix-guard: a tool
+    // that advertises an action it refuses wastes turns; see expedition_propose_is_refused).
     tool!("expedition", SEAT, true, expedition_schema,
-        "Expeditions: propose {file} checks a workspace workflow file and posts an owner Launch card; list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."),
+        "Expeditions: list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."),
 ];
 
 fn denied(name: &str) -> ApiError {
@@ -1836,7 +1843,7 @@ fn expedition_schema() -> Value {
 // ---- tests ------------------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::ServerConfig;
     use axum::body::Body;
@@ -1844,7 +1851,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn test_state() -> (tempfile::TempDir, AppState) {
+    pub(crate) async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
         let config = ServerConfig {

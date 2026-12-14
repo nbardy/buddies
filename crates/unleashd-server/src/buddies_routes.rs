@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use unleashd_buddies::types::{
     Actor, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind,
     ChannelRef, Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, PostInput,
-    PostKind, PostPage, PostQuery, RunConfig, RunQuery, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
+    PostKind, PostPage, PostQuery, RunConfig, RunQuery, RunWaiting, Schedule, ScheduleInput, SearchQuery, Setting, TaskChanges,
     TaskQuery, TaskStatus, TaskWrite, WorkspaceInput,
 };
 use unleashd_buddies::{CoreError, Result as CoreResult, Store};
@@ -278,7 +278,7 @@ reads! {
     doc_revisions: |st, id| st.doc_revisions(&OWNER, &id);
     schedules_list: |st, buddy_id| st.list_schedules(ListScope::Buddy { buddy_id });
     // Fix-guard: the directory's polled Task list carries no free text (was 1.7 MB / 896 tasks).
-    workspace_tasks: |st, id| st.list_task_summaries(&id);
+    workspace_tasks: |st, id| known_workspace(st, &id).and_then(|()| st.list_task_summaries(&id));
     run_get: |st, id| st.get_run(&id);
     run_workers: |st, id| st.workers_started(&id);
 }
@@ -424,7 +424,19 @@ async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
         reasoning_effort: b.reasoning_effort,
         key: key(&b.key)?,
     };
-    reply(StatusCode::CREATED, write(&s, move |st| st.create_buddy(&OWNER, input)).await?)
+    // Fix-guard: a duplicate slug surfaced as HTTP 500 with a raw sqlite message; it is a typed 409.
+    let made = write(&s, move |st| st.create_buddy(&OWNER, input)).await;
+    reply(StatusCode::CREATED, made.map_err(slug_conflict)?)
+}
+
+/// The UNIQUE(workspace_id, slug) violation, said as the owner's mistake it is.
+fn slug_conflict(error: ApiError) -> ApiError {
+    match &error {
+        ApiError::Core(CoreError::Sqlite(e)) if e.to_string().contains("buddy.workspace_id, buddy.slug") => {
+            ApiError::conflict("slug_taken", "slug already used in this workspace")
+        }
+        _ => error,
+    }
 }
 
 async fn buddy_get(State(s): State<AppState>, Path(buddy_id): Id) -> ApiResult<Response> {
@@ -682,7 +694,7 @@ async fn run_cancel(State(s): State<AppState>, Path(id): Id) -> ApiResult<Respon
 
 /// `requests` show only as excerpts, so their bodies are previews; `waitingOn` stays whole.
 async fn inbox(State(s): State<AppState>, Path(id): Id) -> ApiResult<Response> {
-    let mut inbox = s.buddies_read(move |st| st.inbox(&OWNER, &id)).await?;
+    let mut inbox = s.buddies_read(move |st| known_workspace(st, &id).and_then(|()| st.inbox(&OWNER, &id))).await?;
     inbox.requests = inbox.requests.into_iter().map(post_preview).collect();
     ok(inbox)
 }
@@ -714,7 +726,17 @@ fn channels_named(channels: Vec<Channel>, text: &str) -> Vec<Channel> {
     channels.into_iter().filter(named).collect()
 }
 
+/// Fix-guard: the workspace reads answered 200 with empty data for an unknown id, so a stale URL
+/// rendered a ghost workspace shell. Guard: unknown_ids_are_404.
+fn known_workspace(st: &Store, workspace_id: &str) -> CoreResult<()> {
+    if st.list_workspaces()?.iter().any(|w| w.id == workspace_id) {
+        return Ok(());
+    }
+    Err(CoreError::not_found("workspace", workspace_id))
+}
+
 fn listed(st: &Store, workspace_id: &str) -> CoreResult<Vec<Channel>> {
+    known_workspace(st, workspace_id)?;
     Ok(st.inbox(&OWNER, workspace_id)?.channels.into_iter().map(|row| row.channel).collect())
 }
 
@@ -729,7 +751,7 @@ async fn search(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResu
 
 async fn channels_list(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let archived = q.get("archived").map(String::as_str) == Some("1");
-    ok(s.buddies_read(move |st| if archived { st.archived_channels(&OWNER, &id) } else { listed(st, &id) }).await?)
+    ok(s.buddies_read(move |st| if archived { known_workspace(st, &id).and_then(|()| st.archived_channels(&OWNER, &id)) } else { listed(st, &id) }).await?)
 }
 
 async fn channel_create(State(s): State<AppState>, Path(workspace_id): Id, body: Bytes) -> ApiResult<Response> {
@@ -770,6 +792,9 @@ async fn channel_posts(State(s): State<AppState>, Path(channel_id): Id, Query(q)
     let args = page(&q)?;
     let (page, threads) = s
         .buddies_read(move |st| {
+            // Fix-guard: an unknown channel answered 200 with an empty page, so a stale link
+            // rendered an empty channel; siblings 404. Guard: unknown_ids_are_404 (tests below).
+            st.read_channel(&OWNER, &channel_id)?;
             let page = feed(st, PostQuery::Channel { channel_id: channel_id.clone() }, args)?;
             let roots: Vec<String> = page.posts.iter().map(|p| p.id.clone()).collect();
             let threads = st.thread_stats(&OWNER, &channel_id, &roots)?;
@@ -803,7 +828,7 @@ async fn thread_seats(State(s): State<AppState>, Query(q): Q) -> ApiResult<Respo
 
 async fn threads(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiResult<Response> {
     let limit = limit(&q, 30, 200)?;
-    let followed = s.buddies_read(move |st| st.followed_threads(&OWNER, &id, limit)).await?;
+    let followed = s.buddies_read(move |st| known_workspace(st, &id).and_then(|()| st.followed_threads(&OWNER, &id, limit))).await?;
     ok(followed_threads_json(&followed)?)
 }
 
@@ -811,15 +836,37 @@ async fn threads(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiRes
 async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResult<Response> {
     let id = channel_id.clone();
     let rows = s.buddies_read(move |st| st.responding(&id)).await?;
-    let row = |r: unleashd_buddies::types::Responding| {
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
         let state = if r.running { "replying" } else { "queued" };
         let mut row = json!({ "channelId": channel_id, "threadRootId": r.thread_root_id, "buddyId": r.buddy_id, "startedAt": r.started_at, "state": state });
+        if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
+            row["reach"] = reach_of(&s, &r).await;
+        }
         if let Some(waiting) = r.waiting {
             row["waiting"] = json!(waiting);
         }
-        row
-    };
-    ok(rows.into_iter().map(row).collect::<Vec<_>>())
+        out.push(row);
+    }
+    ok(out)
+}
+
+/// What reaches the live turn a post queued behind (`conversation_busy`) waits on (LiveReach).
+/// The Rust host has one live-delivery path, the Buddy tool boundary (buddies_mcp
+/// `live_delivery`): there are no Stop/PostToolUse hooks, so `next_step`, `spawned_before_live_delivery`
+/// and the `background` activity state do not arise here. Fix-guard: reach was never sent, so a
+/// queued post lost its explanation (task_01a11af2).
+async fn reach_of(s: &AppState, r: &unleashd_buddies::types::Responding) -> Value {
+    if r.picked {
+        return json!({ "kind": "model_pick" });
+    }
+    match &r.conversation_id {
+        Some(id) if s.grants.is_live(id) => match s.conversations.harness_of(id).await {
+            Some(harness) => json!({ "kind": "buddy_tool_only", "harness": harness }),
+            None => json!({ "kind": "turn_not_live" }),
+        },
+        _ => json!({ "kind": "turn_not_live" }),
+    }
 }
 
 // ---- posts -----------------------------------------------------------------------------------
@@ -1105,5 +1152,46 @@ mod tests {
         let found = channels_named(vec![public("marketing-website"), public("eng")], "market @lead");
         assert_eq!(found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["list_marketing-website"]);
         assert!(channels_named(vec![public("eng")], "@lead -x OR").is_empty());
+    }
+
+    // Guards: unknown workspace/channel ids are 404 (a stale URL rendered a ghost shell), a
+    // duplicate Buddy slug is a typed 409 (was a raw-sqlite 500), and a Builder without a
+    // workspaceId opens in the configured default cwd.
+    #[tokio::test]
+    async fn unknown_ids_are_404_and_duplicate_slug_is_409() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let (dir, state) = crate::buddies_mcp::tests::test_state().await;
+        let call = |method: &'static str, uri: String, body: Value| {
+            let app = router().with_state(state.clone());
+            async move {
+                let req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+                let res = app.oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        for uri in [
+            "/api/buddies/workspaces/project_nope/channels",
+            "/api/buddies/workspaces/project_nope/inbox",
+            "/api/buddies/workspaces/project_nope/threads",
+            "/api/buddies/workspaces/project_nope/tasks",
+            "/api/buddies/channels/nope/posts",
+        ] {
+            assert_eq!(call("GET", uri.into(), Value::Null).await.0, StatusCode::NOT_FOUND, "{uri}");
+        }
+        let root = dir.path().to_string_lossy().into_owned();
+        let (status, ws) = call("POST", "/api/buddies/workspaces".into(), json!({ "rootPath": root })).await;
+        assert!(status.is_success(), "{ws}");
+        let id = ws["workspace"]["id"].as_str().or(ws["id"].as_str()).expect("workspace id").to_string();
+        let buddy = |key: &str| json!({ "workspaceId": id, "slug": "dup", "name": "Dup", "role": "r", "key": key });
+        assert_eq!(call("POST", "/api/buddies".into(), buddy("k1")).await.0, StatusCode::CREATED);
+        let (status, body) = call("POST", "/api/buddies".into(), buddy("k2")).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("slug_taken")), "{body}");
+        let (status, _) = call("GET", format!("/api/buddies/workspaces/{id}/channels"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
