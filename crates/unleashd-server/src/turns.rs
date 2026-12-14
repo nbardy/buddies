@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -784,17 +785,36 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
     let mut attempt = Attempt::new(ctx, &spec.execution_id, &spec.conversation_id, spec.queue_message_id.as_deref());
     attempt.record("starting", None, None);
     let call = invocation(&spec);
+    // Fix-guard (execution adoption, CLAUDE.md "A running turn survives any backend exit"): the
+    // provider writes to FILES beside its journal, never to pipes this process holds. With piped
+    // stdout a SIGKILLed backend left the CLI writing into a closed pipe (SIGPIPE / EPIPE), so
+    // the turn "survived" only until its next line of output. The files outlive this process;
+    // `tail_file` below reads them live. Guard: tests/execution_adoption.rs.
+    let out_path = ctx.executions_dir.join(format!("{}.out", spec.execution_id));
+    let err_path = ctx.executions_dir.join(format!("{}.err", spec.execution_id));
+    let (stdout_file, stderr_file) = match (std::fs::File::create(&out_path), std::fs::File::create(&err_path)) {
+        (Ok(out), Ok(err)) => (out, err),
+        (Err(error), _) | (_, Err(error)) => {
+            // Never leave the half that was created: no journal names it, so nothing would remove it.
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            let message = format!("Couldn't start {}: its output files could not be created: {error}", spec.harness.provider().as_str());
+            return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
+        }
+    };
     let mut command = Command::new(crate::http_core::resolve_program(&call.program));
     command
         .args(&call.args)
         .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(&spec.cwd)
         .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            let _ = tokio::fs::remove_file(&err_path).await;
             let message = spawn_failure(&spec, &call.program, &error);
             return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
@@ -805,14 +825,6 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             let _ = pipe.shutdown().await;
         });
     }
-    let stderr = child.stderr.take().map(|mut pipe| {
-        tokio::spawn(async move {
-            let mut all = Vec::new();
-            let _ = pipe.read_to_end(&mut all).await;
-            let start = all.len().saturating_sub(STDERR_TAIL);
-            String::from_utf8_lossy(&all[start..]).trim().to_string()
-        })
-    });
     let journal = ctx.executions_dir.join(format!("{}.json", spec.execution_id));
     let entry = json!({
         "executionId": spec.execution_id,
@@ -831,41 +843,43 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
     attempt.record("running", None, None);
 
     let mut fold = Fold::new(spec.harness);
-    let stdout = child.stdout.take();
     let stopped = async move {
         // A dropped sender (the owner went away) is not a Stop: wait for the deadline instead.
         if stop.await.is_err() {
             std::future::pending::<()>().await;
         }
     };
-    let ended = match stdout {
-        None => Ended::Exited,
-        Some(stdout) => {
-            let read = pump(stdout, &mut fold, ctx, &spec.conversation_id, on_session);
-            // Fix-guard: a background Buddy run has no stored deadline, so its budget is 0 = no
-            // absolute cutoff (config.rs BUDDY_BACKGROUND_TURN_MS). Passed to `timeout` as-is, a
-            // zero budget ended every background turn at once as max_runtime_timeout.
-            let deadline = async {
-                match spec.max_runtime.is_zero() {
-                    true => Some(read.await),
-                    false => tokio::time::timeout(spec.max_runtime, read).await.ok(),
-                }
-            };
-            tokio::select! {
-                read = deadline => { if read.is_some() { Ended::Exited } else { Ended::Deadline } }
-                () = stopped => Ended::Stopped,
-            }
+    // Fix-guard: a background Buddy run has no stored deadline, so its budget is 0 = no absolute
+    // cutoff (config.rs BUDDY_BACKGROUND_TURN_MS). Passed to a timer as-is, a zero budget ended
+    // every background turn at once as max_runtime_timeout.
+    let budget = async {
+        match spec.max_runtime.is_zero() {
+            true => std::future::pending::<()>().await,
+            false => tokio::time::sleep(spec.max_runtime).await,
         }
     };
-    if !matches!(ended, Ended::Exited) {
-        let _ = child.start_kill();
-    }
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok);
-    let stderr_tail = match stderr {
-        Some(task) => tokio::time::timeout(Duration::from_secs(2), task).await.ok().and_then(Result::ok),
-        None => None,
-    }
-    .unwrap_or_default();
+    let process_over = Arc::new(AtomicBool::new(false));
+    let (tail_in, tail_out) = tokio::io::duplex(64 * 1024);
+    let lifecycle = async {
+        let (ended, exited) = tokio::select! {
+            status = child.wait() => (Ended::Exited, status.ok()),
+            () = stopped => (Ended::Stopped, None),
+            () = budget => (Ended::Deadline, None),
+        };
+        let status = match ended {
+            Ended::Exited => exited,
+            Ended::Deadline | Ended::Stopped => {
+                let _ = child.start_kill();
+                tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok)
+            }
+        };
+        process_over.store(true, Ordering::Release);
+        (ended, status)
+    };
+    let pumping = pump(tail_out, &mut fold, ctx, &spec.conversation_id, on_session);
+    let ((ended, status), (), ()) =
+        tokio::join!(lifecycle, tail_file(out_path.clone(), tail_in, Arc::clone(&process_over)), pumping);
+    let stderr_tail = tail_of(&err_path).await;
     let (termination, error) = match ended {
         Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", spec.max_runtime.as_millis()))),
         Ended::Stopped => (Termination::UserStop, None),
@@ -882,8 +896,46 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
         },
     };
     // The journal names a LIVE process for adoption; a settled turn has none.
-    let _ = tokio::fs::remove_file(&journal).await;
+    remove_execution_files(&ctx.executions_dir, &spec.execution_id).await;
     settle(&mut attempt, termination, fold, error)
+}
+
+/// How often `tail_file` looks for new output. Only the latency of a streamed token.
+const TAIL_POLL: Duration = Duration::from_millis(20);
+
+/// Copy a growing file into `sink` until the process that writes it is over and the file is drained.
+/// `process_over` is read BEFORE each read: a read that finds nothing after the process ended is
+/// the true end of the output, never an early EOF.
+async fn tail_file(path: PathBuf, mut sink: tokio::io::DuplexStream, process_over: Arc<AtomicBool>) {
+    let Ok(mut file) = tokio::fs::File::open(&path).await else { return };
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let over = process_over.load(Ordering::Acquire);
+        match file.read(&mut buffer).await {
+            Ok(0) if over => return,
+            Ok(0) => tokio::time::sleep(TAIL_POLL).await,
+            Ok(n) => {
+                if sink.write_all(&buffer[..n]).await.is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// The last `STDERR_TAIL` bytes of a CLI's stderr file.
+async fn tail_of(path: &Path) -> String {
+    let all = tokio::fs::read(path).await.unwrap_or_default();
+    let start = all.len().saturating_sub(STDERR_TAIL);
+    String::from_utf8_lossy(&all[start..]).trim().to_string()
+}
+
+/// A turn's journal and its two output files.
+pub async fn remove_execution_files(dir: &Path, execution_id: &str) {
+    for extension in ["json", "out", "err"] {
+        let _ = tokio::fs::remove_file(dir.join(format!("{execution_id}.{extension}"))).await;
+    }
 }
 
 /// Why a process did not start, in words the owner can act on (old runner.ts `missingCommand`).

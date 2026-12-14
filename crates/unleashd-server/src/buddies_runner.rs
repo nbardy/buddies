@@ -4,7 +4,7 @@
 //! Decisions live in `buddies_policy.rs`; this file only performs them.
 //!
 //! Invariants (AGENTS.md):
-//! - Lease ≠ deadline. The lease is renewed every `LEASE_RENEW_MS` while the turn runs; the turn's
+//! - Lease ≠ deadline. The lease is renewed every `lease_renew_ms()` while the turn runs; the turn's
 //!   deadline comes from the run's own `deadline` column (Pattern: lease-heartbeat).
 //! - The claim gate (`Store::claim_run`) is the ONE place a dead holder's run ends: nothing here
 //!   sweeps runs, at boot or ever.
@@ -14,11 +14,12 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, LEASE_RENEW_MS, MEMORY_REVIEW_TIMEOUT_MS,
-    MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace, TurnPolicyDecision,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, lease_renew_ms,
+    MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger, ReplyGateDecision, ReviewSources, RunFacts, TurnPlace,
+    TurnPolicyDecision,
 };
 use crate::catalog;
-use crate::config::{BUDDY_RUN_LEASE_MS, BUDDY_RUNNER_BACKSTOP_MS};
+use crate::config::{run_lease_ms, runner_backstop_ms};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
@@ -235,7 +236,7 @@ impl Runner {
                     Ok(BuddyEvent::Changed) | Err(RecvError::Lagged(_)) => self.stop_cancelled().await,
                     Ok(_) => {}
                 },
-                _ = tokio::time::sleep(Duration::from_millis(BUDDY_RUNNER_BACKSTOP_MS)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(runner_backstop_ms())) => {}
             }
         }
     }
@@ -326,11 +327,15 @@ impl Runner {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
             TurnPolicyDecision::Turn { prompt, owner, place, max_runtime_ms } => (prompt, owner, place, max_runtime_ms),
         };
+        let made_here = matches!(place, TurnPlace::Fresh | TurnPlace::Seat { .. });
         let conversation_id = match place {
             TurnPlace::Fresh => format!("buddy-run-{}", run.id),
             TurnPlace::Existing { conversation_id } => conversation_id,
             TurnPlace::Seat { root_id } => policy::thread_seat_id(&root_id, &run.buddy_id),
         };
+        if made_here {
+            crate::buddies_channels::ensure_run_conversation(&self.state, &run.buddy_id, &conversation_id).await?;
+        }
         // Pattern: thread-seat-busy (docs/patterns.md#thread-seat-busy): wait for a busy seat, never
         // fail. Binding an owner chat to its own conversation changes nothing.
         let (id, token, conversation) = (run.id.clone(), lease_token.to_string(), conversation_id.clone());
@@ -379,20 +384,20 @@ impl Runner {
     }
 
     // Pattern: lease-heartbeat (docs/patterns.md#lease-heartbeat)
-    // THE RENEWAL SITE: every LEASE_RENEW_MS while the turn runs, never on provider progress (a
+    // THE RENEWAL SITE: every lease_renew_ms() while the turn runs, never on provider progress (a
     // silent hour-long think would need an hour-long lease). `lease_lost`: the claim gate already
     // ended the run; the turn continues unowned, never killed. A failed renewal retries next tick.
     fn spawn_heartbeat(&self, run_id: &str, lease_token: &str) -> JoinHandle<()> {
         let (state, holds, run_id, lease_token) =
             (self.state.clone(), Arc::clone(&self.holds), run_id.to_string(), lease_token.to_string());
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(LEASE_RENEW_MS));
+            let mut tick = tokio::time::interval(Duration::from_millis(lease_renew_ms()));
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             tick.tick().await; // immediate: the claim just wrote the lease
             loop {
                 tick.tick().await;
                 let (id, token) = (run_id.clone(), lease_token.clone());
-                match state.buddies_write(move |s| s.renew_run(&id, &token, BUDDY_RUN_LEASE_MS as i64)).await {
+                match state.buddies_write(move |s| s.renew_run(&id, &token, run_lease_ms() as i64)).await {
                     // The owner's Stop, if the change event missed it: kill the turn; its settle
                     // records the run cancelled.
                     Ok(run) if run.status == RunStatus::CancelRequested => stop_turn(&state, &holds, &run_id).await,
@@ -641,12 +646,17 @@ fn turn_outcome(result: ApiResult<Value>) -> Outcome {
     };
     match serde_json::from_value::<TurnOutcome>(value.clone()) {
         Err(error) => Outcome::Failed { code: "execution_failed".into(), error: format!("unreadable turn outcome {value}: {error}") },
-        Ok(TurnOutcome { reason, text, .. }) => match reason.as_str() {
+        Ok(TurnOutcome { reason, text, error, .. }) => match reason.as_str() {
             "success" | "complete" => Outcome::Complete { text },
             "cancelled" | "user_stop" => Outcome::Cancelled { reason: reason.clone() },
             // Inactivity and the deadline stay typed run causes, not a generic provider failure.
             "provider_idle_timeout" | "max_runtime_timeout" => Outcome::Failed { code: reason.clone(), error: text },
-            other => Outcome::Failed { code: "execution_failed".into(), error: format!("{other}: {text}") },
+            // Fix-guard: a spawn failure carries its cause in `error` and an empty `text`; the run
+            // once said only "spawn_failed: " and the owner could not tell why nothing ran.
+            other => Outcome::Failed {
+                code: "execution_failed".into(),
+                error: format!("{other}: {}", error.filter(|e| !e.is_empty()).unwrap_or(text)),
+            },
         },
     }
 }

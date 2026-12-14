@@ -439,6 +439,63 @@ pub async fn retry_reply(state: &AppState, post_id: String, config: &Conversatio
     })
 }
 
+// ---- a run's own conversation -----------------------------------------------------------------
+
+// Pattern: lazy-runtimes (docs/patterns.md#lazy-runtimes)
+/// The conversation a run's `Fresh` or `Seat` place names, made on first use: a background Buddy
+/// conversation on the Buddy's own pick, in its workspace's folder. An existing one is found as is
+/// (a seat is stable across the thread's turns, and a restart finds it).
+/// Fix-guard: nothing created it, so every run in a fresh place ended
+/// `spawn_failed: conversation buddy-run-... not found` and no Buddy turn outside a DM could run.
+/// The e2e suite never saw it (execution is off on its temp stores). Guards:
+/// tests/copied_store.rs (the opted-in control boot launches its CLI) and tests/run_lease.rs.
+pub async fn ensure_run_conversation(state: &AppState, buddy_id: &str, conversation_id: &str) -> ApiResult<()> {
+    let id = buddy_id.to_string();
+    let (buddy, workspace) = state
+        .buddies_read(move |st| {
+            let buddy = st.get_buddy(&id)?;
+            let workspace = st.list_workspaces()?.into_iter().find(|w| w.id == buddy.workspace_id);
+            Ok((buddy, workspace))
+        })
+        .await?;
+    let folder = workspace_folder(workspace.ok_or_else(|| ApiError::not_found(format!("workspace {}", buddy.workspace_id)))?);
+    let config = profile_config(&buddy)?;
+    let config = match runnable_fallback(&config) {
+        Some((runnable, why)) => {
+            tracing::warn!(buddy = %buddy.id, conversation = %conversation_id, "run conversation opens on a runnable default: {why}");
+            runnable
+        }
+        None => config,
+    };
+    let context = buddy_context(&buddy.id, &buddy.workspace_id, None);
+    let conversation = conversation_id.to_string();
+    with_records(state, move |records| {
+        // A deleted seat stays deleted (as `open_owner_branch`): the run fails naming why, instead
+        // of `dispatch_buddy_turn` reporting a bare "not found" on a record that exists.
+        if let Some(existing) = records.get(&conversation)? {
+            return match existing.status {
+                RecordStatus::Active => Ok(()),
+                RecordStatus::Deleted => Err(ApiError::not_found(format!("the run's conversation {conversation} was deleted"))),
+            };
+        }
+        let input = NewRecord {
+            conversation_id: conversation.clone(),
+            kind: ConversationKind::Buddy { context, visibility: BuddyVisibility::Background },
+            session_bindings: Vec::new(),
+            current_session: None,
+            working_directory: Some(folder),
+            creation: Some(ConversationCreation { command_id: Some(conversation), ..ConversationCreation::default() }),
+            config,
+            last_resolved_config: None,
+            provenance: Provenance::User,
+        };
+        // A concurrent first use that won the race made the same conversation: `Exists` is fine.
+        records.create(input, chrono::Utc::now().timestamp_millis())?;
+        Ok(())
+    })
+    .await
+}
+
 // ---- owner chat branch ------------------------------------------------------------------------
 
 // Pattern: route-at-send (docs/patterns.md#route-at-send)

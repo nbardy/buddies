@@ -338,9 +338,9 @@ process, whose descriptors carry its own locks.
 (`server/src/uploads/gc.ts`, `runUploadsGcInChild`). It ran in a worker thread until 2026-09-30,
 dropped all four stores' locks at every boot, and two SIGBUS deaths followed. Earlier:
 node:sqlite in the parity harness (2026-09-25). Comment at `crates/unleashd-ingest/src/store.rs`.
-Guard: `server/test/sqlite-locks.test.ts` boots the real backend on temp stores, runs a GC pass
-that scans them, then opens every store from a second process and fails if the WAL or `-shm` is
-reset or deleted.
+Guard: `crates/unleashd-server/tests/sqlite_locks.rs` boots the real backend on temp stores, lets it write,
+then opens every store from a second process and fails if the WAL or `-shm` is reset or deleted. (Node
+era: `server/test/sqlite-locks.test.ts`, which also ran an uploads GC pass; the Rust backend has no GC.)
 
 ## lease-heartbeat
 **Smell:** one number used both as "how long the holder may stay silent" and as "how long the work may run",
@@ -381,11 +381,14 @@ History: on 2026-09-10 a 600 s lease used as a chat deadline killed healthy owne
 24 h, and dead holders' runs then stayed `running` until the next boot: a 9.5 h overnight lie on 09-30→10-01,
 and 14 and 10 orphaned runs at 12:34Z/14:09Z on 09-30. The boot sweep also ended runs a second live backend held.
 Decision: `agent_notes/2026-10-01_return-route-decision.md`, "Successor 14:48Z" and its successor.
-Guards: `server/test/run-lease.test.ts` (a dead holder is cleared within the lease while the backend stays up;
-a heartbeating silent turn outlives its lease; the idle timer still kills a turn with no provider progress),
-plus crate tests `an_expired_lease_ends_its_run_like_a_failed_settle`, `a_renewed_lease_outlives_its_first_term` and
-`a_held_run_is_renewed_by_the_gate_before_it_can_expire`; run-lease.test.ts "a live turn keeps its run across a freeze
-of its backend longer than the lease" (SIGSTOP 2× lease).
+Guards: `crates/unleashd-server/tests/run_lease.rs` (real backends on one Buddy store, lease and claim tick
+shortened by `UNLEASHD_BUDDY_RUN_LEASE_MS` / `UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS`: a dead holder is cleared within
+the lease while the other backend stays up and its live run survives that backend's boot; a silent turn outlives
+its lease; a live turn keeps its run across a SIGSTOP of its backend longer than the lease), plus crate tests
+`an_expired_lease_ends_its_run_like_a_failed_settle`, `a_renewed_lease_outlives_its_first_term` and
+`a_held_run_is_renewed_by_the_gate_before_it_can_expire`. The Node test's fourth case, the provider idle timer
+(`provider_idle_timeout`), has no Rust counterpart: `turns.rs` has no idle clock, so a silent hung provider is
+ended only by its deadline (a background run has none).
 
 ## persisted-state-machine
 **Smell:** one thing's truth is spread over several stores (an in-memory flag, a file, a DB row) that are

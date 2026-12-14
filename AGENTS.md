@@ -141,7 +141,7 @@ shared/src/expedition.ts           → proposal and view types (no client view o
   nothing sweeps runs at boot. Never make the lease the deadline's length again:
   with a 24 h lease, dead holders' runs stayed `running` for up to 9.5 h
   (2026-09-30). Never derive a deadline from the lease, either: that was the
-  09-10 incident. Node-era guard `server/test/run-lease.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
+  09-10 incident. Guard: `crates/unleashd-server/tests/run_lease.rs` (real backends sharing one Buddies store: a dead holder's run ends `lease_expired` within the lease, a live one survives another backend's boot and a freeze longer than the lease). Not ported: the provider idle timer, which the Rust turn runner does not have.
 
 - A new name must buy a new capability (global rule 3). On any surface a Buddy, a leader or the
   owner writes against (an expedition plan file, a tool's input, a config file), the writer
@@ -247,8 +247,8 @@ disabled`), so a copy serves its data and launches nothing. Set
 `UNLEASHD_BUDDY_EXECUTION=1` only for tests that need Buddies to run on temp
 stores (the Rust tests); never on a copy of the live stores. The
 incident (2026-09-30: 5 real codex workers from a copied DB) and the gate:
-`ServerConfig::from_env` in `crates/unleashd-server/src/config.rs`, Node-era guard
-`server/test/copied-store-guard.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
+`ServerConfig::from_env` in `crates/unleashd-server/src/config.rs`, guard
+`crates/unleashd-server/tests/copied_store.rs` (a seeded copy boots with and without the opt-in; a bait CLI proves what the guard stopped).
 
 ```bash
 pnpm screenshots                              # every client screen × every size
@@ -342,7 +342,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   at boot, before the Buddy runner recovers anything (docs/turn-lifecycle.md#execution-adoption).
   Only an explicit Stop kills a turn, so never "fix" a stuck restart by stopping turns in
   `shutdown.ts`, and never delete a journal of a live process: its conversation and run are
-  then orphaned. Node-era guard `server/test/execution-adoption.test.ts` (real backend SIGKILLed mid-turn) (deleted with the Node server in 1f40427, not yet ported to Rust).
+  then orphaned. Guard: `crates/unleashd-server/tests/execution_adoption.rs` (real backend SIGKILLed mid-turn, the next one adopts the turn). A turn's provider writes to `<execution id>.out`/`.err` beside its journal, never to pipes the backend holds: with piped stdout a dead backend killed the CLI on its next line of output.
 - Every SQLite open sets `checkpoint_fullfsync = ON`: macOS `fsync()` skips the drive
   cache, and a hard power-off on 2026-09-30 tore a checkpoint in
   `~/.agent-viewer/observability/turn-attempts.sqlite` ("database disk image is
@@ -526,7 +526,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   holds its POSIX locks, and on 2026-09-30 it did not: `sqlite3` runs 5.8 s and 0.6 s
   before two SIGBUS deaths of the backend. Inside the backend process, nothing but the
   owning addon may open a store file, not even to read bytes: see
-  `docs/patterns.md#store-descriptor-isolation` (Node-era guard `server/test/sqlite-locks.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust)).
+  `docs/patterns.md#store-descriptor-isolation` (guard `crates/unleashd-server/tests/sqlite_locks.rs`).
 - Never run the Buddies package CLI (`bin/buddies.js`, from `~/git/buddies` or a
   package worktree) without `BUDDIES_HOME=<tmpdir>`. It ignores unknown flags —
   `buddies init --db /tmp/x.sqlite` opened the LIVE `~/.buddies/buddies.sqlite`
@@ -668,15 +668,15 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   protocol (or none: pre-v3 code) with `PROTOCOL_MISMATCH_CLOSE_CODE` 4426. A
   current tab then shows "The app was updated — reload"; a pre-v3 tab cannot
   reload itself and only shows "disconnected", so reload open tabs after a
-  protocol swap. Node-era guard `server/test/websocket-lifecycle.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
+  protocol swap. Guard: `crates/unleashd-server/tests/websocket.rs` (a real WebSocket client: close code 4426 for a missing or old protocol, the gzip binary hello, a create and its patch, ping liveness).
 - Protocol v3 (T09): `hello`/`rows` carry list rows only (`ConversationRow`,
   ~200 B each); detail (config, queue, sub-agents, latest turn) is
   `GET /api/conversations/:id`; bodies page from
   `GET /api/conversations/:id/messages?afterSeq=&limit=` (one server function in `conversations.rs` over the ingest crate).
   Changes go out as typed `patch` messages — never re-send a conversation. A
   conversation's kind is ONE stored value (`record.kind`: chat | buddy | builder
-  | worker); never derive identity from transcript text. Node-era guard
-  `server/test/wire-v3.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
+  | worker); never derive identity from transcript text. Guard:
+  `crates/unleashd-server/tests/websocket.rs` (rows-only hello inside a per-row byte budget, the done toggle as one small patch).
 - HTTP is gzip-compressed (tower-http `CompressionLayer` in `build_router`), and JSON
   `GET /api/*` carries a weak ETag (`etag.rs`: 304 on `If-None-Match`). The Rust WS has NO
   permessage-deflate, so a `hello` of 16 KB or more goes out as ONE gzipped BINARY frame
@@ -687,8 +687,8 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   `server/test/rust-server-smoke.test.ts`.
   A new streaming route (SSE, chunked `res.write`) must flush after
   each write or compression buffers it. Hashed `client/dist/assets/*` are
-  `immutable`; everything else served statically is `no-cache`. Node-era guards
-  `server/test/auth.test.ts` and `server/test/static-client-cache.test.ts` (deleted with the Node server in 1f40427, not yet ported to Rust).
+  `immutable`; everything else served statically is `no-cache`. Guards:
+  `crates/unleashd-server/tests/auth.rs` and `crates/unleashd-server/tests/static_client.rs` (the real binary on a real socket).
 - Sidebar rows are ONE line. The row is the shared
   `views/conversation-row/ConversationRow` (`variant: 'sidebar' | 'card' |
   'list'` for Sidebar, Gallery and the mobile lists). Its Done button
