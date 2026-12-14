@@ -43,8 +43,9 @@ pub struct LegacyImportCounts {
     pub inputs: usize,
     /// Discovered records here that a legacy record replaced.
     pub folded: usize,
-    /// Legacy records skipped because an owner-made record here holds the same id.
-    pub kept_existing: usize,
+    /// Ids of legacy records skipped because an owner-made record here holds the same id (a
+    /// stable Buddy thread id the Rust server re-created, say). Named so boot logs each one.
+    pub kept_existing: Vec<String>,
     /// Legacy records that no longer decode, with the reason; dropped from the import.
     pub rejected: Vec<(String, String)>,
     /// The copy of this store taken before the merge.
@@ -72,7 +73,7 @@ impl Records {
         let clone = scratch.join("conversation-records.sqlite");
         let outcome = clone_with_wal(legacy, &clone).and_then(|()| {
             self.conn.execute("ATTACH DATABASE ?1 AS legacy", [clone.to_string_lossy().into_owned()])?;
-            let merged = self.merge(backup);
+            let merged = self.merge(backup.clone());
             // DETACH refuses inside a transaction; `merge` has committed or rolled back by now.
             let detached = self.conn.execute("DETACH DATABASE legacy", []);
             let outcome = merged?;
@@ -80,6 +81,13 @@ impl Records {
             Ok(outcome)
         });
         let _ = std::fs::remove_dir_all(&scratch);
+        // Fix-guard: a failed import is retried every boot, and each retry took a fresh copy, so a
+        // permanent failure (a foreign schema) grew one store-sized file per boot. Nothing was
+        // written, so the copy is not needed.
+        // Guard: `an_absent_legacy_file_imports_nothing_and_a_foreign_schema_commits_nothing`.
+        if !matches!(outcome, Ok(LegacyImport::Imported(_))) {
+            let _ = std::fs::remove_file(&backup);
+        }
         outcome
     }
 
@@ -115,11 +123,12 @@ impl Records {
                  JOIN legacy.conversation_session l ON l.provider = s.provider AND l.session_id = s.session_id))",
             [],
         )?;
-        let kept_existing: usize = tx.query_row(
-            "SELECT count(*) FROM legacy.conversation_record WHERE conversation_id IN (SELECT conversation_id FROM main.conversation_record)",
-            [],
-            |r| r.get(0),
-        )?;
+        let kept_existing: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT conversation_id FROM legacy.conversation_record WHERE conversation_id IN (SELECT conversation_id FROM main.conversation_record)",
+            )?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
         tx.execute_batch(
             "DROP TABLE IF EXISTS temp.legacy_imported;
              CREATE TEMP TABLE legacy_imported (id TEXT PRIMARY KEY) WITHOUT ROWID;

@@ -349,7 +349,8 @@ fn legacy_records_import_once_with_done_kinds_and_discovered_duplicates_folded()
     let LegacyImport::Imported(counts) = current.import_legacy(&current_path, &legacy_path).unwrap() else {
         panic!("first boot imports");
     };
-    assert_eq!((counts.records, counts.folded, counts.kept_existing, counts.inputs), (4, 2, 1, 1));
+    assert_eq!((counts.records, counts.folded, counts.inputs), (4, 2, 1));
+    assert_eq!(counts.kept_existing, vec!["owner-collides".to_string()]);
     assert!(counts.rejected.is_empty());
     assert!(counts.backup.exists() && counts.backup.to_string_lossy().contains("records-v1.pre-legacy-import-"));
     let backup = Records::open(&counts.backup).unwrap();
@@ -406,4 +407,10 @@ fn an_absent_legacy_file_imports_nothing_and_a_foreign_schema_commits_nothing() 
         .query_row("SELECT count(*) FROM meta WHERE key = 'legacy_records_imported'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(meta, 0, "a failed import is retried next boot");
+    assert!(matches!(current.import_legacy(&current_path, &legacy_path), Err(RecordsError::Schema(_, 9))));
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("pre-legacy-import"))
+        .count();
+    assert_eq!(copies, 0, "a failed import leaves no pre-import copy behind, boot after boot");
 }

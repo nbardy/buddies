@@ -101,6 +101,9 @@ fn import_legacy_records(config: &ServerConfig, records: &mut Records) {
     let outcome = records.import_legacy(&config.records_db, &config.legacy_records_db());
     let detail = match &outcome {
         Ok(LegacyImport::Imported(counts)) => {
+            for id in &counts.kept_existing {
+                tracing::warn!(conversation = %id, "[records] legacy record not imported: a record made since the cutover holds its id");
+            }
             for (id, reason) in &counts.rejected {
                 tracing::error!(conversation = %id, %reason, "[records] legacy record does not decode; left in the legacy file");
             }
@@ -109,7 +112,7 @@ fn import_legacy_records(config: &ServerConfig, records: &mut Records) {
                 sessions = counts.sessions,
                 inputs = counts.inputs,
                 folded = counts.folded,
-                kept_existing = counts.kept_existing,
+                kept_existing = counts.kept_existing.len(),
                 rejected = counts.rejected.len(),
                 backup = %counts.backup.display(),
                 "[records] imported the Node-era conversation records"
