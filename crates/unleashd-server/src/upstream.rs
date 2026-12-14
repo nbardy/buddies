@@ -265,9 +265,13 @@ pub async fn bootstrap_home(s: &AppState, repo_root: &Path) -> ApiResult<Value> 
     Ok(home)
 }
 
-/// Where this server's code lives: the checkout is resolved from here, never from a request.
-fn checkout_directory(s: &AppState) -> PathBuf {
-    std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map_or_else(|| s.config.default_cwd.clone(), PathBuf::from)
+/// Where this server's code lives: the checkout is resolved from here, never from a request or
+/// the process cwd. Node used `__dirname`; the crate's source folder is its equivalent. Fix-guard
+/// (2026-12-14 review): defaulting to the cwd meant a server started from any other repository
+/// registered THAT repository as the "Buddies" home (and hired two Buddies) in the live store.
+/// Guard: `the_checkout_is_where_the_code_lives_not_the_cwd`.
+fn checkout_directory() -> PathBuf {
+    std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
 }
 
 async fn refresh(s: &AppState, checkout: &Checkout) {
@@ -282,7 +286,7 @@ async fn refresh(s: &AppState, checkout: &Checkout) {
 /// Bootstrap and the first check now, then a check every 6 hours. Neither blocks startup.
 pub fn spawn(s: AppState) {
     tokio::spawn(async move {
-        let checkout = resolve_checkout(&checkout_directory(&s)).await;
+        let checkout = resolve_checkout(&checkout_directory()).await;
         let home = match &checkout {
             Checkout::NotCheckout(detail) => {
                 tracing::info!(%detail, "[upstream] not a git checkout; no home workspace");
@@ -383,6 +387,15 @@ mod tests {
         std::fs::create_dir_all(&plain).unwrap();
         let unavailable = check_upstream(&resolve_checkout(&plain).await).await;
         assert_eq!((unavailable["kind"].clone(), unavailable["reason"].clone()), (json!("unavailable"), json!("not_git_checkout")));
+    }
+
+    #[test]
+    fn the_checkout_is_where_the_code_lives_not_the_cwd() {
+        // Only meaningful without the operator override (a sandbox sets it on purpose).
+        if std::env::var_os("UNLEASHD_CHECKOUT_ROOT").is_none() {
+            assert_eq!(checkout_directory(), PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+            assert_ne!(checkout_directory(), std::env::temp_dir());
+        }
     }
 
     #[tokio::test]

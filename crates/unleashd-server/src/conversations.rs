@@ -1783,4 +1783,22 @@ mod tests {
         assert_eq!(resolve(&switched, Some(&last)).model_id, codex_default, "another provider's resolution never leaks");
         assert_eq!(resolve(&config, None).reasoning_effort.as_deref(), Some("high"));
     }
+
+    // The route 404'd under the first Rust port (the meter showed nothing). Guard: a real record
+    // through the router, before any provider session exists.
+    #[tokio::test]
+    async fn context_breakdown_serves_a_fresh_record_and_404s_an_unknown_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        let id = state.conversations.create_builder_conversation(None).await.unwrap();
+        let (status, out) =
+            crate::test_support::call(router(), &state, "GET", &format!("/api/conversations/{id}/context-breakdown"), "").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!((out["conversationId"].clone(), out["sessionId"].clone()), (json!(id), json!("")));
+        assert_eq!((out["readingSource"].clone(), out["providerUsage"].clone()), (json!("estimated"), Value::Null));
+        assert!(out["sections"]["mcp"]["chars"].as_u64().unwrap() > 0, "the Builder loads its tool manifest");
+        assert!(out["contextWindow"]["tokens"].as_f64().unwrap() > 0.0);
+        let missing = crate::test_support::call(router(), &state, "GET", "/api/conversations/nope/context-breakdown", "").await;
+        assert_eq!(missing.0, axum::http::StatusCode::NOT_FOUND);
+    }
 }
