@@ -600,7 +600,9 @@ fn agy(v: &Value, out: &mut Vec<CliEvent>) {
                 }
                 Some("tool_call") => {
                     let name = s(update, "name").or_else(|| s(update, "title")).unwrap_or("tool");
-                    out.push(CliEvent::Tool { name: name.to_string(), input: update.get("rawInput").cloned().unwrap_or(Value::Null) });
+                    // agy 1.5.31 sends a tool's input as `args` (measured 2026-12-15); ACP names it `rawInput`.
+                    let input = update.get("rawInput").or_else(|| update.get("args")).cloned().unwrap_or(Value::Null);
+                    out.push(CliEvent::Tool { name: name.to_string(), input });
                 }
                 _ => {}
             }
@@ -1225,7 +1227,7 @@ mod tests {
         let lines = [
             r#"{"event":"init","conversation_id":"conv-1"}"#,
             r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Saved."}}}"#,
-            r#"{"event":"acp_update","update":{"sessionUpdate":"tool_call","name":"mcp__unleashd_buddy__doc_write","rawInput":{"kind":"working"}}}"#,
+            r#"{"event":"acp_update","update":{"sessionUpdate":"tool_call","name":"mcp__unleashd_buddy__doc_write","args":{"kind":"working"}}}"#,
             r#"{"event":"result","result":{"status":"SUCCESS"}}"#,
         ];
         let events: Vec<CliEvent> = lines.iter().flat_map(|l| fold.line(l)).collect();
