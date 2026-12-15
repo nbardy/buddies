@@ -35,6 +35,8 @@ export function messageTranscriptContent(message: Message): string {
           return `[Buddy Builder result] ${JSON.stringify(part.event)}`;
         case 'buddy_worker_thread':
           return `[Buddy worker thread] ${part.thread.label}`;
+        case 'expedition':
+          return `[Expedition] ${part.id}`;
         case 'swarm_launch':
           return `[tool call] ${part.command}`;
         default:

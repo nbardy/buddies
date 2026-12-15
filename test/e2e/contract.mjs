@@ -111,6 +111,16 @@ const ROUTES = [
     p: '/api/expeditions/:expeditionId/answer',
     use: 'components/buddies/expedition-data.ts',
   },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/approve',
+    use: 'components/buddies/expedition-data.ts',
+  },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/decline',
+    use: 'components/buddies/expedition-data.ts',
+  },
   // conversations
   {
     m: 'GET',

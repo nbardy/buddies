@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import { AskUserQuestionWidget } from '../../components/AskUserQuestion';
 import { BuddyBuilderResultCard } from '../../components/buddies/BuddyBuilderResultCard';
+import { ExpeditionStarted } from '../../components/buddies/ExpeditionStarted';
 import { WorkersStarted } from '../../components/buddies/WorkersStarted';
 import { ChatActivity } from '../../ui/ChatActivity';
 import type { AssistantResponse, MessageGroup } from '../../utils/chat-message-groups';
@@ -129,6 +130,7 @@ const MessageContent = memo(
             case 'buddy_builder_result':
               return <BuddyBuilderResultCard key={index} event={part.event} />;
             case 'buddy_worker_thread':
+            case 'expedition':
               return null;
             case 'swarm_launch':
               // Legacy stored part (parts_json of old oompa launches); no longer produced and
@@ -226,6 +228,9 @@ function AssistantResponseBlock({
         )}
         {response.workerParents?.map((id) => (
           <WorkersStarted key={id} parentId={id} />
+        ))}
+        {response.expeditions?.map((id) => (
+          <ExpeditionStarted key={id} id={id} />
         ))}
         {response.parts.map((part, partIndex) => {
           // Streaming text only ever grows the response's last part.

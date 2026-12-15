@@ -52,3 +52,28 @@
 [data-device='mobile'] .expedition-step-who {
   display: none;
 }
+
+.expedition-proposal {
+  padding: var(--sp-6);
+  gap: var(--sp-4);
+}
+
+.expedition-proposal p {
+  margin: 0;
+}
+
+.expedition-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--sp-2) var(--sp-6);
+  margin: 0;
+  font-size: var(--fs-2);
+}
+
+.expedition-facts dt {
+  color: var(--text-muted);
+}
+
+.expedition-facts dd {
+  margin: 0;
+}

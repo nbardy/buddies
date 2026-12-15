@@ -22,7 +22,11 @@ export type RunTurnOutcome = (
   | { t: 'complete'; text: string }
   | { t: 'failed'; cause: string; detail: string }
   | { t: 'cancelled' }
-) & { usage: Usage; conversationId: string };
+) & {
+  usage: Usage;
+  /** The id the owner's client lists this turn's transcript under (the harness session id); absent when the turn never started a session. */
+  conversationId?: string;
+};
 
 const ajv = new Ajv({ strictTypes: false, strictTuples: false, validateFormats: false });
 const RETRY = new Map<string, 'transport' | 'answer'>([

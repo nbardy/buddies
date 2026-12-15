@@ -62,6 +62,7 @@ pub fn has_buddy_receipt(output: Option<&Value>) -> bool {
                     return false;
                 }
                 if record.contains_key("buddyWorkerThread")
+                    || record.contains_key("buddyExpedition")
                     || record.contains_key("buddyBuilderEvent")
                     || (record.contains_key("conversationId") && record.contains_key("homeWorkspace") && record.contains_key("buddy"))
                 {

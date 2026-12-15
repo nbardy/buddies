@@ -1,7 +1,14 @@
-//! Expeditions: the bridge to the standalone host `bin/expedition.mjs` (run folders under
-//! `EXPEDITION_HOME` or `~/.expedition/runs`) and the owner's read-only REST over it. The Buddy
-//! `expedition` tool (`buddies_mcp.rs`) uses the same bridge; there is one way to ask the host.
-//! Owner routes live on the gated router, never on the MCP port.
+//! Expeditions: the standalone host `bin/expedition.mjs` (run folders under `EXPEDITION_HOME` or
+//! `~/.expedition/runs`), read here without a process, and the owner's REST over it. The Buddy
+//! `expedition` tool (`buddies_mcp.rs`) uses the same reader and the same bridge for what must
+//! act; there is one way to ask the host. Owner routes live on the gated router, never on the MCP
+//! port.
+//!
+//! Proposals: a Buddy PROPOSES (`propose`: the host checks and snapshots the plan, a card is posted
+//! to the owner), only the owner STARTS (`approve`). A proposal lives beside the runs in
+//! `<home>/.proposals/<id>/` (`proposal.json`, the `plan.expedition.ts` snapshot, `declined.json`
+//! once declined) and its id becomes the run's id, so the chip that asked for approval is the chip
+//! that shows the run.
 
 use crate::buddies_mcp::{ERROR_CHARS, clip};
 use crate::error::{ApiError, ApiResult};
@@ -11,10 +18,13 @@ use axum::extract::{Path as Route, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use unleashd_buddies::types::{Actor, ChannelRef, PostInput, PostKind, RunInput};
 
 // A call that answers at once (list/status/abort/stop) gets this long; continue/rewrite host the
 // run until it settles, so they are answered after a short grace and left running.
@@ -26,6 +36,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/expeditions", get(list))
         .route("/api/expeditions/{id}", get(one))
         .route("/api/expeditions/{id}/answer", post(answer))
+        .route("/api/expeditions/{id}/approve", post(approve))
+        .route("/api/expeditions/{id}/decline", post(decline))
 }
 
 pub(crate) fn unavailable(message: impl Into<String>) -> ApiError {
@@ -47,13 +59,23 @@ fn cli() -> ApiResult<PathBuf> {
         .ok_or_else(|| unavailable("bin/expedition.mjs is absent: this install has no expedition host"))
 }
 
-/// The CLI's run folder for `id` (its `runHome()`: `EXPEDITION_HOME` or `~/.expedition/runs`).
+/// The host's run home (`runHome()`: `EXPEDITION_HOME` or `~/.expedition/runs`).
+fn home() -> ApiResult<PathBuf> {
+    match std::env::var_os("EXPEDITION_HOME") {
+        Some(home) => Ok(PathBuf::from(home)),
+        None => Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(|| unavailable("HOME is unset"))?).join(".expedition/runs")),
+    }
+}
+
+/// The run folder for `id`.
 pub(crate) fn folder(id: &str) -> ApiResult<PathBuf> {
-    let home = match std::env::var_os("EXPEDITION_HOME") {
-        Some(home) => PathBuf::from(home),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| unavailable("HOME is unset"))?).join(".expedition/runs"),
-    };
-    Ok(home.join(id))
+    Ok(home()?.join(id))
+}
+
+/// An id that names one folder: what the host and `propose` mint (`[A-Za-z0-9_-]`), never a path.
+fn valid_id(id: &str) -> ApiResult<&str> {
+    let plain = !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if plain { Ok(id) } else { Err(ApiError::bad_request("not an expedition id")) }
 }
 
 fn json_or_text(output: &str) -> Value {
@@ -95,16 +117,184 @@ pub(crate) async fn host(id: &str, args: &[&str]) -> ApiResult<Value> {
     Ok(if status?.success() { json_or_text(&output) } else { json!({ "issues": [clip(output.trim(), ERROR_CHARS)] }) })
 }
 
-/// Every run the host knows (`expedition status`), each view with when its state last changed and
-/// the names of its workspace and manager Buddy when the store knows them. Newest change first.
+// ---- reading the run folder (no process) -------------------------------------------------------
+//
+// Fix-guard: every Activity panel used to spawn `node` (twice: the launcher and tsx) every 10 s to
+// list runs (2026-12-16). A poll is now one directory listing and one `stat` per run; a file is
+// parsed only when its size or mtime moved, so concurrent polls need no single-flight. The host
+// writes `state.json` by rename, so a reader never sees a torn file. The projection below is the
+// Rust twin of `viewOfState` in `server/src/expedition/engine.ts` (which stays the CLI's own
+// `status`); guard: `run_row_is_the_hosts_view` and the e2e contract's seeded run folders.
+
+struct Seen {
+    modified: SystemTime,
+    len: u64,
+    row: Value,
+}
+
+static SEEN: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Mutex::default);
+
+fn millis(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// `path`'s JSON projected by `project`, remembered until the file's size or mtime changes. The row
+/// carries `updatedAt`, the file's mtime.
+fn cached(path: &Path, project: fn(&Value) -> Option<Value>, touched: &mut HashSet<PathBuf>) -> Option<Value> {
+    touched.insert(path.to_path_buf());
+    let meta = std::fs::metadata(path).ok()?;
+    let (modified, len) = (meta.modified().ok()?, meta.len());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = seen.get(path).filter(|s| s.modified == modified && s.len == len) {
+        return Some(hit.row.clone());
+    }
+    let parsed: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let mut row = project(&parsed)?;
+    row["updatedAt"] = json!(millis(modified));
+    seen.insert(path.to_path_buf(), Seen { modified, len, row: row.clone() });
+    Some(row)
+}
+
+/// Drop what the host did not send: a `null` is an absent field on the wire.
+fn without_nulls(mut row: Value) -> Value {
+    if let Some(map) = row.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
+    row
+}
+
+/// `state.json` → the host's `ExpeditionView` (`viewOfState`).
+fn run_row(state: &Value) -> Option<Value> {
+    let contract = &state["contract"];
+    let status = state["status"].as_str()?;
+    let steps: Vec<Value> = state["steps"]
+        .as_object()?
+        .values()
+        .map(|step| {
+            let mut view = json!({});
+            for key in ["key", "hash", "who", "state", "cost", "why", "conversationId", "commit"] {
+                view[key] = step[key].clone();
+            }
+            // The host reports an attempt only from the second on.
+            if step["attempt"].as_u64().is_some_and(|n| n > 1) {
+                view["attempt"] = step["attempt"].clone();
+            }
+            without_nulls(view)
+        })
+        .collect();
+    let questions: Vec<Value> = if status == "stopped" {
+        Vec::new()
+    } else {
+        state["questions"].as_object().map(|q| q.values().cloned().collect()).unwrap_or_default()
+    };
+    Some(without_nulls(json!({
+        "id": state["id"],
+        "workspaceId": state["workspaceId"],
+        "at": state["at"],
+        "repo": state["repo"],
+        "managerId": contract["leader"].as_str().and_then(|l| l.strip_prefix("buddy:")).unwrap_or(""),
+        "goal": contract["goal"],
+        "budget": contract["budget"],
+        "status": status,
+        "reason": state["reason"],
+        "spend": state["spend"],
+        "reserved": 0,
+        "steps": steps,
+        "questions": questions,
+        "versions": state["versions"],
+        "discussion": state["discussion"],
+    })))
+}
+
+/// `proposal.json` → the row a proposal shows until it is approved (then the run's row replaces it).
+fn proposal_row(p: &Value) -> Option<Value> {
+    let preview = &p["preview"];
+    Some(without_nulls(json!({
+        "id": p["id"].as_str()?,
+        "workspaceId": p["workspaceId"],
+        "at": p["at"],
+        "repo": p["repo"],
+        "managerId": p["buddyId"],
+        "status": "proposed",
+        "goal": preview["goal"].as_str()?,
+        "budget": preview["budget"],
+        "spend": 0,
+        "reserved": 0,
+        "steps": [],
+        "questions": [],
+        "proposal": { "hash": p["hash"].as_str()?, "preview": preview },
+    })))
+}
+
+/// The main checkout of `repo` when `repo` is a linked git worktree (its `.git` is a file naming
+/// `<main>/.git/worktrees/<name>`); `None` for a main checkout, a clone or a submodule.
+fn main_repo(repo: &str) -> Option<String> {
+    let pointer = std::fs::read_to_string(Path::new(repo).join(".git")).ok()?;
+    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+    let target = Path::new(repo).join(target); // an absolute `target` replaces the base
+    let worktrees = target.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    Some(worktrees.parent()?.parent()?.to_string_lossy().into_owned())
+}
+
+/// Every run and open proposal under `home`, unordered. Blocking: callers use `views`.
+fn scan(home: &Path) -> Vec<Value> {
+    let dirs = |at: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(read) = std::fs::read_dir(at) else { return Vec::new() };
+        read.flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .filter(|(name, _)| !name.starts_with('.'))
+            .collect()
+    };
+    let mut touched = HashSet::new();
+    let mut rows = Vec::new();
+    let mut runs = HashSet::new();
+    for (name, dir) in dirs(home) {
+        if let Some(row) = cached(&dir.join("state.json"), run_row, &mut touched) {
+            runs.insert(name);
+            rows.push(row);
+        }
+    }
+    for (name, dir) in dirs(&home.join(PROPOSALS)) {
+        // An approved proposal is its run: one row per id.
+        if runs.contains(&name) {
+            continue;
+        }
+        if let Some(mut row) = cached(&dir.join("proposal.json"), proposal_row, &mut touched) {
+            if dir.join("declined.json").exists() {
+                row["status"] = json!("declined");
+            }
+            rows.push(row);
+        }
+    }
+    for row in &mut rows {
+        let worktree_of = row["repo"].as_str().and_then(main_repo);
+        if let Some(main) = worktree_of {
+            row["mainRepo"] = json!(main);
+        }
+    }
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|path, _| touched.contains(path));
+    rows
+}
+
+const PROPOSALS: &str = ".proposals";
+
+/// The host's view of every run, and every open proposal, newest change first. No process.
+pub(crate) async fn views() -> ApiResult<Vec<Value>> {
+    let home = home()?;
+    let mut rows = tokio::task::spawn_blocking(move || scan(&home)).await?;
+    rows.sort_by_key(|v| std::cmp::Reverse(v["updatedAt"].as_u64().unwrap_or(0)));
+    Ok(rows)
+}
+
+/// Every row with the names of its workspace and manager Buddy when the store knows them.
 /// Fix-guard: owners must see runs the Rust cutover left without any UI (2026-12-15); guard
 /// `test/e2e/contract.mjs` (`GET /api/expeditions` against a seeded run folder).
 pub(crate) async fn rows(state: &AppState) -> ApiResult<Vec<Value>> {
-    let mut views = match call(&["status"]).await? {
-        Ok(Value::Array(rows)) => rows,
-        Ok(other) => return Err(ApiError::Internal(format!("expedition status returned {other}"))),
-        Err(error) => return Err(ApiError::Internal(error)),
-    };
+    let mut views = views().await?;
     let managers: Vec<String> = views.iter().filter_map(|v| v["managerId"].as_str().filter(|m| !m.is_empty()).map(String::from)).collect();
     let (workspaces, buddies) = state
         .buddies_read(move |st| {
@@ -116,14 +306,7 @@ pub(crate) async fn rows(state: &AppState) -> ApiResult<Vec<Value>> {
         })
         .await?;
     for view in &mut views {
-        let id = view["id"].as_str().unwrap_or_default().to_string();
-        let updated = folder(&id)
-            .ok()
-            .and_then(|f| std::fs::metadata(f.join("state.json")).and_then(|m| m.modified()).ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64);
         let extra = [
-            ("updatedAt", updated.map(Value::from)),
             ("workspaceName", view["workspaceId"].as_str().and_then(|w| workspaces.get(w)).map(|n| Value::from(n.as_str()))),
             ("managerName", view["managerId"].as_str().and_then(|m| buddies.get(m)).map(|n| Value::from(n.as_str()))),
         ];
@@ -133,8 +316,11 @@ pub(crate) async fn rows(state: &AppState) -> ApiResult<Vec<Value>> {
             }
         }
     }
-    views.sort_by_key(|v| std::cmp::Reverse(v["updatedAt"].as_u64().unwrap_or(0)));
     Ok(views)
+}
+
+async fn row(state: &AppState, id: &str) -> ApiResult<Value> {
+    rows(state).await?.into_iter().find(|v| v["id"] == id).ok_or_else(|| ApiError::NotFound(format!("No expedition {id}")))
 }
 
 async fn list(State(s): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
@@ -142,31 +328,487 @@ async fn list(State(s): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
 }
 
 async fn one(State(s): State<AppState>, Route(id): Route<String>) -> ApiResult<Json<Value>> {
-    let found = rows(&s).await?.into_iter().find(|v| v["id"] == id.as_str());
-    found.map(Json).ok_or_else(|| ApiError::NotFound(format!("No expedition {id}")))
+    Ok(Json(row(&s, &id).await?))
+}
+
+/// The copied-store guard: a copy of the live stores never drives agent turns.
+fn execution_allowed(s: &AppState) -> ApiResult<()> {
+    if s.config.execution_enabled {
+        return Ok(());
+    }
+    let why = s.config.execution_disabled_reason.clone().unwrap_or_default();
+    Err(ApiError::Forbidden(format!("expeditions are disabled on this backend: {why}")))
 }
 
 /// The owner answers a pending `x.ask`/`x.confirm`: the host's own `expedition answer`, which a
 /// live host takes over its socket and an idle run boots to receive (`expedition answer` in
-/// `server/src/expedition/cli.ts`). Text stays text, `confirm` takes a boolean.
+/// `server/src/expedition/cli.ts`). The question's kind decides the type: `confirm` takes a
+/// boolean, text takes text, so a text answer that spells `true` stays text.
 async fn answer(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
     let body: Value = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let key = body["key"].as_str().ok_or_else(|| ApiError::bad_request("key must be a string"))?;
-    let value = match &body["value"] {
-        Value::String(text) => text.clone(),
-        Value::Bool(flag) => flag.to_string(),
-        _ => return Err(ApiError::bad_request("value must be a string or a boolean")),
+    let view = row(&s, &id).await?;
+    let question = view["questions"]
+        .as_array()
+        .and_then(|qs| qs.iter().find(|q| q["key"] == key))
+        .ok_or_else(|| ApiError::bad_request(format!("{id} is not waiting on {key}")))?;
+    let value = match (question["kind"].as_str(), &body["value"]) {
+        (Some("confirm"), Value::Bool(flag)) => flag.to_string(),
+        (Some("confirm"), _) => return Err(ApiError::bad_request("this question takes a boolean")),
+        (_, Value::String(text)) => text.clone(),
+        (_, _) => return Err(ApiError::bad_request("this question takes text")),
     };
-    let view =
-        rows(&s).await?.into_iter().find(|v| v["id"] == id.as_str()).ok_or_else(|| ApiError::NotFound(format!("No expedition {id}")))?;
-    if !view["questions"].as_array().is_some_and(|qs| qs.iter().any(|q| q["key"] == key)) {
-        return Err(ApiError::bad_request(format!("{id} is not waiting on {key}")));
-    }
-    // The copied-store guard: a copy of the live stores never drives agent turns.
-    if !s.config.execution_enabled {
-        let why = s.config.execution_disabled_reason.clone().unwrap_or_default();
-        return Err(ApiError::Forbidden(format!("expeditions are disabled on this backend: {why}")));
-    }
+    execution_allowed(&s)?;
     // `--` so an answer that starts with `-` is a value, not a flag.
     Ok(Json(host(&id, &["answer", "--", &id, key, &value]).await?))
+}
+
+// ---- proposals ---------------------------------------------------------------------------------
+
+/// Approve and decline are one-at-a-time: a double click or a retry waits here, then finds the
+/// run (approve) or the decline already made, and starts nothing twice.
+static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn proposal_dir(id: &str) -> ApiResult<PathBuf> {
+    Ok(home()?.join(PROPOSALS).join(valid_id(id)?))
+}
+
+/// Who proposes, and where the card goes.
+pub(crate) struct Proposer {
+    pub actor: Actor,
+    pub buddy_id: String,
+    pub workspace_id: String,
+    /// The run whose input this proposal answers: its channel gets the card.
+    pub run_id: Option<String>,
+    /// The conversation later replies to the card are delivered to.
+    pub conversation_id: String,
+}
+
+/// The Buddy tool's `propose {file, at?}`: the host checks the plan (`expedition check`: loads it,
+/// resolves its start, lists its first wave, snapshots the file), the proposal is recorded, and the
+/// owner gets a chip in the channel the Buddy was working in (a DM with the owner otherwise).
+/// Nothing runs: only `approve` starts it. Proposing the same plan from the same start again is
+/// the same proposal and the same card.
+pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: Option<String>) -> ApiResult<Value> {
+    if at.as_deref().is_some_and(|at| at != "base") {
+        return Err(ApiError::bad_request("at takes only \"base\""));
+    }
+    let workspace = who.workspace_id.clone();
+    let repo = state
+        .buddies_read(move |st| Ok(st.list_workspaces()?.into_iter().find(|w| w.id == workspace)))
+        .await?
+        .map(|w| w.folders.iter().flatten().rev().find(|f| Path::new(f).is_dir()).cloned().unwrap_or(w.root_path))
+        .ok_or_else(|| ApiError::NotFound("No such workspace".into()))?;
+    let proposals = home()?.join(PROPOSALS);
+    let scratch = proposals.join(format!(".check-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&proposals)?;
+    let scratch_arg = scratch.to_string_lossy().into_owned();
+    let mut args = vec!["check", "--repo", &repo, "--out", &scratch_arg];
+    if at.is_some() {
+        args.extend(["--at", "base"]);
+    }
+    // `--` so a file name that starts with `-` is a file.
+    args.extend(["--", &file]);
+    let checked = call(&args).await;
+    let checked = match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(issue)) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Ok(json!({ "issues": [issue] }));
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(error);
+        }
+    };
+    let (Some(hash), preview) = (checked["hash"].as_str(), checked["preview"].clone()) else {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(ApiError::Internal(format!("expedition check returned {checked}")));
+    };
+    let start = preview["start"]["commit"].as_str().unwrap_or_default();
+    let id = format!("exp_{}", &format!("{:x}", Sha256::digest(format!("{hash}\n{}\n{start}", who.workspace_id)))[..12]);
+    let dir = proposals.join(&id);
+    let goal = preview["goal"].as_str().unwrap_or_default().to_string();
+    let record = json!({
+        "id": id, "file": checked["file"], "source": checked["source"], "hash": hash,
+        "workspaceId": who.workspace_id, "repo": repo, "buddyId": who.buddy_id,
+        "at": millis(SystemTime::now()), "preview": preview,
+    });
+    {
+        let _deciding = DECIDING.lock().await;
+        if dir.join("declined.json").exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Ok(
+                json!({ "id": id, "issues": ["The owner declined exactly this plan from this start. Change the plan to propose again."] }),
+            );
+        }
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        } else {
+            std::fs::write(scratch.join("proposal.json"), serde_json::to_vec_pretty(&without_nulls(record))?)?;
+            std::fs::rename(&scratch, &dir)?;
+        }
+    }
+    let budget = &preview["budget"];
+    let note = format!(
+        "Proposed expedition: {goal}\nBudget ${} over {} h. Nothing runs until you approve it from this card.",
+        budget["usd"], budget["hours"]
+    );
+    let key = format!("expedition:{id}");
+    let evidence = vec![format!("expedition:{id}")];
+    let (actor, run_id) = (who.actor.clone(), who.run_id.clone());
+    let from = who.conversation_id.clone();
+    let (sent, channel) = state
+        .buddies_write(move |s| {
+            let (target, reply_to_id) = match run_id.map(|id| s.get_run(&id)).transpose()?.map(|run| run.input) {
+                Some(RunInput::Post { post_id } | RunInput::Deliver { post_id }) => {
+                    let post = s.get_post(&actor, &post_id)?;
+                    (ChannelRef::Id { id: post.channel_id.clone() }, Some(post.root_id.unwrap_or(post.id)))
+                }
+                _ => (ChannelRef::Direct { members: vec![actor.clone(), Actor::Owner] }, None),
+            };
+            let channel = s.open_channel(&actor, target.clone())?;
+            let broadcast = reply_to_id.is_some();
+            let input = PostInput {
+                kind: PostKind::Inform,
+                body: note,
+                purpose: Some("expedition".into()),
+                evidence,
+                reply_to_id,
+                task_id: None,
+                from_conversation_id: Some(from),
+                mentions: Vec::new(),
+                run_config: None,
+                broadcast,
+                key,
+            };
+            Ok((s.write_post(&actor, target, input)?, channel))
+        })
+        .await?;
+    let card = sent.post.id.clone();
+    // A replayed key (the same plan proposed again) announces nothing: it would wake everyone again.
+    if sent.created {
+        state.events.emit_buddy(crate::events::BuddyEvent::Posted { post: sent.post, channel });
+    }
+    Ok(json!({
+        "id": id,
+        "goal": goal,
+        "budget": budget,
+        "costUsd": preview["costUsd"],
+        "start": preview["start"],
+        "firstWave": preview["firstWave"],
+        "card": card,
+        "next": "Waiting for the owner to approve the card; nothing runs until then.",
+        // The receipt the transcript turns into the owner's chip (content.rs `receipt_parts`).
+        "buddyExpedition": { "id": id },
+    }))
+}
+
+/// Start the run the owner approved. The body names the plan's hash the card showed; a proposal
+/// whose plan is not that hash, or whose snapshot was edited since (the host refuses it at launch),
+/// starts nothing. Idempotent: an approved proposal answers with its run.
+async fn approve(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let body: Value = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let shown = body["hash"].as_str().ok_or_else(|| ApiError::bad_request("hash must name the plan the card showed"))?;
+    execution_allowed(&s)?;
+    let dir = proposal_dir(&id)?;
+    let started = home()?.join(&id).join("state.json");
+    let _deciding = DECIDING.lock().await;
+    if started.exists() {
+        return Ok(Json(row(&s, &id).await?));
+    }
+    let proposal = read_json(&dir.join("proposal.json")).ok_or_else(|| ApiError::NotFound(format!("No proposal {id}")))?;
+    if dir.join("declined.json").exists() {
+        return Err(ApiError::conflict("declined", "this proposal was declined"));
+    }
+    if proposal["hash"] != shown {
+        return Err(ApiError::conflict("plan_changed", "the plan changed after it was proposed; ask for a new proposal"));
+    }
+    let launched = host(&id, &["run", "--id", &id, "--proposal", &dir.to_string_lossy()]).await?;
+    // The run exists once its state does, whatever the host printed (a short plan can finish
+    // inside the grace). Otherwise the host refused it: a plan edited since is `plan_changed`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !started.exists() && launched["running"] == true && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !started.exists() {
+        let why = launched["issues"][0].as_str().unwrap_or("the host did not start the run").to_string();
+        return Err(if why.contains("Plan changed") { ApiError::conflict("plan_changed", why) } else { ApiError::Internal(why) });
+    }
+    Ok(Json(row(&s, &id).await?))
+}
+
+/// The owner says no. Idempotent; a proposal already approved cannot be declined (stop its run).
+async fn decline(State(s): State<AppState>, Route(id): Route<String>) -> ApiResult<Json<Value>> {
+    let dir = proposal_dir(&id)?;
+    let _deciding = DECIDING.lock().await;
+    if home()?.join(&id).join("state.json").exists() {
+        return Err(ApiError::conflict("already_started", "this expedition was approved and is running; stop it instead"));
+    }
+    if !dir.join("proposal.json").exists() {
+        return Err(ApiError::NotFound(format!("No proposal {id}")));
+    }
+    let declined = dir.join("declined.json");
+    if !declined.exists() {
+        std::fs::write(&declined, json!({ "at": millis(SystemTime::now()) }).to_string())?;
+    }
+    Ok(Json(row(&s, &id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, value: Value) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    fn state(id: &str, repo: &str) -> Value {
+        json!({
+            "id": id, "workspaceId": "local", "at": 5, "repo": repo, "base": "b", "baseLine": "l", "versions": [1],
+            "contract": { "goal": "ship it", "leader": "buddy:b1", "budget": { "usd": 3.0, "hours": 2 } },
+            "status": "running", "spend": 0.5, "answers": {}, "reason": null,
+            "steps": {
+                "z-second": { "sid": "s2", "key": "z-second", "hash": "h2", "who": "codex:x", "state": "running", "cost": 0, "attempt": 2, "inputs": {}, "beat": {} },
+                "a-first": { "sid": "s1", "key": "a-first", "hash": "h1", "who": "claude:y", "state": "passed", "cost": 0.25, "attempt": 1, "conversationId": "sess-1" },
+            },
+            "questions": { "go": { "key": "go", "question": "Go?", "kind": "confirm" } },
+        })
+    }
+
+    /// Fix-guard: the Activity panel spawned node per poll; the reader must give the host's view
+    /// from the file alone, in the host's step order, without the host's private fields.
+    #[test]
+    fn run_row_is_the_hosts_view() {
+        let row = run_row(&state("r1", "/repo")).unwrap();
+        assert_eq!(row["managerId"], "b1");
+        assert_eq!(row["goal"], "ship it");
+        assert_eq!(row["reserved"], 0);
+        assert!(row.get("reason").is_none(), "a null is an absent field on the wire");
+        let keys: Vec<&str> = row["steps"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["z-second", "a-first"], "execution order, not alphabetical");
+        assert_eq!(row["steps"][0]["attempt"], 2);
+        assert!(row["steps"][1].get("attempt").is_none(), "attempt shows from the second on");
+        assert_eq!(row["steps"][1]["conversationId"], "sess-1");
+        assert!(row["steps"][0].get("sid").is_none() && row["steps"][0].get("beat").is_none());
+        assert_eq!(row["questions"][0]["kind"], "confirm");
+        let mut stopped = state("r1", "/repo");
+        stopped["status"] = json!("stopped");
+        assert_eq!(run_row(&stopped).unwrap()["questions"], json!([]), "a stopped run waits on nobody");
+    }
+
+    #[test]
+    fn scan_lists_runs_and_open_proposals_and_follows_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write(&home.join("r1/state.json"), state("r1", "/repo"));
+        write(&home.join(".proposals/r1/proposal.json"), json!({ "id": "r1", "hash": "h", "preview": { "goal": "g", "budget": {} } }));
+        write(
+            &home.join(".proposals/p1/proposal.json"),
+            json!({ "id": "p1", "hash": "h", "workspaceId": "w", "buddyId": "b1", "repo": "/repo", "preview": { "goal": "g", "budget": { "usd": 1, "hours": 1 } } }),
+        );
+        write(&home.join(".proposals/p2/proposal.json"), json!({ "id": "p2", "hash": "h", "preview": { "goal": "g2", "budget": {} } }));
+        write(&home.join(".proposals/p2/declined.json"), json!({}));
+        std::fs::create_dir_all(home.join(".proposals/.check-x")).unwrap();
+        let mut rows = scan(home);
+        rows.sort_by_key(|r| r["id"].as_str().unwrap().to_string());
+        let seen: Vec<(&str, &str)> = rows.iter().map(|r| (r["id"].as_str().unwrap(), r["status"].as_str().unwrap())).collect();
+        assert_eq!(seen, [("p1", "proposed"), ("p2", "declined"), ("r1", "running")], "an approved proposal is its run, once");
+        assert_eq!(rows[0]["proposal"]["hash"], "h");
+        assert_eq!(rows[0]["managerId"], "b1");
+        // A changed file is re-read (size moves), an unchanged one is served from memory.
+        let mut next = state("r1", "/repo");
+        next["status"] = json!("met");
+        write(&home.join("r1/state.json"), next);
+        assert!(scan(home).iter().any(|r| r["id"] == "r1" && r["status"] == "met"));
+    }
+
+    /// Fix-guard: a run started from a git worktree of a workspace's repo never reached that
+    /// workspace's Activity panel, because only the worktree's own path was compared.
+    #[test]
+    fn a_linked_worktree_names_its_main_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let tree = dir.path().join("wt/feature");
+        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/feature").display())).unwrap();
+        assert_eq!(main_repo(tree.to_str().unwrap()).as_deref(), main.to_str());
+        assert_eq!(main_repo(main.to_str().unwrap()), None, "a main checkout has a .git directory");
+        std::fs::create_dir_all(main.join(".git/modules/sub")).unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), format!("gitdir: {}\n", main.join(".git/modules/sub").display())).unwrap();
+        assert_eq!(main_repo(sub.to_str().unwrap()), None, "a submodule is not a worktree");
+    }
+
+    #[test]
+    fn ids_name_one_folder() {
+        assert!(valid_id("exp_0a1b2c").is_ok() && valid_id("3f9d-1").is_ok());
+        for bad in ["", "..", "a/b", "a b", "../x", &"x".repeat(81)] {
+            assert!(valid_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // ---- the whole path: propose, approve, decline, against the real host ----------------------
+
+    use crate::buddies_mcp::{TurnGrantRole, tests::rpc};
+    use crate::test_support::{call as request, state_with};
+    use unleashd_buddies::types::{BuddyCreate, ManagerRef, WorkspaceInput};
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn plan(goal: &str) -> String {
+        format!(
+            "import {{ workflow, cmd }} from 'expedition';\nexport default workflow({{ goal: '{goal}', budget: {{ usd: 2, hours: 1 }}, run: async () => {{ await cmd('hello', 'echo hi'); }} }});\n"
+        )
+    }
+
+    async fn tool(state: &AppState, token: &str, action: Value) -> Value {
+        let call = json!({ "name": "expedition", "arguments": { "action": action } });
+        let reply = rpc(state, token, "tools/call", call).await;
+        assert!(reply["result"]["isError"].is_null(), "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    async fn post(state: &AppState, uri: &str, body: Value) -> (axum::http::StatusCode, Value) {
+        request(router(), state, "POST", uri, &body.to_string()).await
+    }
+
+    /// A Buddy proposes through the tool: the host checks the plan, a chip is posted, nothing runs.
+    /// Only the owner's approve starts it, once, and not if the plan changed after the proposal or
+    /// was declined. Guards the 2026-12-16 `propose` that was refused outright.
+    #[tokio::test]
+    async fn a_buddy_proposes_and_only_the_owner_starts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, repo) = (dir.path().join("runs"), dir.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        // The only test that sets it: every other test here passes its home explicitly.
+        unsafe { std::env::set_var("EXPEDITION_HOME", &home) };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let file = repo.join("plan.expedition.ts");
+        std::fs::write(&file, plan("say hi")).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+
+        let state = state_with(&dir, |c| c.execution_enabled = true).await;
+        let root = repo.to_string_lossy().into_owned();
+        let (workspace_id, buddy_id) = state
+            .buddies_write(move |s| {
+                let ws =
+                    s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "w".into(), root_path: root })?;
+                let buddy = s.create_buddy(
+                    &Actor::Owner,
+                    BuddyCreate {
+                        workspace_id: ws.id.clone(),
+                        slug: "a".into(),
+                        name: "a".into(),
+                        role: "r".into(),
+                        manager: ManagerRef::Nobody,
+                        provider: None,
+                        model: None,
+                        reasoning_effort: None,
+                        key: "hire-a".into(),
+                    },
+                )?;
+                Ok((ws.id, buddy.id))
+            })
+            .await
+            .unwrap();
+        let grant = state.grants.issue(TurnGrantRole::Buddy {
+            buddy_id,
+            workspace_id: workspace_id.clone(),
+            conversation_id: "conv_a".into(),
+            run_id: None,
+            subscribes_self: true,
+        });
+
+        let proposed = tool(&state, &grant.token, json!({ "do": "propose", "file": file })).await;
+        let id = proposed["id"].as_str().unwrap().to_string();
+        assert_eq!(proposed["firstWave"][0]["key"], "hello");
+        assert_eq!(proposed["buddyExpedition"]["id"], id.as_str(), "the transcript's chip receipt");
+        assert!(!home.join(&id).exists(), "proposing starts nothing");
+        let row = &rows(&state).await.unwrap()[0];
+        assert_eq!((row["id"].as_str(), row["status"].as_str()), (Some(id.as_str()), Some("proposed")));
+        assert_eq!(row["workspaceId"], workspace_id.as_str());
+        let hash = row["proposal"]["hash"].as_str().unwrap().to_string();
+        // The same plan from the same start is the same proposal and the same card.
+        let again = tool(&state, &grant.token, json!({ "do": "propose", "file": file })).await;
+        assert_eq!((again["id"].as_str(), &again["card"]), (Some(id.as_str()), &proposed["card"]));
+        let card = state
+            .buddies_read({
+                let post_id = proposed["card"].as_str().unwrap().to_string();
+                move |s| s.get_post(&Actor::Owner, &post_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(card.evidence, [format!("expedition:{id}")], "the chip the client renders");
+        // A plan that does not load is the Buddy's to fix, not a proposal.
+        std::fs::write(repo.join("bad.ts"), "export default 1;\n").unwrap();
+        let refused = tool(&state, &grant.token, json!({ "do": "propose", "file": repo.join("bad.ts") })).await;
+        assert!(refused["issues"][0].as_str().unwrap().contains("must export default workflow"), "{refused}");
+        assert_eq!(rows(&state).await.unwrap().len(), 1);
+
+        // Approve: the hash the card showed, once.
+        let uri = format!("/api/expeditions/{id}/approve");
+        let (status, body) = post(&state, &uri, json!({ "hash": "not-the-plan" })).await;
+        assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("plan_changed")), "{body}");
+        let snapshot = home.join(PROPOSALS).join(&id).join("plan.expedition.ts");
+        let original = std::fs::read_to_string(&snapshot).unwrap();
+        std::fs::write(&snapshot, plan("something else")).unwrap();
+        let (status, body) = post(&state, &uri, json!({ "hash": hash })).await;
+        assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("plan_changed")), "an edited snapshot: {body}");
+        assert!(!home.join(&id).join("state.json").exists());
+        std::fs::write(&snapshot, original).unwrap();
+        let (first, second) = tokio::join!(post(&state, &uri, json!({ "hash": hash })), post(&state, &uri, json!({ "hash": hash })));
+        assert_eq!((first.0.as_u16(), second.0.as_u16()), (200, 200), "{} {}", first.1, second.1);
+        assert_eq!(first.1["id"], second.1["id"]);
+        assert_eq!(first.1["proposal"], Value::Null, "the run replaced the proposal");
+        assert_eq!(first.1["workspaceId"], workspace_id.as_str(), "the run is the workspace's");
+        let all = rows(&state).await.unwrap();
+        assert_eq!(all.iter().filter(|r| r["id"] == id.as_str()).count(), 1, "one run for two clicks");
+        let (status, _) = post(&state, &format!("/api/expeditions/{id}/decline"), json!({})).await;
+        assert_eq!(status.as_u16(), 409, "a started run is stopped, not declined");
+        // Let the host finish before its home goes away.
+        for _ in 0..300 {
+            if rows(&state).await.unwrap()[0]["status"] == "met" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(rows(&state).await.unwrap()[0]["steps"][0]["state"], "passed");
+
+        // Decline is final for that plan and refuses a later approve; where Buddy execution is
+        // disabled, approve is refused at the route.
+        std::fs::write(&file, plan("declined one")).unwrap();
+        let second = tool(&state, &grant.token, json!({ "do": "propose", "file": file })).await;
+        let (second_id, second_hash) = (
+            second["id"].as_str().unwrap(),
+            rows(&state).await.unwrap().iter().find(|r| r["id"] == second["id"]).unwrap()["proposal"]["hash"].clone(),
+        );
+        let decline = format!("/api/expeditions/{second_id}/decline");
+        for _ in 0..2 {
+            let (status, body) = post(&state, &decline, json!({})).await;
+            assert_eq!((status.as_u16(), body["status"].as_str()), (200, Some("declined")), "idempotent: {body}");
+        }
+        let (status, body) = post(&state, &format!("/api/expeditions/{second_id}/approve"), json!({ "hash": second_hash })).await;
+        assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("declined")), "{body}");
+        let off_dir = tempfile::tempdir().unwrap();
+        let off = state_with(&off_dir, |_| {}).await;
+        let (status, _) = post(&off, &uri, json!({ "hash": hash })).await;
+        assert_eq!(status.as_u16(), 403);
+    }
 }

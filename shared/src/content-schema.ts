@@ -28,6 +28,8 @@ export const ContentPartSchema = z.discriminatedUnion('t', [
   z.object({ t: z.literal('question'), question: AskUserQuestionSchema }),
   z.object({ t: z.literal('buddy_builder_result'), event: BuddyBuilderEventSchema }),
   z.object({ t: z.literal('buddy_worker_thread'), thread: BuddyWorkerThreadSchema }),
+  // A Buddy's expedition proposal (the `expedition` tool's receipt): the owner's chip for run `id`.
+  z.object({ t: z.literal('expedition'), id: z.string() }),
   // Legacy: stored parts of old `oompa run` launches (ingest parts_json). Never produced now.
   z.object({ t: z.literal('swarm_launch'), command: z.string() }),
 ]);

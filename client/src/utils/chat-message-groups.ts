@@ -13,6 +13,8 @@ export type AssistantResponsePart =
 export type AssistantResponse = {
   type: 'assistant';
   workerParents?: string[];
+  /** Expedition ids the response proposed: one owner chip each. */
+  expeditions?: string[];
   messages: Message[];
   parts: AssistantResponsePart[];
   copyText: string;
@@ -52,6 +54,11 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
     if (!response.workerParents.includes(thread.parentRunId))
       response.workerParents.push(thread.parentRunId);
   };
+  const expedition = (id: string) => {
+    if (!response) return;
+    response.expeditions ??= [];
+    if (!response.expeditions.includes(id)) response.expeditions.push(id);
+  };
   for (const [localIndex, message] of messages.entries()) {
     const index = firstIndex + localIndex;
     const msg = message;
@@ -81,6 +88,10 @@ function groupMessageRange(messages: readonly Message[], firstIndex: number): Me
       const key = `${index}:${partIndex}`;
       if (part.t === 'buddy_worker_thread') {
         worker(part.thread);
+        continue;
+      }
+      if (part.t === 'expedition') {
+        expedition(part.id);
         continue;
       }
       if (part.t === 'tool') {

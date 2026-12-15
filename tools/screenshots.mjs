@@ -270,7 +270,7 @@ async function discoverConversation(baseUrl, token) {
 
 /**
  * Expeditions to shoot: the live one that shows the most (waiting on the owner first, then
- * running); finished runs leave the Activity panel. Each opens from its chip in the workspace Activity panel.
+ * running), and one proposal waiting for approval; finished runs leave the Activity panel. Each opens from its chip in the workspace Activity panel.
  * A backend without the route (404: older code) has none.
  */
 async function discoverExpeditions(api) {
@@ -279,10 +279,12 @@ async function discoverExpeditions(api) {
     throw error;
   });
   const pick = (row) => (row ? { id: row.id, workspaceId: row.workspaceId } : null);
-  const done = (row) => ['met', 'stopped'].includes(row.status);
-  const live = rows.filter((row) => !done(row));
+  const live = rows.filter((row) => !['met', 'stopped', 'declined'].includes(row.status));
+  const running = live.filter((row) => row.status !== 'proposed');
   return {
-    expeditionLive: pick(live.find((row) => row.questions.length) ?? live[0]),
+    expeditionLive: pick(running.find((row) => row.questions.length) ?? running[0]),
+    // A Buddy's proposal waiting for the owner: the chip that asks, with Approve and Decline.
+    expeditionProposed: pick(live.find((row) => row.status === 'proposed')),
   };
 }
 
@@ -550,11 +552,18 @@ export function buildScreens(found, focus) {
   const noThread = noChannel ?? (thread ? null : 'no thread with replies in this channel');
   const noFocus = noThread ?? (focus ? null : 'needs --focus <text in a thread post>');
   /** An expedition's modal, opened from its chip in the Activity panel of its workspace. */
-  const expeditionViews = (k) =>
+  const expeditionViews = (k, proposed = false) =>
     k &&
     onBoth(
       `/buddies/workspaces/${enc(k.workspaceId)}`,
-      clickThen('.expedition-toggle', '.expedition-overlay')
+      prep(`
+        const chip = [...document.querySelectorAll('.expedition-toggle')].find(
+          (el) => el.textContent.includes('Waiting for your approval') === ${proposed}
+        );
+        if (!chip) return 'SKIP';
+        chip.click();
+        await tick();
+        return has('.expedition-overlay');`)
     );
 
   return [
@@ -761,6 +770,12 @@ export function buildScreens(found, focus) {
       missing: found.expeditionLive ? null : 'no unfinished expedition',
       settleMs: 1000,
       views: expeditionViews(found.expeditionLive),
+    },
+    {
+      name: 'expedition-proposal',
+      missing: found.expeditionProposed ? null : 'no expedition proposal waiting',
+      settleMs: 1000,
+      views: expeditionViews(found.expeditionProposed, true),
     },
     {
       name: 'landing-mentions',

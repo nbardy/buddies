@@ -584,6 +584,7 @@ export const ChannelMarkdown = memo(function ChannelMarkdown({
             case 'buddy_builder_result':
               return <BuddyBuilderResultCard key={index} event={part.event} />;
             case 'buddy_worker_thread':
+            case 'expedition':
               return null;
             case 'swarm_launch':
               return markdown(part.command, index);

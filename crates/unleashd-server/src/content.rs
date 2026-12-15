@@ -235,6 +235,43 @@ fn worker_threads(output: &Value) -> Vec<BuddyWorkerThread> {
     threads
 }
 
+/// The ids of the expeditions a tool result proposed (`{buddyExpedition: {id}}`, the `expedition`
+/// tool's receipt): the owner's chip in the Buddy's transcript, the way a launch is a worker card.
+fn expedition_ids(output: &Value) -> Vec<String> {
+    fn visit(value: &Value, depth: u32, ids: &mut Vec<String>) {
+        if depth > 10 {
+            return;
+        }
+        match value {
+            Value::String(text) => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    visit(&parsed, depth + 1, ids);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| visit(item, depth + 1, ids)),
+            Value::Object(record) => {
+                if failed_result(record) || truthy(record.get("preview")) {
+                    return;
+                }
+                if let Some(id) = record.get("buddyExpedition").and_then(|e| e["id"].as_str()).filter(|id| !id.is_empty()) {
+                    if !ids.iter().any(|seen| seen == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+                for key in ["structuredContent", "content", "text", "result", "data"] {
+                    if let Some(nested) = record.get(key) {
+                        visit(nested, depth + 1, ids);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    visit(output, 0, &mut ids);
+    ids
+}
+
 /// `parseBuddyBuilderToolResult`: unwrap provider/MCP envelopes; a failed tool is never a card.
 fn builder_event(value: &Value, depth: u32) -> Option<BuddyBuilderEvent> {
     if depth > 6 {
@@ -267,6 +304,10 @@ fn receipt_parts(output: &Value) -> Vec<Value> {
     let threads = worker_threads(output);
     if !threads.is_empty() {
         return threads.into_iter().map(|thread| json!({ "t": "buddy_worker_thread", "thread": thread })).collect();
+    }
+    let expeditions = expedition_ids(output);
+    if !expeditions.is_empty() {
+        return expeditions.into_iter().map(|id| json!({ "t": "expedition", "id": id })).collect();
     }
     builder_event(output, 0).map(|event| json!({ "t": "buddy_builder_result", "event": event })).into_iter().collect()
 }
@@ -551,6 +592,15 @@ mod tests {
         bad["buddy"]["slug"] = json!("");
         let output = json!({ "buddyBuilderEvent": { "action": "created", "result": bad } });
         assert_eq!(receipt_parts(&output), Vec::<Value>::new(), "a receipt zod would reject is dropped, never sent");
+    }
+
+    #[test]
+    fn an_expedition_proposal_receipt_becomes_the_owners_chip() {
+        let receipt = json!({ "id": "exp_1", "goal": "g", "buddyExpedition": { "id": "exp_1" } });
+        let output = json!([{ "type": "text", "text": receipt.to_string() }]);
+        assert_eq!(receipt_parts(&output), vec![json!({ "t": "expedition", "id": "exp_1" })]);
+        let failed = json!({ "isError": true, "content": output });
+        assert_eq!(receipt_parts(&failed), Vec::<Value>::new(), "a refused proposal is no chip");
     }
 
     /// Fix-guard: without `parts_json` the port sent the raw content, so old transcripts showed

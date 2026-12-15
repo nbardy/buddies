@@ -13,6 +13,8 @@ export const expeditionsResource = () => wire(EXPEDITIONS_URL, z.array(Expeditio
 export const expeditionResource = (id: string) => wire(expeditionUrl(id), ExpeditionRow);
 
 export const EXPEDITION_STATE: Record<ExpeditionState, string> = {
+  proposed: 'Waiting for your approval',
+  declined: 'Declined',
   running: 'Running',
   waiting: 'Waiting on you',
   held: 'Held',
@@ -20,18 +22,23 @@ export const EXPEDITION_STATE: Record<ExpeditionState, string> = {
   stopped: 'Stopped',
 };
 
-/** Answer a pending question; a non-2xx answer throws the server's `{error}` text. */
-export async function answerExpedition(
-  id: string,
-  key: string,
-  value: string | boolean
-): Promise<void> {
-  const response = await fetch(`${expeditionUrl(id)}/answer`, {
+/** One owner POST on a run; a non-2xx answer throws the server's `{error}` text. */
+async function post(id: string, action: string, body: unknown): Promise<void> {
+  const response = await fetch(`${expeditionUrl(id)}/${action}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ key, value }),
+    body: JSON.stringify(body),
   });
   if (response.ok) return;
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
   throw new Error(payload.error ?? `Request failed (${response.status})`);
 }
+
+/** Answer a pending question. */
+export const answerExpedition = (id: string, key: string, value: string | boolean) =>
+  post(id, 'answer', { key, value });
+
+/** Start the proposed run; `hash` is the plan the owner was shown, so a changed plan is refused. */
+export const approveExpedition = (id: string, hash: string) => post(id, 'approve', { hash });
+
+export const declineExpedition = (id: string) => post(id, 'decline', {});

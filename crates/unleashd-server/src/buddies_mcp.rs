@@ -14,14 +14,14 @@
 //! working (the after-turn review appends) or of long_term (the refine replaces it).
 //!
 //! Not ported here: @Name body rewriting (`buddies_mentions` owns
-//! mentions), the native-hook endpoints, and expedition `propose` (it type-loads a TS workflow).
+//! mentions) and the native-hook endpoints.
 
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 
 use crate::buddies_policy as policy;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
-use crate::expedition::{self, unavailable};
+use crate::expedition;
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Bytes;
@@ -545,15 +545,14 @@ static TOOLS: &[Tool] = &[
         team_admin_schema,
         "Owner only: hire a buddy, or change one (profile, manager, model, limits, archive)."
     ),
-    // Sent on every Buddy turn. `propose` is not advertised: the Rust host cannot check a workflow
-    // file or post a Launch card, and no owner route or UI could launch one (fix-guard: a tool
-    // that advertises an action it refuses wastes turns; see expedition_propose_is_refused).
+    // Sent on every Buddy turn. `propose` is the only way a Buddy starts a run, and it only asks:
+    // the owner approves from the chip it posts (a longer text must name what it buys).
     tool!(
         "expedition",
         SEAT,
         true,
         expedition_schema,
-        "Expeditions: list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
+        "Expeditions: propose {file,at?:'base'} checks a plan (absolute file, or repo-relative with at:'base' to take the committed one) and asks the owner; nothing runs until they approve. list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
     ),
 ];
 
@@ -1723,9 +1722,7 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
 #[serde(tag = "do", rename_all = "snake_case")]
 enum ExpeditionAction {
     Propose {
-        #[allow(dead_code)] // refused below; kept so the wire shape matches EXPEDITION_TOOL
         file: String,
-        #[allow(dead_code)]
         at: Option<String>,
     },
     List,
@@ -1754,19 +1751,22 @@ enum ExpeditionAction {
 
 async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> ApiResult<Value> {
     let issues = |message: String| Ok(json!({ "issues": [message] }));
-    // Fix-guard: proposing type-loads a TS workflow and posts the owner's Launch card; there is no
-    // CLI form of it, and `run` would launch without the owner's approval.
-    if let ExpeditionAction::Propose { .. } = a.action {
-        return Err(unavailable("propose needs the TypeScript expedition host; this backend cannot check a workflow file"));
+    // A Buddy only proposes: the plan is checked and the owner is asked; `run` is the owner's
+    // route (`expedition::approve`), never a tool action.
+    if let ExpeditionAction::Propose { file, at } = a.action {
+        let who = expedition::Proposer {
+            actor: seat.actor.clone(),
+            buddy_id: seat.buddy_id.clone(),
+            workspace_id: seat.workspace_id.clone(),
+            run_id: seat.run_id.clone(),
+            conversation_id: seat.subscriber(state).await?,
+        };
+        return expedition::propose(state, who, file, at).await;
     }
-    let here = match expedition::call(&["status"]).await? {
-        Ok(Value::Array(rows)) => rows.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect::<Vec<_>>(),
-        Ok(other) => return Err(ApiError::Internal(format!("expedition status returned {other}"))),
-        Err(error) => return Err(ApiError::Internal(error)),
-    };
+    let here: Vec<Value> = expedition::views().await?.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect();
     let id = match &a.action {
         ExpeditionAction::List => return Ok(Value::Array(here)),
-        ExpeditionAction::Propose { .. } => unreachable!("refused above"),
+        ExpeditionAction::Propose { .. } => unreachable!("proposed above"),
         ExpeditionAction::Status { id }
         | ExpeditionAction::Abort { id, .. }
         | ExpeditionAction::Continue { id, .. }
@@ -2238,7 +2238,7 @@ pub(crate) mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn rpc(state: &AppState, token: &str, method: &str, params: Value) -> Value {
+    pub(crate) async fn rpc(state: &AppState, token: &str, method: &str, params: Value) -> Value {
         let body = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string();
         let (status, reply) = send(state, Some(token), &body).await;
         assert_eq!(status, StatusCode::OK);
@@ -2564,16 +2564,6 @@ pub(crate) mod tests {
         assert!(listed["result"]["isError"].is_null(), "{listed}");
         let body: Value = serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(body["workspaces"].is_array() && body["buddies"].is_array());
-    }
-
-    #[tokio::test]
-    async fn expedition_propose_is_refused_with_a_reason() {
-        let (_dir, state) = test_state().await;
-        let worker = state.grants.issue(worker_role());
-        let call = json!({ "name": "expedition", "arguments": { "action": { "do": "propose", "file": "/tmp/x.ts" } } });
-        let reply = rpc(&state, &worker.token, "tools/call", call).await;
-        assert_eq!(reply["result"]["isError"], true);
-        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("[unavailable] propose"), "{reply}");
     }
 
     #[test]

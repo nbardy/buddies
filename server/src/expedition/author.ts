@@ -356,7 +356,10 @@ export async function loadWorkflow(filePath: string): Promise<WorkflowConfig> {
   const mod = (await nativeImport(pathToFileURL(filePath).href)) as {
     default?: WorkflowPlan & { default?: WorkflowPlan };
   };
-  const plan = [mod.default, mod.default?.default].find((x) => x && WORKFLOW in x);
+  // `typeof` first: `export default 1` made `in` throw a TypeError that named no file (2026-12-16).
+  const plan = [mod.default, mod.default?.default].find(
+    (x) => typeof x === 'object' && x !== null && WORKFLOW in x
+  );
   if (!plan)
     throw new Error(`${filePath} must export default workflow({ goal, run }) from "expedition"`);
   return plan[WORKFLOW];

@@ -6,7 +6,13 @@ import { listField } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import '../../ui/chat-activity.css';
 import { formatTimeAgo } from '../../utils/time';
-import { EXPEDITION_STATE, answerExpedition, expeditionResource } from './expedition-data';
+import {
+  EXPEDITION_STATE,
+  answerExpedition,
+  approveExpedition,
+  declineExpedition,
+  expeditionResource,
+} from './expedition-data';
 import { ModalDialog } from './ModalDialog';
 import './ExpeditionStarted.css';
 
@@ -118,6 +124,101 @@ function StepRow({
   );
 }
 
+/**
+ * What the owner decides on while a Buddy's proposal waits: the goal, what it starts from, what it
+ * may spend, the models of its first steps. Nothing runs before Approve; Approve names the plan's
+ * hash, so a plan changed since the card was written is refused, not started.
+ */
+function Proposal({
+  row,
+  proposal,
+  refetch,
+}: {
+  row: ExpeditionRow;
+  proposal: NonNullable<ExpeditionRow['proposal']>;
+  refetch: () => Promise<void>;
+}) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { preview } = proposal;
+  const models = [...new Set(preview.firstWave.map((step) => step.who))];
+  const decide = async (act: () => Promise<void>) => {
+    setSending(true);
+    setError(null);
+    try {
+      await act();
+      await refetch();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <section className="expedition-proposal ui-card ui-stack" aria-label="Proposal">
+      <p>{preview.goal}</p>
+      <dl className="expedition-facts">
+        <dt>Budget</dt>
+        <dd>
+          ${preview.budget.usd.toFixed(2)} over {preview.budget.hours} h, up to $
+          {preview.costUsd.toFixed(2)} a step
+        </dd>
+        <dt>Models</dt>
+        <dd>{models.join(', ') || 'chosen as the plan runs'}</dd>
+        {preview.start && (
+          <>
+            <dt>Starts</dt>
+            <dd>{preview.start.line}</dd>
+          </>
+        )}
+        <dt>Leader</dt>
+        <dd>{preview.leader}</dd>
+      </dl>
+      <section aria-label="First steps">
+        {preview.firstWave.length ? (
+          preview.firstWave.map((step) => (
+            <div className="expedition-step" key={step.key}>
+              <span className="expedition-step-key ui-truncate">{step.key}</span>
+              <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
+              <span className="expedition-step-state">first</span>
+              <span className="ui-muted">≤ ${step.usd.toFixed(2)}</span>
+            </div>
+          ))
+        ) : (
+          <p className="ui-muted expedition-note">Its steps appear once it runs.</p>
+        )}
+      </section>
+      {row.status === 'proposed' ? (
+        <div className="ui-row expedition-actions">
+          <button
+            type="button"
+            className="ui-card ui-control"
+            disabled={sending}
+            onClick={() => void decide(() => approveExpedition(row.id, proposal.hash))}
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            className="ui-card ui-control"
+            disabled={sending}
+            onClick={() => void decide(() => declineExpedition(row.id))}
+          >
+            Decline
+          </button>
+        </div>
+      ) : (
+        <p className="ui-muted">You declined this proposal.</p>
+      )}
+      {error && (
+        <p className="ui-muted" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
 /** "step 3/7": steps that have settled over the steps the run has begun. */
 const progress = (row: ExpeditionRow) =>
   `step ${row.steps.filter((s) => !['running', 'queued'].includes(s.state)).length}/${row.steps.length}`;
@@ -132,7 +233,8 @@ export function ExpeditionStarted({ id }: { id: string }) {
     : run.kind === 'failed'
       ? 'Expedition unavailable'
       : 'Expedition';
-  const summary = row ? `${progress(row)} · ${EXPEDITION_STATE[expeditionState(row)]}` : '';
+  const state = row ? EXPEDITION_STATE[expeditionState(row)] : '';
+  const summary = row ? (row.proposal ? state : `${progress(row)} · ${state}`) : '';
   return (
     <>
       <button
@@ -162,7 +264,8 @@ export function ExpeditionStarted({ id }: { id: string }) {
           {(run.kind === 'failed' || run.kind === 'stale') && (
             <p role="alert">{run.error.message}</p>
           )}
-          {row && (
+          {row?.proposal && <Proposal row={row} proposal={row.proposal} refetch={run.refetch} />}
+          {row && !row.proposal && (
             <>
               <p className="expedition-meta ui-muted">
                 {row.managerName && (

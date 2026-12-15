@@ -6,8 +6,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { agent, ask, confirm, loadWorkflow, parallel, workflow } from '../src/expedition/author';
 import type { RunTurnOutcome, RunTurnRequest } from '../src/expedition/call';
+import { answerValue } from '../src/expedition/cli';
 import { createExpeditions, readState } from '../src/expedition/engine';
 import { flockLocks, hash } from '../src/expedition/exec';
+import { checkPlan } from '../src/expedition/propose';
 
 function tempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-lean-'));
@@ -505,5 +507,69 @@ test('stateful concurrency fuzzer: 200 seeds × 40 random actions preserve budge
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+// Fix-guard (2026-12-16): the CLI turned the words true/false into booleans for every question, so a
+// text question answered "true" was refused by the engine. The question's kind decides.
+test('an answer is typed by its question, not by its spelling', () => {
+  assert.equal(answerValue('text', 'true'), 'true');
+  assert.equal(answerValue('manager', 'false'), 'false');
+  assert.equal(
+    answerValue(undefined, 'true'),
+    'true',
+    'an unknown question reaches the engine as text'
+  );
+  assert.equal(answerValue('confirm', 'true'), true);
+  assert.equal(answerValue('confirm', 'false'), false);
+  assert.throws(() => answerValue('confirm', 'yes'), /true or false/);
+});
+
+test('check snapshots the plan and lists only the calls made before it first waits', async () => {
+  const { dir, repo } = tempGitRepo();
+  try {
+    const plan = path.join(repo, 'plan.expedition.ts');
+    const source = `import { workflow, agent, cmd } from 'expedition';
+export default workflow({
+  goal: 'inventory then fix',
+  budget: { usd: 4, hours: 2 },
+  run: async () => {
+    const a = await agent('survey', { by: 'claude:opus', brief: 'look', usd: 1.5 });
+    await cmd('after', 'echo ' + a.out.summary);
+  },
+});
+`;
+    fs.writeFileSync(plan, source);
+    const out = path.join(dir, 'proposal');
+    const checked = await checkPlan(plan, repo, false, out);
+    assert.equal(checked.hash, hash(source));
+    assert.equal(fs.readFileSync(path.join(out, 'plan.expedition.ts'), 'utf8'), source);
+    assert.deepEqual(checked.preview.firstWave, [{ key: 'survey', who: 'claude:opus', usd: 1.5 }]);
+    assert.equal(checked.preview.goal, 'inventory then fix');
+    assert.deepEqual(checked.preview.budget, { usd: 4, hours: 2 });
+    assert.match(checked.preview.start?.commit ?? '', /^[0-9a-f]{40}$/);
+    // A repo-relative file is read from the committed base, not the working tree.
+    execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'add', '.'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'plan'], {
+      cwd: repo,
+    });
+    fs.writeFileSync(plan, source.replace('inventory then fix', 'dirty edit'));
+    const based = await checkPlan('plan.expedition.ts', repo, true, path.join(dir, 'based'));
+    assert.equal(based.preview.goal, 'inventory then fix');
+    assert.equal(based.source, 'base');
+    await assert.rejects(
+      checkPlan('plan.expedition.ts', repo, false, path.join(dir, 'x')),
+      /absolute/
+    );
+    await assert.rejects(checkPlan(plan, repo, true, path.join(dir, 'y')), /repo-relative/);
+    // A file that is no workflow is named, not a TypeError about `in`.
+    const notPlan = path.join(repo, 'not-a-plan.ts');
+    fs.writeFileSync(notPlan, 'export default 1;\n');
+    await assert.rejects(
+      checkPlan(notPlan, repo, false, path.join(dir, 'z')),
+      /must export default workflow/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

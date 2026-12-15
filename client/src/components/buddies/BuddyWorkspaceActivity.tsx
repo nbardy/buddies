@@ -67,14 +67,17 @@ function RunRow({ run, available }: { run: Run; available: boolean }) {
 
 /**
  * The workspace's expeditions still in play: running, waiting on the owner, or held. A standalone
- * run has no workspace ('local'); it belongs to the workspace whose folder holds its repo.
+ * run has no workspace ('local'); it belongs to the workspace whose folder holds its repo, or the
+ * main checkout of the git worktree it ran in (`mainRepo`, read by the server from the worktree's
+ * `.git` file).
  */
 const inWorkspace = (row: ExpeditionRow, workspaceId: string, rootPath?: string) =>
   row.workspaceId === workspaceId ||
   (row.workspaceId === 'local' &&
     !!rootPath &&
-    !!row.repo &&
-    (row.repo === rootPath || row.repo.startsWith(`${rootPath}/`)));
+    [row.repo, row.mainRepo].some(
+      (repo) => !!repo && (repo === rootPath || repo.startsWith(`${rootPath}/`))
+    ));
 
 function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPath?: string }) {
   const expeditions = usePolledFetch(expeditionsResource(), 10_000);
@@ -86,7 +89,8 @@ function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPa
     );
   const live = (expeditions.data ?? NO_EXPEDITIONS).filter(
     (row) =>
-      inWorkspace(row, workspaceId, rootPath) && !['done', 'stopped'].includes(expeditionState(row))
+      inWorkspace(row, workspaceId, rootPath) &&
+      !['done', 'stopped', 'declined'].includes(expeditionState(row))
   );
   if (!live.length) return null;
   return (

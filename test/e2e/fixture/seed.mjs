@@ -374,16 +374,20 @@ function codexChats(home, cwd) {
 }
 
 /**
- * Two expedition run folders in the host's default home (<home>/.expedition/runs): one waiting on
- * the owner's `x.ask`, one done. Only `state.json` is read by `expedition status`; nothing runs.
+ * Expedition run folders in the host's default home (<home>/.expedition/runs): one waiting on the
+ * owner's `x.ask`, one done, one running in a linked git worktree of the workspace's repo (a
+ * standalone run, workspace 'local': the Activity panel finds its workspace through the worktree's
+ * `.git` file), and one Buddy proposal waiting for approval (`.proposals/<id>/proposal.json`).
+ * The server reads these files itself; nothing runs.
  */
 function expeditions(home, workspace, buddyId, conversationId) {
-  const run = (id, goal, status, steps, questions) => {
+  const runs = path.join(home, '.expedition/runs');
+  const run = (id, goal, status, steps, questions, { workspaceId = workspace.id, repo } = {}) => {
     const state = {
       id,
-      workspaceId: workspace.id,
+      workspaceId,
       contract: { goal, leader: `buddy:${buddyId}`, budget: { usd: 5, hours: 2 } },
-      repo: workspace.rootPath,
+      repo: repo ?? workspace.rootPath,
       base: 'seed',
       baseLine: 'seed',
       at: Date.parse('2026-12-14T09:00:00.000Z'),
@@ -394,7 +398,7 @@ function expeditions(home, workspace, buddyId, conversationId) {
       questions,
       answers: {},
     };
-    write(path.join(home, '.expedition/runs', id, 'state.json'), JSON.stringify(state));
+    write(path.join(runs, id, 'state.json'), JSON.stringify(state));
   };
   const step = (key, state, extra = {}) => ({
     [key]: { sid: key, key, hash: key, who: 'claude:opus', state, cost: 0.5, attempt: 1, ...extra },
@@ -407,7 +411,51 @@ function expeditions(home, workspace, buddyId, conversationId) {
     { schema: { key: 'schema', question: 'Keep the v2 schema or migrate to v3?', kind: 'text' } }
   );
   run('seed-done', 'Audit the release notes', 'met', step('audit', 'passed'), {});
-  return ['seed-waiting', 'seed-done'];
+  const tree = path.join(path.dirname(home), 'worktrees', 'seed-tree');
+  write(
+    path.join(tree, '.git'),
+    `gitdir: ${path.join(workspace.rootPath, '.git/worktrees/seed-tree')}\n`
+  );
+  run(
+    'seed-worktree',
+    'Trim the changelog from a worktree',
+    'running',
+    step('trim', 'running'),
+    {},
+    {
+      workspaceId: 'local',
+      repo: tree,
+    }
+  );
+  const goal = 'Migrate the importer to the v3 schema';
+  const proposal = path.join(runs, '.proposals/seed-proposed');
+  write(path.join(proposal, 'plan.expedition.ts'), '// the owner approves this snapshot\n');
+  write(
+    path.join(proposal, 'proposal.json'),
+    JSON.stringify({
+      id: 'seed-proposed',
+      file: path.join(workspace.rootPath, 'plan.expedition.ts'),
+      hash: 'seed-hash',
+      workspaceId: workspace.id,
+      repo: workspace.rootPath,
+      buddyId,
+      at: Date.parse('2026-12-14T10:00:00.000Z'),
+      preview: {
+        goal,
+        leader: `buddy:${buddyId}`,
+        repo: workspace.rootPath,
+        start: { commit: 'seed', line: 'starts from origin/main at seed0000, fetch succeeded' },
+        budget: { usd: 8, hours: 3 },
+        costUsd: 1,
+        firstWave: [
+          { key: 'survey', who: 'claude:opus', usd: 1 },
+          { key: 'inventory', who: 'codex:gpt', usd: 1 },
+        ],
+        defaults: [],
+      },
+    })
+  );
+  return ['seed-waiting', 'seed-done', 'seed-worktree', 'seed-proposed'];
 }
 
 /** Seeds `root` and returns the manifest (also written to <root>/manifest.json). */

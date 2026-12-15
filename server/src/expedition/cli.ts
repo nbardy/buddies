@@ -14,6 +14,7 @@ import {
   killExecution,
   readPid,
 } from '@nbardy/agent-cli';
+import type { ExpeditionProposal } from '@unleashd/shared';
 import { priceUsd, turnUsage } from '../providers/pricing';
 import {
   type Beat,
@@ -24,6 +25,7 @@ import {
 } from './call';
 import { type CtlCommand, createExpeditions, graphOfState, readState, viewOfState } from './engine';
 import { exec, flockLocks, hash, readJson, writeJson } from './exec';
+import { checkPlan } from './propose';
 
 // Standalone turn runner over @nbardy/agent-cli: journalDir gives detach & adoption for free.
 export function createStandaloneDeps(runFolder: string): CallDeps {
@@ -40,7 +42,6 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
 
   async function drive(
     r: RunTurnRequest,
-    convId: string,
     entry: { handle?: ExecutionHandle },
     beat?: (b: Beat) => void
   ): Promise<RunTurnOutcome> {
@@ -67,7 +68,6 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
         cause: 'spawn_failed',
         detail: String(e),
         usage: turnUsage([]),
-        conversationId: convId,
       });
     }
     entry.handle = handle;
@@ -77,6 +77,10 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
       handle.stop();
       killExecution(handle.pid, journal);
     }, r.maxRuntimeMs);
+    // Fix-guard: the host used to mint a random UUID here, so no step's transcript link ever
+    // opened (2026-12-16). The owner's list names a discovered transcript by its harness session
+    // id, which the first `session.started` event carries.
+    let session: string | undefined;
     let text = '',
       final: string | undefined,
       err: string | undefined,
@@ -112,7 +116,8 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
     try {
       pulse();
       for await (const e of handle.events) {
-        if (e.type === 'text.delta') {
+        if (e.type === 'session.started') session ??= e.sessionId;
+        else if (e.type === 'text.delta') {
           text += e.text;
           last = text.slice(-160).trim();
           pulse();
@@ -127,7 +132,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
         else if (e.type === 'turn.complete' && e.text !== undefined) final = e.text;
       }
       const { reason } = await handle.completed;
-      const base = { usage: turnUsage(usages), conversationId: convId };
+      const base = { usage: turnUsage(usages), ...(session ? { conversationId: session } : {}) };
       if (fs.existsSync(path.join(at, 'cancelled'))) stopWhy = 'cancel';
       return settle(
         r.key,
@@ -155,7 +160,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
         cause: 'runner_lost',
         detail: String(e),
         usage: turnUsage([]),
-        conversationId: convId,
+        ...(session ? { conversationId: session } : {}),
       });
     } finally {
       clearTimeout(timer);
@@ -178,7 +183,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
       fs.mkdirSync(dir(r.key), { recursive: true, mode: 0o700 });
       const entry: { handle?: ExecutionHandle; promise?: Promise<RunTurnOutcome> } = {};
       live.set(r.key, entry);
-      entry.promise = drive(r, randomUUID(), entry, beat).finally(() => live.delete(r.key));
+      entry.promise = drive(r, entry, beat).finally(() => live.delete(r.key));
       return entry.promise;
     },
     async cancelTurn(key) {
@@ -195,7 +200,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
       }
       const pid = readPid(journal);
       if (pid !== null) killExecution(pid, journal);
-      settle(key, { t: 'cancelled', usage: turnUsage([]), conversationId: randomUUID() });
+      settle(key, { t: 'cancelled', usage: turnUsage([]) });
     },
   };
 }
@@ -266,6 +271,18 @@ async function bindCtl(
   };
 }
 
+/**
+ * The question's kind decides the type, never the words: a text answer that spells `true` is text
+ * (it was sent as a boolean and refused, 2026-12-16). An unknown question passes through as text
+ * for the engine to refuse by name.
+ */
+export function answerValue(kind: 'text' | 'confirm' | 'manager' | undefined, raw: string) {
+  if (kind !== 'confirm') return raw;
+  if (raw !== 'true' && raw !== 'false')
+    throw new Error('This is a yes/no question: answer true or false');
+  return raw === 'true';
+}
+
 export const runHome = (env = process.env) =>
   env.EXPEDITION_HOME ?? path.join(os.homedir(), '.expedition', 'runs');
 
@@ -303,7 +320,7 @@ async function stayRunning(
 export async function main(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === 'help' || sub === '--help') {
-    console.log('Usage: expedition <run|status|abort|rewrite|answer|stop> [args] [--json]');
+    console.log('Usage: expedition <run|check|status|abort|rewrite|answer|stop> [args] [--json]');
     return 0;
   }
   const { values: flags, positionals: pos } = parseArgs({
@@ -315,6 +332,10 @@ export async function main(argv: string[]): Promise<number> {
       json: { type: 'boolean', default: false },
       detach: { type: 'boolean', default: false },
       'keep-worktrees': { type: 'boolean', default: false },
+      repo: { type: 'string' },
+      at: { type: 'string' },
+      out: { type: 'string' },
+      proposal: { type: 'string' },
     },
   });
   const home = runHome(),
@@ -331,6 +352,13 @@ export async function main(argv: string[]): Promise<number> {
     const state = readState(path.join(home, pos[0]));
     if (!state) throw new Error(`No expedition ${pos[0]}`);
     print({ id: pos[0], view: viewOfState(state), graph: graphOfState(state) });
+    return 0;
+  }
+
+  if (sub === 'check') {
+    if (!pos[0] || !flags.repo || !flags.out)
+      throw new Error('expedition check <plan> --repo <dir> --out <dir> [--at base]');
+    print(await checkPlan(pos[0], path.resolve(flags.repo), flags.at === 'base', flags.out));
     return 0;
   }
 
@@ -356,7 +384,26 @@ export async function main(argv: string[]): Promise<number> {
     });
     const closeCtl = await bindCtl(folder, (cmd) => host.applyCtl(id, cmd));
     try {
-      if (planArg) {
+      if (flags.proposal) {
+        // The owner approved a proposal: run exactly the snapshot and base they were shown. The
+        // hash is the proposal's own, so a snapshot edited since refuses ("Plan changed").
+        const dir = path.resolve(flags.proposal);
+        const p = readJson<{
+          hash: string;
+          repo: string;
+          workspaceId: string;
+          preview: ExpeditionProposal['preview'];
+        }>(path.join(dir, 'proposal.json'));
+        if (!p) throw new Error(`No proposal in ${dir}`);
+        await host.launch({
+          id,
+          file: path.join(dir, 'plan.expedition.ts'),
+          hash: p.hash,
+          workspaceId: p.workspaceId,
+          repo: p.repo,
+          preview: p.preview,
+        });
+      } else if (planArg) {
         const file = path.resolve(planArg),
           source = fs.readFileSync(file, 'utf8');
         const top = await exec('git', process.cwd(), ['rev-parse', '--show-toplevel']);
@@ -402,7 +449,7 @@ export async function main(argv: string[]): Promise<number> {
               return {
                 do: 'answer',
                 key: pos[1],
-                value: pos[2] === 'true' ? true : pos[2] === 'false' ? false : pos[2],
+                value: answerValue(readState(folder)?.questions[pos[1]]?.kind, pos[2]),
               };
             })()
           : sub === 'stop'
