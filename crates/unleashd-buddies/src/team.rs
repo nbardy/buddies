@@ -136,7 +136,7 @@ impl Store {
                 op: "buddy.update",
                 payload: json!({"name": c.name, "role": c.role, "manager": c.manager.as_ref().map(manager_id),
                     "provider": setting_json(&c.provider), "model": setting_json(&c.model),
-                    "effort": setting_json(&c.reasoning_effort),
+                    "effort": setting_json(&c.reasoning_effort), "model_exact": c.model_exact,
                     "max_active_runs": c.max_active_runs, "status": c.status.map(BuddyStatus::as_str)}),
                 key: Some(&input.key),
             };
@@ -149,7 +149,8 @@ impl Store {
                        manager_id = CASE ?4 WHEN 1 THEN ?5 ELSE manager_id END,
                        provider = CASE ?11 WHEN 1 THEN ?6 ELSE provider END, model = CASE ?12 WHEN 1 THEN ?7 ELSE model END,
                        reasoning_effort = CASE ?13 WHEN 1 THEN ?8 ELSE reasoning_effort END,
-                       max_active_runs = coalesce(?9, max_active_runs), status = coalesce(?10, status)
+                       max_active_runs = coalesce(?9, max_active_runs), status = coalesce(?10, status),
+                       model_exact = coalesce(?14, model_exact)
                      WHERE id = ?1",
                     params![
                         buddy.id,
@@ -164,7 +165,8 @@ impl Store {
                         c.status,
                         c.provider.is_some(),
                         c.model.is_some(),
-                        c.reasoning_effort.is_some()
+                        c.reasoning_effort.is_some(),
+                        c.model_exact
                     ],
                 )?;
                 archive_side_effects(tx, &buddy.id, c.status)?;

@@ -380,7 +380,7 @@ fn discover(records: &mut Records, session: &SessionRow) -> Option<ConversationR
         Cwd::Decoded { .. } | Cwd::Unknown => None,
     };
     let model = match &session.observed_model {
-        Some(model_id) => ModelSelection::Explicit { model_id: model_id.clone() },
+        Some(model_id) => ModelSelection::Explicit { model_id: model_id.clone(), exact: false },
         None => ModelSelection::Default,
     };
     // Unknown effort is disabled: today's default would change a historical resume command.
@@ -452,7 +452,7 @@ fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) 
     let last = last.filter(|l| l.provider == config.provider);
     let provider = config.provider.as_str();
     let model_id = match &config.model {
-        ModelSelection::Explicit { model_id } => catalog::normalize_model_id(provider, model_id),
+        ModelSelection::Explicit { model_id, .. } => catalog::normalize_model_id(provider, model_id),
         ModelSelection::Default => catalog::default_model(provider)
             .map(str::to_owned)
             .or_else(|| last.map(|l| l.model_id.clone()))
@@ -464,6 +464,45 @@ fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) 
         ReasoningSelection::Default => last.and_then(|l| l.reasoning_effort.clone()),
     };
     ResolvedExecutionConfig { provider: config.provider, model_id, reasoning_effort }
+}
+
+// Pattern: model-family (docs/patterns.md#model-family)
+/// What a conversation runs. A Buddy's conversation (DM, thread seat, run, worker, branch) runs the
+/// newest model of its explicit model's family unless the selection is `exact`, with the effort
+/// carried over, or moved to the nearest level the newer model offers (the second value says so;
+/// the turn logs it). A chat runs its selection as stored. Resolved here, at use, never written
+/// back: a catalog bump moves every Buddy on its next turn with no migration.
+/// Fix-guard: Buddies pinned gpt-6.2-astra kept running it after gpt-6.3-astra shipped, and the
+/// owner re-pinned 36 by hand (2026-12-15). Guards: tests::a_buddy_runs_the_newest_family_member,
+/// tests/model_family.rs.
+pub(crate) fn effective_config(kind: &ConversationKind, config: &ConversationConfig) -> (ConversationConfig, Option<String>) {
+    let ConversationKind::Buddy { .. } = kind else { return (config.clone(), None) };
+    let ModelSelection::Explicit { model_id, exact: false } = &config.model else { return (config.clone(), None) };
+    let provider = config.provider.as_str();
+    let named = catalog::normalize_model_id(provider, model_id);
+    let Some(latest) = catalog::superseded_by(provider, &named) else { return (config.clone(), None) };
+    let mut note = None;
+    let reasoning = match &config.reasoning {
+        ReasoningSelection::Explicit { effort } => match catalog::nearest_effort(catalog::model_entry(provider, &named), latest, effort) {
+            Some(level) if level == *effort => config.reasoning.clone(),
+            Some(level) => {
+                note = Some(format!("{} does not offer effort {effort}; running {level}", latest.id));
+                ReasoningSelection::Explicit { effort: level }
+            }
+            None => {
+                note = Some(format!("{} does not offer effort {effort}; running its default", latest.id));
+                ReasoningSelection::Default
+            }
+        },
+        other => other.clone(),
+    };
+    let model = ModelSelection::Explicit { model_id: latest.id.clone(), exact: false };
+    (ConversationConfig { provider: config.provider, model, reasoning }, note)
+}
+
+/// `resolve` of what the record runs (`effective_config`).
+fn resolve_record(record: &ConversationRecord) -> ResolvedExecutionConfig {
+    resolve(&effective_config(&record.kind, &record.config).0, record.last_resolved_config.as_ref())
 }
 
 /// `ConfigErrorSchema`.
@@ -489,7 +528,7 @@ pub(crate) fn catalog_error(config: &ConversationConfig) -> Option<ConfigError> 
         return Some(error("provider_unavailable", format!("Provider is unavailable: {id}")));
     };
     let (model_id, explicit) = match &config.model {
-        ModelSelection::Explicit { model_id } => (catalog::normalize_model_id(id, model_id), true),
+        ModelSelection::Explicit { model_id, .. } => (catalog::normalize_model_id(id, model_id), true),
         ModelSelection::Default => (entry.default_model_id.clone(), false),
     };
     let model = entry.models.iter().find(|m| m.id == model_id);
@@ -534,11 +573,12 @@ pub fn runnable_fallback(config: &ConversationConfig) -> Option<(ConversationCon
 fn config_state(record: &ConversationRecord) -> Value {
     // Fix-guard: the port always answered `resolved`, so a retired model never showed as
     // unavailable. Guard: tests::config_state_reports_an_unavailable_model.
-    let resolution = match catalog_error(&record.config) {
+    // A Buddy's retired family member is runnable: it runs the family's newest model.
+    let resolution = match catalog_error(&effective_config(&record.kind, &record.config).0) {
         None => json!({
             "status": "resolved",
             "catalogRevision": CATALOG_REVISION,
-            "value": resolve(&record.config, record.last_resolved_config.as_ref()),
+            "value": resolve_record(record),
         }),
         Some(error) => {
             let mut unavailable = json!({ "status": "unavailable", "catalogRevision": CATALOG_REVISION, "error": error });
@@ -1122,7 +1162,7 @@ impl Core {
                 true => None,
                 false => reader.latest_context(&session_id)?,
             };
-            let resolved = resolve(&record.config, record.last_resolved_config.as_ref());
+            let resolved = resolve_record(&record);
             let live = record.current_session.as_ref().and_then(|s| s.latest_usage.as_ref());
             let buddy = match &record.kind {
                 ConversationKind::Buddy { context, .. } => Some((context.buddy_id.clone(), context.workspace_id.clone())),
@@ -1343,7 +1383,14 @@ impl Core {
         let provider = record.config.provider;
         let harness = Harness::for_provider(provider)
             .ok_or_else(|| ApiError::bad_request(format!("{} turns cannot run on this server", provider.as_str())))?;
-        let resolved = resolve(&record.config, record.last_resolved_config.as_ref());
+        let (effective, note) = effective_config(&record.kind, &record.config);
+        if effective != record.config {
+            tracing::info!(conversation = %id, from = ?record.config.model, to = ?effective.model, "turn runs its family's newest model");
+        }
+        if let Some(note) = note {
+            tracing::warn!(conversation = %id, "{note}");
+        }
+        let resolved = resolve(&effective, record.last_resolved_config.as_ref());
         let resume_session_id = record.current_session.as_ref().filter(|s| s.provider == provider).map(|s| s.session_id.clone());
         // Claude and Pi take a caller-chosen id for a new session: bind it before the process
         // writes a transcript, so the ingest watcher never discovers it as a stranger's.
@@ -1637,7 +1684,7 @@ impl Core {
         let input = SetConfig {
             conversation_id: id.to_string(),
             expected_config_revision: expected_revision,
-            last_resolved_config: resolve(&next, record.last_resolved_config.as_ref()),
+            last_resolved_config: resolve(&effective_config(&record.kind, &next).0, record.last_resolved_config.as_ref()),
             config: next,
             provenance: None,
         };
@@ -2019,7 +2066,7 @@ mod tests {
     async fn config_state_reports_an_unavailable_model() {
         let (dir, state) = test_state().await;
         let cwd = Some(dir.path().to_string_lossy().into_owned());
-        let retired = config(Provider::Claude, ModelSelection::Explicit { model_id: "claude-retired-1".into() });
+        let retired = config(Provider::Claude, ModelSelection::Explicit { model_id: "claude-retired-1".into(), exact: false });
         let input = new_record("c1".into(), ConversationKind::Chat, cwd.clone(), retired.clone());
         state.conversations.create_record(input).await.unwrap();
         let detail = state.conversations.detail("c1").await.unwrap().unwrap();
@@ -2035,6 +2082,36 @@ mod tests {
         assert!(catalog_error(&ok).is_none());
         let effort = ConversationConfig { reasoning: ReasoningSelection::Explicit { effort: "ludicrous".into() }, ..ok };
         assert_eq!(catalog_error(&effort).map(|e| e.code), Some("reasoning_unavailable"));
+    }
+
+    // Guard for `effective_config`: a Buddy's stale family member runs the newest one, effort
+    // carried over or moved to the nearest offered level; an exact pin and a chat stay put.
+    #[tokio::test]
+    async fn a_buddy_runs_the_newest_family_member() {
+        let (dir, state) = test_state().await;
+        let cwd = Some(dir.path().to_string_lossy().into_owned());
+        let buddy = || ConversationKind::Buddy {
+            context: serde_json::from_value(json!({ "buddyId": "b1", "workspaceId": "w1" })).unwrap(),
+            visibility: BuddyVisibility::Background,
+        };
+        let pick = |model: &str, exact: bool, effort: &str| ConversationConfig {
+            provider: Provider::Codex,
+            model: ModelSelection::Explicit { model_id: model.into(), exact },
+            reasoning: ReasoningSelection::Explicit { effort: effort.into() },
+        };
+        let cases = [
+            ("rolls", buddy(), pick("gpt-6.2-astra", false, "high"), "gpt-6.3-astra", "high"),
+            ("rolls-effort", buddy(), pick("gpt-6-astra", false, "minimal"), "gpt-6.3-astra", "low"),
+            ("exact", buddy(), pick("gpt-6.2-astra", true, "high"), "gpt-6.2-astra", "high"),
+            ("chat", ConversationKind::Chat, pick("gpt-6.2-astra", false, "high"), "gpt-6.2-astra", "high"),
+        ];
+        for (id, kind, config, model, effort) in cases {
+            state.conversations.create_record(new_record(id.into(), kind, cwd.clone(), config.clone())).await.unwrap();
+            let detail = state.conversations.detail(id).await.unwrap().unwrap();
+            let value = &detail["config"]["resolution"]["value"];
+            assert_eq!((value["modelId"].as_str(), value["reasoningEffort"].as_str()), (Some(model), Some(effort)), "{id}: {detail}");
+            assert_eq!(detail["config"]["config"], json!(config), "{id}: the stored selection is never rewritten");
+        }
     }
 
     #[tokio::test]
@@ -2219,7 +2296,7 @@ mod tests {
     fn config_patches_and_resolution() {
         let config = ConversationConfig {
             provider: Provider::Claude,
-            model: ModelSelection::Explicit { model_id: "opus".into() },
+            model: ModelSelection::Explicit { model_id: "opus".into(), exact: false },
             reasoning: ReasoningSelection::Explicit { effort: "high".into() },
         };
         let switched = apply_patch(&config, ConfigPatch::SetProvider { provider: Provider::Codex });

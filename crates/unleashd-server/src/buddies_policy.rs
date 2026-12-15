@@ -840,6 +840,7 @@ mod tests {
             soul_path: None,
             max_active_runs: 3,
             created_at: String::new(),
+            model_exact: false,
         }
     }
 

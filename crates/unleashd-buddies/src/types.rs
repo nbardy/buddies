@@ -326,6 +326,10 @@ pub struct Buddy {
     pub soul_path: Option<String>,
     pub max_active_runs: i64,
     pub created_at: String,
+    /// Run `model` as named. Unset, the Buddy runs the newest model of `model`'s family
+    /// (docs/patterns.md#model-family), so a catalog release moves it with no edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_exact: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1148,6 +1152,8 @@ pub struct BuddyChanges {
     pub model: Option<Setting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<Setting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_exact: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_runs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -204,15 +204,22 @@ pub async fn briefing_text(state: &AppState, buddy_id: &str, workspace_id: &str)
 }
 
 /// The seat model a gate asks: the run's explicit pick, else the Buddy's profile, else Claude
-/// (the host default for a profile with no provider); the model through the catalog.
+/// (the host default for a profile with no provider); the model through the catalog, onto its
+/// family's newest unless the profile pins it exactly (`conversations::effective_config`).
 fn seat_model(run: &Run, buddy: &Buddy) -> Result<(Provider, Option<String>), String> {
-    let (provider, model) = match &run.config {
-        Some(config) => (config.provider.as_str(), config.model.as_deref()),
-        None => (buddy.provider.as_deref().unwrap_or("claude"), buddy.model.as_deref()),
+    let (provider, model, exact) = match &run.config {
+        Some(config) => (config.provider.as_str(), config.model.as_deref(), false),
+        None => (buddy.provider.as_deref().unwrap_or("claude"), buddy.model.as_deref(), buddy.model_exact),
     };
     let parsed = Provider::parse(provider).ok_or_else(|| format!("unknown provider {provider}"))?;
     let model = match model {
-        Some(model) => Some(catalog::normalize_model_id(provider, model)),
+        Some(model) => {
+            let named = catalog::normalize_model_id(provider, model);
+            match catalog::superseded_by(provider, &named).filter(|_| !exact) {
+                Some(latest) => Some(latest.id.clone()),
+                None => Some(named),
+            }
+        }
         None => catalog::default_model(provider).map(str::to_owned),
     };
     Ok((parsed, model))

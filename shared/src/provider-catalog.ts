@@ -51,6 +51,10 @@ export const CatalogProviderSchema = z.object({
 export type CatalogProvider = z.infer<typeof CatalogProviderSchema>;
 
 export const ProviderCatalogEntrySchema = CatalogProviderSchema.omit({ aliases: true }).extend({
+  // The server's one family rule (crates/unleashd-server/src/catalog.rs `superseded_by`,
+  // docs/patterns.md#model-family): an older family member names the family's newest model.
+  // Pickers list only the newest; a Buddy on an older one runs the newest.
+  models: z.array(ModelDefinitionSchema.extend({ supersededBy: z.string().min(1).optional() })),
   // Buddy conversations require an MCP harness that fails closed when its
   // state-authority server cannot initialize. This capability is generated
   // from the harness registry, so profile UIs never maintain a second provider

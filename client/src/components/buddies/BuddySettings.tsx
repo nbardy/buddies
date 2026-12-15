@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { hideArchivedBuddy } from '../../atoms/buddy-visibility';
 import { useProviderCatalog } from '../../hooks/useProviderCatalog';
+import { buddyModelLabel, listedModels } from '../../views/config/config-options';
 import { buddyWrite } from './api';
 import type { Buddy } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
@@ -14,6 +15,8 @@ type ProfileFields = {
   provider: string;
   model: string;
   reasoningEffort: string;
+  /** Run `model` as named; unset, the Buddy runs the newest model of its family. */
+  modelExact: boolean;
   managerId: string;
   maxActiveRuns: number;
 };
@@ -24,6 +27,7 @@ const fieldsOf = (buddy: Buddy): ProfileFields => ({
   provider: buddy.provider ?? '',
   model: buddy.model ?? '',
   reasoningEffort: buddy.reasoningEffort ?? '',
+  modelExact: buddy.modelExact === true,
   managerId: buddy.managerId ?? '',
   maxActiveRuns: buddy.maxActiveRuns,
 });
@@ -46,6 +50,7 @@ export function profileChanges(before: ProfileFields, after: ProfileFields) {
     ...(changed('provider') ? { provider: orNull(after.provider) } : {}),
     ...(changed('model') ? { model: orNull(after.model) } : {}),
     ...(changed('reasoningEffort') ? { reasoningEffort: orNull(after.reasoningEffort) } : {}),
+    ...(changed('modelExact') ? { modelExact: after.modelExact } : {}),
     ...(changed('managerId') ? { managerId: orNull(after.managerId) } : {}),
     ...(changed('maxActiveRuns') ? { maxActiveRuns: after.maxActiveRuns } : {}),
   };
@@ -137,20 +142,26 @@ function ProfileForm({
         Model
         <select value={fields.model} onChange={(event) => set('model', event.target.value)}>
           <option value="">Provider default</option>
-          {providerInfo?.models
-            .filter(
-              (candidate) =>
-                providerInfo.id !== 'codex' ||
-                candidate.id.startsWith('gpt-6-') ||
-                candidate.id === fields.model
-            )
-            .map((candidate) => (
-              <option key={candidate.id} value={candidate.id}>
-                {candidate.displayName}
-              </option>
-            ))}
+          {/* Each family's newest, plus the saved model, shown as what it runs. */}
+          {listedModels(providerInfo, [fields.model]).map((candidate) => (
+            <option key={candidate.id} value={candidate.id}>
+              {candidate.id === fields.model
+                ? buddyModelLabel(providerInfo, candidate.id, fields.modelExact)
+                : candidate.displayName}
+            </option>
+          ))}
         </select>
       </label>
+      {fields.model !== '' && (
+        <label className="ui-row">
+          <input
+            type="checkbox"
+            checked={fields.modelExact}
+            onChange={(event) => set('modelExact', event.target.checked)}
+          />
+          Pin this exact version (no auto-upgrade when a newer one ships)
+        </label>
+      )}
       <label>
         Reasoning
         <select

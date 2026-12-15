@@ -65,7 +65,9 @@ export function useBuddyPage(
       workingDirectory: workspace.rootPath,
       config: {
         provider: (buddy.provider ?? 'codex') as 'codex',
-        model: buddy.model ? { mode: 'explicit', modelId: buddy.model } : { mode: 'default' },
+        model: buddy.model
+          ? { mode: 'explicit', modelId: buddy.model, ...(buddy.modelExact ? { exact: true } : {}) }
+          : { mode: 'default' },
         reasoning: buddy.reasoningEffort
           ? { mode: 'explicit', effort: buddy.reasoningEffort }
           : { mode: 'default' },

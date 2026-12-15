@@ -69,6 +69,7 @@ test('Settings offers Default for a set provider, model and effort; clearing sen
     provider: 'claude',
     model: 'opus',
     reasoningEffort: 'high',
+    modelExact: false,
     managerId: '',
     maxActiveRuns: 2,
   };
@@ -78,4 +79,6 @@ test('Settings offers Default for a set provider, model and effort; clearing sen
     model: null,
     reasoningEffort: null,
   });
+  // The exact pin goes out only when it changes (docs/patterns.md#model-family).
+  assert.deepEqual(profileChanges(set, { ...set, modelExact: true }), { modelExact: true });
 });

@@ -407,7 +407,7 @@ export function ConversationView({
                 aria-haspopup="dialog"
                 title="Change model"
               >
-                {modelSummary(detail.config.config, catalog)}
+                {modelSummary(detail.config.config, catalog, conversation.kind.t === 'buddy')}
                 {configSaving ? ' …' : ''}
                 <span aria-hidden="true"> ▾</span>
               </button>

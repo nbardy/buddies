@@ -151,6 +151,31 @@ Owner-triggered runs bypass only the Buddy pool cap (2026-10-08, task_01a11a6d).
 copies it. Existing rows are classified once on upgrade. Conversation serialization and the other
 gates still apply. Guard: `an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit`.
 
+## model-family
+**Smell:** a stored model id that silently goes stale when the catalog ships a newer member of its
+family, or a second copy of "which models belong together" (a picker regex, a prefix filter).
+**Pattern:** one family rule, and Buddy selections resolved through it at use time.
+**Here:** `catalog::family_of` / `superseded_by` in `crates/unleashd-server/src/catalog.rs` is the
+ONE definition: an id's dash segments with each run of numeric segments replaced by `#`
+(`gpt-6.2-astra` and `gpt-6-astra` are `gpt-#-astra`, `claude-fable-5-1` is `claude-fable-#`),
+newest by numeric version. The wire catalog carries it as `supersededBy` on every older family
+member; pickers (`listedModels` in `client/src/views/config/config-options.ts`, Buddy Settings) list
+each family's newest plus the provider default and a saved pick, and never re-derive families.
+`conversations::effective_config` runs every Buddy conversation (DM, thread seat, run place,
+worker, branch) on its model's family's newest unless the selection is `exact`; the effort carries
+over, or moves to the nearest level the new model offers (logged at the turn, shown in the
+resolution). Nothing is rewritten: the stored selection keeps the name it was given, so a catalog
+release moves every Buddy and worker on its next turn with no migration. An owner pin is
+`buddy.modelExact` (Buddy Settings, "Pin this exact version"), which the Buddy's profile carries
+into its conversations as `{mode:'explicit', modelId, exact: true}`. Chats run their model as named.
+The UI shows what runs: `buddyModelLabel` ("GPT-6.3 Astra (auto-latest Astra)", "… (pinned)").
+A provider default must be its family's newest, or the picker lists the old one beside it.
+Incident: gpt-6.3-astra shipped 2026-12-15 and 36 Buddies pinned to gpt-6.2-astra stayed there
+until the owner re-pinned them by hand. Guards: `crates/unleashd-server/tests/model_family.rs`
+(profile rolls, exact pin stays, worker pick rolls with effort fallback),
+`conversations::tests::a_buddy_runs_the_newest_family_member`, `catalog::tests::families_roll_to_the_newest_member`,
+`catalog::tests::every_default_is_its_familys_newest`, `client/test/config-picker.test.tsx`.
+
 ## deep-modules
 **Smell:** wrappers, relays and adapters that only forward calls.
 **Pattern:** few modules with small interfaces that hide real work. Delete pass-through layers.

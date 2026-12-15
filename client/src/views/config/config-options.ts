@@ -45,25 +45,37 @@ export interface ConfigGroup {
 
 type ProviderEntry = ProviderCatalog['providers'][number];
 
-// Pattern: one-definition (docs/patterns.md#one-definition)
-// A gpt-6- prefix hid 6.1 Sol despite its presence in the live catalog.
-// Compare numeric versions per family; the picker regression covers later minor releases too.
-function latestCodexModelIds(provider: ProviderEntry): Set<string> {
-  const latest = new Map<string, { id: string; version: number[] }>();
-  for (const model of provider.models) {
-    const match = /^gpt-(\d+(?:\.\d+)*)-(astra|sol|luna)$/.exec(model.id);
-    if (!match) continue;
-    const version = match[1].split('.').map(Number);
-    const previous = latest.get(match[2]);
-    const difference = previous
-      ? (Array.from(
-          { length: Math.max(version.length, previous.version.length) },
-          (_, i) => (version[i] ?? 0) - (previous.version[i] ?? 0)
-        ).find((part) => part !== 0) ?? 0)
-      : 1;
-    if (difference > 0) latest.set(match[2], { id: model.id, version });
-  }
-  return new Set([...latest.values()].map((model) => model.id));
+type CatalogModel = ProviderEntry['models'][number];
+
+/**
+ * How a Buddy's model reads: what will run. A model whose family has a newer member runs that one
+ * unless pinned `exact`: "GPT-6.3 Astra (auto-latest Astra)" for a Buddy saved on GPT-6.2 Astra.
+ * The family rule is the server's (`supersededBy`, docs/patterns.md#model-family); the family's
+ * name is the display name's words without a version ("GPT-6.3 Astra" is "Astra").
+ */
+export function buddyModelLabel(
+  provider: ProviderEntry | undefined,
+  modelId: string,
+  exact: boolean
+): string {
+  const named = provider?.models.find((model) => model.id === modelId);
+  const name = named?.displayName ?? modelId;
+  if (exact) return `${name} (pinned)`;
+  const latest = provider?.models.find((model) => model.id === named?.supersededBy);
+  if (!latest) return name;
+  const family = latest.displayName
+    .split(' ')
+    .filter((word) => !/\d/.test(word))
+    .join(' ');
+  return `${latest.displayName} (auto-latest${family ? ` ${family}` : ''})`;
+}
+
+/** The models a picker lists: each family's newest, plus `keep` (the default, a saved pick). */
+export function listedModels(
+  provider: ProviderEntry | undefined,
+  keep: readonly (string | undefined)[]
+): CatalogModel[] {
+  return (provider?.models ?? []).filter((model) => !model.supersededBy || keep.includes(model.id));
 }
 
 function selectionKey(selection: ModelSelection | ReasoningSelection): string {
@@ -114,7 +126,6 @@ function modelGroup(
 ): ConfigGroup {
   const modelKey = selectionKey(value.model);
   const choices: ConfigChoice[] = [];
-  const latestIds = provider?.id === 'codex' ? latestCodexModelIds(provider) : null;
   if (defaults === 'listed') {
     const defaultModel = provider?.models.find((m) => m.id === provider.defaultModelId);
     choices.push({
@@ -136,18 +147,12 @@ function modelGroup(
       next: value,
     });
   }
-  for (const model of provider?.models ?? []) {
-    // One latest choice per Codex family; retain an explicitly saved older model, and the
-    // provider default. Fix-guard: the catalog added GPT-6.3 Astra while the default stayed
-    // GPT-6.2 Astra, so the default's radio was filtered out and a default-mode chat showed no
-    // selected model (config-picker.test.tsx, "Codex picker shows the latest version...").
-    if (
-      provider?.id === 'codex' &&
-      !latestIds?.has(model.id) &&
-      model.id !== provider.defaultModelId &&
-      !(value.model.mode === 'explicit' && value.model.modelId === model.id)
-    )
-      continue;
+  // One choice per family (its newest); retain an explicitly saved older model and the provider
+  // default. Fix-guard: the catalog added GPT-6.3 Astra while the default stayed GPT-6.2 Astra,
+  // so the default's radio was filtered out and a default-mode chat showed no selected model
+  // (config-picker.test.tsx, "Codex picker shows the latest version...").
+  const saved = value.model.mode === 'explicit' ? value.model.modelId : undefined;
+  for (const model of listedModels(provider, [provider?.defaultModelId, saved])) {
     const folded = defaults === 'inline' && model.id === provider?.defaultModelId;
     choices.push({
       key: `explicit:${model.id}`,
@@ -231,12 +236,20 @@ export function configGroups(
 }
 
 /** One-line label for a config ("Opus 5 · high"), used by compact headers. */
-export function modelSummary(config: ConversationConfig, catalog: ProviderCatalog | null): string {
+/** `buddy`: the config is a Buddy's, so it runs its model's family's newest (`buddyModelLabel`). */
+export function modelSummary(
+  config: ConversationConfig,
+  catalog: ProviderCatalog | null,
+  buddy = false
+): string {
   const provider = catalog?.providers.find((p) => p.id === config.provider);
   const model = resolvedModelOf(provider, config.model);
   const modelId =
     config.model.mode === 'explicit' ? config.model.modelId : provider?.defaultModelId;
-  const name = model?.displayName ?? modelId ?? provider?.displayName ?? config.provider;
+  const name =
+    buddy && config.model.mode === 'explicit'
+      ? buddyModelLabel(provider, config.model.modelId, config.model.exact === true)
+      : (model?.displayName ?? modelId ?? provider?.displayName ?? config.provider);
   const effort =
     config.reasoning.mode === 'explicit'
       ? config.reasoning.effort

@@ -301,6 +301,6 @@ export function choiceLabel(choice: MentionChoice, catalog: ProviderCatalog | nu
     case 'chosen':
     case 'seat':
     case 'profile':
-      return modelSummary(choice.config, catalog);
+      return modelSummary(choice.config, catalog, true);
   }
 }

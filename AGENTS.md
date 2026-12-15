@@ -159,6 +159,12 @@ shared/src/expedition.ts           → proposal and view types (no client view o
   checker needs it. The Buddy tool's description (`server/src/expedition/author.ts` and `crates/unleashd-server/src/buddies_mcp.rs`) lists the whole
   surface and is sent on every Buddy turn: a change that makes it longer states the capability it
   buys.
+- A Buddy's model is a family, not a version (`docs/patterns.md#model-family`). Its conversations
+  run the newest catalog model of the named model's family unless pinned `exact`, resolved per turn in
+  `conversations::effective_config`; never rewrite stored Buddy models, profiles or run configs to
+  roll them, and never add a second family rule (the client reads `supersededBy` off the wire). A
+  catalog default must be its family's newest (`catalog::tests::every_default_is_its_familys_newest`).
+  Incident: 36 Buddies stayed on gpt-6.2-astra after 6.3 shipped (2026-12-15).
 - Structural patterns live in `docs/patterns.md` (one store + one index,
   sum types, capability grants, one write path, idempotency keys,
   wake-on-write, patches not snapshots, one type source, fix-guards, …).

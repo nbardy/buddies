@@ -74,6 +74,8 @@ const BuddyChangesSchema = z.object({
   provider: profile,
   model: profile,
   reasoningEffort: profile,
+  /** Run `model` as named; unset, the Buddy runs the newest model of its family. */
+  modelExact: z.boolean().optional(),
   maxActiveRuns: z.number().int().positive().optional(),
   status: z.enum(['active', 'archived']).optional(),
 });

@@ -371,7 +371,7 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
         }
       }
     ],
-    "defaultModelId": "gpt-6.2-astra",
+    "defaultModelId": "gpt-6.3-astra",
     "supportsDynamicModels": false,
     "aliases": {}
   },

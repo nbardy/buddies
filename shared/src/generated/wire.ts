@@ -156,6 +156,11 @@ export interface Buddy {
   soulPath?: string;
   maxActiveRuns: number;
   createdAt: string;
+  /**
+   * Run `model` as named. Unset, the Buddy runs the newest model of `model`'s family
+   * (docs/patterns.md#model-family), so a catalog release moves it with no edit.
+   */
+  modelExact?: boolean;
 }
 export const BuddySchema: z.ZodType<Buddy> = z.object({
   id: z.string(),
@@ -171,6 +176,7 @@ export const BuddySchema: z.ZodType<Buddy> = z.object({
   soulPath: z.string().optional(),
   maxActiveRuns: z.number().int(),
   createdAt: z.string(),
+  modelExact: z.boolean().optional(),
 });
 
 /** Who a buddy reports to. `Nobody` makes it a top-level buddy. */
@@ -198,6 +204,7 @@ export interface BuddyChanges {
   provider?: Setting;
   model?: Setting;
   reasoningEffort?: Setting;
+  modelExact?: boolean;
   maxActiveRuns?: number;
   status?: BuddyStatus;
 }
@@ -208,6 +215,7 @@ export const BuddyChangesSchema: z.ZodType<BuddyChanges> = z.object({
   provider: SettingSchema.optional(),
   model: SettingSchema.optional(),
   reasoningEffort: SettingSchema.optional(),
+  modelExact: z.boolean().optional(),
   maxActiveRuns: z.number().int().optional(),
   status: BuddyStatusSchema.optional(),
 });
@@ -689,10 +697,12 @@ export const ConversationSchema: z.ZodType<Conversation> = z.object({
   createdAt: z.string(),
 });
 
-export type ModelSelection = { mode: 'default' } | { mode: 'explicit'; modelId: string };
+export type ModelSelection =
+  | { mode: 'default' }
+  | { mode: 'explicit'; modelId: string; exact?: boolean };
 export const ModelSelectionSchema: z.ZodType<ModelSelection> = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('default') }),
-  z.object({ mode: z.literal('explicit'), modelId: z.string() }),
+  z.object({ mode: z.literal('explicit'), modelId: z.string(), exact: z.boolean().optional() }),
 ]);
 
 export type Provider = 'claude' | 'codex' | 'cursor' | 'gemini' | 'opencode' | 'muse' | 'pi';

@@ -72,6 +72,7 @@ import './Chat.css';
 import { useTimeTick } from '../hooks/useTimeTick';
 import { rowBuddy } from '../utils/conversation-row';
 import { shortenHomePath } from '../utils/directories';
+import { buddyModelLabel } from '../views/config/config-options';
 
 const BUDDY_STARTER_PROMPTS = [
   'Create a Buddy who owns product research for my team.',
@@ -406,7 +407,15 @@ export function Chat({ id }: { id: string }) {
         : headerEffort
           ? `Default · ${headerEffort}`
           : 'Default';
-  const headerModelLabel = resolvedHeaderModel?.displayName ?? resolvedHeaderModelId ?? 'Default';
+  // A Buddy runs its model's family's newest unless pinned: say so beside the saved model.
+  const headerModelLabel =
+    conversation.kind.t === 'buddy' && conversationConfig?.model.mode === 'explicit'
+      ? buddyModelLabel(
+          headerProvider,
+          conversationConfig.model.modelId,
+          conversationConfig.model.exact === true
+        )
+      : (resolvedHeaderModel?.displayName ?? resolvedHeaderModelId ?? 'Default');
   // "Claude Opus 5" under the Claude provider is redundant — the summary drops
   // the vendor prefix and shows "Opus 5". Full name stays in the expanded row.
   const headerModelShortLabel =

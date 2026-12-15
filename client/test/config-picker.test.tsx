@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import test from 'node:test';
-import {
-  type ConversationConfig,
-  ProviderCatalogSchema,
-  catalogEntryForProvider,
-} from '@unleashd/shared';
+import { type ConversationConfig, ProviderCatalogSchema } from '@unleashd/shared';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { configGroups } from '../src/views/config/config-options';
 
@@ -60,44 +56,57 @@ const opusHigh: ConversationConfig = {
 
 const all = () => true;
 
-test('Codex picker shows the latest version of each family, including minor releases', () => {
-  const codex = catalogEntryForProvider('codex');
-  const current = ProviderCatalogSchema.parse({ revision: 'current', providers: [codex] });
+test("a picker lists each family's newest model, the provider default and a saved pick", () => {
+  // `supersededBy` is the server's family rule (catalog.rs `superseded_by`); the picker only
+  // reads it. Fix-guard: the default GPT-6.2 Astra was filtered out once 6.3 shipped, so a
+  // default-mode chat showed no selected model.
+  const model = (id: string, supersededBy?: string) => ({
+    id,
+    displayName: id.toUpperCase(),
+    ...(supersededBy ? { supersededBy } : {}),
+  });
+  const families = ProviderCatalogSchema.parse({
+    revision: 'families',
+    providers: [
+      {
+        id: 'codex',
+        displayName: 'Codex',
+        shortName: 'X',
+        defaultModelId: 'gpt-6.2-astra',
+        models: [
+          model('gpt-6.3-astra'),
+          model('gpt-6.2-astra', 'gpt-6.3-astra'),
+          model('gpt-6.2-sol'),
+          model('gpt-6.1-sol', 'gpt-6.2-sol'),
+          model('gpt-6-sol', 'gpt-6.2-sol'),
+          model('gpt-6-luna'),
+        ],
+      },
+    ],
+  });
+  const keys = (value: ConversationConfig) =>
+    configGroups(value, families, 'inline', all)
+      .find((group) => group.id === 'model')!
+      .choices.map((choice) => [choice.key, choice.selected]);
   const value: ConversationConfig = {
     provider: 'codex',
     model: { mode: 'default' },
     reasoning: { mode: 'default' },
   };
-  const html = renderToStaticMarkup(
-    <ConversationConfigPicker value={value} catalog={current} onChange={() => {}} />
-  );
-  assert.match(html, /GPT-6\.2 Sol/);
-  assert.doesNotMatch(html, /GPT-6\.1 Sol|GPT-6 Sol|GPT-5\.6 Sol|GPT-6 Astra/);
-  assert.match(html, /GPT-6\.3 Astra/);
-  // The provider default stays listed (and selected) even when a newer family member exists.
-  assert.match(html, /GPT-6\.2 Astra/);
-  assert.match(html, /GPT-6 Luna/);
-  const selectedAstra = html.match(/<input[^>]*value="explicit:gpt-6\.2-astra"[^>]*>/)?.[0] ?? '';
-  assert.match(selectedAstra, /checked=""/);
-
-  const nextCatalog = ProviderCatalogSchema.parse({
-    revision: 'next',
-    providers: [
-      {
-        ...codex,
-        defaultModelId: 'gpt-6.10-sol',
-        models: [...codex.models, { id: 'gpt-6.10-sol', displayName: 'GPT-6.10 Sol' }],
-      },
-    ],
-  });
-  const choices = configGroups(value, nextCatalog, 'inline', all).find(
-    (group) => group.id === 'model'
-  )!.choices;
+  assert.deepEqual(keys(value), [
+    ['explicit:gpt-6.3-astra', false],
+    ['explicit:gpt-6.2-astra', true],
+    ['explicit:gpt-6.2-sol', false],
+    ['explicit:gpt-6-luna', false],
+  ]);
+  const saved: ConversationConfig = {
+    ...value,
+    model: { mode: 'explicit', modelId: 'gpt-6.1-sol' },
+  };
   assert.deepEqual(
-    choices.map((choice) => choice.key),
-    ['explicit:gpt-6.3-astra', 'explicit:gpt-6-luna', 'explicit:gpt-6.10-sol']
+    keys(saved).filter(([, selected]) => selected),
+    [['explicit:gpt-6.1-sol', true]]
   );
-  assert.equal(choices.find((choice) => choice.selected)?.key, 'explicit:gpt-6.10-sol');
 });
 
 function choice(

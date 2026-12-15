@@ -334,7 +334,7 @@ fn event_row(r: &Row) -> rusqlite::Result<Event> {
 // ---- shared reads ----------------------------------------------------------------------------
 
 pub(crate) const BUDDY_COLS: &str = "id, workspace_id, slug, name, role, status, manager_id, provider, model, \
-    reasoning_effort, soul_path, max_active_runs, created_at";
+    reasoning_effort, soul_path, max_active_runs, created_at, model_exact";
 
 pub(crate) fn buddy_row(r: &Row) -> rusqlite::Result<Buddy> {
     Ok(Buddy {
@@ -351,6 +351,7 @@ pub(crate) fn buddy_row(r: &Row) -> rusqlite::Result<Buddy> {
         soul_path: r.get(10)?,
         max_active_runs: r.get(11)?,
         created_at: r.get(12)?,
+        model_exact: r.get(13)?,
     })
 }
 

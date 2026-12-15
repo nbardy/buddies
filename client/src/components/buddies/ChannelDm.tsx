@@ -235,7 +235,7 @@ function ChannelDm({
   const firstShown = earlierShown ? 0 : timeline.length - 1;
   const detail = detailOf(transcript);
   const config = detail?.config.config ?? null;
-  const summary = config ? modelSummary(config, catalog) : null;
+  const summary = config ? modelSummary(config, catalog, true) : null;
   const saving = command?.state.tag === 'sent';
   const retryText = lastOwnerText(messages);
   const newChat = async (
@@ -486,7 +486,7 @@ function DmGeneration({
     previousId && `/api/conversations/${encodeURIComponent(previousId)}`,
     0
   ).data?.config.config;
-  const summary = (c: ConversationConfig) => modelSummary(c, catalog);
+  const summary = (c: ConversationConfig) => modelSummary(c, catalog, true);
   const changedTo =
     config && before && (config.provider !== before.provider || summary(config) !== summary(before))
       ? `${config.provider} · ${summary(config)}`

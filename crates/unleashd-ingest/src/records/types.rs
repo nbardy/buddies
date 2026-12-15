@@ -51,7 +51,14 @@ fn nullish<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 #[serde(tag = "mode", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ModelSelection {
     Default,
-    Explicit { model_id: String },
+    /// `exact`: run this model even when its family has a newer one. Without it a Buddy's
+    /// conversation runs the newest member of the model's family (docs/patterns.md#model-family);
+    /// a chat always runs the model as named.
+    Explicit {
+        model_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

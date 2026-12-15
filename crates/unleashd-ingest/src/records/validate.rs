@@ -95,7 +95,7 @@ impl Issues {
     }
 
     fn config(&mut self, path: &str, c: &ConversationConfig) {
-        if let ModelSelection::Explicit { model_id } = &c.model {
+        if let ModelSelection::Explicit { model_id, .. } = &c.model {
             self.text(&format!("{path}.model.modelId"), model_id);
         }
         if let ReasoningSelection::Explicit { effort } = &c.reasoning {

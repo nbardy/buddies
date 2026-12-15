@@ -1347,6 +1347,7 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
                 provider: provider.map(setting),
                 model: model.map(setting),
                 reasoning_effort: reasoning_effort.map(setting),
+                model_exact: None,
                 max_active_runs,
                 status,
             };

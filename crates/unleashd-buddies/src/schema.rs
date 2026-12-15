@@ -42,6 +42,7 @@ CREATE TABLE buddy (
   provider TEXT, model TEXT, reasoning_effort TEXT, soul_path TEXT,
   max_active_runs INTEGER NOT NULL DEFAULT 5 CHECK(max_active_runs > 0),
   created_at TEXT NOT NULL,
+  model_exact INTEGER NOT NULL DEFAULT 0 CHECK(model_exact IN (0,1)),
   UNIQUE(workspace_id, slug)) STRICT;
 
 CREATE TABLE task (
@@ -439,6 +440,8 @@ pub fn open(path: &str) -> Result<Connection> {
             ensure_column(&conn, "run", "noticed_ord", "TEXT")?;
             // Which boundary set `steered_at` (2026-10-13; `redeliver_unanswered`). Additive.
             ensure_column(&conn, "run", "steered_boundary", "TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop'))")?;
+            // The owner's exact model pin (2026-12-15; docs/patterns.md#model-family). Additive.
+            ensure_column(&conn, "buddy", "model_exact", "INTEGER NOT NULL DEFAULT 0 CHECK(model_exact IN (0,1))")?;
             conn.execute_batch(INDEXES)?;
             ensure_post_search(&conn)?;
             Ok(conn)

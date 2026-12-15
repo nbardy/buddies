@@ -13,6 +13,8 @@ import { Link, Navigate, useParams } from 'react-router-dom';
 import { archivedBuddyIdsAtom } from '../../atoms/buddy-visibility';
 import { useBuddyPage } from '../../hooks/useBuddyData';
 import type { UsePolledFetchResult } from '../../hooks/usePolledFetch';
+import { useProviderCatalog } from '../../hooks/useProviderCatalog';
+import { buddyModelLabel } from '../../views/config/config-options';
 import { buddyWrite, errorText } from './api';
 import { BuddyAbout } from './BuddyAboutCard';
 import { BuddySectionNav } from './BuddySectionNav';
@@ -49,6 +51,7 @@ export function BuddyPage({
   const { tab: tabSegment } = useParams<{ tab: string }>();
   const archived = useAtomValue(archivedBuddyIdsAtom);
   const { detail, overview, workspace, talk } = useBuddyPage(buddyId, openConversation);
+  const { catalog } = useProviderCatalog();
   // The tab is the URL, not state (buddy-tabs.ts).
   const tab = parseEmployeeTab(tabSegment);
   const frame = `buddy-page buddy-page--${layout}`;
@@ -98,7 +101,15 @@ export function BuddyPage({
                 buddyId={buddy.id}
                 name={buddy.name}
                 role={buddy.role}
-                facts={[buddy.model ?? 'Default model']}
+                facts={[
+                  buddy.model
+                    ? buddyModelLabel(
+                        catalog?.providers.find((p) => p.id === buddy.provider),
+                        buddy.model,
+                        buddy.modelExact === true
+                      )
+                    : 'Default model',
+                ]}
               >
                 <BuddyRelations buddy={buddy} overview={overview.data} />
               </BuddyAbout>

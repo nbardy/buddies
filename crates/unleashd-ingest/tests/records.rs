@@ -12,7 +12,7 @@ const T0: i64 = 1_790_000_000_000;
 fn config(model: &str) -> ConversationConfig {
     ConversationConfig {
         provider: Provider::Codex,
-        model: ModelSelection::Explicit { model_id: model.into() },
+        model: ModelSelection::Explicit { model_id: model.into(), exact: false },
         reasoning: ReasoningSelection::Default,
     }
 }

@@ -306,7 +306,7 @@ bodies! {
         #[serde(default, deserialize_with = "nullable")] provider: Option<Option<String>>,
         #[serde(default, deserialize_with = "nullable")] model: Option<Option<String>>,
         #[serde(default, deserialize_with = "nullable")] reasoning_effort: Option<Option<String>>,
-        max_active_runs: Option<i64>, status: Option<BuddyStatus>, key: String,
+        model_exact: Option<bool>, max_active_runs: Option<i64>, status: Option<BuddyStatus>, key: String,
     }
     NewDirectBody { config: Option<ConversationConfig>, message: Option<String>, key: String }
     DocWriteBody {
@@ -587,6 +587,7 @@ async fn buddy_update(State(s): State<AppState>, Path(id): Id, body: Bytes) -> A
         provider: setting(b.provider),
         model: setting(b.model),
         reasoning_effort: setting(b.reasoning_effort),
+        model_exact: b.model_exact,
         max_active_runs: b.max_active_runs,
         status: b.status,
     };

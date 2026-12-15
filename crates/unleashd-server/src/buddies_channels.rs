@@ -47,7 +47,7 @@ fn direct_conversation_id(workspace_id: &str, buddy_id: &str, generation: u32) -
 /// `runConfigOfPick`: a default model or effort stays absent; the host resolves it at claim.
 pub fn run_config_of(config: &ConversationConfig) -> RunConfig {
     let model = match &config.model {
-        ModelSelection::Explicit { model_id } => Some(model_id.clone()),
+        ModelSelection::Explicit { model_id, .. } => Some(model_id.clone()),
         ModelSelection::Default => None,
     };
     let reasoning_effort = match &config.reasoning {
@@ -176,7 +176,10 @@ fn profile_config(buddy: &Buddy) -> ApiResult<ConversationConfig> {
     };
     Ok(ConversationConfig {
         provider,
-        model: buddy.model.clone().map_or(ModelSelection::Default, |model_id| ModelSelection::Explicit { model_id }),
+        model: buddy
+            .model
+            .clone()
+            .map_or(ModelSelection::Default, |model_id| ModelSelection::Explicit { model_id, exact: buddy.model_exact }),
         reasoning: buddy.reasoning_effort.clone().map_or(ReasoningSelection::Default, |effort| ReasoningSelection::Explicit { effort }),
     })
 }
@@ -449,7 +452,7 @@ fn pick_config(pick: &RunConfig) -> ApiResult<ConversationConfig> {
         .ok_or_else(|| ApiError::bad_request(format!("The run's pick names {}, which this server cannot run", pick.provider)))?;
     Ok(ConversationConfig {
         provider,
-        model: pick.model.clone().map_or(ModelSelection::Default, |model_id| ModelSelection::Explicit { model_id }),
+        model: pick.model.clone().map_or(ModelSelection::Default, |model_id| ModelSelection::Explicit { model_id, exact: false }),
         reasoning: pick.reasoning_effort.clone().map_or(ReasoningSelection::Default, |effort| ReasoningSelection::Explicit { effort }),
     })
 }
@@ -653,7 +656,7 @@ mod tests {
 
         let retired = ConversationConfig {
             provider: Provider::Claude,
-            model: ModelSelection::Explicit { model_id: "claude-retired-0".into() },
+            model: ModelSelection::Explicit { model_id: "claude-retired-0".into(), exact: false },
             reasoning: ReasoningSelection::Default,
         };
         let refused = new_dm(&state, &buddy_id, Some(retired), None).await.expect_err("the owner's pick is strict");
