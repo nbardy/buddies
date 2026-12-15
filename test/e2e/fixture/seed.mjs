@@ -22,10 +22,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { rustServerBinary } from '../../../tools/ensure-rust-server.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const CRATES = path.join(REPO, 'crates');
-const BINARY = path.join(CRATES, 'target/debug/unleashd-fixtures');
+// Beside the server: under CARGO_TARGET_DIR, crates/target held no binary and every e2e failed.
+const BINARY = path.join(path.dirname(rustServerBinary(REPO)), 'unleashd-fixtures');
 const AGENT_BUILD = path.join(os.homedir(), '.local/bin/agent-build');
 /** The binary is stale when any of these is newer. */
 const INPUTS = [

@@ -24,10 +24,11 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { buddyMutations } from '@unleashd/shared';
+import { rustServerBinary } from '../../tools/ensure-rust-server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
-const DEFAULT_BINARY = path.join(REPO, 'crates/target/debug/unleashd-server');
+const DEFAULT_BINARY = rustServerBinary(REPO);
 const CACHE = path.join(REPO, 'node_modules/.cache/unleashd-e2e');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
