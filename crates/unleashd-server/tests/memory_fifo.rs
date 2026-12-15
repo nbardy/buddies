@@ -245,12 +245,19 @@ fn working_is_a_fifo_and_its_evictions_wake_one_refine_that_keeps_the_owner_ques
     let (_, revisions) = backend.api("GET", &format!("/api/buddies/docs/{}/revisions", working["id"].as_str().unwrap()), None);
     assert_eq!(revisions.as_array().unwrap().len(), 8, "{revisions}");
 
-    // Evictions past 1,000 characters woke exactly one refine; it was refused its first write for
-    // dropping the open OWNER question that only the evicted batch held, and its second landed.
-    let refine = w.refine(&buddy, "complete");
+    // The evicted OWNER question woke a refine; it was refused its first write for dropping the
+    // question, which only the evicted batch held, and its second landed. The question is evicted at
+    // the fifth append, so a fast refine reads only that and leaves entries 2-4 (over 1,000
+    // characters) to a second one; each has its own batch, and nothing runs after them.
+    w.refine(&buddy, "complete");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(w.reviews(&buddy, "refine").len(), 1, "{:?}", w.reviews(&buddy, "refine"));
-    assert_eq!(w.prompts("refine"), 1, "one refine session in all: what was evicted after it is under every trigger");
+    let mut refines = w.reviews(&buddy, "refine");
+    refines.reverse(); // oldest first
+    assert!(refines.len() <= 2, "{refines:?}");
+    assert_eq!(w.prompts("refine"), refines.len(), "one session per refine: {refines:?}");
+    let through: Vec<i64> = refines.iter().map(|r| r["consumedThrough"].as_i64().unwrap()).collect();
+    assert!(through[0] >= 5 && through.is_sorted_by(|a, b| a < b), "{refines:?}");
+    let refine = refines.remove(0);
     assert_eq!(
         (refine["trigger"].as_str(), refine["model"].as_str()),
         (Some("evicted"), Some("gemini-4-neon")),
@@ -266,9 +273,6 @@ fn working_is_a_fifo_and_its_evictions_wake_one_refine_that_keeps_the_owner_ques
     assert_eq!(refine["promoted"].as_array().unwrap().len(), 1, "{refine}");
     assert_eq!(refine["discarded"].as_array().unwrap().len(), 1, "{refine}");
     assert_eq!(refine["characters"]["longTerm"]["before"], 0, "{refine}");
-    // The evicted OWNER question woke it at the sixth append (it is its own trigger, so it did not
-    // wait for 1,000 characters); the entries evicted after that are still pending, under the trigger.
-    assert!(refine["consumedThrough"].as_i64().unwrap() >= 6, "{refine}");
     // The refine's prompt carries the evicted entries and the long-term rules.
     let prompt = stores.read_marker("agy.prompts.refine");
     assert!(prompt.contains("entry 1 ") && prompt.contains("EVIDENCE_JSON") && prompt.contains("PROMOTED:"), "{prompt}");

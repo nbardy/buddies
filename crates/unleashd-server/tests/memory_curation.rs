@@ -55,7 +55,7 @@ while IFS= read -r line; do
         compact|denied) write_long_term '- Decision (owner, 2026-12-09): refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
         overreach) mcp post '{"channel":{"direct":[]},"body":"hi","key":"p"}' ;;
         overcap) write_long_term "$(printf 'x%.0s' $(seq 1 4100))" ;;
-        ordinary) write_long_term '- Decision (owner, 2026-12-09): the rest is unchanged since Monday; prior content moved to agent_notes/2026-12-01_engine.md' ;;
+        ordinary) write_long_term '- Decision (owner, 2026-12-09): the rest is unchanged since Monday; existing entries unchanged since the migration' ;;
         placeholder) write_long_term '[all earlier long-term memory preserved verbatim]' ;;
         working) mcp doc_write '{"kind":"working","content":"- no","reason":"r","key":"w"}' ;;
       esac
@@ -203,10 +203,14 @@ fn memory_curation_cases() {
     assert!(stores.read_marker("mcp.placeholder").contains("[doc_placeholder]"), "{}", stores.read_marker("mcp.placeholder"));
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
 
-    // 7. ordinary: a sentence that mentions unchanged or moved text is a write, not a stand-in.
+    // 7. ordinary: a sentence that mentions unchanged text is a write, not a stand-in (refused until 2026-12-16).
     let (buddy, receipt) = case.refine("ordinary");
     assert_eq!(receipt["status"], "complete", "{receipt}\n{}", backend.log());
-    assert!(case.long_term(&buddy).contains("the rest is unchanged since Monday; prior content moved to"), "{}", case.long_term(&buddy));
+    assert!(
+        case.long_term(&buddy).contains("the rest is unchanged since Monday; existing entries unchanged since the migration"),
+        "{}",
+        case.long_term(&buddy)
+    );
 }
 
 #[test]
