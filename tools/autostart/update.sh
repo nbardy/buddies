@@ -13,18 +13,23 @@ exec >>"$LOG" 2>&1
 say() { echo "$(date -u +%FT%TZ) $*"; }
 SERVICE="gui/$(id -u)/sh.buddies.service"
 BLOCKED="$LOGS/update-blocked.txt" # present exactly while updates are stuck; install.sh status shows it
-# A TRACKED file a build rewrites (the generated TypeScript) is the updater's to refresh, never a
-# blocker: crates/unleashd-buddies/index.d.ts did that for 67 runs on 2026-12-15. Anything else
-# is somebody's work and is only ever reported.
-GENERATED_RE='^shared/src/generated/'
+FETCHED="$LOGS/update-fetched"     # touched by every successful fetch
+# A TRACKED file a build or generator rewrites is the updater's to refresh, never a blocker:
+# crates/unleashd-buddies/index.d.ts (since deleted) blocked 31 runs to 2026-12-15. Cargo.lock is
+# here because the dev server's `cargo build` is not --locked. Anything else is somebody's work and
+# is only ever reported.
+GENERATED_RE='^(shared/src/generated/|crates/Cargo\.lock$)'
 
-# Report that updates are stuck, once per distinct reason (the log line repeats every run).
+# Report that updates are stuck. Notifies once per distinct reason, so a reason must not name
+# anything that moves while the cause stays the same (a sha). Line 1 keeps when it first got stuck.
 blocked() {
   say "BLOCKED: $1"
   if [ "$(sed -n 2p "$BLOCKED" 2>/dev/null)" != "$1" ]; then
-    printf '%s\n%s\n' "$(date -u +%FT%TZ)" "$1" >"$BLOCKED"
+    since="$(sed -n 1p "$BLOCKED" 2>/dev/null)"
+    printf '%s\n%s\n' "${since:-$(date -u +%FT%TZ)}" "$1" >"$BLOCKED"
     [ -n "${BUDDIES_UPDATE_NO_NOTIFY:-}" ] ||
-      osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Buddies updates are blocked"' -e 'end run' "$1" >/dev/null 2>&1 || true
+      osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Buddies updates are blocked"' -e 'end run' "$1" >/dev/null 2>&1 ||
+      say "could not show the notification"
   fi
 }
 unblocked() { rm -f "$BLOCKED"; }
@@ -34,7 +39,14 @@ export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMod
 
 branch="$(git symbolic-ref --short -q HEAD)"
 [ "$branch" = main ] || { blocked "checkout is on '${branch:-detached HEAD}', not main; switch it back to main"; exit 0; }
-git fetch --quiet origin main || { say "skip: git fetch origin main failed"; exit 0; }
+if ! git fetch --quiet origin main; then
+  # One failure is a sleeping or offline laptop; a day of them is a stuck updater (expired key).
+  say "skip: git fetch origin main failed"
+  [ -f "$FETCHED" ] || touch "$FETCHED"
+  [ -z "$(find "$FETCHED" -mmin +1440)" ] || blocked "git fetch origin main has failed for over a day; see update.log"
+  exit 0
+fi
+touch "$FETCHED"
 old="$(git rev-parse HEAD)"
 new="$(git rev-parse origin/main)"
 [ "$old" = "$new" ] && { unblocked; exit 0; }
@@ -43,18 +55,27 @@ if ! git merge-base --is-ancestor "$old" "$new"; then
   blocked "local main has $ahead commit(s) not on origin/main; rebase, verify and push them"
   exit 0
 fi
-if ! git merge --ff-only --quiet "$new" 2>/dev/null; then
-  # Which dirty files does the update touch? Generated ones are saved aside and restored, then
-  # the merge is retried; nothing else is touched.
-  clash="$(comm -12 <(git diff --name-only "$old" "$new" | sort) <(git diff --name-only HEAD | sort))"
-  for f in $(grep -E "$GENERATED_RE" <<<"$clash"); do
-    keep="$LOGS/discarded/$(date -u +%Y%m%dT%H%M%SZ)/$f"
-    mkdir -p "$(dirname "$keep")" && cp "$f" "$keep" && git checkout HEAD -- "$f" &&
-      say "generated file $f was edited; saved the edited copy to $keep and restored it"
-  done
-  if ! git merge --ff-only --quiet "$new"; then
-    left="$(grep -vE "$GENERATED_RE" <<<"$clash" | tr '\n' ' ')"
-    blocked "fast-forward to ${new:0:7} refused: uncommitted edits in ${left:-files the update adds (untracked?)}; commit or revert them"
+if ! refusal="$(git merge --ff-only --quiet "$new" 2>&1)"; then
+  # Which uncommitted files (edited, staged or untracked) does the update touch?
+  clash="$(comm -12 <(git diff --name-only --no-renames "$old" "$new" | sort) \
+    <({ git diff --name-only --no-renames HEAD; git ls-files --others --exclude-standard; } | sort -u))"
+  theirs="$(grep -vE "$GENERATED_RE" <<<"$clash" | grep . | paste -sd ' ' -)"
+  if [ -n "$theirs" ]; then
+    # Generated files stay too: they belong with the edit that blocks.
+    blocked "uncommitted edits in files the update changes: $theirs; commit or revert them"
+    exit 0
+  fi
+  # Only generated files: keep a copy of each, put back the committed one, and merge again.
+  keep="$LOGS/discarded/$(date -u +%Y%m%dT%H%M%SZ)"
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    mkdir -p "$(dirname "$keep/$f")" && cp "$f" "$keep/$f" || continue
+    if git cat-file -e "HEAD:$f" 2>/dev/null; then git checkout --quiet HEAD -- "$f"; else git rm --cached --quiet --ignore-unmatch -- "$f"; rm -f "$f"; fi
+    say "generated file $f had uncommitted changes; kept a copy in $keep and took the update's"
+  done <<<"$clash"
+  if ! refusal="$(git merge --ff-only --quiet "$new" 2>&1)"; then
+    echo "$refusal"
+    blocked "git refused the fast-forward: $(grep -m1 -E '^(error|fatal)' <<<"$refusal" || echo 'see update.log')"
     exit 0
   fi
 fi

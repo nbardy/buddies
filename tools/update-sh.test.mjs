@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -17,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 const updater = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'autostart/update.sh');
 
 // 2026-12-15: a tracked generated file (crates/unleashd-buddies/index.d.ts) rewritten by a build
-// blocked the fast-forward 67 times and nobody saw it. Generated files are now refreshed by the
+// blocked the fast-forward for hours and nobody saw it. Generated files are now refreshed by the
 // updater (the edited copy is kept); anyone's real edit still blocks, loudly, and is never touched.
 function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'update-sh-'));
@@ -42,6 +43,7 @@ function fixture(t) {
     writeFileSync(path.join(dir, file), text);
   };
   put(work, 'shared/src/generated/wire.ts', 'v1\n');
+  put(work, 'crates/Cargo.lock', 'v1\n');
   put(work, 'src/app.ts', 'v1\n');
   git(work, 'add', '.');
   git(work, 'commit', '-qm', 'one');
@@ -51,7 +53,8 @@ function fixture(t) {
   copyFileSync(updater, path.join(live, 'tools/autostart/update.sh'));
   const release = (file, text) => {
     put(work, file, text);
-    git(work, 'commit', '-qam', `edit ${file}`);
+    git(work, 'add', file);
+    git(work, 'commit', '-qm', `edit ${file}`);
     git(work, 'push', '-q', 'origin', 'main');
   };
   const run = () => {
@@ -60,7 +63,7 @@ function fixture(t) {
     return readFileSync(path.join(env.HOME, 'Library/Logs/buddies/update.log'), 'utf8');
   };
   const blockedFile = path.join(env.HOME, 'Library/Logs/buddies/update-blocked.txt');
-  return { live, put, release, run, git, blockedFile, home: env.HOME };
+  return { origin, live, put, release, run, git, blockedFile, home: env.HOME };
 }
 
 test('an edited generated file does not block the update; the edit is kept aside', (t) => {
@@ -91,4 +94,56 @@ test("someone's real edit blocks loudly, stays untouched, and clears once resolv
   f.git(f.live, 'checkout', 'src/app.ts'); // the owner resolves it
   assert.match(f.run(), /updated /);
   assert.equal(existsSync(f.blockedFile), false);
+});
+
+test('a blocking edit keeps the generated files that go with it', (t) => {
+  const f = fixture(t);
+  f.put(f.live, 'src/app.ts', 'my work\n');
+  f.put(f.live, 'shared/src/generated/wire.ts', 'generated from my work\n');
+  f.release('src/app.ts', 'v2\n');
+  f.release('shared/src/generated/wire.ts', 'v2\n');
+  assert.match(f.run(), /BLOCKED: .*src\/app\.ts/);
+  assert.equal(
+    readFileSync(path.join(f.live, 'shared/src/generated/wire.ts'), 'utf8'),
+    'generated from my work\n'
+  );
+});
+
+test('an untracked file blocks by name; an untracked generated one does not block', (t) => {
+  const f = fixture(t);
+  f.put(f.live, 'shared/src/generated/new.ts', 'built here\n');
+  f.release('shared/src/generated/new.ts', 'v1\n');
+  assert.match(f.run(), /updated /);
+  f.put(f.live, 'notes.md', 'mine\n');
+  f.release('notes.md', 'theirs\n');
+  f.run();
+  assert.match(readFileSync(f.blockedFile, 'utf8'), /notes\.md/);
+  assert.equal(readFileSync(path.join(f.live, 'notes.md'), 'utf8'), 'mine\n');
+});
+
+test('one cause is one report: new commits upstream neither re-notify nor reset "since"', (t) => {
+  const f = fixture(t);
+  f.put(f.live, 'src/app.ts', 'my work\n');
+  f.release('src/app.ts', 'v2\n');
+  f.run();
+  writeFileSync(
+    f.blockedFile,
+    readFileSync(f.blockedFile, 'utf8').replace(/^.*/, '2026-01-01T00:00:00Z')
+  );
+  const first = readFileSync(f.blockedFile, 'utf8');
+  f.release('src/app.ts', 'v3\n');
+  f.run();
+  assert.equal(readFileSync(f.blockedFile, 'utf8'), first);
+});
+
+test('a failed fetch is quiet for a day, then reports the updater as blocked', (t) => {
+  const f = fixture(t);
+  f.run();
+  rmSync(f.origin, { recursive: true });
+  f.run();
+  assert.equal(existsSync(f.blockedFile), false);
+  const longAgo = new Date(Date.now() - 25 * 3_600_000);
+  utimesSync(path.join(f.home, 'Library/Logs/buddies/update-fetched'), longAgo, longAgo);
+  f.run();
+  assert.match(readFileSync(f.blockedFile, 'utf8'), /fetch origin main has failed/);
 });

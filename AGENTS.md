@@ -340,7 +340,7 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
 - The live runtime starts at login and the checkout fast-forwards to `origin/main` every
   15 min through two LaunchAgents (`tools/autostart/README.md`, `install.sh status`). The
   updater only fast-forwards, so unpushed commits on local `main` stop all updates (logged
-  in `~/Library/Logs/buddies/update.log`): one more reason to push right away.
+  in `~/Library/Logs/buddies/update.log`, notified, and shown by `install.sh status`): one more reason to push right away.
 - Every server start bootstraps the install's own checkout as the "unleashd"
   Buddy workspace with an #upstream channel, Product Dev and the Upstream
   Release Manager, and fetch-checks upstream `main` every 6 hours
