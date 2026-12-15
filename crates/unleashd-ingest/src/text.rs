@@ -89,5 +89,8 @@ mod tests {
         assert!(has_buddy_receipt(Some(&json!({ "content": receipt }))));
         assert!(!has_buddy_receipt(Some(&json!({ "isError": true, "content": receipt }))));
         assert!(!has_buddy_receipt(Some(&json!({ "preview": true, "data": receipt }))));
+        // An expedition proposal's receipt is a card candidate too (the owner's chip in the transcript).
+        let proposal = json!({ "buddyExpedition": { "id": "exp_1" } });
+        assert!(has_buddy_receipt(Some(&json!({ "content": proposal }))));
     }
 }
