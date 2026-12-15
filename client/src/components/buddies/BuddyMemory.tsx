@@ -560,6 +560,8 @@ function reviewSummary(review: MemoryReview): string {
       return `${what} failed: ${review.error ?? 'no reviewer read the memory'}`;
     case 'skipped':
       return `${what} skipped: ${review.error ?? 'nothing to review'}`;
+    case 'interrupted':
+      return `${what} interrupted: ${review.error ?? 'the server stopped during it'}`;
   }
 }
 

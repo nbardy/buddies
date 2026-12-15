@@ -61,10 +61,12 @@ pub enum TurnGrantRole {
     // and could post, write tasks and start workers. Node's `role: 'reviewer'` is back: its own
     // working and long-term memory only. Guard: `the_reviewer_grant_reads_and_writes_only_its_memory`.
     /// The memory reviewer of one Buddy: doc_read and doc_write on that Buddy's working and
-    /// long-term memory, nothing else, at most `REVIEWER_CALL_CAP` calls.
+    /// long-term memory, doc_read of its soul, nothing else, at most `REVIEWER_CALL_CAP` calls.
     Reviewer {
         buddy_id: String,
         workspace_id: String,
+        /// The review and rung this grant serves: it scopes the reviewer's idempotency keys.
+        review: String,
         usage: Arc<ReviewerUsage>,
     },
 }
@@ -253,8 +255,8 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
         return tool_error(format!("[retired] {name}: {why}"));
     }
     let args = if args.is_null() { json!({}) } else { args };
-    if let TurnGrantRole::Reviewer { buddy_id, workspace_id, usage } = &grant.role {
-        return reviewer_call(state, grant, (buddy_id, workspace_id), usage, name, args).await;
+    if let TurnGrantRole::Reviewer { buddy_id, workspace_id, review, usage } = &grant.role {
+        return reviewer_call(state, grant, (buddy_id, workspace_id, review), usage, name, args).await;
     }
     let Some(tool) = visible(grant).find(|tool| tool.name == name) else {
         return tool_error(format!("[denied] {name} is not available to this turn"));
@@ -1155,7 +1157,7 @@ async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs) -> ApiResult<
 async fn reviewer_call(
     state: &AppState,
     grant: &TurnGrant,
-    (buddy_id, workspace_id): (&String, &String),
+    (buddy_id, workspace_id, review): (&String, &String, &String),
     usage: &ReviewerUsage,
     name: &str,
     args: Value,
@@ -1175,17 +1177,22 @@ async fn reviewer_call(
         usage.refused.fetch_add(1, Ordering::SeqCst);
         tool_error(format!("[denied] {what}: the memory reviewer reads and writes only its Buddy's working and long-term memory"))
     };
+    // The Buddy's own doc of a kind (no other Buddy's, no shared or named doc).
     let own = |doc: &DocArg| {
         let mine = doc.buddy_id.as_ref().is_none_or(|id| id == buddy_id);
         let plain = matches!(doc.scope, DocAudience::Buddy) && doc.name.as_deref().unwrap_or("").is_empty();
-        (mine && plain).then_some(doc.kind).filter(|kind| matches!(kind, DocKind::Working | DocKind::LongTerm))
+        (mine && plain).then_some(doc.kind)
     };
+    let memory = |kind: Option<DocKind>| kind.filter(|kind| matches!(kind, DocKind::Working | DocKind::LongTerm));
     let result = match name {
+        // Fix-guard (2026-12-15 review): doc_read's description offers the soul, so a reviewer
+        // reading its own Buddy's soul for context is in bounds; counting it as a refusal failed a
+        // whole rung and re-ran the next model over memory the first had already rewritten.
         "doc_read" => match parse::<DocArg>(args) {
             Err(error) => Err(error),
             Ok(doc) => match own(&doc) {
-                None => return refuse(format!("doc_read of {}", doc.kind.as_str())),
-                Some(kind) => {
+                Some(DocKind::Soul) => doc_read(state, &seat, doc).await,
+                Some(kind @ (DocKind::Working | DocKind::LongTerm)) => {
                     let read = doc_read(state, &seat, doc).await;
                     if read.is_ok() {
                         let flag = if kind == DocKind::Working { &usage.read_working } else { &usage.read_long_term };
@@ -1193,15 +1200,22 @@ async fn reviewer_call(
                     }
                     read
                 }
+                Some(DocKind::Shared) | None => return refuse(format!("doc_read of {}", doc.kind.as_str())),
             },
         },
         "doc_write" => match parse::<DocWriteArgs>(args) {
             Err(error) => Err(error),
-            Ok(mut write) => match own(&write.doc) {
+            Ok(mut write) => match memory(own(&write.doc)) {
                 None => return refuse(format!("doc_write of {}", write.doc.kind.as_str())),
                 Some(_) => {
                     // The revision ledger records the Buddy as author; the reason says who wrote it.
                     write.reason = format!("[memory review] {}", write.reason);
+                    // Fix-guard (2026-12-15 review): the grant's actor is the Buddy, so a key a
+                    // model reuses on every review ("memory-review-working") replayed or conflicted
+                    // with an earlier review's write. Keys are scoped to this review and rung.
+                    if !write.key.trim().is_empty() {
+                        write.key = format!("{review}:{}", write.key.trim());
+                    }
                     let written = doc_write(state, &seat, write).await;
                     if written.is_ok() {
                         usage.writes.fetch_add(1, Ordering::SeqCst);
@@ -2134,8 +2148,14 @@ pub(crate) mod tests {
     async fn the_reviewer_grant_reads_and_writes_only_its_memory() {
         let (_dir, state) = test_state().await;
         let (workspace_id, me, other) = two_buddies(&state).await;
+        let workspace_id_again = workspace_id.clone();
         let usage = Arc::new(ReviewerUsage::default());
-        let grant = state.grants.issue(TurnGrantRole::Reviewer { buddy_id: me.clone(), workspace_id, usage: Arc::clone(&usage) });
+        let grant = state.grants.issue(TurnGrantRole::Reviewer {
+            buddy_id: me.clone(),
+            workspace_id,
+            review: "rv#0".into(),
+            usage: Arc::clone(&usage),
+        });
         assert_eq!(grant.actor, Actor::Buddy { id: me.clone() });
         let mut names = tool_names(&rpc(&state, &grant.token, "tools/list", json!({})).await);
         names.sort();
@@ -2152,11 +2172,24 @@ pub(crate) mod tests {
         let doc = state.buddies_read(move |s| s.list_docs(&read_me, &my_id, DocKind::Working)).await.unwrap().remove(0);
         let revisions = state.buddies_read(move |s| s.doc_revisions(&Actor::Owner, &doc.id)).await.unwrap();
         assert_eq!(revisions[0].reason, "[memory review] seed", "the ledger says the reviewer wrote it");
+        // A key models reuse on every review ("k1") is scoped to this review: the same key in the
+        // next review's grant is a fresh write, never a replay of or conflict with this one.
+        let next = state.grants.issue(TurnGrantRole::Reviewer {
+            buddy_id: me.clone(),
+            workspace_id: workspace_id_again.clone(),
+            review: "rv2#0".into(),
+            usage: Arc::new(ReviewerUsage::default()),
+        });
+        let again = json!({ "kind": "working", "content": "- newer state", "baseRevision": 1, "reason": "seed", "key": "k1" });
+        let reply = call(&state, &next.token, "doc_write", again).await;
+        assert!(reply["isError"].is_null(), "{reply}");
+        // Its own soul is context, not a refusal; writing it is.
+        assert!(call(&state, &grant.token, "doc_read", json!({ "kind": "soul" })).await["isError"].is_null());
 
         assert_eq!(usage.refused.load(Ordering::SeqCst), 0);
         for (name, arguments) in [
             ("post", json!({ "channel": { "direct": [] }, "body": "hi", "key": "p" })),
-            ("doc_read", json!({ "kind": "soul" })),
+            ("doc_write", json!({ "kind": "soul", "content": "x", "baseRevision": 0, "reason": "r", "key": "k3" })),
             ("doc_read", json!({ "kind": "working", "buddyId": other })),
             ("doc_write", json!({ "kind": "shared", "name": "x", "content": "x", "baseRevision": 0, "reason": "r", "key": "k2" })),
             ("tasks", json!({ "action": { "kind": "list", "scope": { "workspace": "w" } } })),

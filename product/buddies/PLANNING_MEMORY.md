@@ -157,11 +157,12 @@ content in the current documents and note format.
 schedules never; other turns only if they posted), `buddies_memory.rs` runs the reviewer ladder
 `MEMORY_REVIEW_MODELS`: Gemini 4 Neon through agy (effort low), then Codex `gpt-6-luna` (low),
 then Claude `sonnet`. Each rung gets its own `TurnGrantRole::Reviewer` grant: doc_read and
-doc_write on that Buddy's working and long-term memory only, at most 32 calls; any other call is
-refused and counted. A rung counts only if it read both docs, stayed inside its grant and
+doc_write on that Buddy's working and long-term memory only (plus doc_read of its soul, for
+context), at most 32 calls; any other call is refused and counted. Its doc_write keys are scoped to
+the review and rung, so a key a model reuses on every review never replays an earlier write. A rung counts only if it read both docs, stayed inside its grant and
 answered; otherwise the next rung runs, so a reviewer refused its tools is a visible failure,
 never a silent "complete". The agy rung runs a read-only ACP session (`--sandbox`, only its own
-MCP server and reads approved; agy deletes the session's conversation afterwards); the Codex rung
+MCP server and reads approved; the server deletes the session's agy conversation afterwards); the Codex rung
 approves its own MCP server (`default_tools_approval_mode="approve"`), restricted to a read-only
 sandbox.
 

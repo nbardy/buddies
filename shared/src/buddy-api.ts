@@ -410,14 +410,15 @@ const MemoryDocSizesSchema = z.object({ before: z.number(), after: z.number() })
 /**
  * One memory review's receipt (crate event op `memory_review`, buddies_memory.rs `Receipt`), as
  * GET /api/buddies/:buddyId/memory-reviews returns it. Receipts written before 2026-12-15 carry no
- * mode, characters or attempts.
+ * mode, characters or attempts; the Node reviewer's (before 2026-12-10) may be `interrupted` and
+ * carry `skipReason`.
  */
 export const MemoryReviewSchema = z
   .object({
     id: z.string(),
     at: z.string(),
     mode: z.enum(['turn', 'refine']).default('turn'),
-    status: z.enum(['complete', 'failed', 'skipped']),
+    status: z.enum(['complete', 'failed', 'skipped', 'interrupted']),
     buddyId: z.string(),
     workspaceId: z.string(),
     conversationId: z.string().optional(),
@@ -444,6 +445,7 @@ export const MemoryReviewSchema = z
       .optional(),
     report: z.string().optional(),
     error: z.string().optional(),
+    skipReason: z.object({ kind: z.string(), harness: z.string() }).optional(),
     finishedAt: z.string(),
   })
   .strict();

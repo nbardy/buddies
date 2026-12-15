@@ -264,12 +264,13 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
     });
     let url = format!("http://127.0.0.1:{}/mcp", addr.port());
     let mut report = None;
-    for rung in MEMORY_REVIEW_MODELS {
+    for (index, rung) in MEMORY_REVIEW_MODELS.iter().enumerate() {
         // One grant per rung: a killed process can never reach the next rung's tools.
         let usage = Arc::new(ReviewerUsage::default());
         let grant = state.grants.issue(TurnGrantRole::Reviewer {
             buddy_id: job.buddy_id.clone(),
             workspace_id: job.workspace_id.clone(),
+            review: format!("{}#{index}", job.review_id),
             usage: Arc::clone(&usage),
         });
         let effort = match job.subject {
@@ -460,13 +461,12 @@ pub fn spawn_liveness_monitor(state: AppState) {
     });
 }
 
-/// A receipt row for the API: the payload, plus when it was written.
-pub fn receipt_view(at: &str, payload: &str) -> Value {
-    let mut view = serde_json::from_str::<Value>(payload).unwrap_or_else(|_| json!({ "status": "unreadable" }));
-    if view.is_object() {
-        view["at"] = json!(at);
-    }
-    view
+/// A receipt row for the API: the payload, plus when it was written; `None` for a payload that is
+/// not a JSON object (the list skips it rather than serve a row `MemoryReviewSchema` rejects).
+pub fn receipt_view(at: &str, payload: &str) -> Option<Value> {
+    let mut view = serde_json::from_str::<Value>(payload).ok().filter(Value::is_object)?;
+    view["at"] = json!(at);
+    Some(view)
 }
 
 #[cfg(test)]

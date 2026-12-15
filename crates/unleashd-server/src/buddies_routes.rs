@@ -718,7 +718,7 @@ async fn memory_reviews(State(s): State<AppState>, Path(buddy_id): Id, Query(q):
             st.list_buddy_events(&buddy_id, crate::buddies_memory::RECEIPT_OP, limit)
         })
         .await?;
-    let reviews: Vec<Value> = events.iter().map(|e| crate::buddies_memory::receipt_view(&e.at, &e.payload)).collect();
+    let reviews: Vec<Value> = events.iter().filter_map(|e| crate::buddies_memory::receipt_view(&e.at, &e.payload)).collect();
     // Where Buddies do not execute, the page says why it offers no refine (`memory_refine` refuses).
     let refine_refused = (!s.config.execution_enabled)
         .then(|| s.config.execution_disabled_reason.clone().unwrap_or_else(|| "Buddy execution is disabled".into()));
