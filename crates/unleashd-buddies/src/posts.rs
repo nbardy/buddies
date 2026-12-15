@@ -569,7 +569,7 @@ impl Store {
     pub fn workers_started(&self, parent: &str) -> Result<Vec<WorkerLaunch>> {
         let mut query = self.conn.prepare_cached(
             "SELECT b.name, COALESCE(NULLIF(p.purpose,''),substr(p.body,1,200)), p.id, p.channel_id,
-             COALESCE(p.root_id,p.id), c.workspace_id, r.status, r.conversation_id, r.error_code, r.error, r.config FROM worker_launch w JOIN post p ON p.id=w.request_id
+             COALESCE(p.root_id,p.id), c.workspace_id, r.status, r.conversation_id, r.error_code, r.error, r.config, r.ran FROM worker_launch w JOIN post p ON p.id=w.request_id
              JOIN channel c ON c.id=p.channel_id JOIN run r ON r.id=(SELECT id FROM run WHERE input_kind='post' AND input_id=p.id ORDER BY attempt DESC LIMIT 1)
              JOIN buddy b ON b.id=r.buddy_id WHERE w.parent_id=?1 ORDER BY p.ord"
         )?;
@@ -588,6 +588,7 @@ impl Store {
                 error_code: row.get(8)?,
                 error: row.get(9)?,
                 config: row.get::<_, Option<String>>(10)?.map(|json| serde_json::from_str(&json)).transpose()?,
+                ran: row.get::<_, Option<String>>(11)?.map(|json| serde_json::from_str(&json)).transpose()?,
             });
         }
         Ok(workers)

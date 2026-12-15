@@ -88,6 +88,7 @@ export function WorkersStarted({
                 errorCode,
                 error,
                 config,
+                ran,
                 workspaceId,
                 requestId,
                 channelId,
@@ -100,6 +101,11 @@ export function WorkersStarted({
                   <span>{purpose}</span>
                   {config && (
                     <span>{[config.provider, config.model].filter(Boolean).join(' · ')}</span>
+                  )}
+                  {ran && (
+                    <span title="The model and effort the turn actually ran, after the family moved to its newest model">
+                      Ran {[ran.model, ran.reasoningEffort].filter(Boolean).join(' · ')}
+                    </span>
                   )}
                   {(errorCode || error) && (
                     <span>{[errorCode, error].filter(Boolean).join(' · ')}</span>

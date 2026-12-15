@@ -2387,6 +2387,47 @@ fn a_run_placed_in_a_busy_seat_waits_for_it_instead_of_failing() {
     s.bind_run(&again.run.id, &again.lease_token, "seat-x").unwrap();
 }
 
+// 2026-12-16: a seat busy with a turn no run of this store holds (an older build's turn, an owner's
+// chat) is invisible to the gate, so the deferred run was claimed again every backstop tick and
+// each claim showed "X is replying". The host names such seats; the run waits until it stops doing.
+#[test]
+fn a_run_waiting_on_a_host_busy_seat_is_not_reclaimed() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    let mention = |input: PostInput| PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..input };
+    s.post(&Actor::Owner, channel, mention(reply("peer, hello", "hello"))).unwrap();
+    let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.defer_run(&claim.run.id, &claim.lease_token, "seat-host").unwrap();
+    let now = unleashd_buddies::store::now_iso();
+    let busy = vec!["seat-host".to_string()];
+    assert!(s.claim_run_skipping(&now, lease(60_000), &[], &busy).unwrap().is_none(), "the host says the seat is busy");
+    assert!(
+        s.claim_run_skipping(&now, lease(60_000), &[], &["other".to_string()]).unwrap().is_some(),
+        "another seat's busy list does not hold it"
+    );
+}
+
+// The model a run ran on is its own record: the pick is never rewritten (docs/patterns.md#model-family).
+#[test]
+fn a_run_records_what_ran_beside_its_pick() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    let config = Some(RunConfig { provider: "codex".into(), model: Some("gpt-6.2-astra".into()), reasoning_effort: Some("xhigh".into()) });
+    let mention = |input: PostInput| PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: config.clone() }], ..input };
+    s.post(&Actor::Owner, channel, mention(reply("peer, run", "ran"))).unwrap();
+    let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    assert_eq!(claim.run.ran, None);
+    let ran = RanConfig { model: "gpt-6.3-astra".into(), reasoning_effort: Some("high".into()) };
+    let recorded = s.record_run_ran(&claim.run.id, &claim.lease_token, &ran).unwrap();
+    assert_eq!(recorded.ran.as_ref(), Some(&ran));
+    assert_eq!(recorded.config, claim.run.config, "the pick is untouched");
+    assert_eq!(s.get_run(&claim.run.id).unwrap().ran, Some(ran));
+}
+
 /// Five self-spawned workers hold ic's slots, with three older workers queued.
 fn ic_at_cap_with_queued_workers(s: &mut Store) -> Vec<Run> {
     s.update_buddy(

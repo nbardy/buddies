@@ -263,6 +263,20 @@ pub struct RunConfig {
     pub reasoning_effort: Option<String>,
 }
 
+/// What a run's turn actually ran on, recorded by the host just before the spawn
+/// (`Store::record_run_ran`). It is NOT the pick: a Buddy's model is a family, and the turn runs the
+/// family's newest member with an effort moved to the nearest level it offers (docs/patterns.md
+/// #model-family), so `config` (or the Buddy's profile) says what was asked and this says what ran.
+/// Absent: the run never reached a spawn, or predates this record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RanConfig {
+    pub model: String,
+    /// Absent: the turn ran the model's default effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
 /// Doc audience. Columns (scope_kind, scope_id); Buddy scope's id is the buddy, Workspace's the workspace.
 /// Memory kinds (soul, working, long_term) are always Buddy-scoped: one per Buddy, read by every
 /// turn kind and the owner's Memory tab. Only shared docs may be Workspace-scoped.
@@ -454,6 +468,9 @@ pub struct WorkerLaunch {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
+    /// What the worker's turn actually ran on (`RanConfig`); the UI shows it beside the pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<RanConfig>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -605,6 +622,9 @@ pub struct Run {
     /// Absent: the run executes on its buddy's profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<RunConfig>,
+    /// What the turn actually ran on, after the family roll-forward (`RanConfig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<RanConfig>,
     /// A chat run's input (the owner's message, JSON the host wrote) while it can still be
     /// requeued. The schema refuses a queued chat run without it (Pattern: durable-intake).
     #[serde(default, skip_serializing_if = "Option::is_none")]

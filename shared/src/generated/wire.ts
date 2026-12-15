@@ -280,6 +280,23 @@ export const BuddyCreateSchema: z.ZodType<BuddyCreate> = z.object({
 });
 
 /**
+ * What a run's turn actually ran on, recorded by the host just before the spawn
+ * (`Store::record_run_ran`). It is NOT the pick: a Buddy's model is a family, and the turn runs the
+ * family's newest member with an effort moved to the nearest level it offers (docs/patterns.md
+ * #model-family), so `config` (or the Buddy's profile) says what was asked and this says what ran.
+ * Absent: the run never reached a spawn, or predates this record.
+ */
+export interface RanConfig {
+  model: string;
+  /** Absent: the turn ran the model's default effort. */
+  reasoningEffort?: string;
+}
+export const RanConfigSchema: z.ZodType<RanConfig> = z.object({
+  model: z.string(),
+  reasoningEffort: z.string().optional(),
+});
+
+/**
  * How a run executes when it must not use its buddy's saved profile: a worker the buddy (or its
  * manager) spawned with a model of its choosing. Absent on a run = the profile. Values pass
  * through verbatim (provider-bespoke); the server checks them against its catalog before posting.
@@ -343,6 +360,8 @@ export interface Run {
   endedAt?: string;
   /** Absent: the run executes on its buddy's profile. */
   config?: RunConfig;
+  /** What the turn actually ran on, after the family roll-forward (`RanConfig`). */
+  ran?: RanConfig;
   /**
    * A chat run's input (the owner's message, JSON the host wrote) while it can still be
    * requeued. The schema refuses a queued chat run without it (Pattern: durable-intake).
@@ -380,6 +399,7 @@ export const RunSchema: z.ZodType<Run> = z.object({
   startedAt: z.string().optional(),
   endedAt: z.string().optional(),
   config: RunConfigSchema.optional(),
+  ran: RanConfigSchema.optional(),
   body: z.string().optional(),
   executingAt: z.string().optional(),
   throughOrd: z.string().optional(),
@@ -1592,6 +1612,8 @@ export interface WorkerLaunch {
   errorCode?: string;
   error?: string;
   config?: RunConfig;
+  /** What the worker's turn actually ran on (`RanConfig`); the UI shows it beside the pick. */
+  ran?: RanConfig;
 }
 export const WorkerLaunchSchema: z.ZodType<WorkerLaunch> = z.object({
   name: z.string(),
@@ -1605,6 +1627,7 @@ export const WorkerLaunchSchema: z.ZodType<WorkerLaunch> = z.object({
   errorCode: z.string().optional(),
   error: z.string().optional(),
   config: RunConfigSchema.optional(),
+  ran: RanConfigSchema.optional(),
 });
 
 export interface Workspace {

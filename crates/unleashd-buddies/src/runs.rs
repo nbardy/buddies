@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 pub(crate) const RUN_COLS: &str = "id, input_key, attempt, input_kind, input_id, buddy_id, workspace_id, conversation_id, task_id, \
     task_epoch, after_run_id, status, deadline, lease_expires_at, outcome, error_code, error, ready_at, \
-    created_at, started_at, ended_at, config, body, executing_at, through_ord, admission, delivery_scope";
+    created_at, started_at, ended_at, config, body, executing_at, through_ord, admission, delivery_scope, ran";
 
 pub(crate) const RUN_WITH_ACTIVITY_SQL: &str = r#"FROM run r
     JOIN buddy b ON b.id = r.buddy_id
@@ -90,11 +90,16 @@ pub(crate) fn run_row(r: &Row) -> rusqlite::Result<Run> {
         ended_at: r.get(20)?,
         // By name: the trailing columns came later, and index shifts elsewhere must not move them.
         config: r.get::<_, Option<String>>("config")?.map(|json| run_config(&json)).transpose().map_err(corrupt)?,
+        ran: r.get::<_, Option<String>>("ran")?.map(|json| ran_config(&json)).transpose().map_err(corrupt)?,
         body: r.get("body")?,
         executing_at: r.get("executing_at")?,
         through_ord: r.get("through_ord")?,
         admission: r.get("admission")?,
     })
+}
+
+fn ran_config(json: &str) -> Result<RanConfig> {
+    serde_json::from_str(json).map_err(|e| CoreError::Corrupt(format!("run ran {json:?}: {e}")))
 }
 
 fn run_config(json: &str) -> Result<RunConfig> {
@@ -282,6 +287,19 @@ impl Store {
     // Accepted: ANOTHER backend's gate on the same store still ends lapsed runs; that holder was
     // silent. Guard: `a_held_run_is_renewed_by_the_gate_before_it_can_expire`, run-lease.test.ts.
     pub fn claim_run_at(&mut self, now: &str, budgets: RunBudgets, held: &[RunHold]) -> Result<Option<Claim>> {
+        self.claim_run_skipping(now, budgets, held, &[])
+    }
+
+    /// `claim_run_at`, leaving alone the queued runs that name a conversation in `busy`: seats the
+    /// HOST knows are mid-turn although no run of this store is (an owner's chat turn, or a turn an
+    /// older build left running, which has no grant file to hand its run back). The gate cannot see
+    /// those (`conversation_busy` reads only running runs), so a run deferred behind one
+    /// (`defer_run`) was claimed again at every backstop tick, 5 s, and each claim was visible to
+    /// the channel as "X is replying" (2026-12-16). The host passes the seats it is waiting on and
+    /// wakes the runner when one frees. Guard: `a_run_waiting_on_a_host_busy_seat_is_not_reclaimed`.
+    pub fn claim_run_skipping(&mut self, now: &str, budgets: RunBudgets, held: &[RunHold], busy: &[String]) -> Result<Option<Claim>> {
+        // One placeholder per seat (a plan with no scan: `json_each` would read as a table scan).
+        let skipping = (0..busy.len()).map(|n| format!("?{}", n + 2)).collect::<Vec<_>>().join(",");
         self.write(|tx| {
             let until = plus_ms(now, budgets.lease_ms)?;
             for hold in held {
@@ -298,9 +316,10 @@ impl Store {
                 .prepare_cached(&format!(
                     "SELECT r.id {RUN_WITH_ACTIVITY_SQL}
                      WHERE r.status = 'queued' AND ({WAITING_REASON_SQL}) IS NULL
+                       AND (r.conversation_id IS NULL OR r.conversation_id NOT IN ({skipping}))
                      ORDER BY r.ready_at, r.id LIMIT 1"
                 ))?
-                .query_row([now], |r| r.get(0))
+                .query_row(params_from_iter(std::iter::once(now).chain(busy.iter().map(String::as_str))), |r| r.get(0))
                 .optional()?;
             let Some(id) = candidate else { return Ok(None) };
             let queued = get_run(tx, &id)?;
@@ -391,6 +410,20 @@ impl Store {
             tx.execute(
                 "UPDATE run SET config = ?2 WHERE id = ?1",
                 params![run_id, serde_json::to_string(&config).expect("run config serializes")],
+            )?;
+            get_run(tx, run_id)
+        })
+    }
+
+    /// What the run's turn is about to run on (after the host's family roll-forward), written next to
+    /// the pick and never over it: `config` and the Buddy's profile stay as chosen. The later write
+    /// wins (a run resumed after a catalog bump may run a newer model).
+    pub fn record_run_ran(&mut self, run_id: &str, lease_token: &str, ran: &RanConfig) -> Result<Run> {
+        self.write(|tx| {
+            leased(tx, run_id, lease_token)?;
+            tx.execute(
+                "UPDATE run SET ran = ?2 WHERE id = ?1",
+                params![run_id, serde_json::to_string(ran).expect("ran config serializes")],
             )?;
             get_run(tx, run_id)
         })

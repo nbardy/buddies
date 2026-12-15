@@ -257,6 +257,7 @@ CREATE TABLE run (
   delivery_scope TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent')),
   steered_at TEXT, noticed_ord TEXT,
   steered_boundary TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop')),
+  ran TEXT,
   CHECK(input_kind <> 'chat' OR status <> 'queued' OR body IS NOT NULL),
   UNIQUE(input_key, attempt)) STRICT;
 "#;
@@ -440,6 +441,8 @@ pub fn open(path: &str) -> Result<Connection> {
             ensure_column(&conn, "run", "noticed_ord", "TEXT")?;
             // Which boundary set `steered_at` (2026-10-13; `redeliver_unanswered`). Additive.
             ensure_column(&conn, "run", "steered_boundary", "TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop'))")?;
+            // What the turn actually ran on, beside the pick (2026-12-16; `Store::record_run_ran`). Additive.
+            ensure_column(&conn, "run", "ran", "TEXT")?;
             // The owner's exact model pin (2026-12-15; docs/patterns.md#model-family). Additive.
             ensure_column(&conn, "buddy", "model_exact", "INTEGER NOT NULL DEFAULT 0 CHECK(model_exact IN (0,1))")?;
             conn.execute_batch(INDEXES)?;

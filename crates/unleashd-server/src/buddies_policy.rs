@@ -366,17 +366,18 @@ fn capped(text: &str, cap: usize, fix: &str) -> String {
     let count = text.chars().count();
     match count <= cap {
         true => text.to_string(),
-        false => format!(
-            "{}\n… [this doc is {count} characters, over its {cap} cap: {fix}]",
-            text.chars().take(cap).collect::<String>()
-        ),
+        false => format!("{}\n… [this doc is {count} characters, over its {cap} cap: {fix}]", text.chars().take(cap).collect::<String>()),
     }
 }
 
 pub fn assemble_briefing(src: &BriefingSources) -> Result<Briefing, String> {
     let BriefingSources { buddy, workspace, soul, working, long_term, tasks } = *src;
     let memory = |doc: Option<&Doc>, cap: usize, empty: &str| match doc {
-        Some(d) => format!("Revision: {}\n{}", d.revision, capped(&d.content, cap, if cap == WORKING_MAX_CHARS { WORKING_OVER } else { LONG_TERM_OVER })),
+        Some(d) => format!(
+            "Revision: {}\n{}",
+            d.revision,
+            capped(&d.content, cap, if cap == WORKING_MAX_CHARS { WORKING_OVER } else { LONG_TERM_OVER })
+        ),
         None => format!("Revision: 0\n{empty}"),
     };
     let open: Vec<&Task> = tasks.iter().filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)).collect();
@@ -684,9 +685,15 @@ pub const MEMORY_REFINE_INSTRUCTIONS: &str = "You are refining one Buddy's long-
 /// collapsed, each once, minus those a `OWNER (answered ...)` line in `answers` repeats.
 pub fn open_owner_lines(docs: &[&str], answers: &[&str]) -> Vec<String> {
     let collapse = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bare = |line: &str| line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '•')).trim().to_string();
+    let bare = |line: &str| {
+        line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '•')).trim().to_string()
+    };
     let answered = |question: &str| {
-        answers.iter().flat_map(|doc| doc.lines()).map(bare).any(|line| line.starts_with("OWNER (answered") && collapse(&line).contains(question))
+        answers
+            .iter()
+            .flat_map(|doc| doc.lines())
+            .map(bare)
+            .any(|line| line.starts_with("OWNER (answered") && collapse(&line).contains(question))
     };
     let mut out: Vec<String> = Vec::new();
     for line in docs.iter().flat_map(|doc| doc.lines()).map(bare).filter(|line| line.starts_with("OWNER:")) {
@@ -702,7 +709,11 @@ pub fn open_owner_lines(docs: &[&str], answers: &[&str]) -> Vec<String> {
 /// The required open owner questions that `new` neither keeps verbatim nor answers.
 pub fn lost_owner_lines(required: &[String], new: &str) -> Vec<String> {
     let kept = new.split_whitespace().collect::<Vec<_>>().join(" ");
-    required.iter().filter(|line| !kept.contains(line.as_str()) && !open_owner_lines(&[line.as_str()], &[new]).is_empty()).cloned().collect()
+    required
+        .iter()
+        .filter(|line| !kept.contains(line.as_str()) && !open_owner_lines(&[line.as_str()], &[new]).is_empty())
+        .cloned()
+        .collect()
 }
 
 /// Who a settled turn answered.
@@ -892,6 +903,7 @@ mod tests {
             config: None,
             body: None,
             executing_at: None,
+            ran: None,
             through_ord: None,
             admission: Admission::Capped,
         }

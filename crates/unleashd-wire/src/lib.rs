@@ -43,7 +43,7 @@ fn wire_roots(g: &mut SchemaGenerator) {
         b::BuddyStatus, b::TaskStatus, b::RunStatus, b::DocKind, b::Admission, b::PostKind,
         b::RequestEndpoint, b::DeliveryScope, b::Op, b::SteerBoundary, b::Actor, b::Subject,
         b::Decision, b::ChannelKind, b::ChannelRef, b::RequestState, b::RunInput, b::Outcome,
-        b::RunConfig, b::DocScope, b::Workspace, b::Buddy, b::Task, b::TaskDetail, b::TaskSummary,
+        b::RunConfig, b::RanConfig, b::DocScope, b::Workspace, b::Buddy, b::Task, b::TaskDetail, b::TaskSummary,
         b::SearchQuery, b::Channel, b::WorkerLaunch, b::PostWrite, b::Post, b::PostReaction, b::Doc,
         b::DocRevision, b::Schedule, b::Run, b::RunWaiting, b::RunRow, b::Responding, b::Claim,
         b::Event, b::Conversation, b::Mention, b::PostInput, b::AnswerInput, b::ChatEnqueue,
