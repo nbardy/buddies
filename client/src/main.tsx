@@ -11,7 +11,6 @@ import {
   installClientErrorReporting,
   reportClientError,
 } from './observability/client-error-reporter';
-import { reloadOnceForStaleChunk } from './pwa/chunk-reload';
 import { installKeepOnResume } from './pwa/install-resume';
 
 declare global {
@@ -36,12 +35,6 @@ function BootMarker() {
 installKeepOnResume();
 installAuthGuard();
 installClientErrorReporting();
-
-// Routes are lazy chunks (App.tsx). A tab opened before a rebuild asks for chunk names that no
-// longer exist; reload once to pick up the new index.html (pwa/chunk-reload.ts guards the loop).
-window.addEventListener('vite:preloadError', (event) => {
-  if (reloadOnceForStaleChunk()) event.preventDefault();
-});
 
 createRoot(document.getElementById('root')!, {
   onUncaughtError: (error, info) => {
