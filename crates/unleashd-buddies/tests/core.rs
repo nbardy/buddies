@@ -166,6 +166,47 @@ fn write_doc_is_compare_and_swap_and_keeps_every_revision() {
     }
 }
 
+// 2026-12-15 memory audit: caps lived only in the reviewer prompt (44 docs 46% over) and four
+// docs claimed "prior content preserved verbatim" over nothing. Both are write-time rejections; a
+// doc already over its cap (written before) stays readable and its next write must fit.
+#[test]
+fn memory_caps_and_placeholders_are_write_time_rejections() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let at_cap = "w".repeat(2_000);
+    let first = s.write_doc(&buddy("ic"), write("ic", &at_cap, 0, "a")).unwrap();
+    let over = s.write_doc(&buddy("ic"), write("ic", &"w".repeat(2_001), 1, "b")).unwrap_err();
+    assert!(matches!(over, CoreError::DocTooLarge { kind: "working", cap: 2_000, got: 2_001 }), "{over}");
+    assert_eq!(over.code(), "doc_too_large");
+    assert!(over.to_string().contains("agent_notes"), "the error tells the writer where detail goes: {over}");
+    let long_term = DocRef { kind: DocKind::LongTerm, ..soul("ic") };
+    s.write_doc(&buddy("ic"), DocWrite { doc: long_term.clone(), ..write("ic", &"l".repeat(4_000), 0, "c") }).unwrap();
+    let err = s.write_doc(&buddy("ic"), DocWrite { doc: long_term, ..write("ic", &"l".repeat(4_001), 1, "d") }).unwrap_err();
+    assert!(matches!(err, CoreError::DocTooLarge { kind: "long_term", cap: 4_000, .. }), "{err}");
+    let soul_doc = DocRef { kind: DocKind::Soul, ..soul("ic") };
+    s.write_doc(&buddy("ic"), DocWrite { doc: soul_doc, ..write("ic", &"s".repeat(9_000), 0, "e") }).unwrap();
+
+    for claim in [
+        "Prior working content preserved verbatim.\n- new item",
+        "[all earlier working memory preserved verbatim]\n- new item",
+        "- new item\n(rest of the doc unchanged)",
+        "Previous entries retained as before.",
+    ] {
+        let err = s.write_doc(&buddy("ic"), write("ic", claim, 1, claim)).unwrap_err();
+        assert!(matches!(err, CoreError::DocPlaceholder(_)), "{claim:?} was stored: {err}");
+    }
+    let pointer = "- Engine results table: agent_notes/2026-10-06_engine.md (raw logs preserved verbatim there)\n- Existing tests unchanged by d260458e7";
+    s.write_doc(&buddy("ic"), write("ic", pointer, 1, "pointer")).unwrap();
+
+    // A doc written before the caps: still readable, and its next write must fit.
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    conn.execute("UPDATE doc SET content = ?2 WHERE id = ?1", rusqlite::params![first.id, "x".repeat(9_000)]).unwrap();
+    assert_eq!(s.read_doc(&buddy("ic"), soul("ic")).unwrap().unwrap().content.chars().count(), 9_000);
+    let err = s.write_doc(&buddy("ic"), write("ic", &"x".repeat(8_999), 2, "shrink-a-little")).unwrap_err();
+    assert!(matches!(err, CoreError::DocTooLarge { .. }), "{err}");
+    s.write_doc(&buddy("ic"), write("ic", "compact current state", 2, "compact")).unwrap();
+}
+
 // 2026-09-26: memory scoped per chat left 519 copies and new chats opened empty. A memory kind
 // has one address, the Buddy; any other scope is refused, never silently stored as a second copy.
 #[test]

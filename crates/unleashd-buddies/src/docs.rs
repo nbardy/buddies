@@ -6,8 +6,71 @@
 use crate::error::{CoreError, Result};
 use crate::store::{Mutation, Store, collect, corrupt, get_buddy, idempotent, new_id, now_iso, require, sha256_hex};
 use crate::types::*;
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
+use std::sync::LazyLock;
+
+/// Working memory's write-time cap, in characters (PLANNING_MEMORY.md "Scope, storage and limits").
+pub const WORKING_MAX_CHARS: usize = 2_000;
+/// Long-term memory's write-time cap, in characters.
+pub const LONG_TERM_MAX_CHARS: usize = 4_000;
+
+impl DocKind {
+    /// The write-time character cap of a memory kind. Soul and shared docs have none here.
+    pub fn cap(self) -> Option<usize> {
+        match self {
+            DocKind::Working => Some(WORKING_MAX_CHARS),
+            DocKind::LongTerm => Some(LONG_TERM_MAX_CHARS),
+            DocKind::Soul | DocKind::Shared => None,
+        }
+    }
+}
+
+// Fix-guard (2026-12-15 memory audit, section 2): the documented 2,000/4,000 caps lived only in
+// the reviewer prompt, the tool allowed 40,000, and 44 docs ran 46% over (16 past the briefing's
+// cut, so Buddies never saw their newest lines). A doc already over its cap stays readable; the
+// next write must fit. Guard: `memory_caps_and_placeholders_are_write_time_rejections` (tests/core.rs).
+/// The one content rule of a doc write: within the kind's cap, and no placeholder for text it
+/// does not contain.
+pub fn check_content(kind: DocKind, content: &str) -> Result<()> {
+    if let Some(cap) = kind.cap() {
+        let got = content.chars().count();
+        if got > cap {
+            return Err(CoreError::DocTooLarge { kind: kind.as_str(), cap, got });
+        }
+    }
+    match placeholder(content) {
+        Some(claim) => Err(CoreError::DocPlaceholder(claim)),
+        None => Ok(()),
+    }
+}
+
+// Fix-guard (2026-12-15 memory audit, item 11): four working docs opened with "Prior working
+// content preserved verbatim." or "[all earlier working memory preserved verbatim]" over nothing;
+// the Buddy believed context it had lost. A doc write replaces the whole doc, so a claim that
+// earlier text is kept, unchanged or omitted is always false.
+/// The first phrase in `content` that claims earlier text is kept outside it.
+pub fn placeholder(content: &str) -> Option<String> {
+    static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:prior|earlier|previous|existing|older|remaining|all|(?:rest|remainder)\s+of(?:\s+the)?)\s+(?:[a-z-]+\s+){0,3}?(?:content|contents|memory|entries|items|sections|text|lines|bullets|context|details|doc|document)\b[^.\n\]\)]{0,40}?\b(?:preserved|retained|kept|unchanged|omitted|elided|as\s+before)\b",
+        )
+        .expect("placeholder pattern")
+    });
+    CLAIM.find(content).map(|m| m.as_str().to_string())
+}
+
+/// Turns that completed, and memory that landed, since an instant (`MemoryLiveness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLiveness {
+    /// Buddy runs settled `complete`.
+    pub completed_turns: i64,
+    /// `memory_review` receipts with status `complete`.
+    pub reviews: i64,
+    /// `doc.write` mutations of any doc.
+    pub doc_writes: i64,
+}
 
 const DOC_COLS: &str = "id, buddy_id, workspace_id, scope_kind, scope_id, kind, name, revision, content, updated_at";
 
@@ -62,6 +125,7 @@ impl Store {
     pub fn write_doc(&mut self, actor: &Actor, input: DocWrite) -> Result<Doc> {
         self.write(|tx| {
             require(tx, actor, Op::WriteDoc, &Subject::Buddy { id: input.doc.buddy_id.clone() })?;
+            check_content(input.doc.kind, &input.content)?;
             let workspace_id = doc_workspace(tx, &input.doc)?;
             let (scope_kind, scope_id) = input.doc.scope.columns(&input.doc.buddy_id);
             let m = Mutation {
@@ -77,6 +141,27 @@ impl Store {
             let id = idempotent(tx, &m, |tx| cas_write(tx, actor, &workspace_id, &input))?;
             Ok(tx.query_row(&format!("SELECT {DOC_COLS} FROM doc WHERE id = ?1"), [id], doc_row)?)
         })
+    }
+
+    /// Settled-complete runs, complete memory reviews and doc writes since `since` (RFC 3339, the
+    /// stores' own `now_iso` format), across every workspace: the memory liveness alarm's read.
+    pub fn memory_liveness(&self, since: &str) -> Result<MemoryLiveness> {
+        let mut completed_turns = 0;
+        let mut runs = self.conn.prepare_cached(
+            "SELECT count(*) FROM run WHERE workspace_id = ?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND status = 'complete'",
+        )?;
+        for workspace in self.list_workspaces()? {
+            completed_turns += runs.query_row(params![workspace.id, since], |r| r.get::<_, i64>(0))?;
+        }
+        let (reviews, doc_writes) = self
+            .conn
+            .prepare_cached(
+                "SELECT coalesce(sum(op = 'memory_review' AND json_extract(payload, '$.status') = 'complete'), 0),
+                    coalesce(sum(op = 'doc.write'), 0)
+             FROM event WHERE at >= ?1",
+            )?
+            .query_row([since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(MemoryLiveness { completed_turns, reviews, doc_writes })
     }
 
     /// A buddy's docs of one kind across every scope.

@@ -60,7 +60,7 @@ impl ApiError {
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Self::Conflict { code, .. } => (StatusCode::CONFLICT, code.as_str()),
             Self::Core(e) => match e {
-                CoreError::Invalid(_) => (StatusCode::BAD_REQUEST, e.code()),
+                CoreError::Invalid(_) | CoreError::DocTooLarge { .. } | CoreError::DocPlaceholder(_) => (StatusCode::BAD_REQUEST, e.code()),
                 CoreError::Denied(_) => (StatusCode::FORBIDDEN, e.code()),
                 CoreError::NotFound { .. } => (StatusCode::NOT_FOUND, e.code()),
                 CoreError::RevisionConflict { .. }

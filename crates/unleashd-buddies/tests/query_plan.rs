@@ -231,6 +231,8 @@ fn workload(s: &mut unleashd_buddies::Store) {
     )
     .unwrap();
     s.list_events("ic", i64::MAX, 10).unwrap();
+    s.list_buddy_events("ic", "memory_review", 10).unwrap();
+    s.memory_liveness("2026-01-01T00:00:00.000Z").unwrap();
     s.list_workspaces().unwrap();
     s.get_buddy("ic").unwrap();
     s.list_buddies(WS).unwrap();

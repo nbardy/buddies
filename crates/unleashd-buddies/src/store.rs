@@ -113,6 +113,12 @@ impl Store {
         collect(self.conn.prepare_cached(&sql)?.query_map(params![buddy_id, before_seq, limit], event_row)?)
     }
 
+    /// One Buddy's events of one op, newest first (the memory-review receipts route).
+    pub fn list_buddy_events(&self, buddy_id: &str, op: &str, limit: i64) -> Result<Vec<Event>> {
+        let sql = format!("SELECT {EVENT_COLS} FROM event WHERE buddy_id = ?1 AND op = ?2 ORDER BY seq DESC LIMIT ?3");
+        collect(self.conn.prepare_cached(&sql)?.query_map(params![buddy_id, op, limit], event_row)?)
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let mut stmt = self
             .conn

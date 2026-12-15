@@ -13,6 +13,18 @@ pub enum CoreError {
     IdempotencyConflict(String),
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A memory doc over its write-time cap (docs.rs `DocKind::cap`).
+    #[error(
+        "{kind} memory would be {got} characters; the cap is {cap}. Keep current state and one-line pointers \
+         (an agent_notes path, a commit SHA, a task id); move long results, tables and history into an agent_notes file"
+    )]
+    DocTooLarge { kind: &'static str, cap: usize, got: usize },
+    /// A whole-doc write that claims to keep text it does not contain (docs.rs `placeholder`).
+    #[error(
+        "the content says {0:?}, but doc_write replaces the whole doc: nothing outside this content is kept. \
+         Write out what should stay, or point to the agent_notes file or commit that holds it"
+    )]
+    DocPlaceholder(String),
     #[error("lease lost for run {0}")]
     LeaseLost(String),
     #[error("conversation {0} already has a live run")]
@@ -37,6 +49,8 @@ impl CoreError {
             Self::RevisionConflict { .. } => "revision_conflict",
             Self::IdempotencyConflict(_) => "idempotency_conflict",
             Self::Invalid(_) => "invalid",
+            Self::DocTooLarge { .. } => "doc_too_large",
+            Self::DocPlaceholder(_) => "doc_placeholder",
             Self::LeaseLost(_) => "lease_lost",
             Self::ConversationBusy(_) => "conversation_busy",
             Self::Corrupt(_) => "corrupt",
