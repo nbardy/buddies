@@ -9,9 +9,10 @@
 //! refine loses nothing, and boot looks again (`resume`).
 //!
 //! A refine (the one model-curated half) runs per Buddy, never two at once, debounced, when
-//! long_term passes 80% of its cap or the pending evicted entries pass `EVICTED_TRIGGER`
-//! characters, or when the owner asks. Its own write wakes nothing; a complete refine looks once more
-//! after its pause, for what was evicted while it ran.
+//! long_term passes 80% of its cap, the pending evicted entries pass `EVICTED_TRIGGER` characters,
+//! an evicted `OWNER:` question is held by neither memory (`stranded_owner_lines`), or when the
+//! owner asks. Its own write wakes nothing; a complete refine looks once more after its pause, for
+//! what was evicted while it ran, and a failed one is retried on a doubling delay (`retry_delay`).
 //!
 //! A review is complete only when its reviewer read both memory docs through its own grant and
 //! answered (`verdict`). The CLI exiting 0 proves nothing: a Codex reviewer refused its MCP tools
@@ -230,6 +231,8 @@ pub fn spawn(state: AppState, job: Job) {
 struct Upkeep {
     active: HashSet<String>,
     quiet_until: HashMap<String, Instant>,
+    /// Refines in a row that did not complete, per Buddy; a complete one clears it.
+    failures: HashMap<String, u32>,
 }
 
 static UPKEEP: LazyLock<Mutex<Upkeep>> = LazyLock::new(Mutex::default);
@@ -238,14 +241,27 @@ fn upkeep() -> std::sync::MutexGuard<'static, Upkeep> {
     UPKEEP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// After a refine, a write that crosses a trigger waits this long (default 2 minutes; 15x after a
-/// refine that failed, so a dead ladder is not retried on every write). Tests set it to 0 to
-/// prove a refine's own write wakes nothing, not merely nothing inside the pause.
-fn quiet_after(ok: bool) -> Duration {
-    static BASE_MS: LazyLock<u64> =
-        LazyLock::new(|| std::env::var("UNLEASHD_MEMORY_REFINE_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000));
-    Duration::from_millis(if ok { *BASE_MS } else { *BASE_MS * 15 })
+fn env_ms(name: &str, default: u64) -> Duration {
+    Duration::from_millis(std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
 }
+
+/// After a complete refine, a write that crosses a trigger waits this long (default 2 minutes).
+/// Tests set it to 0 to prove a refine's own write wakes nothing, not merely nothing inside the pause.
+fn quiet_after_complete() -> Duration {
+    static BASE: LazyLock<Duration> = LazyLock::new(|| env_ms("UNLEASHD_MEMORY_REFINE_QUIET_MS", 120_000));
+    *BASE
+}
+
+/// A refine that failed is tried again after this many failures in a row: the base (default 2
+/// minutes), doubling, never past 8x the base (16 minutes).
+fn retry_delay(failures: u32) -> Duration {
+    static BASE: LazyLock<Duration> = LazyLock::new(|| env_ms("UNLEASHD_MEMORY_REFINE_RETRY_MS", 120_000));
+    *BASE * (1u32 << failures.saturating_sub(1).min(3))
+}
+
+/// Failed refines in a row that are retried by themselves; after that the Buddy waits for a write
+/// (once the delay has passed) or a boot, so a dead ladder costs five model runs, not one per pause.
+const RETRIES: u32 = 5;
 
 /// What a refine request did for one Buddy.
 #[derive(Debug, Clone, Serialize)]
@@ -294,18 +310,31 @@ fn start(state: &AppState, buddy_id: &str, workspace_id: &str, why: RefineWhy) -
             None => false,
         };
         // Receipt first, then free the Buddy: the next look at the pending set sees what this consumed.
-        let until = Instant::now() + quiet_after(ok);
-        {
+        let (until, look_again) = {
             let mut up = upkeep();
             up.active.remove(&job.buddy_id);
+            let failures = if ok {
+                up.failures.remove(&job.buddy_id);
+                0
+            } else {
+                let count = up.failures.entry(job.buddy_id.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            let until = Instant::now() + if ok { quiet_after_complete() } else { retry_delay(failures) };
             up.quiet_until.insert(job.buddy_id.clone(), until);
-        }
+            (until, failures <= RETRIES)
+        };
         // Fix-guard (2026-12-16 review): writes during a refine or its pause start nothing, so
         // entries evicted then (or past EVICTED_PROMPT_MAX) waited for a later write that might
         // never come. Look once more. No loop: a complete refine always moves the watermark past
-        // what it read, and Size needs growth (`due`). A failed one waits for a write or a boot.
-        // Guard: `entries_evicted_during_a_refine_wake_the_next_one`.
-        if ok {
+        // what it read, and Size needs growth (`due`).
+        // Fix-guard (2026-12-16 follow-up): a failed refine waited for the next write or a boot,
+        // behind a 30-minute pause, so an open owner question could sit in neither memory for
+        // hours with nothing to wake it. It looks again after `retry_delay` (2, 4, 8, 16, 16
+        // minutes), `RETRIES` times; `consider` starts nothing that is no longer due.
+        // Guard: `a_failed_refine_is_retried_without_another_write`.
+        if look_again {
             tokio::time::sleep_until(until.into()).await;
             look(&state, &job.buddy_id, &job.workspace_id);
         }
@@ -342,16 +371,28 @@ fn look(state: &AppState, buddy_id: &str, workspace_id: &str) {
 // again on every later working write, one model run per pause, forever. Size now needs long_term to
 // have grown past what the last complete refine left. Guard:
 // `a_refines_own_write_wakes_no_refine_even_over_the_size_trigger`.
+// Fix-guard (2026-12-16 follow-up): a lone short `OWNER:` entry evicted from working is far under
+// the size triggers and sat in neither memory. It is its own trigger; the FIFO stays pure (the
+// crate evicts by size only, this reads what it evicted). Guard: `an_evicted_owner_question_wakes_a_refine`.
 /// Which trigger holds, if any.
-fn due(long_term: usize, pending: &Pending) -> Option<RefineWhy> {
+fn due(long_term: &str, working: &str, pending: &Pending) -> Option<RefineWhy> {
     let evicted: usize = pending.evicted.iter().map(|e| e.entry.chars().count()).sum();
-    if long_term > LONG_TERM_TRIGGER.max(pending.settled) {
+    if long_term.chars().count() > LONG_TERM_TRIGGER.max(pending.settled) {
         Some(RefineWhy::Size)
-    } else if evicted > EVICTED_TRIGGER {
+    } else if evicted > EVICTED_TRIGGER || !stranded_owner_lines(long_term, working, &pending.evicted).is_empty() {
         Some(RefineWhy::Evicted)
     } else {
         None
     }
+}
+
+/// Open owner questions among the pending evicted entries that neither long_term nor working
+/// holds: the refine's own question set (`policy::open_owner_lines`, answered by long_term, the
+/// evicted text or working), minus what is already kept verbatim where a Buddy reads it.
+fn stranded_owner_lines(long_term: &str, working: &str, evicted: &[Evicted]) -> Vec<String> {
+    let text = evicted.iter().map(|e| e.entry.as_str()).collect::<Vec<_>>().join("\n");
+    let open = policy::open_owner_lines(&[text.as_str()], &[long_term, text.as_str(), working]);
+    policy::lost_owner_lines(&policy::lost_owner_lines(&open, long_term), working)
 }
 
 /// Start a refine for the Buddy if a trigger holds.
@@ -360,7 +401,8 @@ async fn consider(state: &AppState, buddy_id: &str, workspace_id: &str) {
     let why = state
         .buddies_read(move |s| {
             let Ok(now) = read_buddy_state(s, &b, &w)? else { return Ok(None) };
-            Ok(due(chars(now.long_term.as_ref()), &pending(s, &b)?))
+            let text = |doc: Option<&Doc>| doc.map_or(String::new(), |d| d.content.clone());
+            Ok(due(&text(now.long_term.as_ref()), &text(now.working.as_ref()), &pending(s, &b)?))
         })
         .await;
     match why {
@@ -386,7 +428,12 @@ pub fn resume(state: AppState) {
             .buddies_read(|s| {
                 let mut out = Vec::new();
                 for workspace in s.list_workspaces()? {
-                    out.extend(s.list_buddies(&workspace.id)?.into_iter().filter(|b| b.status == BuddyStatus::Active).map(|b| (b.id, b.workspace_id)));
+                    out.extend(
+                        s.list_buddies(&workspace.id)?
+                            .into_iter()
+                            .filter(|b| b.status == BuddyStatus::Active)
+                            .map(|b| (b.id, b.workspace_id)),
+                    );
                 }
                 Ok(out)
             })
@@ -523,7 +570,8 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
                 Err(error) => return skip(receipt, format!("the pending evicted entries are unreadable: {error}")),
             };
             let batch = batch(consumed, evicted);
-            let (long_term, working) = (before.long_term.as_ref().map_or("", |d| d.content.as_str()), before.working.as_ref().map_or("", |d| d.content.as_str()));
+            let (long_term, working) =
+                (before.long_term.as_ref().map_or("", |d| d.content.as_str()), before.working.as_ref().map_or("", |d| d.content.as_str()));
             let evicted_text = batch.entries.join("\n");
             let owner_lines = policy::open_owner_lines(&[long_term, evicted_text.as_str()], &[long_term, evicted_text.as_str(), working]);
             (Some(batch), owner_lines)
@@ -532,32 +580,53 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
     let Some(addr) = *state.mcp_addr.read().await else {
         return skip(receipt, "the Buddy MCP endpoint is not listening".into());
     };
-    let subject = match (&job.subject, &refine_batch) {
-        (Subject::Turn { conversation_id, .. }, _) => ReviewSubject::Turn { conversation_id, messages: &messages },
-        (Subject::Refine { why }, Some(batch)) => ReviewSubject::Refine {
-            notes: &notes,
-            commits: &commits,
-            evicted: &batch.entries,
-            aim: (*why != RefineWhy::Evicted || chars(before.long_term.as_ref()) > LONG_TERM_TRIGGER).then_some(REFINE_AIM),
-        },
-        (Subject::Refine { .. }, None) => return skip(receipt, "a refine without its batch".into()),
-    };
     let review_mode = match &job.subject {
         Subject::Turn { .. } => ReviewMode::Turn,
         Subject::Refine { .. } => ReviewMode::Refine { owner_lines: owner_lines.clone() },
     };
-    let prompt = policy::memory_review_prompt(&ReviewSources {
-        buddy: &before.buddy,
-        soul: before.soul.as_ref(),
-        working: before.working.as_ref(),
-        long_term: before.long_term.as_ref(),
-        tasks: &before.tasks,
-        subject,
-    });
+    // The prompt quotes both memory docs, so it is built from the state at the rung's start.
+    let prompt_for = |now: &BuddyState| {
+        let subject = match (&job.subject, &refine_batch) {
+            (Subject::Turn { conversation_id, .. }, _) => ReviewSubject::Turn { conversation_id, messages: &messages },
+            (Subject::Refine { why }, Some(batch)) => ReviewSubject::Refine {
+                notes: &notes,
+                commits: &commits,
+                evicted: &batch.entries,
+                aim: (*why != RefineWhy::Evicted || chars(before.long_term.as_ref()) > LONG_TERM_TRIGGER).then_some(REFINE_AIM),
+            },
+            (Subject::Refine { .. }, None) => return None,
+        };
+        Some(policy::memory_review_prompt(&ReviewSources {
+            buddy: &now.buddy,
+            soul: now.soul.as_ref(),
+            working: now.working.as_ref(),
+            long_term: now.long_term.as_ref(),
+            tasks: &now.tasks,
+            subject,
+        }))
+    };
+    let Some(first_prompt) = prompt_for(&before) else { return skip(receipt, "a refine without its batch".into()) };
     let url = format!("http://127.0.0.1:{}/mcp", addr.port());
     let mut report = None;
     let mut full_reply = String::new();
     for (index, rung) in MEMORY_REVIEW_MODELS.iter().enumerate() {
+        // Fix-guard (2026-12-16 follow-up): the first rung's prompt showed working as it was before
+        // the review, so a rung that appended and then failed left the next rung a prompt without
+        // those entries, and it appended them again. Each later rung is told the memory as it is
+        // now (the grant drops what working already holds too: `unseen_entries`).
+        // Guard: `a_rung_after_a_failed_one_is_told_what_it_appended` and
+        // `the_reviewer_grant_reads_and_writes_only_its_memory`.
+        let prompt = if index == 0 {
+            first_prompt.clone()
+        } else {
+            match buddy_state(state, job).await {
+                Ok(now) => prompt_for(&now).unwrap_or_else(|| first_prompt.clone()),
+                Err(error) => {
+                    tracing::warn!(buddy = %job.buddy_id, %error, "[memory-review] could not re-read the memory for the next rung; using the first prompt");
+                    first_prompt.clone()
+                }
+            }
+        };
         // One grant per rung: a killed process can never reach the next rung's tools.
         let usage = Arc::new(ReviewerUsage::default());
         let grant = state.grants.issue(TurnGrantRole::Reviewer {
@@ -580,7 +649,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             rung.provider,
             Some(rung.model.to_string()),
             effort.map(str::to_string),
-            prompt.clone(),
+            prompt,
             Duration::from_millis(timeout),
             scope,
         )
@@ -598,10 +667,12 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         // its write was refused or it wrote nothing: the next rung runs on the same batch.
         if judged.is_ok() && !owner_lines.is_empty() {
             judged = match buddy_state(state, job).await {
-                Ok(now) => match policy::lost_owner_lines(&owner_lines, now.long_term.as_ref().map_or("", |d| d.content.as_str())).as_slice() {
-                    [] => judged,
-                    lost => Err(format!("long_term does not keep the open owner question(s): {}", lost.join(" | "))),
-                },
+                Ok(now) => {
+                    match policy::lost_owner_lines(&owner_lines, now.long_term.as_ref().map_or("", |d| d.content.as_str())).as_slice() {
+                        [] => judged,
+                        lost => Err(format!("long_term does not keep the open owner question(s): {}", lost.join(" | "))),
+                    }
+                }
                 Err(error) => Err(error),
             };
         }

@@ -68,21 +68,53 @@ fn is_bullet(line: &str) -> bool {
     }
 }
 
+/// A fence marker's character and run length when `line` opens a fenced code block (three or
+/// more backticks or tildes; a backtick fence's info string has no backtick, so a line of inline
+/// code that opens and closes with three backticks opens nothing).
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let ch = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = t.chars().take_while(|c| *c == ch).count();
+    (run >= 3 && !(ch == '`' && t[run..].contains('`'))).then_some((ch, run))
+}
+
+/// Whether `line` closes the fence `(ch, run)`: at least as many of the same character, nothing else.
+fn closes_fence(line: &str, (ch, run): (char, usize)) -> bool {
+    let t = line.trim();
+    t.chars().count() >= run && t.chars().all(|c| c == ch)
+}
+
+// Fix-guard (2026-12-16 review): a fenced block with a blank line or a line starting `- ` or `#`
+// inside it was cut into several entries, so FIFO eviction could push out half a code block and
+// the refine read the other half. Inside a fence nothing splits. Guard: `a_fenced_block_is_one_entry`.
 /// A working doc's entries, oldest first. An entry is a top-level bullet (or numbered item) with
-/// the lines nested under it, or a paragraph; a heading travels with the entry below it. Text
-/// that is none of these (a trailing heading) is an entry of its own, so nothing is dropped.
+/// the lines nested under it, or a paragraph; a heading travels with the entry below it; a fenced
+/// code block stays inside the entry that opened it, blank lines and all. Text that is none of
+/// these (a trailing heading) is an entry of its own, so nothing is dropped.
 pub fn entries(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut heads: Vec<&str> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut after_blank = false;
+    let mut fence: Option<(char, usize)> = None;
     fn flush<'a>(current: &mut Vec<&'a str>, heads: &mut Vec<&'a str>, out: &mut Vec<String>) {
+        // An unterminated fence may end in blank lines; an entry never does.
+        while current.last().is_some_and(|l| l.is_empty()) {
+            current.pop();
+        }
         if !current.is_empty() {
             let lines: Vec<&str> = heads.drain(..).chain(current.drain(..)).collect();
             out.push(lines.join("\n"));
         }
     }
     for line in text.lines().map(str::trim_end) {
+        if let Some(open) = fence {
+            current.push(line);
+            if closes_fence(line, open) {
+                fence = None;
+            }
+            continue;
+        }
         if line.is_empty() {
             after_blank = true;
             continue;
@@ -100,6 +132,7 @@ pub fn entries(text: &str) -> Vec<String> {
         } else {
             current.push(line);
         }
+        fence = opens_fence(line);
         after_blank = false;
     }
     flush(&mut current, &mut heads, &mut out);
@@ -141,15 +174,42 @@ pub struct Evicted {
 // content preserved verbatim." or "[all earlier working memory preserved verbatim]" over nothing;
 // the Buddy believed context it had lost. A doc write replaces the whole doc, so a claim that
 // earlier text is kept, unchanged or omitted is always false.
-/// The first phrase in `content` that claims earlier text is kept outside it.
+// Fix-guard (2026-12-16 review): the first pattern matched the claim ANYWHERE in a sentence, so
+// "all sections kept in agent_notes/x.md" and "existing entries unchanged since the migration" were
+// refused, and "rest unchanged" (which the reviewer prompt names) was not. A placeholder STANDS IN
+// for text: it is a whole sentence, line or bracket that says only that. A sentence with a date,
+// a path or a reason after the claim says something else and passes. Guard:
+// `placeholders_are_whole_markers_not_sentences_that_mention_unchanged_text`.
+const PLACEHOLDER_NOUN: &str =
+    "content|contents|memory|memories|entries|items|sections|text|lines|bullets|context|details|doc|document|history";
+const PLACEHOLDER_QUALIFIER: &str = "prior|earlier|previous|existing|older|remaining|other";
+
+/// The first stand-in in `content`: a line, sentence or bracketed span that says only that other
+/// text is kept (`prior working content preserved verbatim`, `(rest of the doc unchanged)`,
+/// `rest unchanged`).
 pub fn placeholder(content: &str) -> Option<String> {
-    static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)\b(?:prior|earlier|previous|existing|older|remaining|all|(?:rest|remainder)\s+of(?:\s+the)?)\s+(?:[a-z-]+\s+){0,3}?(?:content|contents|memory|entries|items|sections|text|lines|bullets|context|details|doc|document)\b[^.\n\]\)]{0,40}?\b(?:preserved|retained|kept|unchanged|omitted|elided|as\s+before)\b",
-        )
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        let (noun, q) = (PLACEHOLDER_NOUN, PLACEHOLDER_QUALIFIER);
+        let subject = format!(
+            r"(?:the\s+)?(?:rest|remainder)(?:\s+of\s+(?:the\s+)?(?:[a-z-]+\s+){{0,3}}?(?:{noun}))?|(?:all\s+(?:of\s+)?(?:the\s+)?(?:(?:{q})\s+)?|(?:the\s+)?(?:{q})\s+)(?:[a-z-]+\s+){{0,3}}?(?:{noun})"
+        );
+        Regex::new(&format!(
+            r"^(?:{subject})(?:\s+(?:is|are|was|were|remains?|stays?|has\s+been|have\s+been|being|left|here))*\s+(?:preserved|retained|kept|unchanged|omitted|elided|untouched|intact|as\s+before|as\s+is|the\s+same)(?:\s+(?:verbatim|as\s+before|as\s+is|here|above|below|intact|in\s+full|unchanged|from\s+before|the\s+same|exactly))*$"
+        ))
         .expect("placeholder pattern")
     });
-    CLAIM.find(content).map(|m| m.as_str().to_string())
+    static BRACKETED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]\n]{1,160})\]|\(([^)\n]{1,160})\)").expect("bracket pattern"));
+    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.;!?:]\s+|\s[\u2014\u2013-]\s|\.\.\.").expect("sentence pattern"));
+    static LIST_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[.)]\s+").expect("list pattern"));
+    let is_marker = |span: &str| {
+        let span = span.trim_matches(|c: char| !c.is_alphanumeric());
+        let span = LIST_NUMBER.replace(span, "").to_lowercase();
+        MARKER.is_match(&span.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    content.lines().find_map(|line| {
+        let bracketed = BRACKETED.captures_iter(line).filter_map(|c| c.get(1).or_else(|| c.get(2))).map(|m| m.as_str());
+        std::iter::once(line).chain(bracketed).chain(SENTENCE.split(line)).find(|span| is_marker(span)).map(|span| span.trim().to_string())
+    })
 }
 
 /// Turns that completed, and memory that landed, since an instant (`MemoryLiveness`).
@@ -398,4 +458,64 @@ fn put_doc(
         params![id, revision, content, reason, actor.key(), provenance, sha256_hex(content.as_bytes()), now],
     )?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fenced_block_is_one_entry() {
+        let fenced = "- build notes\n```sh\nmake\n\n- run\n# comment\n```\n  tail line";
+        let text = format!("- first\n\n{fenced}\n- last");
+        assert_eq!(entries(&text), ["- first", fenced, "- last"]);
+        assert_eq!(entries(&join_entries(&entries(&text))), entries(&text), "the doc round-trips");
+        // A paragraph that opens a fence, a longer fence that holds a shorter one, and a tilde fence.
+        let nested = "Intro\n````md\n```\n- inner\n```\n\n# not a heading\n````";
+        assert_eq!(entries(&format!("{nested}\n\n~~~\n- a\n\n- b\n~~~")), [nested, "~~~\n- a\n\n- b\n~~~"]);
+        // Unterminated: the rest of the doc stays in the entry, without trailing blank lines.
+        assert_eq!(entries("- a\n```\ncode\n\n- not new\n\n"), ["- a\n```\ncode\n\n- not new"]);
+        // Inline triple backticks on one line open no fence.
+        assert_eq!(entries("```x``` inline\n- next"), ["```x``` inline", "- next"]);
+    }
+
+    // The 2026-12-15 stand-ins are refused; a sentence that merely mentions unchanged text is not.
+    #[test]
+    fn placeholders_are_whole_markers_not_sentences_that_mention_unchanged_text() {
+        for claim in [
+            "Prior working content preserved verbatim.",
+            "[all earlier working memory preserved verbatim]",
+            "(rest of the doc unchanged)",
+            "Previous entries retained as before.",
+            "- new item\n(rest of the doc unchanged)\n",
+            "rest unchanged",
+            "The rest is unchanged.",
+            "[...] remainder of the long-term memory kept",
+            "- Existing entries omitted for brevity - earlier entries elided",
+            "1. all earlier content kept",
+            "Everything fine. All other sections untouched.",
+            "Notes (earlier items preserved verbatim) below",
+            "ALL PRIOR CONTENT PRESERVED VERBATIM",
+            "...rest of the document unchanged...",
+        ] {
+            assert!(placeholder(claim).is_some(), "{claim:?} stands in for text it does not contain");
+        }
+        for sentence in [
+            "the rest is unchanged since Monday",
+            "prior content moved to agent_notes/x.md",
+            "Existing entries unchanged since the migration",
+            "all sections kept in agent_notes/x.md",
+            "- Engine results table: agent_notes/2026-10-06_engine.md (raw logs preserved verbatim there)",
+            "- Existing tests unchanged by d260458e7",
+            "The remainder of the plan is the owner's call",
+            "Previous entries retained in the revision history, not here",
+            "Earlier decisions were omitted from the summary because they were superseded",
+            "all items kept for the 2026-12 audit",
+            "Rest day on Sunday",
+            "other details are in the soul",
+            "Prior art: agent_notes/prior.md",
+        ] {
+            assert_eq!(placeholder(sentence), None, "{sentence:?} is an ordinary sentence");
+        }
+    }
 }

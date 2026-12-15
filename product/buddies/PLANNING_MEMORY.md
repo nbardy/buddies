@@ -129,9 +129,12 @@ Working and long-term caps are 2,000 and 4,000 characters, enforced by the crate
 time (`doc_too_large`, which tells the writer to move detail into agent_notes; for working, one
 appended entry over the cap, since an append otherwise evicts to fit). A doc written
 before the caps stays readable, and the briefing shows its first 2,000/4,000 characters with a
-note that it is over; a long_term replace, or the next working append, must fit. A write that claims to keep text it does not
-contain ("prior content preserved verbatim", "rest unchanged") is refused as `doc_placeholder`:
-a replace drops what it leaves out, and an append never keeps earlier text outside itself. The rest of this paragraph is the Node-era contract. Note bodies are limited
+note that it is over; a long_term replace, or the next working append, must fit. A write that stands in for text it does not
+contain is refused as `doc_placeholder`: a line, sentence or bracketed span that says only that
+other text is kept ("prior content preserved verbatim", "(rest of the doc unchanged)", "rest
+unchanged"). A replace drops what it leaves out, and an append never keeps earlier text outside
+itself. A sentence that says more ("the rest is unchanged since Monday", "prior content moved to
+agent_notes/x.md") is an ordinary write (`docs.rs` `placeholder`). The rest of this paragraph is the Node-era contract. Note bodies are limited
 to 16,000 UTF-8 bytes; the server and package share the same exported limit. All
 bounds are write-time rejections. No successful update silently trims content.
 The common scoped resource boundary applies the note-body bound to document
@@ -162,7 +165,8 @@ and compressed". There is one model-curated half.
 *Working memory (no model).* A Buddy's or reviewer's `doc_write` of kind working APPENDS its
 content as the newest entries; no `baseRevision` (an append cannot conflict) and the idempotency
 key makes a replay append once. An entry is a top-level bullet with its nested lines, or a
-paragraph; a heading travels with the entry below it (`docs.rs` `entries`). In the same transaction
+paragraph; a heading travels with the entry below it, and a fenced code block stays whole inside the
+entry that opened it (`docs.rs` `entries`). In the same transaction
 the crate evicts whole entries from the oldest end until the doc fits 2,000 characters, so the
 newest entries win when two disagree (the tool description and the briefing each say both facts in
 one sentence). One entry longer than the cap is refused as `doc_too_large`. The owner's Memory tab
@@ -177,9 +181,11 @@ already holds the text, so there is no extra table. The pending set is every evi
 between eviction and refine loses nothing, and boot looks again (`buddies_memory::resume`).
 
 *Long-term memory (the refine).* One refine per Buddy, never two at once, debounced (2 minutes
-after a refine, 30 after one that failed; `UNLEASHD_MEMORY_REFINE_QUIET_MS` scales both, tests set
-0). It wakes on a write (`buddies_memory::written`) when long_term passes 80% of 4,000 characters
-(it then aims at 50%) or the pending evicted entries pass 1,000 characters, and when the owner asks
+after a complete refine, `UNLEASHD_MEMORY_REFINE_QUIET_MS`, tests set 0). It wakes on a write
+(`buddies_memory::written`) when long_term passes 80% of 4,000 characters (it then aims at 50%),
+the pending evicted entries pass 1,000 characters, or an evicted unanswered `OWNER:` line is in
+neither long_term nor working (`stranded_owner_lines`: the refine's own question set, so a lone
+short question is not left in neither memory; an answered one wakes nothing), and when the owner asks
 (`POST /api/buddies/memory/refine`, the Buddy page's "Refine memory"). The reviewer ladder runs it
 (Gemini 4 Neon first, then Codex `gpt-6-luna`, then Claude `sonnet`) with a narrow grant
 (`ReviewMode::Refine`: doc_read, and doc_write of long_term only; a working write is told working
@@ -190,7 +196,10 @@ corrects stale facts, replaces evidence with one-line pointers to files that exi
 discard finished or transient entries. Its own long_term write wakes no refine. After a complete
 refine and its pause the server looks once more, so entries evicted while it ran do not wait for
 another write. If a refine ends above 80%, size wakes the next one only when long_term has grown
-past what it left. Soul is never touched, by the refine or any model here.
+past what it left. A refine that failed is tried again by itself, without another write: after
+2, 4, 8, 16 and 16 minutes (`UNLEASHD_MEMORY_REFINE_RETRY_MS` is the base), five retries in all,
+each only if a trigger still holds; after that the Buddy waits for a write or a boot. A write inside
+the delay starts nothing. Soul is never touched, by the refine or any model here.
 
 *The one server check.* A long_term write by a refine that lacks an open `OWNER:` line (one that
 was in the previous long_term or in the evicted batch and has no `OWNER (answered ...)` line
@@ -198,6 +207,10 @@ repeating its question) is refused as `owner_line_dropped`, with the reason, so 
 a refine that ends without it is a failed rung, so the next model runs on the same batch. A refine
 whose last long_term write was refused for any reason (the cap, a placeholder, a conflict) is a
 failed rung too: it never consumes evicted entries it did not save.
+
+*A turn review's rungs.* Each rung is told the memory as it is when the rung starts, and the turn
+review's grant appends only entries working does not already hold (whitespace collapsed), so a
+rung that appended and then failed cannot make the next one append them twice.
 Guard: `crates/unleashd-server/tests/memory_fifo.rs`.
 
 *After a turn.* The review runs as before (owner turns always; schedules never; other turns only

@@ -98,7 +98,8 @@ the backstop.
 newest whole entries and the oldest are evicted in the same transaction; no model decides what leaves. What leaves is
 kept on the revision (`doc_revision.provenance`), not in a table, and is the input to the one half a model refines
 (long-term), which a write wakes when it is due (wake-on-write) and boot looks for again, so a crash between eviction
-and refine loses nothing. The one thing the server checks about the refine is that an open `OWNER:` question survives.
+and refine loses nothing. The one thing the server checks about the refine is that an open `OWNER:` question survives,
+and a lone evicted one wakes the refine by itself; a failed refine is retried on a doubling delay, five times.
 **Here:** `crates/unleashd-buddies/src/docs.rs` (`entries`, `append_working`, `working_evictions`),
 `crates/unleashd-server/src/buddies_mcp.rs` (`doc_write`, `ReviewMode`), `buddies_memory.rs` (`written`, `pending`,
 `resume`). Guards: `working_appends_and_evicts_oldest_entries` (crate tests/core.rs) and

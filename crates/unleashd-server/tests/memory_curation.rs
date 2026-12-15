@@ -55,6 +55,7 @@ while IFS= read -r line; do
         compact|denied) write_long_term '- Decision (owner, 2026-12-09): refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
         overreach) mcp post '{"channel":{"direct":[]},"body":"hi","key":"p"}' ;;
         overcap) write_long_term "$(printf 'x%.0s' $(seq 1 4100))" ;;
+        ordinary) write_long_term '- Decision (owner, 2026-12-09): the rest is unchanged since Monday; prior content moved to agent_notes/2026-12-01_engine.md' ;;
         placeholder) write_long_term '[all earlier long-term memory preserved verbatim]' ;;
         working) mcp doc_write '{"kind":"working","content":"- no","reason":"r","key":"w"}' ;;
       esac
@@ -116,7 +117,11 @@ fn memory_curation_cases() {
     let (buddy, receipt) = case.refine("compact");
     assert_eq!(receipt["status"], "complete", "{receipt}\n{}", backend.log());
     assert_eq!((receipt["mode"].as_str(), receipt["model"].as_str()), (Some("refine"), Some("gemini-4-neon")), "{receipt}");
-    assert_eq!((receipt["writes"]["longTerm"].as_i64(), receipt["writes"]["working"].as_i64(), receipt["trigger"].as_str()), (Some(1), Some(0), Some("owner")), "{receipt}");
+    assert_eq!(
+        (receipt["writes"]["longTerm"].as_i64(), receipt["writes"]["working"].as_i64(), receipt["trigger"].as_str()),
+        (Some(1), Some(0), Some("owner")),
+        "{receipt}"
+    );
     assert_eq!(receipt["characters"]["longTerm"]["before"], LEGACY_LONG_TERM.chars().count(), "{receipt}");
     assert!(case.long_term(&buddy).starts_with("- Decision (owner, 2026-12-09): refine shipped"), "{}", case.long_term(&buddy));
     let (_, doc) = backend.api("GET", &format!("/api/buddies/{buddy}/docs/long_term"), None);
@@ -177,7 +182,10 @@ fn memory_curation_cases() {
     let (buddy, receipt) = case.refine("overcap");
     // Nothing was saved, so it is not complete and consumes no evicted entries.
     assert_eq!(receipt["status"], "failed", "{receipt}");
-    assert!(receipt.get("consumedThrough").is_none() && receipt["attempts"][0]["error"].as_str().unwrap().contains("write refused"), "{receipt}");
+    assert!(
+        receipt.get("consumedThrough").is_none() && receipt["attempts"][0]["error"].as_str().unwrap().contains("write refused"),
+        "{receipt}"
+    );
     let reply = stores.read_marker("mcp.overcap");
     assert!(reply.contains("[doc_too_large]") && reply.contains("agent_notes"), "{reply}");
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
@@ -194,6 +202,11 @@ fn memory_curation_cases() {
     assert_eq!(receipt["status"], "failed", "{receipt}");
     assert!(stores.read_marker("mcp.placeholder").contains("[doc_placeholder]"), "{}", stores.read_marker("mcp.placeholder"));
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
+
+    // 7. ordinary: a sentence that mentions unchanged or moved text is a write, not a stand-in.
+    let (buddy, receipt) = case.refine("ordinary");
+    assert_eq!(receipt["status"], "complete", "{receipt}\n{}", backend.log());
+    assert!(case.long_term(&buddy).contains("the rest is unchanged since Monday; prior content moved to"), "{}", case.long_term(&buddy));
 }
 
 #[test]

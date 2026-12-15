@@ -11,7 +11,9 @@
 //! `$FAKE_DIR/agy.refine` says (`owner`: first writes a long_term without the OWNER line, which is
 //! refused, then one with it; `fail`: reads nothing, so every rung fails; `big`: writes 3,500
 //! characters, over the size trigger; `slow`: the Buddy evicts five more entries while the first
-//! refine runs, each side waiting for the other through files).
+//! refine runs, each side waiting for the other through files). `$FAKE_DIR/agy.fill` picks what the
+//! Buddy's own turn appends: `owner_short` and `owner_answered` (a short OWNER entry pushed out),
+//! `fence` (a fenced block pushed out) and `review_dup` (nothing; its reviewer appends and fails).
 
 mod common;
 
@@ -45,15 +47,36 @@ while IFS= read -r line; do
       esac
       printf '%s\n' "$line" >> "$FAKE_DIR/agy.prompts.$kind"
       refine_case=$(cat "$FAKE_DIR/agy.refine" 2>/dev/null)
+      fill_case=$(cat "$FAKE_DIR/agy.fill" 2>/dev/null)
       if [ "$kind" = buddy ]; then
-        append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
-        for i in 2 3 4 5 6 7 8; do append "- entry $i $pad" fill-$i; done
-        append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
-        if [ "$refine_case" = slow ]; then
-          until [ -s "$FAKE_DIR/agy.prompts.refine" ]; do sleep 0.1; done
-          for i in 9 10 11 12 13; do append "- entry $i $pad" fill-$i; done
-          touch "$FAKE_DIR/agy.filled"
-        fi
+        case "$fill_case" in
+          owner_short|owner_answered)
+            # One short OWNER entry, then enough to push it out of working, far under the size trigger.
+            append "- OWNER: should we ship the v2 engine?" o-1
+            for i in 2 3 4 5; do append "- entry $i $pad" o-$i; done
+            [ "$fill_case" = owner_answered ] && append "- OWNER (answered 2026-12-16): should we ship the v2 engine? yes" o-answer
+            append "- entry 6 $pad" o-6 ;;
+          fence)
+            append '- build notes '"$pad$pad"'\n```sh\nmake\n\n- run\n# comment\n```' f-1
+            for i in 2 3 4 5 6; do append "- entry $i $pad" f-$i; done ;;
+          review_dup)
+            # A turn that answers the owner's mention, so its review is owed.
+            trigger=$(printf '%s' "$line" | grep -o 'post_[0-9a-zA-Z-]*' | head -1)
+            channel=$(printf '%s' "$line" | grep -o 'list_[0-9a-zA-Z-]*' | head -1)
+            mcp post "{\"channel\":{\"id\":\"$channel\"},\"replyToId\":\"$trigger\",\"body\":\"noted\",\"key\":\"reply-1\"}" ;;
+          *)
+            append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
+            for i in 2 3 4 5 6 7 8; do append "- entry $i $pad" fill-$i; done
+            append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
+            if [ "$refine_case" = slow ]; then
+              until [ -s "$FAKE_DIR/agy.prompts.refine" ]; do sleep 0.1; done
+              for i in 9 10 11 12 13; do append "- entry $i $pad" fill-$i; done
+              touch "$FAKE_DIR/agy.filled"
+            fi ;;
+        esac
+      elif [ "$kind" = review ] && [ "$fill_case" = review_dup ]; then
+        # Appends, then ends without reading its memory: this rung fails after writing.
+        append "- reviewer note: the v2 engine ships first" rv-1
       elif [ "$kind" = review ] || [ "$refine_case" != fail ]; then
         mcp doc_read '{"kind":"working"}'
         mcp doc_read '{"kind":"long_term"}'; rev=$(rev_of)
@@ -124,6 +147,21 @@ impl World<'_> {
         std::fs::write(self.stores.fake().join("agy.refine"), name).unwrap();
     }
 
+    /// What the Buddy's own turn appends (the fake agy's `fill_case`).
+    fn fill_case(&self, name: &str) {
+        std::fs::write(self.stores.fake().join("agy.fill"), name).unwrap();
+    }
+
+    /// Wait until the Buddy's last append of a short fill (entry 6) has landed.
+    fn filled_six(&self, buddy: &str) -> Value {
+        eventually(
+            "the Buddy's appends",
+            Duration::from_secs(90),
+            || self.doc(buddy, "working"),
+            |d| d["content"].as_str().is_some_and(|c| c.contains("- entry 6 ")),
+        )
+    }
+
     /// A Gemini Buddy whose first turn is the fake agy's `buddy` branch.
     fn gemini_buddy(&self, workspace: &str, slug: &str) -> String {
         let (status, hired) = self.backend.api(
@@ -159,7 +197,21 @@ impl World<'_> {
 }
 
 fn start(stores: &Stores) -> Backend {
-    Backend::start(stores, &Options::default().executing().env("UNLEASHD_MEMORY_REFINE_QUIET_MS", "0").env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"))
+    Backend::start(
+        stores,
+        &Options::default().executing().env("UNLEASHD_MEMORY_REFINE_QUIET_MS", "0").env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"),
+    )
+}
+
+fn start_with_retry(stores: &Stores, retry_ms: u64) -> Backend {
+    Backend::start(
+        stores,
+        &Options::default()
+            .executing()
+            .env("UNLEASHD_MEMORY_REFINE_QUIET_MS", "0")
+            .env("UNLEASHD_MEMORY_REFINE_RETRY_MS", &retry_ms.to_string())
+            .env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"),
+    )
 }
 
 fn stores_with_agy() -> Stores {
@@ -198,8 +250,13 @@ fn working_is_a_fifo_and_its_evictions_wake_one_refine_that_keeps_the_owner_ques
     let refine = w.refine(&buddy, "complete");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(w.reviews(&buddy, "refine").len(), 1, "{:?}", w.reviews(&buddy, "refine"));
-    assert_eq!(w.prompts("refine"), 1, "one refine session in all");
-    assert_eq!((refine["trigger"].as_str(), refine["model"].as_str()), (Some("evicted"), Some("gemini-4-neon")), "{refine}\n{}", backend.log());
+    assert_eq!(w.prompts("refine"), 1, "one refine session in all: what was evicted after it is under every trigger");
+    assert_eq!(
+        (refine["trigger"].as_str(), refine["model"].as_str()),
+        (Some("evicted"), Some("gemini-4-neon")),
+        "{refine}\n{}",
+        backend.log()
+    );
     assert!(stores.read_marker("mcp.refine").contains("[owner_line_dropped]"), "{}", stores.read_marker("mcp.refine"));
     let long_term = w.doc(&buddy, "long_term");
     assert!(long_term["content"].as_str().unwrap().contains(OWNER_LINE), "{long_term}");
@@ -209,7 +266,9 @@ fn working_is_a_fifo_and_its_evictions_wake_one_refine_that_keeps_the_owner_ques
     assert_eq!(refine["promoted"].as_array().unwrap().len(), 1, "{refine}");
     assert_eq!(refine["discarded"].as_array().unwrap().len(), 1, "{refine}");
     assert_eq!(refine["characters"]["longTerm"]["before"], 0, "{refine}");
-    assert!(refine["consumedThrough"].as_i64().unwrap() >= 7, "{refine}");
+    // The evicted OWNER question woke it at the sixth append (it is its own trigger, so it did not
+    // wait for 1,000 characters); the entries evicted after that are still pending, under the trigger.
+    assert!(refine["consumedThrough"].as_i64().unwrap() >= 6, "{refine}");
     // The refine's prompt carries the evicted entries and the long-term rules.
     let prompt = stores.read_marker("agy.prompts.refine");
     assert!(prompt.contains("entry 1 ") && prompt.contains("EVIDENCE_JSON") && prompt.contains("PROMOTED:"), "{prompt}");
@@ -293,4 +352,150 @@ fn a_refines_own_write_wakes_no_refine_even_over_the_size_trigger() {
     let revision = w.doc(&buddy, "long_term")["revision"].as_i64().unwrap();
     w.put(&buddy, "long_term", &"z".repeat(3_900), revision, "grown");
     eventually("a size refine", Duration::from_secs(90), || w.reviews(&buddy, "refine"), |r| r.iter().any(|v| v["trigger"] == "size"));
+}
+
+/// A `claude` that keeps the prompt it was given, answers, and reads and writes nothing.
+const RECORDING_CLAUDE: &str = r#"#!/bin/sh
+cat > "$FAKE_DIR/claude.prompt"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"fake-recording"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}'
+printf '%s\n' '{"type":"result","subtype":"success"}'
+"#;
+
+// 2026-12-16 follow-up: a lone short OWNER entry evicted from working was far under both size
+// triggers, so it sat in neither memory until some later write pushed 1,000 characters out.
+#[test]
+fn an_evicted_owner_question_wakes_a_refine_and_an_answered_one_does_not() {
+    let stores = stores_with_agy();
+    let backend = start(&stores);
+    let workspace = create_workspace(&backend, &stores, "owner-line");
+    let w = World { stores: &stores, backend: &backend };
+    w.refine_case("owner");
+    w.fill_case("owner_short");
+    let buddy = w.gemini_buddy(&workspace, "asker");
+    w.wake(&workspace, &buddy);
+    let working = w.filled_six(&buddy);
+    assert!(!working["content"].as_str().unwrap().contains("OWNER"), "the question left working: {working}");
+
+    let refine = w.refine(&buddy, "complete");
+    assert_eq!(refine["trigger"], "evicted", "{refine}");
+    let evicted: usize = refine["evicted"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().chars().count()).sum();
+    assert!(evicted < 1_000, "far under the size trigger, so the question alone woke it: {refine}");
+    assert!(w.doc(&buddy, "long_term")["content"].as_str().unwrap().contains(OWNER_LINE), "{}", w.doc(&buddy, "long_term"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(w.reviews(&buddy, "refine").len(), 1, "consumed, so nothing is pending: {:?}", w.reviews(&buddy, "refine"));
+
+    // The same eviction with the question answered in working wakes nothing.
+    let stores = stores_with_agy();
+    let backend = start(&stores);
+    let workspace = create_workspace(&backend, &stores, "owner-answered");
+    let w = World { stores: &stores, backend: &backend };
+    w.fill_case("owner_answered");
+    let buddy = w.gemini_buddy(&workspace, "answered");
+    w.wake(&workspace, &buddy);
+    let working = w.filled_six(&buddy);
+    let content = working["content"].as_str().unwrap();
+    assert!(content.contains("OWNER (answered") && !content.contains("OWNER: should"), "{content}");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!((w.reviews(&buddy, "refine").len(), w.prompts("refine")), (0, 0), "an answered question triggers nothing");
+}
+
+// 2026-12-16 follow-up: a failed refine waited for the next write or a boot, behind a 30-minute pause.
+#[test]
+fn a_failed_refine_is_retried_without_another_write() {
+    let stores = stores_with_agy();
+    let backend = start_with_retry(&stores, 300);
+    let workspace = create_workspace(&backend, &stores, "retry");
+    let w = World { stores: &stores, backend: &backend };
+    w.refine_case("fail");
+    let buddy = w.gemini_buddy(&workspace, "retrier");
+    w.wake(&workspace, &buddy);
+    w.filled(&buddy);
+    w.refine(&buddy, "failed");
+    let revision = w.doc(&buddy, "working")["revision"].clone();
+    // The ladder recovers; nothing writes memory; the next try finds the entries still pending.
+    w.refine_case("owner");
+    let done = w.refine(&buddy, "complete");
+    assert!(done["consumedThrough"].as_i64().unwrap() >= 6, "{done}\n{}", backend.log());
+    assert_eq!(w.doc(&buddy, "working")["revision"], revision, "no write woke it");
+    assert!(w.doc(&buddy, "long_term")["content"].as_str().unwrap().contains(OWNER_LINE));
+}
+
+#[test]
+fn a_refine_that_keeps_failing_is_retried_five_times_and_then_waits_for_a_write() {
+    let stores = stores_with_agy();
+    let backend = start_with_retry(&stores, 300);
+    let workspace = create_workspace(&backend, &stores, "bounded");
+    let w = World { stores: &stores, backend: &backend };
+    w.refine_case("fail");
+    let buddy = w.gemini_buddy(&workspace, "doomed");
+    w.wake(&workspace, &buddy);
+    w.filled(&buddy);
+    let failed = || w.reviews(&buddy, "refine").into_iter().filter(|r| r["status"] == "failed").count();
+    // The first try and five retries, 0.3, 0.6, 1.2, 2.4 and 2.4 seconds apart (doubling, capped at 8x).
+    eventually("six failed refines", Duration::from_secs(90), failed, |n| *n >= 6);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(failed(), 6, "no hot loop and no seventh try without a write: {:?}", w.reviews(&buddy, "refine"));
+}
+
+// 2026-12-16 follow-up: a fenced code block was cut at its first blank line or `- ` line, and
+// eviction pushed out half of it.
+#[test]
+fn a_fenced_block_is_evicted_whole() {
+    let stores = stores_with_agy();
+    let backend = start(&stores);
+    let workspace = create_workspace(&backend, &stores, "fence");
+    let w = World { stores: &stores, backend: &backend };
+    w.fill_case("fence");
+    let buddy = w.gemini_buddy(&workspace, "fencer");
+    w.wake(&workspace, &buddy);
+    let working = w.filled_six(&buddy);
+    let (_, revisions) = backend.api("GET", &format!("/api/buddies/docs/{}/revisions", working["id"].as_str().unwrap()), None);
+    let evicted: Vec<String> = revisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_str::<Value>(r["provenance"].as_str()?).ok())
+        .flat_map(|p| p["append"]["evicted"].as_array().cloned().unwrap_or_default())
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect();
+    let block = "```sh\nmake\n\n- run\n# comment\n```";
+    assert!(evicted.iter().any(|e| e.starts_with("- build notes ") && e.ends_with(block)), "the block left in pieces: {evicted:?}");
+    assert_eq!(evicted.len(), 2, "the block and the next entry: {evicted:?}");
+}
+
+// 2026-12-16 follow-up: a turn reviewer whose rung appended and then failed left the next rung a
+// prompt without its entries.
+#[test]
+fn a_rung_after_a_failed_one_is_told_what_it_appended() {
+    let stores = stores_with_agy();
+    stores.write_bin("claude", RECORDING_CLAUDE);
+    let backend = start(&stores);
+    let workspace = create_workspace(&backend, &stores, "rung");
+    let w = World { stores: &stores, backend: &backend };
+    w.fill_case("review_dup");
+    let buddy = w.gemini_buddy(&workspace, "rungs");
+    w.wake(&workspace, &buddy);
+    // Rung 1 (agy) appends and ends without reading; rung 2 (codex) is not installed; rung 3
+    // (claude) is the recording one.
+    let started = std::time::Instant::now();
+    let prompt = loop {
+        let prompt = stores.read_marker("claude.prompt");
+        if !prompt.is_empty() {
+            break prompt;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no prompt reached the last rung\n{}\n{}",
+            stores.read_marker("mcp.buddy"),
+            backend.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        prompt.contains("reviewer note: the v2 engine ships first"),
+        "the later rung's prompt shows the earlier rung's append: {prompt}"
+    );
+    let working = w.doc(&buddy, "working");
+    assert_eq!(working["content"].as_str().unwrap().matches("reviewer note").count(), 1, "{working}");
 }
