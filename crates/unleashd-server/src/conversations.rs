@@ -14,7 +14,7 @@ use crate::context_meter;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
-use crate::turns::{self, Harness, Journal, McpAccess, TurnContext, TurnOutcome, TurnSpec, now_iso};
+use crate::turns::{self, ADOPT_POLL, Access, Harness, Journal, McpAccess, RunSeat, Seal, TurnContext, TurnOutcome, TurnSpec, now_iso};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -46,7 +46,6 @@ const SUBAGENT_LIMIT: usize = 10;
 /// to this id, and a turn with it passes no model flag, so the CLI picks its own default.
 const DEFAULT_MODEL_ID: &str = "default";
 /// How often an adopted turn's process is probed (`kill -0`).
-const ADOPT_POLL: Duration = Duration::from_secs(2);
 const CATALOG_REVISION: &str = "unleashd-server";
 
 // ── Wire model ───────────────────────────────────────────────────────────────
@@ -785,7 +784,21 @@ pub struct Core {
     /// Set by `spawn_ingest_watcher`: grants and the MCP address. A process-lifetime cycle
     /// (AppState → manager → AppState), which is fine for the one manager a server has.
     app: OnceLock<AppState>,
+    /// Runs whose live turns this backend adopted at boot; the Buddy runner takes them over.
+    adopted: Mutex<Vec<AdoptedRun>>,
     watcher: Mutex<Option<watch::Handle>>,
+}
+
+/// The conversation is already running a turn.
+#[derive(Debug)]
+pub struct SeatBusy;
+
+/// A run whose turn outlived the backend that claimed it (see `adopt_executions`). `outcome` is sent
+/// once the conversation is free again, the moment `dispatch_buddy_turn` would have returned.
+pub struct AdoptedRun {
+    pub conversation_id: String,
+    pub seat: RunSeat,
+    pub outcome: oneshot::Receiver<TurnOutcome>,
 }
 
 pub struct ConversationManager(Arc<Core>);
@@ -818,6 +831,7 @@ impl ConversationManager {
             by_session: Arc::new(Mutex::new(HashMap::new())),
             loaded: AtomicBool::new(false),
             app: OnceLock::new(),
+            adopted: Mutex::new(Vec::new()),
             watcher: Mutex::new(None),
         }))
     }
@@ -1235,7 +1249,8 @@ impl Core {
                 role: "user".into(),
                 body: json!({ "t": "text", "text": item.content }),
             });
-            let outcome = core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, None, Some(item.id.clone()), stop).await;
+            let outcome =
+                core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, Access::default(), Some(item.id.clone()), stop).await;
             tracing::info!(conversation = %id, reason = %outcome.reason, "owner turn settled");
             let input = item.id.clone();
             if let Err(error) = core.db(move |records, _| Ok(records.settle_input(&input)?)).await {
@@ -1264,13 +1279,13 @@ impl Core {
         id: &str,
         prompt: String,
         max_runtime_ms: u64,
-        bearer: Option<String>,
+        access: Access,
         queue_message_id: Option<String>,
         stop: oneshot::Receiver<()>,
     ) -> TurnOutcome {
         // An owner turn (it has a queue message) shows its prompt as typed; a Buddy turn's prompt is a briefing.
         let echo = queue_message_id.is_some().then(|| prompt.clone());
-        let outcome = self.run_prepared(id, prompt, max_runtime_ms, bearer, queue_message_id, stop).await;
+        let outcome = self.run_prepared(id, prompt, max_runtime_ms, access, queue_message_id, stop).await;
         self.note_failure(id, echo, &outcome).await;
         outcome
     }
@@ -1304,7 +1319,7 @@ impl Core {
         id: &str,
         prompt: String,
         max_runtime_ms: u64,
-        bearer: Option<String>,
+        access: Access,
         queue_message_id: Option<String>,
         stop: oneshot::Receiver<()>,
     ) -> TurnOutcome {
@@ -1314,7 +1329,7 @@ impl Core {
             executions_dir: self.config.executions_dir.clone(),
         };
         let queued = queue_message_id.clone();
-        let (spec, grant) = match self.prepare(id, prompt, max_runtime_ms, bearer, queue_message_id).await {
+        let (spec, grant) = match self.prepare(id, prompt, max_runtime_ms, access, queue_message_id).await {
             Ok(prepared) => prepared,
             // Scoped to this conversation (attempt + system message), never a broadcast `error`.
             Err(error) => return turns::fail_unstarted(&ctx, id, queued.as_deref(), error.to_string()),
@@ -1372,7 +1387,7 @@ impl Core {
         id: &str,
         prompt: String,
         max_runtime_ms: u64,
-        bearer: Option<String>,
+        access: Access,
         queue_message_id: Option<String>,
     ) -> ApiResult<(TurnSpec, Option<String>)> {
         let record = self
@@ -1402,7 +1417,10 @@ impl Core {
             }
             _ => None,
         };
-        let (mcp, grant) = self.mcp_access(&record, bearer).await;
+        let (mcp, grant, role) = self.mcp_access(&record, access.bearer).await;
+        // Sealed only with its tools: the grant file is what lets a successor backend give the
+        // turn its tools and its run back (turns.rs `Seal`).
+        let seal = role.filter(|_| mcp.is_some()).map(|role| Seal { role, run: access.run });
         let spec = TurnSpec {
             execution_id: uuid::Uuid::new_v4().to_string(),
             conversation_id: id.to_string(),
@@ -1415,6 +1433,7 @@ impl Core {
             resume_session_id,
             new_session_id,
             mcp,
+            seal,
             max_runtime: Duration::from_millis(max_runtime_ms),
         };
         Ok((spec, grant))
@@ -1422,12 +1441,17 @@ impl Core {
 
     /// The loopback MCP endpoint for this turn: the caller's bearer, or a fresh grant for a
     /// Builder or Buddy conversation (revoked at settle; returned as the second value).
-    async fn mcp_access(&self, record: &ConversationRecord, bearer: Option<String>) -> (Option<McpAccess>, Option<String>) {
-        let Some(app) = self.app.get() else { return (None, None) };
-        let Some(addr) = *app.mcp_addr.read().await else { return (None, None) };
+    async fn mcp_access(
+        &self,
+        record: &ConversationRecord,
+        bearer: Option<String>,
+    ) -> (Option<McpAccess>, Option<String>, Option<crate::buddies_mcp::SealedRole>) {
+        let Some(app) = self.app.get() else { return (None, None, None) };
+        let Some(addr) = *app.mcp_addr.read().await else { return (None, None, None) };
         let url = format!("http://127.0.0.1:{}/mcp", addr.port());
         if let Some(bearer) = bearer {
-            return (Some(McpAccess { url, bearer }), None);
+            let role = app.grants.lookup(&bearer).and_then(|grant| grant.role.sealed());
+            return (Some(McpAccess { url, bearer }), None, role);
         }
         let conversation_id = record.conversation_id.clone();
         let role = match &record.kind {
@@ -1439,10 +1463,11 @@ impl Core {
                 run_id: context.automation_run_id.clone().flatten(),
                 subscribes_self: false,
             },
-            ConversationKind::Chat | ConversationKind::Worker { .. } => return (None, None),
+            ConversationKind::Chat | ConversationKind::Worker { .. } => return (None, None, None),
         };
+        let sealed = role.sealed();
         let grant = app.grants.issue(role);
-        (Some(McpAccess { url, bearer: grant.token.clone() }), Some(grant.token))
+        (Some(McpAccess { url, bearer: grant.token.clone() }), Some(grant.token), sealed)
     }
 
     /// Claim a session for a conversation: the index at once (the watcher reads it before
@@ -1464,12 +1489,31 @@ impl Core {
 
     // ── execution adoption (lifecycle/adopt-executions.ts) ──
 
+    /// The runs whose turns survived the last backend and are still held by this one's conversations
+    /// (taken once, by the Buddy runner, before its first claim).
+    pub fn take_adopted_runs(&self) -> Vec<AdoptedRun> {
+        std::mem::take(&mut *locked(&self.adopted))
+    }
+
     /// Boot, before any turn can start (restored queues and the Buddy runner come later): every
     /// turn a previous backend left running holds its conversation busy until its process exits,
-    /// so no second writer resumes the session (2026-09-30 "already has an active writer"). A dead
-    /// one's attempt ends `interrupted` and its journal goes. A Stop signals an adopted process.
-    /// Its MCP grant and Buddy lease died with the old backend: its tool calls are refused and the
-    /// claim gate ends its run (Pattern: lease-heartbeat), both visibly.
+    /// so no second writer resumes the session (2026-09-30 "already has an active writer").
+    ///
+    /// Pattern: execution-adoption (docs/patterns.md#execution-adoption)
+    /// A turn started by a build that SEALS its turns (a `<id>.grant` file beside the journal, made
+    /// only for a turn with Buddy tools) is adopted whole, as a Buddy turn keeps working:
+    /// - its grant is revived under the same bearer, role and scope (never for a dead process, a
+    ///   passed deadline or a grant file that is not this journal's), so its tools work again at the
+    ///   endpoint's remembered address;
+    /// - its run is handed to the runner (`take_adopted_runs`), which renews the run's lease from
+    ///   its first claim and settles the run from the turn's real outcome;
+    /// - Stop works, and the turn ends as what it did (its output replayed through the live fold),
+    ///   not as `interrupted`.
+    /// Replaces the 2026-09 decision to leave an adopted turn's grant and lease to die with the old
+    /// backend, "both visibly": on 2026-12-15 that cost the owner's persistent Astra turn its tools
+    /// (dead URL), its run (`lease_expired` while the turn lived) and, through the freed seat, four
+    /// replies as "Couldn't reply: ... is running a turn". A turn from before sealing has neither
+    /// file and is held busy, then retired as interrupted, exactly as before.
     fn adopt_executions(self: &Arc<Self>) {
         let mut by_conversation: HashMap<String, Vec<Journal>> = HashMap::new();
         for journal in turns::scan_journals(&self.config.executions_dir) {
@@ -1482,15 +1526,97 @@ impl Core {
         let Ok(mut live) = self.live.try_lock() else {
             return tracing::error!("[adopt] turn state is locked at boot; journals left for the next boot");
         };
-        for (id, journals) in by_conversation {
+        for (id, mut journals) in by_conversation {
             let (tx, rx) = oneshot::channel();
             let l = live.entry(id.clone()).or_default();
             (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
-            tokio::spawn(self.clone().watch_adopted(id, journals, rx));
+            // One writer per session, so at most one journal of a conversation is a live turn; the
+            // first sealed one is adopted whole and any other is retired as before.
+            let sealed = journals.iter().position(|j| j.sealed.is_some() && j.harness.is_some()).map(|at| journals.remove(at));
+            let sealed = sealed.map(|journal| {
+                let (report, outcome) = oneshot::channel();
+                if let Some(seat) = journal.sealed.as_ref().and_then(|s| s.seal.run.clone()) {
+                    locked(&self.adopted).push(AdoptedRun { conversation_id: id.clone(), seat, outcome });
+                }
+                (journal, report)
+            });
+            tokio::spawn(self.clone().watch_adopted(id, journals, sealed, rx));
         }
     }
 
-    async fn watch_adopted(self: Arc<Self>, id: String, journals: Vec<Journal>, mut stop: oneshot::Receiver<()>) {
+    async fn watch_adopted(
+        self: Arc<Self>,
+        id: String,
+        journals: Vec<Journal>,
+        sealed: Option<(Journal, oneshot::Sender<TurnOutcome>)>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let outcome = match sealed {
+            None => {
+                self.adopt_legacy(&id, journals, &mut stop).await;
+                None
+            }
+            Some((journal, report)) => {
+                // Stop belongs to the sealed turn; a leftover journal beside it is never stopped.
+                let (_, mut never) = oneshot::channel::<()>();
+                let (outcome, ()) = tokio::join!(self.adopt_sealed(&id, journal, stop), self.adopt_legacy(&id, journals, &mut never));
+                Some((outcome, report))
+            }
+        };
+        self.finish(&id, None).await;
+        self.pump(&id).await;
+        // After the seat is free, as `dispatch_buddy_turn` does: the runner settles the run next.
+        if let Some((outcome, report)) = outcome {
+            let _ = report.send(outcome);
+        }
+    }
+
+    /// A sealed turn to its end: tools back, output followed, grant gone when it is over.
+    async fn adopt_sealed(self: &Arc<Self>, id: &str, journal: Journal, stop: oneshot::Receiver<()>) -> TurnOutcome {
+        let (Some(sealed), Some(harness)) = (journal.sealed.clone(), journal.harness) else {
+            unreachable!("adopt_executions sends only sealed journals with a harness here")
+        };
+        let provider = harness.provider();
+        let app = self.app.get().cloned();
+        let hash = sealed.token_hash.clone();
+        let revoke = {
+            let (app, hash) = (app.clone(), hash.clone());
+            move || {
+                if let Some(app) = &app {
+                    app.grants.revoke_hash(&hash);
+                }
+            }
+        };
+        // Revived only for a live process inside its deadline: a dead turn's tools stay dead.
+        let live = match journal.pid {
+            Some(pid) if journal.deadline.is_none_or(|d| chrono::Utc::now() < d) => turns::signal_process(pid, "0").await,
+            _ => false,
+        };
+        if let (true, Some(app)) = (live, &app) {
+            app.grants.revive(hash, sealed.seal.role.clone().role());
+            tracing::info!(conversation = %id, execution = %journal.execution_id, "[adopt] a previous backend's turn keeps its tools");
+        }
+        tracing::info!(conversation = %id, live, "[adopt] a previous backend's turn is still running");
+        let ctx = TurnContext {
+            events: self.events.clone(),
+            attempts: self.attempts.clone(),
+            executions_dir: self.config.executions_dir.clone(),
+        };
+        let (core, owner) = (self.clone(), id.to_string());
+        let on_session = move |session_id: &str| core.bind_session(&owner, provider, session_id);
+        let outcome = turns::follow_adopted(&ctx, &journal, harness, stop, &revoke, &on_session).await;
+        // Settle: the grant dies with the turn (the token is readable by the agent's shell).
+        revoke();
+        if let Some(session_id) = &outcome.session_id {
+            self.bind_session(id, provider, session_id);
+        }
+        self.observe_turn(id, provider, &outcome).await;
+        tracing::info!(conversation = %id, reason = %outcome.reason, "[adopt] an adopted turn settled");
+        outcome
+    }
+
+    /// Turns from before sealing: held busy until their processes exit, then retired as interrupted.
+    async fn adopt_legacy(&self, id: &str, journals: Vec<Journal>, stop: &mut oneshot::Receiver<()>) {
         let mut running = Vec::new();
         for journal in journals {
             match journal.pid {
@@ -1504,7 +1630,7 @@ impl Core {
         let mut stopped = false;
         while !running.is_empty() {
             tokio::select! {
-                asked = &mut stop, if !stopped => {
+                asked = &mut *stop, if !stopped => {
                     stopped = true;
                     // A dropped sender is not a Stop; a deleted conversation sends one.
                     if asked.is_ok() {
@@ -1528,8 +1654,6 @@ impl Core {
             }
             running = still;
         }
-        self.finish(&id, None).await;
-        self.pump(&id).await;
     }
 
     /// An adopted turn is over: its attempt ends interrupted (unless it recorded its own end) and
@@ -1571,30 +1695,50 @@ impl Core {
         Ok(id)
     }
 
-    /// Run one Buddy turn now and wait for it. A busy conversation is a conflict, not a queue:
-    /// the runner holds the run's lease and must learn at once.
-    pub async fn dispatch_buddy_turn(
-        self: &Arc<Self>,
-        conversation_id: &str,
-        prompt: &str,
-        max_runtime_ms: u64,
-        mcp_bearer: Option<String>,
-    ) -> ApiResult<Value> {
+    /// Take a conversation's seat for one Buddy turn, or `conversation_busy`. The seat is taken
+    /// BEFORE the run is marked executing: a busy seat sends the run back to its queue
+    /// (`defer_run`), where after `mark_executing` it could only fail (2026-12-15: four replies
+    /// failed "Couldn't reply: ... is running a turn"). The caller must follow with
+    /// `run_buddy_turn` or `release_buddy_seat`.
+    pub async fn reserve_buddy_seat(&self, conversation_id: &str) -> Result<oneshot::Receiver<()>, SeatBusy> {
         let stop = {
             let mut live = self.live.lock().await;
             let l = live.entry(conversation_id.to_string()).or_default();
             if l.busy {
-                return Err(ApiError::conflict("conversation_busy", format!("{conversation_id} is running a turn")));
+                return Err(SeatBusy);
             }
             let (tx, rx) = oneshot::channel();
             (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
             rx
         };
         self.patch_run(conversation_id, RunState::Running);
-        let outcome = self.execute(conversation_id, prompt.to_string(), max_runtime_ms, mcp_bearer, None, stop).await;
+        Ok(stop)
+    }
+
+    /// Give back a seat that never ran a turn.
+    pub async fn release_buddy_seat(self: &Arc<Self>, conversation_id: &str) {
         self.finish(conversation_id, None).await;
         self.pump(conversation_id).await;
+    }
+
+    /// Run one Buddy turn in a reserved seat and wait for it. The runner holds the run's lease and
+    /// must learn at once.
+    pub async fn run_buddy_turn(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        prompt: &str,
+        max_runtime_ms: u64,
+        access: Access,
+        stop: oneshot::Receiver<()>,
+    ) -> ApiResult<Value> {
+        let outcome = self.execute(conversation_id, prompt.to_string(), max_runtime_ms, access, None, stop).await;
+        self.release_buddy_seat(conversation_id).await;
         Ok(serde_json::to_value(&outcome)?)
+    }
+
+    /// A turn is running in this conversation.
+    pub async fn is_busy(&self, conversation_id: &str) -> bool {
+        self.live.lock().await.get(conversation_id).is_some_and(|l| l.busy)
     }
 
     /// Explicit Stop (`user_stop`). false = nothing was running.

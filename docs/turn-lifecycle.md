@@ -67,6 +67,13 @@ has an active writer" failure.
 - A group SIGKILLed from outside leaves no `exit.json` and completes `lost`, never
   success.
 
+Rust server (2026-12-16, Pattern: execution-adoption in `patterns.md`): a turn with Buddy tools writes
+`<execution id>.grant` (0600: the bearer's hash, the grant's role and scope, the run's id and lease token) before its
+journal. The next backend revives the grant for a live, unexpired process, takes the run over before its first
+claim, renews its lease at once, honours Stop, and settles from the turn's real output; the MCP endpoint reuses its
+port from `<data dir>/buddy-mcp.json`. A turn with no grant file (an older build) is held busy and retired as
+`interrupted`, as before. A Buddy turn that meets a busy seat is deferred, never failed.
+
 Design and history: `agent_notes/2026-09-30_execution-adoption-design.md`.
 Guards: `server/test/execution-adoption.test.ts` (real backend SIGKILLed mid-turn,
 replaced on the same stores), `vendor/agent-cli-tool/test/journal.test.ts`.

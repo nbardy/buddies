@@ -19,10 +19,11 @@ use crate::buddies_policy::{
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
+use crate::conversations::{AdoptedRun, SeatBusy};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::{Ephemeral, TurnOutcome, run_ephemeral_cli_prompt};
+use crate::turns::{Access, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,6 +42,9 @@ use unleashd_ingest::model::Provider;
 
 /// Turns this process runs at once. The crate caps each Buddy (`max_active_runs`); this bounds the host.
 const MAX_CONCURRENT_TURNS: usize = 16;
+/// How often a deferred run looks for its seat to free (the wake is the busy run's own settle when
+/// there is one; this covers a turn that is no run's).
+const SEAT_POLL: Duration = Duration::from_secs(1);
 /// Replies the follow-up gate shows (runner.ts `thread(rootId, 12)`).
 const GATE_THREAD_TAIL: i64 = 12;
 /// Replies scanned for a turn's own post (runner.ts `thread(…, 200)`).
@@ -57,8 +61,19 @@ pub fn spawn_runner(state: AppState) {
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
         sessions: Mutex::default(),
         reviews: Mutex::default(),
+        waiting: Arc::default(),
     });
     crate::buddies_memory::spawn_liveness_monitor(runner.state.clone());
+    // Pattern: execution-adoption (docs/patterns.md#execution-adoption)
+    // Runs whose turns outlived the last backend are held BEFORE the first claim: the gate renews
+    // every held run before it expires lapsed leases, so a boot that took longer than the lease
+    // still finds them alive (the lease is renewed, never swept, `Store::claim_run_at`).
+    for adopted in runner.state.conversations.take_adopted_runs() {
+        let hold =
+            Hold { lease_token: adopted.seat.lease_token.clone(), conversation_id: Some(adopted.conversation_id.clone()), stopping: false };
+        lock(&runner.holds).insert(adopted.seat.run_id.clone(), hold);
+        tokio::spawn(Arc::clone(&runner).drive_adopted(adopted));
+    }
     crate::buddies_memory::resume(runner.state.clone());
     tokio::spawn(runner.run_claim_loop());
 }
@@ -82,6 +97,8 @@ struct Runner {
     /// re-briefs once, never more).
     sessions: Mutex<HashMap<String, BriefedSession>>,
     reviews: Mutex<MemoryReviewTrigger>,
+    /// Seats a deferred run waits on (`await_seat`).
+    waiting: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A failed run's typed cause, as `settle_run` records it.
@@ -261,9 +278,13 @@ impl Runner {
             lock(&self.holds).insert(claim.run.id.clone(), hold);
             let me = Arc::clone(self);
             tokio::spawn(async move {
-                me.execute_claimed_run(claim).await;
+                let deferred = me.execute_claimed_run(claim).await;
                 drop(permit);
-                me.state.runner_wake.notify_one();
+                // A deferred run waits for its seat to free and is woken by that (`await_seat`, or
+                // the busy run's own settle): waking now would claim it again at once, in a loop.
+                if !deferred {
+                    me.state.runner_wake.notify_one();
+                }
             });
         }
     }
@@ -300,11 +321,13 @@ impl Runner {
         }
     }
 
-    async fn execute_claimed_run(self: &Arc<Self>, claim: Claim) {
+    /// `true`: the run went back to its queue behind a busy seat.
+    async fn execute_claimed_run(self: &Arc<Self>, claim: Claim) -> bool {
         let Claim { run, lease_token } = claim;
         self.responding_changed(&run).await;
+        let mut deferred = false;
         match self.run_turn(&run, &lease_token).await {
-            Ok(Turned::Deferred) => {}
+            Ok(Turned::Deferred) => deferred = true,
             Ok(Turned::Skipped(reason)) => self.settle(&run, &lease_token, Outcome::Cancelled { reason }).await,
             Ok(Turned::Ran { conversation_id, owner, outcome }) => {
                 self.finish(&run, &lease_token, &conversation_id, owner, outcome).await;
@@ -312,6 +335,46 @@ impl Runner {
             Err(failure) => self.fail(&run, &lease_token, failure).await,
         }
         lock(&self.holds).remove(&run.id);
+        deferred
+    }
+
+    /// An adopted turn's run: this backend holds its lease from boot (registered in `spawn_runner`),
+    /// renews it at once and on the heartbeat, and settles it from the turn's real outcome, with
+    /// the same ending a run this backend started would get (the answer a request is owed, the
+    /// notice a delivery is owed, the memory review).
+    async fn drive_adopted(self: Arc<Self>, adopted: AdoptedRun) {
+        let AdoptedRun { conversation_id, seat: RunSeat { run_id, lease_token, owner }, outcome } = adopted;
+        let heartbeat = self.spawn_heartbeat(&run_id, &lease_token, true);
+        let outcome = outcome.await;
+        heartbeat.abort();
+        let outcome = match outcome {
+            Ok(outcome) => turn_outcome(serde_json::to_value(&outcome).map_err(ApiError::from)),
+            Err(_) => {
+                Outcome::Failed { code: "execution_failed".into(), error: "the adopted turn's watcher ended without an outcome".into() }
+            }
+        };
+        let id = run_id.clone();
+        match self.state.buddies_read(move |s| s.get_run(&id)).await {
+            Ok(run) => self.finish(&run, &lease_token, &conversation_id, owner, outcome).await,
+            Err(error) => tracing::warn!(run = %run_id, %error, "[buddies-runner] an adopted turn's run could not be read; not settled"),
+        }
+        lock(&self.holds).remove(&run_id);
+        self.state.runner_wake.notify_one();
+    }
+
+    /// Wake the claim loop when `conversation_id` is free again (once per seat at a time).
+    fn await_seat(&self, conversation_id: &str) {
+        if !lock(&self.waiting).insert(conversation_id.to_string()) {
+            return;
+        }
+        let (state, waiting, conversation_id) = (self.state.clone(), Arc::clone(&self.waiting), conversation_id.to_string());
+        tokio::spawn(async move {
+            while state.conversations.is_busy(&conversation_id).await {
+                tokio::time::sleep(SEAT_POLL).await;
+            }
+            lock(&waiting).remove(&conversation_id);
+            state.runner_wake.notify_one();
+        });
     }
 
     async fn run_turn(&self, run: &Run, lease_token: &str) -> Result<Turned, Failure> {
@@ -358,6 +421,19 @@ impl Runner {
         let briefing = self.briefing(run).await.map_err(|error| Failure { code: "briefing_failed".into(), error })?;
         let seen = lock(&self.sessions).get(&conversation_id).cloned();
         let (prompt, briefed) = policy::briefed_prompt(&policy::context_json(run), seen.as_ref(), &briefing, &content);
+        // Reserve the seat BEFORE anything is marked executed. Busy here means a turn the gate
+        // cannot see (one an older build left running, or a run still being placed): the run goes
+        // back to its queue and is woken when the seat frees, never failed and never retried hot
+        // (2026-12-15: "Couldn't reply: ... is running a turn" x4). Pattern: thread-seat-busy.
+        let stop = match self.state.conversations.reserve_buddy_seat(&conversation_id).await {
+            Ok(stop) => stop,
+            Err(SeatBusy) => {
+                let (id, token, conversation) = (run.id.clone(), lease_token.to_string(), conversation_id.clone());
+                self.state.buddies_write(move |s| s.defer_run(&id, &token, &conversation)).await?;
+                self.await_seat(&conversation_id);
+                return Ok(Turned::Deferred);
+            }
+        };
         // An owner-typed chat subscribes its branch; every other turn subscribes itself (grants.ts).
         let owner_chat = matches!((&run.input, &run.conversation_id), (RunInput::Chat { .. }, Some(_)));
         let grant = GrantGuard {
@@ -373,13 +449,20 @@ impl Runner {
         // Pattern: durable-intake (docs/patterns.md#durable-intake): the last write before the spawn;
         // a delivery fences its posts here. A holder that dies after it is never replayed.
         let (id, token) = (run.id.clone(), lease_token.to_string());
-        self.state.buddies_write(move |s| s.mark_executing(&id, &token)).await?;
+        if let Err(error) = self.state.buddies_write(move |s| s.mark_executing(&id, &token)).await {
+            self.state.conversations.release_buddy_seat(&conversation_id).await;
+            return Err(error.into());
+        }
         if let Some(hold) = lock(&self.holds).get_mut(&run.id) {
             hold.conversation_id = Some(conversation_id.clone());
         }
-        let heartbeat = self.spawn_heartbeat(&run.id, lease_token);
-        let result =
-            self.state.conversations.dispatch_buddy_turn(&conversation_id, &prompt, max_runtime_ms, Some(grant.grant.token.clone())).await;
+        let heartbeat = self.spawn_heartbeat(&run.id, lease_token, false);
+        // The run travels with the turn (its sealed grant file): a successor backend renews and settles it.
+        let access = Access {
+            bearer: Some(grant.grant.token.clone()),
+            run: Some(RunSeat { run_id: run.id.clone(), lease_token: lease_token.to_string(), owner }),
+        };
+        let result = self.state.conversations.run_buddy_turn(&conversation_id, &prompt, max_runtime_ms, access, stop).await;
         heartbeat.abort();
         drop(grant);
         // A prompt that never reached a provider briefed nothing: the next turn briefs again.
@@ -394,13 +477,17 @@ impl Runner {
     // THE RENEWAL SITE: every lease_renew_ms() while the turn runs, never on provider progress (a
     // silent hour-long think would need an hour-long lease). `lease_lost`: the claim gate already
     // ended the run; the turn continues unowned, never killed. A failed renewal retries next tick.
-    fn spawn_heartbeat(&self, run_id: &str, lease_token: &str) -> JoinHandle<()> {
+    // `renew_now`: an adopting backend renews before its first tick (its predecessor's last renewal
+    // may be minutes old); a fresh claim just wrote the lease.
+    fn spawn_heartbeat(&self, run_id: &str, lease_token: &str, renew_now: bool) -> JoinHandle<()> {
         let (state, holds, run_id, lease_token) =
             (self.state.clone(), Arc::clone(&self.holds), run_id.to_string(), lease_token.to_string());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(lease_renew_ms()));
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            tick.tick().await; // immediate: the claim just wrote the lease
+            if !renew_now {
+                tick.tick().await; // immediate: the claim just wrote the lease
+            }
             loop {
                 tick.tick().await;
                 let (id, token) = (run_id.clone(), lease_token.clone());

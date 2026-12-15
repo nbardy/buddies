@@ -5,6 +5,7 @@
 //! Termination is one sum (`Termination`): the deadline ends a turn as `max_runtime_timeout`
 //! and only an explicit stop is `user_stop` (CLAUDE.md, incident 2026-09-10).
 
+use crate::buddies_mcp::SealedRole;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,7 @@ impl Termination {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
     Claude,
@@ -138,6 +139,39 @@ pub struct McpAccess {
     pub bearer: String,
 }
 
+/// The run a Buddy turn executes for, as a successor backend needs it to take the run over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSeat {
+    pub run_id: String,
+    pub lease_token: String,
+    /// `TurnPolicyDecision::Turn.owner`: the owner's own words drive this turn.
+    pub owner: bool,
+}
+
+/// What the caller of a turn lends it: the grant bearer a Buddy runner already issued (`None`: the
+/// turn's own policy issues one), and the run it executes for.
+#[derive(Debug, Clone, Default)]
+pub struct Access {
+    pub bearer: Option<String>,
+    pub run: Option<RunSeat>,
+}
+
+/// What a journaled turn leaves for the next backend: its grant's role and its run. Written beside
+/// the journal as `<execution id>.grant` (mode 0600) holding the bearer's HASH, never the bearer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Seal {
+    pub role: SealedRole,
+    pub run: Option<RunSeat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GrantFile {
+    execution_id: String,
+    conversation_id: String,
+    token_hash: String,
+    seal: Seal,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnSpec {
     pub execution_id: String,
@@ -152,6 +186,8 @@ pub struct TurnSpec {
     /// A caller-chosen id for a new session (Claude, Pi); ignored when resuming.
     pub new_session_id: Option<String>,
     pub mcp: Option<McpAccess>,
+    /// `Some` with an `mcp`: the turn is adoptable WITH its grant and run (see `Seal`).
+    pub seal: Option<Seal>,
     pub max_runtime: Duration,
 }
 
@@ -290,11 +326,19 @@ fn agy_launch(spec: &TurnSpec, permissions: crate::agy_acp::Permissions) -> Stri
 pub enum CliEvent {
     Session(String),
     Text(String),
-    Tool { name: String, input: Value },
+    Tool {
+        name: String,
+        input: Value,
+    },
     /// The agy driver refused a permission request (a read-only session); never published.
-    Denied { tool: String },
+    Denied {
+        tool: String,
+    },
     Complete,
-    Failed { message: String, out_of_tokens: bool },
+    Failed {
+        message: String,
+        out_of_tokens: bool,
+    },
 }
 
 /// The running fold of one turn's stdout.
@@ -680,6 +724,26 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// The attempt a previous backend left open: its timestamps carry on, so the end it records
+    /// now sits beside the `running` the dead backend wrote.
+    fn resumed(ctx: &'a TurnContext, attempt_id: &str, conversation_id: &str) -> Self {
+        let stored = {
+            let db = ctx.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            unleashd_ingest::attempts::get(&db, attempt_id)
+        };
+        let snapshot = stored.ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let mut attempt = Self::new(ctx, attempt_id, conversation_id, snapshot.as_ref().and_then(|v| s(v, "queueMessageId")));
+        if let Some(snapshot) = snapshot {
+            if let Some(stamps) = snapshot["stateTimestamps"].as_object() {
+                attempt.stamps = stamps.clone();
+            }
+            if let Some(created) = s(&snapshot, "createdAt") {
+                attempt.created_at = created.to_string();
+            }
+        }
+        attempt
+    }
+
     fn record(&mut self, state: &str, cause: Option<&str>, session: Option<&str>) {
         let now = now_iso();
         self.stamps.insert(state.to_string(), Value::String(now.clone()));
@@ -803,17 +867,70 @@ async fn read_lines(stdout: impl AsyncRead + Unpin, mut on_line: impl FnMut(&str
     }
 }
 
-async fn pump(stdout: impl AsyncRead + Unpin, fold: &mut Fold, ctx: &TurnContext, conversation_id: &str, on_session: OnSession<'_>) {
-    let mut streaming = false;
+/// `muted`: the first bytes of the stream are folded but not published. An adopting backend
+/// replays the turn's output from byte 0 to rebuild its fold; what happened before it looked was
+/// already read by every client from the native transcript, and re-sent as live frames it would
+/// be a burst of every delta the turn ever streamed.
+async fn pump(
+    stdout: impl AsyncRead + Unpin,
+    fold: &mut Fold,
+    ctx: &TurnContext,
+    conversation_id: &str,
+    on_session: OnSession<'_>,
+    muted: u64,
+) {
+    let (mut streaming, mut seen) = (false, 0u64);
     read_lines(stdout, |line| {
+        seen += line.len() as u64;
         for event in fold.line(line) {
             if let CliEvent::Session(id) = &event {
                 on_session(id);
             }
-            publish(ctx, conversation_id, &event, &mut streaming);
+            if seen > muted {
+                publish(ctx, conversation_id, &event, &mut streaming);
+            }
         }
     })
     .await;
+}
+
+/// Run `lifecycle` (a process ending, however it is watched) while its output file is tailed through
+/// the fold. The one place a turn's output becomes a `Fold`, for a turn this backend spawned and
+/// for one it adopted.
+async fn follow<T>(
+    ctx: &TurnContext,
+    conversation_id: &str,
+    harness: Harness,
+    out_path: &Path,
+    muted: u64,
+    on_session: OnSession<'_>,
+    lifecycle: impl std::future::Future<Output = T>,
+) -> (T, Fold) {
+    let process_over = Arc::new(AtomicBool::new(false));
+    let (tail_in, tail_out) = tokio::io::duplex(64 * 1024);
+    let flagged = async {
+        let value = lifecycle.await;
+        process_over.store(true, Ordering::Release);
+        value
+    };
+    let mut fold = Fold::new(harness);
+    let pumping = pump(tail_out, &mut fold, ctx, conversation_id, on_session, muted);
+    let (value, (), ()) = tokio::join!(flagged, tail_file(out_path.to_path_buf(), tail_in, Arc::clone(&process_over)), pumping);
+    (value, fold)
+}
+
+/// How a turn ended, from what its output and process said (the same rule for both owners).
+fn conclude(ended: Ended, fold: &Fold, program: &str, exit: &str, stderr_tail: &str, budget: Duration) -> (Termination, Option<String>) {
+    match ended {
+        Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", budget.as_millis()))),
+        Ended::Stopped => (Termination::UserStop, None),
+        Ended::Exited => match fold.completion.clone() {
+            Some(Ok(())) => (Termination::Success, None),
+            Some(Err((message, true))) => (Termination::OutOfTokens, Some(message)),
+            Some(Err((message, false))) => (Termination::Error, Some(message)),
+            None => (Termination::ProcessExit, Some(format!("{program} exited ({exit}) without completing: {stderr_tail}"))),
+        },
+    }
 }
 
 enum Ended {
@@ -869,6 +986,19 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             let _ = pipe.shutdown().await;
         });
     }
+    // The grant file goes BEFORE the journal: a journal never exists without the grant its turn
+    // holds, and a grant file without a journal is swept at boot (`scan_journals`).
+    if let (Some(seal), Some(mcp)) = (&spec.seal, &spec.mcp) {
+        let sealed = GrantFile {
+            execution_id: spec.execution_id.clone(),
+            conversation_id: spec.conversation_id.clone(),
+            token_hash: crate::buddies_mcp::token_hash(&mcp.bearer),
+            seal: seal.clone(),
+        };
+        if let Err(error) = write_private(&ctx.executions_dir.join(format!("{}.grant", spec.execution_id)), &sealed).await {
+            tracing::warn!(%error, "grant file write failed: this turn will not be adoptable with its tools");
+        }
+    }
     let journal = ctx.executions_dir.join(format!("{}.json", spec.execution_id));
     let entry = json!({
         "executionId": spec.execution_id,
@@ -886,7 +1016,6 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
     }
     attempt.record("running", None, None);
 
-    let mut fold = Fold::new(spec.harness);
     let stopped = async move {
         // A dropped sender (the owner went away) is not a Stop: wait for the deadline instead.
         if stop.await.is_err() {
@@ -902,8 +1031,6 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             false => tokio::time::sleep(spec.max_runtime).await,
         }
     };
-    let process_over = Arc::new(AtomicBool::new(false));
-    let (tail_in, tail_out) = tokio::io::duplex(64 * 1024);
     let lifecycle = async {
         let (ended, exited) = tokio::select! {
             status = child.wait() => (Ended::Exited, status.ok()),
@@ -917,25 +1044,12 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
                 tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok)
             }
         };
-        process_over.store(true, Ordering::Release);
         (ended, status)
     };
-    let pumping = pump(tail_out, &mut fold, ctx, &spec.conversation_id, on_session);
-    let ((ended, status), (), ()) = tokio::join!(lifecycle, tail_file(out_path.clone(), tail_in, Arc::clone(&process_over)), pumping);
+    let ((ended, status), fold) = follow(ctx, &spec.conversation_id, spec.harness, &out_path, 0, on_session, lifecycle).await;
     let stderr_tail = tail_of(&err_path).await;
-    let (termination, error) = match ended {
-        Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", spec.max_runtime.as_millis()))),
-        Ended::Stopped => (Termination::UserStop, None),
-        Ended::Exited => match fold.completion.clone() {
-            Some(Ok(())) => (Termination::Success, None),
-            Some(Err((message, true))) => (Termination::OutOfTokens, Some(message)),
-            Some(Err((message, false))) => (Termination::Error, Some(message)),
-            None => {
-                let code = status.and_then(|s| s.code()).map_or("signal".to_string(), |c| c.to_string());
-                (Termination::ProcessExit, Some(format!("{} exited ({code}) without completing: {stderr_tail}", call.program)))
-            }
-        },
-    };
+    let exit = status.and_then(|s| s.code()).map_or("signal".to_string(), |c| c.to_string());
+    let (termination, error) = conclude(ended, &fold, &call.program, &exit, &stderr_tail, spec.max_runtime);
     // The journal names a LIVE process for adoption; a settled turn has none.
     remove_execution_files(&ctx.executions_dir, &spec.execution_id).await;
     settle(&mut attempt, termination, fold, error)
@@ -974,7 +1088,7 @@ async fn tail_of(path: &Path) -> String {
 
 /// A turn's journal and its two output files.
 pub async fn remove_execution_files(dir: &Path, execution_id: &str) {
-    for extension in ["json", "out", "err"] {
+    for extension in ["json", "out", "err", "grant"] {
         let _ = tokio::fs::remove_file(dir.join(format!("{execution_id}.{extension}"))).await;
     }
 }
@@ -1041,12 +1155,39 @@ pub struct Journal {
     pub pid: Option<u32>,
     /// The turn's own deadline; `None` = no absolute cutoff.
     pub deadline: Option<chrono::DateTime<chrono::Utc>>,
+    pub harness: Option<Harness>,
+    pub program: String,
+    pub max_runtime: Duration,
+    /// `Some`: a build that seals its turns wrote this one, and the grant file agrees with the
+    /// journal (same execution, same conversation). `None`: a turn from before sealing, adopted
+    /// as it always was (held busy, then retired as interrupted).
+    pub sealed: Option<Sealed>,
 }
 
-/// Every journal in `dir`, in path order. An unreadable one names nothing to adopt: it is deleted.
+/// The validated contents of a journal's grant file.
+#[derive(Debug, Clone)]
+pub struct Sealed {
+    pub token_hash: String,
+    pub seal: Seal,
+}
+
+/// How often an adopted process is checked for exit. Only the latency of noticing it.
+pub const ADOPT_POLL: Duration = Duration::from_secs(2);
+/// An adopted process told to stop that is still there this long after is killed.
+const ADOPT_KILL_AFTER: Duration = Duration::from_secs(10);
+
+/// Every journal in `dir`, in path order. An unreadable one names nothing to adopt: it is deleted,
+/// and so is a grant file no live journal holds (a crash between the two writes).
 pub fn scan_journals(dir: &Path) -> Vec<Journal> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    let all: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for grant in all.iter().filter(|p| p.extension().is_some_and(|x| x == "grant")) {
+        if !grant.with_extension("json").exists() {
+            tracing::warn!(path = %grant.display(), "[adopt] discarding a grant file with no journal");
+            let _ = std::fs::remove_file(grant);
+        }
+    }
+    let mut paths: Vec<PathBuf> = all.into_iter().filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     let mut out = Vec::new();
     for path in paths {
@@ -1064,10 +1205,95 @@ pub fn scan_journals(dir: &Path) -> Vec<Journal> {
             conversation_id: conversation_id.to_string(),
             pid: v["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0),
             deadline: started.zip(budget).map(|(at, ms)| at.with_timezone(&chrono::Utc) + chrono::TimeDelta::milliseconds(ms)),
+            harness: serde_json::from_value(v["harness"].clone()).ok(),
+            program: s(v, "program").unwrap_or("the CLI").to_string(),
+            max_runtime: Duration::from_millis(v["maxRuntimeMs"].as_u64().unwrap_or(0)),
+            sealed: read_seal(&path, execution_id, conversation_id),
             path,
         });
     }
     out
+}
+
+/// The grant file beside a journal, if it belongs to it. One that names another execution or
+/// conversation (a copied or mangled directory) is deleted, never revived.
+fn read_seal(journal: &Path, execution_id: &str, conversation_id: &str) -> Option<Sealed> {
+    let path = journal.with_extension("grant");
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed = serde_json::from_slice::<GrantFile>(&bytes).ok().filter(|g| {
+        g.execution_id == execution_id && g.conversation_id == conversation_id && g.seal.role.conversation_id() == conversation_id
+    });
+    if parsed.is_none() {
+        tracing::warn!(path = %path.display(), "[adopt] discarding a grant file that is not this journal's");
+        let _ = std::fs::remove_file(&path);
+    }
+    parsed.map(|g| Sealed { token_hash: g.token_hash, seal: g.seal })
+}
+
+async fn write_private(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).await?;
+    file.write_all(&serde_json::to_vec(value).unwrap_or_default()).await?;
+    file.flush().await
+}
+
+/// An adopted, sealed turn to its end: its process is watched by pid (it is no child of this
+/// backend, so there is no exit status), its output file is replayed through the SAME fold a live
+/// turn uses, and the attempt the dead backend opened ends as what the turn actually did:
+/// success, its own error, a Stop or the deadline; `process_exit` only when it left no completion.
+/// `revoke` is called the moment the turn is told to end (Stop, deadline): its grant dies with the
+/// signal, not with the exit. Stop sends TERM (this backend never started the process group), then
+/// KILL after `ADOPT_KILL_AFTER`.
+pub async fn follow_adopted(
+    ctx: &TurnContext,
+    journal: &Journal,
+    harness: Harness,
+    stop: oneshot::Receiver<()>,
+    revoke: &(dyn Fn() + Send + Sync),
+    on_session: OnSession<'_>,
+) -> TurnOutcome {
+    let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
+    let out_path = ctx.executions_dir.join(format!("{}.out", journal.execution_id));
+    let err_path = ctx.executions_dir.join(format!("{}.err", journal.execution_id));
+    // Replayed silently up to what was already there when this backend looked (see `pump`).
+    let muted = tokio::fs::metadata(&out_path).await.map_or(0, |m| m.len());
+    let lifecycle = async {
+        let Some(pid) = journal.pid else { return Ended::Exited };
+        // Past the deadline a pid may have been recycled: released, never signalled.
+        if journal.deadline.is_some_and(|d| chrono::Utc::now() >= d) {
+            return Ended::Deadline;
+        }
+        let (mut stop, mut stopped, mut ended, mut told_at) = (stop, false, Ended::Exited, None::<std::time::Instant>);
+        loop {
+            if !signal_process(pid, "0").await {
+                return ended;
+            }
+            if matches!(ended, Ended::Exited) && journal.deadline.is_some_and(|d| chrono::Utc::now() >= d) {
+                (ended, told_at) = (Ended::Deadline, Some(std::time::Instant::now()));
+                revoke();
+                signal_process(pid, "TERM").await;
+            }
+            if told_at.is_some_and(|at| at.elapsed() > ADOPT_KILL_AFTER) {
+                signal_process(pid, "KILL").await;
+            }
+            tokio::select! {
+                asked = &mut stop, if !stopped => {
+                    stopped = true;
+                    // A dropped sender is not a Stop; a deleted conversation sends one.
+                    if asked.is_ok() {
+                        (ended, told_at) = (Ended::Stopped, Some(std::time::Instant::now()));
+                        revoke();
+                        signal_process(pid, "TERM").await;
+                    }
+                }
+                () = tokio::time::sleep(ADOPT_POLL) => {}
+            }
+        }
+    };
+    let (ended, fold) = follow(ctx, &journal.conversation_id, harness, &out_path, muted, on_session, lifecycle).await;
+    let stderr_tail = tail_of(&err_path).await;
+    let (termination, error) = conclude(ended, &fold, &journal.program, "unknown", &stderr_tail, journal.max_runtime);
+    remove_execution_files(&ctx.executions_dir, &journal.execution_id).await;
+    settle(&mut attempt, termination, fold, error)
 }
 
 /// `kill -<signal> <pid>` (this crate links no libc). True = delivered, so signal "0" is the
@@ -1137,6 +1363,7 @@ pub async fn run_ephemeral_cli_prompt(
         resume_session_id: None,
         new_session_id: None,
         mcp,
+        seal: None,
         max_runtime: timeout,
     };
     let call = restricted(invocation(&spec), &spec, tools);
@@ -1284,6 +1511,7 @@ mod tests {
             resume_session_id: Some("s1".into()),
             new_session_id: Some("new".into()),
             mcp: Some(McpAccess { url: "http://127.0.0.1:9/mcp".into(), bearer: "tok".into() }),
+            seal: None,
             max_runtime: Duration::from_secs(1),
         }
     }

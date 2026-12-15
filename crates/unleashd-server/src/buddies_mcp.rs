@@ -3,7 +3,8 @@
 //!
 //! The endpoint listens on its OWN loopback port: a turn's bearer is not the owner secret and never
 //! reaches the owner routes, and the owner secret never reaches a turn. Each turn holds one grant,
-//! revoked at settle (the token is readable by the agent's shell).
+//! revoked at settle (the token is readable by the agent's shell). The port is remembered per
+//! install and a journaled turn's grant survives a restart by hash (`bind_endpoint`, `SealedRole`).
 //!
 //! Transport: MCP Streamable HTTP, stateless, JSON responses only (no SSE stream, no session id).
 //! Tool visibility is presentation only: the crate's `authorize` decides every call.
@@ -19,17 +20,18 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::buddies_policy as policy;
-use crate::expedition::{self, unavailable};
 use crate::events::{BuddyEvent, ChannelThreads};
+use crate::expedition::{self, unavailable};
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -113,6 +115,49 @@ impl ReviewerUsage {
     }
 }
 
+/// The part of a grant a journaled turn carries across a backend restart (the reviewer's never:
+/// it has no journal). Written next to the journal by `turns::run_turn`, read back by adoption.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SealedRole {
+    Buddy { buddy_id: String, workspace_id: String, conversation_id: String, run_id: Option<String>, subscribes_self: bool },
+    Builder { conversation_id: String },
+}
+
+impl SealedRole {
+    pub fn conversation_id(&self) -> &str {
+        match self {
+            Self::Buddy { conversation_id, .. } | Self::Builder { conversation_id } => conversation_id,
+        }
+    }
+
+    pub fn role(self) -> TurnGrantRole {
+        match self {
+            Self::Buddy { buddy_id, workspace_id, conversation_id, run_id, subscribes_self } => {
+                TurnGrantRole::Buddy { buddy_id, workspace_id, conversation_id, run_id, subscribes_self }
+            }
+            Self::Builder { conversation_id } => TurnGrantRole::Builder { conversation_id },
+        }
+    }
+}
+
+impl TurnGrantRole {
+    /// `None` for the reviewer: its grant is never revived.
+    pub fn sealed(&self) -> Option<SealedRole> {
+        match self {
+            Self::Buddy { buddy_id, workspace_id, conversation_id, run_id, subscribes_self } => Some(SealedRole::Buddy {
+                buddy_id: buddy_id.clone(),
+                workspace_id: workspace_id.clone(),
+                conversation_id: conversation_id.clone(),
+                run_id: run_id.clone(),
+                subscribes_self: *subscribes_self,
+            }),
+            Self::Builder { conversation_id } => Some(SealedRole::Builder { conversation_id: conversation_id.clone() }),
+            Self::Reviewer { .. } => None,
+        }
+    }
+}
+
 /// What one turn may do here. `actor` is both author and principal: an owner-authored Buddy turn
 /// carries `Actor::Owner` (and is shown `team_admin`); a Buddy-authored one never does.
 #[derive(Debug, Clone)]
@@ -122,8 +167,23 @@ pub struct TurnGrant {
     pub role: TurnGrantRole,
 }
 
+/// The store knows a bearer only by its SHA-256 (hex): the same form a journaled turn's grant file
+/// keeps, so a restarted backend recognises a token it never saw (`revive`) without the token ever
+/// touching disk. `TurnGrant.token` is set only on the value `issue` returns.
+pub fn token_hash(token: &str) -> String {
+    Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn actor_of(role: &TurnGrantRole) -> Actor {
+    match role {
+        TurnGrantRole::Buddy { buddy_id, .. } | TurnGrantRole::Reviewer { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
+        TurnGrantRole::Builder { .. } => Actor::Owner,
+    }
+}
+
 #[derive(Default)]
 pub struct GrantStore {
+    /// token hash → grant.
     grants: Mutex<HashMap<String, TurnGrant>>,
 }
 
@@ -139,21 +199,28 @@ impl GrantStore {
 
     pub fn issue(&self, role: TurnGrantRole) -> TurnGrant {
         let token = format!("gr_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let actor = match &role {
-            TurnGrantRole::Buddy { buddy_id, .. } | TurnGrantRole::Reviewer { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
-            TurnGrantRole::Builder { .. } => Actor::Owner,
-        };
-        let grant = TurnGrant { token: token.clone(), actor, role };
-        self.map().insert(token, grant.clone());
+        let grant = TurnGrant { token: token.clone(), actor: actor_of(&role), role };
+        self.map().insert(token_hash(&token), TurnGrant { token: String::new(), ..grant.clone() });
         grant
     }
 
+    /// Give a LIVE journaled turn its grant back after a restart: the same role under the same
+    /// bearer. The caller has checked the turn (journal, process, deadline, ids); nothing else calls this.
+    pub fn revive(&self, hash: String, role: TurnGrantRole) {
+        let grant = TurnGrant { token: String::new(), actor: actor_of(&role), role };
+        self.map().insert(hash, grant);
+    }
+
     pub fn lookup(&self, token: &str) -> Option<TurnGrant> {
-        self.map().get(token).cloned()
+        self.map().get(&token_hash(token)).cloned()
     }
 
     pub fn revoke(&self, token: &str) {
-        self.map().remove(token);
+        self.revoke_hash(&token_hash(token));
+    }
+
+    pub fn revoke_hash(&self, hash: &str) {
+        self.map().remove(hash);
     }
 
     /// A Buddy turn is live in this conversation (its grant is revoked at settle).
@@ -171,9 +238,47 @@ impl GrantStore {
 pub const MCP_SERVER_NAME: &str = "unleashd_buddy";
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Bind `127.0.0.1:0` and serve `/mcp` there for the backend's life.
-pub async fn spawn_mcp_server(state: AppState) -> ApiResult<SocketAddr> {
+/// Where the endpoint's last port is kept: one file per install (its data dir), so backends on
+/// different stores never share an address.
+fn port_file(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("buddy-mcp.json")
+}
+
+/// Bind the loopback endpoint on this install's previous port, so a turn that outlived its backend
+/// (its CLI configured with this URL at launch) finds the endpoint where it left it. A taken port
+/// binds another and says so; the new port becomes the install's address unless live journals
+/// still name the old one (a second backend on the same data dir must not move it).
+/// Incident 2026-12-15: a random port per boot left the owner's adopted codex turn calling a dead
+/// URL ("Transport send error") for hours. Guard: tests/execution_adoption.rs.
+async fn bind_endpoint(state: &AppState) -> ApiResult<tokio::net::TcpListener> {
+    let data_dir = &state.config.data_dir;
+    let file = port_file(data_dir);
+    let previous = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v["port"].as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0));
+    if let Some(port) = previous {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => tracing::warn!(port, %error, "[mcp] the previous endpoint port is taken; binding another"),
+        }
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let in_use = previous.is_some()
+        && std::fs::read_dir(&state.config.executions_dir)
+            .is_ok_and(|entries| entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "grant")));
+    if in_use {
+        tracing::warn!(port, "[mcp] adoptable turns name the previous port; it stays the install's address");
+    } else if let Err(error) = std::fs::write(&file, json!({ "port": port }).to_string()) {
+        tracing::warn!(%error, "[mcp] could not remember the endpoint port");
+    }
+    Ok(listener)
+}
+
+/// Serve `/mcp` on this install's loopback port for the backend's life.
+pub async fn spawn_mcp_server(state: AppState) -> ApiResult<SocketAddr> {
+    let listener = bind_endpoint(&state).await?;
     let addr = listener.local_addr()?;
     let app = router(state);
     tokio::spawn(async move {

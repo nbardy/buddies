@@ -45,6 +45,8 @@ with no re-checks and no silent fallbacks (a typed error or a typed "unknown" va
 **Pattern:** authorize once and pass a capability object (e.g. `TurnGrant`) that carries the decision. There is one
 `authorize(actor, op, subject)` rule and no second copy of it.
 **Here:** crate `store.rs` `authorize`; `server/src/buddies/grants.ts` (T11).
+A grant is known by the SHA-256 of its bearer (`buddies_mcp.rs` `GrantStore`, `token_hash`), so a journaled turn's
+role can be written to disk (`<execution id>.grant`, mode 0600) without the token (`execution-adoption`).
 
 ## table-driven
 **Smell:** long if/switch ladders keyed by name (tools, routes, harness features).
@@ -441,6 +443,29 @@ its lease; a live turn keeps its run across a SIGSTOP of its backend longer than
 `a_held_run_is_renewed_by_the_gate_before_it_can_expire`. The Node test's fourth case, the provider idle timer
 (`provider_idle_timeout`), has no Rust counterpart: `turns.rs` has no idle clock, so a silent hung provider is
 ended only by its deadline (a background run has none).
+
+## execution-adoption
+**Smell:** a turn that outlives its backend is kept alive but loses what made it a Buddy turn: its tools, its
+run, its place in the queue.
+**Pattern:** everything a successor needs to treat a live process as the turn it is travels with the journal, and
+the successor revives it only for a live, journaled, unexpired execution. The MCP endpoint keeps its address
+(`<data dir>/buddy-mcp.json`: reuse the port when free, else bind another and log it; the file moves only when no
+`.grant` file names the old one), so the CLI's configured URL still answers. A journal written with tools has a
+`<id>.grant` file beside it (mode 0600): the bearer's hash, the grant's role and scope, and the run's id, lease
+token and owner flag; no bearer. Adoption checks the file names this journal's execution and conversation, the
+pid is alive and the deadline has not passed, then `GrantStore::revive`s it. The grant is revoked when the turn
+is told to end (Stop, deadline), when its process is found dead, and at settle; the files go with the journal.
+The runner holds the adopted run before its first claim (the gate renews held runs before it expires any), renews
+at once, and settles the run from the turn's output replayed through the live fold: success, its own error, Stop
+or deadline; `process_exit` only for a turn that left no completion. A turn from a build before sealing has no
+grant file and is adopted as before (busy, then `interrupted`). Replaces the 2026-09 decision that an adopted
+turn's grant and lease die with the old backend "visibly".
+A Buddy turn never fails for a busy seat: the seat is reserved before the run is marked executed, and a busy one
+defers the run (`defer_run`, Pattern: thread-seat-busy) and wakes the runner when it frees.
+**Here:** `turns.rs` (`Seal`, `scan_journals`, `follow_adopted`), `conversations.rs` (`adopt_executions`,
+`reserve_buddy_seat`), `buddies_runner.rs` (`drive_adopted`, `await_seat`), `buddies_mcp.rs` (`bind_endpoint`,
+`GrantStore::revive`). Incident 2026-12-15 (Astra seat d32b84f0): dead URL, `lease_expired` on a live turn, four
+replies failed "is running a turn". Guard: `crates/unleashd-server/tests/execution_adoption.rs`.
 
 ## persisted-state-machine
 **Smell:** one thing's truth is spread over several stores (an in-memory flag, a file, a DB row) that are
