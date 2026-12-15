@@ -15,7 +15,7 @@
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
     self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger,
-    ReplyGateDecision, ReviewSources, RunFacts, TurnPlace, TurnPolicyDecision, lease_renew_ms,
+    ReplyGateDecision, ReviewSources, RunFacts, TurnPolicyDecision, lease_renew_ms,
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
@@ -326,15 +326,21 @@ impl Runner {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
             TurnPolicyDecision::Turn { prompt, owner, place, max_runtime_ms } => (prompt, owner, place, max_runtime_ms),
         };
-        let made_here = matches!(place, TurnPlace::Fresh | TurnPlace::Seat { .. });
-        let conversation_id = match place {
-            TurnPlace::Fresh => format!("buddy-run-{}", run.id),
-            TurnPlace::Existing { conversation_id } => conversation_id,
-            TurnPlace::Seat { root_id } => policy::thread_seat_id(&root_id, &run.buddy_id),
+        // The run's pick decides the harness (run.config); the place is made or reconfigured to it.
+        let conversation_id = crate::buddies_channels::run_conversation(&self.state, run, place).await?;
+        // Decision J: a provider-only pick gets its default model recorded before anything spawns,
+        // so the run says which model answered. The seat keeps the pick as made ("default").
+        let recorded = match &run.config {
+            Some(config) if config.model.is_none() => match catalog::default_model(&config.provider) {
+                Some(model) => {
+                    let (id, token, model) = (run.id.clone(), lease_token.to_string(), model.to_string());
+                    Some(self.state.buddies_write(move |s| s.record_run_model(&id, &token, &model)).await?)
+                }
+                None => None,
+            },
+            _ => None,
         };
-        if made_here {
-            crate::buddies_channels::ensure_run_conversation(&self.state, &run.buddy_id, &conversation_id).await?;
-        }
+        let run = recorded.as_ref().unwrap_or(run);
         // Pattern: thread-seat-busy (docs/patterns.md#thread-seat-busy): wait for a busy seat, never
         // fail. Binding an owner chat to its own conversation changes nothing.
         let (id, token, conversation) = (run.id.clone(), lease_token.to_string(), conversation_id.clone());

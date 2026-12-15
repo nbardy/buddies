@@ -9,14 +9,14 @@
 //! because an earlier one was deleted or replaced on another provider.
 
 use crate::buddies_mentions::mentioned_ids;
-use crate::buddies_policy::stable_conversation_id;
-use crate::conversations::{CommandError, CreateConversation, CreateKind, runnable_fallback};
+use crate::buddies_policy::{TurnPlace, stable_conversation_id};
+use crate::conversations::{CommandError, ConfigPatch, CreateConversation, CreateKind, runnable_fallback};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::{LazyLock, PoisonError};
-use unleashd_buddies::types::{Actor, Buddy, BuddyStatus, ChannelRef, Post, PostQuery, RunConfig, Workspace};
+use unleashd_buddies::types::{Actor, Buddy, BuddyStatus, ChannelRef, Post, PostQuery, Run, RunConfig, Workspace};
 use unleashd_buddies::{CoreError, Store};
 use unleashd_ingest::model::Provider;
 use unleashd_ingest::records::store::Records;
@@ -397,12 +397,13 @@ pub async fn thread_seats(state: &AppState, roots: Vec<String>) -> ApiResult<Val
 
 // ---- reply retry ------------------------------------------------------------------------------
 
-/// `isHarnessRetryFailure` (shared/src/harness-retry.ts): out of tokens or a provider error.
+/// `isHarnessRetryFailure` (shared/src/harness-retry.ts): out of tokens, a provider error, or a
+/// harness that could not start (`spawn_failed`: a retry may pick another harness).
 static HARNESS_RETRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)out_of_tokens|out of tokens|you['’]ve hit your weekly limit|could not decide whether to reply",
         r"|Model is unavailable for|at capacity|completed the turn with reason:\s*error|not supported when using",
-        r"|provider|workspace routing discovery|reconnect|timed? ?out|connection|network",
+        r"|provider|workspace routing discovery|reconnect|timed? ?out|connection|network|spawn_failed",
     ))
     .unwrap()
 });
@@ -441,15 +442,79 @@ pub async fn retry_reply(state: &AppState, post_id: String, config: &Conversatio
 
 // ---- a run's own conversation -----------------------------------------------------------------
 
+/// A run's pick as a conversation selection (`workerConversationConfig`): an absent model or
+/// effort stays the provider's default, so a "default" chip pick stays default on the seat.
+fn pick_config(pick: &RunConfig) -> ApiResult<ConversationConfig> {
+    let provider = Provider::parse(&pick.provider)
+        .ok_or_else(|| ApiError::bad_request(format!("The run's pick names {}, which this server cannot run", pick.provider)))?;
+    Ok(ConversationConfig {
+        provider,
+        model: pick.model.clone().map_or(ModelSelection::Default, |model_id| ModelSelection::Explicit { model_id }),
+        reasoning: pick.reasoning_effort.clone().map_or(ReasoningSelection::Default, |effort| ReasoningSelection::Explicit { effort }),
+    })
+}
+
+/// Where a run's turn runs, on the run's own pick when it has one (`runner.ts` `fresh`/`existing`/
+/// `seat`). A fresh place is made on the pick, else on the Buddy's profile; an existing place is
+/// reconfigured to a pick that differs. A seat is the thread's current generation; a pick on
+/// another provider opens the next generation (a started seat keeps its provider), as Node did.
+/// Without a pick nothing changes: the place runs on what it already has.
+/// Fix-guard: the port made every place from the profile and never applied `run.config`, so the
+/// owner's chip pick (codex / gpt-6.3-astra / persistent) ran on the Buddy's agy profile
+/// (run_01a2775f…, 2026-12-15), as did every retry pick and MCP worker config. Guard:
+/// tests/run_pick.rs.
+pub async fn run_conversation(state: &AppState, run: &Run, place: TurnPlace) -> ApiResult<String> {
+    let pick = run.config.as_ref().map(pick_config).transpose()?;
+    let id = match place {
+        TurnPlace::Existing { conversation_id } => {
+            if let Some(pick) = pick {
+                reconfigure(state, &conversation_id, pick).await?;
+            }
+            return Ok(conversation_id);
+        }
+        TurnPlace::Fresh => format!("buddy-run-{}", run.id),
+        TurnPlace::Seat { root_id } => {
+            let buddy = run.buddy_id.clone();
+            let seats = with_records(state, move |r| Slots::new(r).scan(|g| thread_conversation_id(&root_id, &buddy, g))).await?;
+            match (seats.current.as_ref(), &pick) {
+                (Some((_, current, _)), Some(pick)) if current.provider != pick.provider => seats.next()?,
+                (Some((id, ..)), _) => id.clone(),
+                (None, _) => seats.next()?,
+            }
+        }
+    };
+    open_run_conversation(state, &run.buddy_id, &id, pick.clone()).await?;
+    if let Some(pick) = pick {
+        reconfigure(state, &id, pick).await?;
+    }
+    Ok(id)
+}
+
+/// Set a live conversation to `pick` when it differs. A started conversation keeps its provider:
+/// changing it fails `provider_locked` rather than running the old one.
+async fn reconfigure(state: &AppState, conversation_id: &str, pick: ConversationConfig) -> ApiResult<()> {
+    let id = conversation_id.to_string();
+    let record = with_records(state, move |r| Ok(r.get(&id)?)).await?;
+    let record = record.filter(|r| r.status == RecordStatus::Active);
+    let record = record.ok_or_else(|| ApiError::not_found(format!("the run's conversation {conversation_id} is not open")))?;
+    if record.config == pick {
+        return Ok(());
+    }
+    let command = format!("run-pick-{conversation_id}-{}", record.config_revision);
+    let patch = ConfigPatch::Replace { config: pick };
+    state.conversations.set_conversation_config(&command, conversation_id, record.config_revision, patch).await.map_err(command_error)?;
+    Ok(())
+}
+
 // Pattern: lazy-runtimes (docs/patterns.md#lazy-runtimes)
 /// The conversation a run's `Fresh` or `Seat` place names, made on first use: a background Buddy
-/// conversation on the Buddy's own pick, in its workspace's folder. An existing one is found as is
-/// (a seat is stable across the thread's turns, and a restart finds it).
+/// conversation on the run's pick, else the Buddy's own pick, in its workspace's folder. An
+/// existing one is found as is (a seat is stable across the thread's turns, and a restart finds it).
 /// Fix-guard: nothing created it, so every run in a fresh place ended
 /// `spawn_failed: conversation buddy-run-... not found` and no Buddy turn outside a DM could run.
 /// The e2e suite never saw it (execution is off on its temp stores). Guards:
 /// tests/copied_store.rs (the opted-in control boot launches its CLI) and tests/run_lease.rs.
-pub async fn ensure_run_conversation(state: &AppState, buddy_id: &str, conversation_id: &str) -> ApiResult<()> {
+async fn open_run_conversation(state: &AppState, buddy_id: &str, conversation_id: &str, pick: Option<ConversationConfig>) -> ApiResult<()> {
     let id = buddy_id.to_string();
     let (buddy, workspace) = state
         .buddies_read(move |st| {
@@ -459,13 +524,19 @@ pub async fn ensure_run_conversation(state: &AppState, buddy_id: &str, conversat
         })
         .await?;
     let folder = workspace_folder(workspace.ok_or_else(|| ApiError::not_found(format!("workspace {}", buddy.workspace_id)))?);
-    let config = profile_config(&buddy)?;
-    let config = match runnable_fallback(&config) {
-        Some((runnable, why)) => {
-            tracing::warn!(buddy = %buddy.id, conversation = %conversation_id, "run conversation opens on a runnable default: {why}");
-            runnable
-        }
-        None => config,
+    // The owner's pick is held to the catalog as given; the profile degrades to a runnable one.
+    let (config, provenance) = match pick {
+        Some(pick) => match crate::conversations::catalog_error(&pick) {
+            Some(error) => return Err(ApiError::conflict(error.code, error.message)),
+            None => (pick, Provenance::User),
+        },
+        None => match runnable_fallback(&profile_config(&buddy)?) {
+            Some((runnable, why)) => {
+                tracing::warn!(buddy = %buddy.id, conversation = %conversation_id, "run conversation opens on a runnable default: {why}");
+                (runnable, Provenance::LegacyInferred)
+            }
+            None => (profile_config(&buddy)?, Provenance::LegacyInferred),
+        },
     };
     let context = buddy_context(&buddy.id, &buddy.workspace_id, None);
     let conversation = conversation_id.to_string();
@@ -487,7 +558,7 @@ pub async fn ensure_run_conversation(state: &AppState, buddy_id: &str, conversat
             creation: Some(ConversationCreation { command_id: Some(conversation), ..ConversationCreation::default() }),
             config,
             last_resolved_config: None,
-            provenance: Provenance::User,
+            provenance,
         };
         // A concurrent first use that won the race made the same conversation: `Exists` is fine.
         records.create(input, chrono::Utc::now().timestamp_millis())?;
@@ -591,9 +662,13 @@ mod tests {
 
     #[test]
     fn only_harness_failures_are_retryable() {
-        for yes in
-            ["Out of tokens: limit", "You’ve hit your weekly limit", "request timed out", "Codex completed the turn with reason: error"]
-        {
+        for yes in [
+            "Out of tokens: limit",
+            "You’ve hit your weekly limit",
+            "request timed out",
+            "Codex completed the turn with reason: error",
+            "Couldn't reply: spawn_failed: agy not found",
+        ] {
             assert!(HARNESS_RETRY.is_match(yes), "{yes}");
         }
         for no in ["Buddy is not active", "post not found"] {

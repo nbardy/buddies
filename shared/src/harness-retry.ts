@@ -7,8 +7,8 @@ export function isOutOfTokensFailure(text: string): boolean {
 }
 
 /**
- * Out of tokens, or the harness ending the turn with a provider error (Codex rejecting gpt-5.4 on
- * a ChatGPT account reports `reason: error`, not out of tokens). Anything else — a Buddy that is
+ * Out of tokens, the harness ending the turn with a provider error (Codex rejecting gpt-5.4 on
+ * a ChatGPT account reports `reason: error`, not out of tokens), or a harness that never started. Anything else — a Buddy that is
  * not active, a missing post — is not the harness's fault and stays plain text.
  */
 export function isHarnessRetryFailure(text: string): boolean {
@@ -25,7 +25,10 @@ export function isHarnessRetryFailure(text: string): boolean {
     /at capacity/i.test(text) ||
     /completed the turn with reason:\s*error/i.test(text) ||
     /not supported when using/i.test(text) ||
-    /provider|workspace routing discovery|reconnect|timed? ?out|connection|network/i.test(text)
+    /provider|workspace routing discovery|reconnect|timed? ?out|connection|network/i.test(text) ||
+    // A harness that could not start (a missing CLI): retry on another harness. It showed
+    // "Couldn't reply: spawn_failed: …" with no Retry button (2026-12-15).
+    /spawn_failed/i.test(text)
   );
 }
 

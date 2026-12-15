@@ -90,7 +90,7 @@ pub enum TurnPlace {
     Fresh,
     /// A conversation that already holds the work (owner chat, retry, follower, message seat).
     Existing { conversation_id: String },
-    /// The Buddy's seat in a channel thread (`thread_seat_id`).
+    /// The Buddy's seat in a channel thread: its current generation (`buddies_channels`).
     Seat { root_id: String },
 }
 
@@ -300,10 +300,6 @@ pub fn stable_conversation_id(seed: &str) -> String {
 }
 
 /// A Buddy's seat in a thread (channels.ts `seatId`, generation 0).
-pub fn thread_seat_id(root_id: &str, buddy_id: &str) -> String {
-    stable_conversation_id(&format!("channel-thread:{root_id}:{buddy_id}:0"))
-}
-
 // ---- briefing (briefing.ts) --------------------------------------------------------------------
 
 // The `unleashd_buddy` tools (mcp.ts). Part of the generation's identity: a contract change re-briefs.
@@ -1044,8 +1040,8 @@ mod tests {
 
     #[test]
     fn stable_ids_are_uuid_shaped_and_deterministic() {
-        let id = thread_seat_id("root", "b1");
-        assert_eq!(id, thread_seat_id("root", "b1"));
+        let id = stable_conversation_id("channel-thread:root:b1:0");
+        assert_eq!(id, stable_conversation_id("channel-thread:root:b1:0"));
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "5");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));

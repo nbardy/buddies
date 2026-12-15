@@ -469,9 +469,9 @@ fn resolve(config: &ConversationConfig, last: Option<&ResolvedExecutionConfig>) 
 /// `ConfigErrorSchema`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ConfigError {
-    code: &'static str,
-    message: String,
+pub(crate) struct ConfigError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
     provider: Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_id: Option<String>,
@@ -481,7 +481,7 @@ struct ConfigError {
 
 /// Why the catalog cannot run a selection (`resolveConfigAgainstProviderCatalog`: aliases
 /// normalized, a well-formed dynamic model id accepted); `None` = it can.
-fn catalog_error(config: &ConversationConfig) -> Option<ConfigError> {
+pub(crate) fn catalog_error(config: &ConversationConfig) -> Option<ConfigError> {
     let provider = config.provider;
     let id = provider.as_str();
     let error = |code, message: String| ConfigError { code, message, provider, model_id: None, valid_values: None };
