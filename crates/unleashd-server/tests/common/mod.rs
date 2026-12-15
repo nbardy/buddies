@@ -134,6 +134,20 @@ pub struct Backend {
 
 impl Backend {
     pub fn start(stores: &Stores, options: &Options) -> Backend {
+        // `free_port` releases its port before the backend binds it, so on a loaded machine another
+        // process can take it first: execution_adoption failed with EADDRINUSE on 2026-12-15 (load
+        // 20-85). A port the test did not pre-choose is retried on a fresh one.
+        for _ in 0..4 {
+            match Backend::try_start(stores, options) {
+                Ok(backend) => return backend,
+                Err(log) if options.port.is_none() && log.contains("Address already in use") => continue,
+                Err(log) => panic!("backend exited before listening:\n{log}"),
+            }
+        }
+        panic!("backend found no free port in 4 tries");
+    }
+
+    fn try_start(stores: &Stores, options: &Options) -> Result<Backend, String> {
         let port = options.port.unwrap_or_else(free_port);
         let data = options.data_dir.clone().unwrap_or_else(|| stores.data());
         let mut command = Command::new(env!("CARGO_BIN_EXE_unleashd-server"));
@@ -180,18 +194,20 @@ impl Backend {
             });
         }
         let mut backend = Backend { child, port, log };
-        backend.wait_listening();
-        backend
+        backend.wait_listening()?;
+        Ok(backend)
     }
 
-    fn wait_listening(&mut self) {
+    fn wait_listening(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             if self.log().contains("unleashd-server listening") {
-                return;
+                return Ok(());
             }
             if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("backend exited ({status}) before listening:\n{}", self.log());
+                // Let the pipe readers drain what the child wrote before it exited.
+                std::thread::sleep(Duration::from_millis(100));
+                return Err(format!("({status}) {}", self.log()));
             }
             assert!(Instant::now() < deadline, "backend never listened:\n{}", self.log());
             std::thread::sleep(Duration::from_millis(50));
