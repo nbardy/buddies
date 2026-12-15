@@ -19,6 +19,29 @@ pub const BUDDY_RUN_LEASE_MS: u64 = 5 * 60 * 1000;
 /// Runner backstop poll interval (5s; wake-on-write handles normal traffic).
 pub const BUDDY_RUNNER_BACKSTOP_MS: u64 = 5 * 1000;
 
+/// A provider turn that has written nothing for this long shows "no output for N min" to the owner
+/// and writes one error-journal entry. 15 minutes: Claude streams its thinking and Codex's
+/// longest silent reasoning step seen is a few minutes, so a quarter hour is already unusual, while
+/// a long build or a persistent-effort think is legitimate and is only ever noticed, never killed
+/// on silence alone (`silence.rs`).
+pub const TURN_SILENCE_NOTICE_MS: u64 = 15 * 60 * 1000;
+/// A silent turn is ended (`provider_idle_timeout`) only after this much silence AND an idle process
+/// tree (no child process, no CPU use) for `TURN_SILENCE_QUIET_MS`. 3 hours: longer than any single
+/// provider request legitimately runs, shorter than the 24 h foreground deadline.
+pub const TURN_SILENCE_END_MS: u64 = 3 * 60 * 60 * 1000;
+/// How long the process tree must have shown no child and no CPU use before a silent turn is ended.
+pub const TURN_SILENCE_QUIET_MS: u64 = 30 * 60 * 1000;
+
+pub fn turn_silence_notice_ms() -> u64 {
+    env_ms("UNLEASHD_TURN_SILENCE_NOTICE_MS", TURN_SILENCE_NOTICE_MS)
+}
+pub fn turn_silence_end_ms() -> u64 {
+    env_ms("UNLEASHD_TURN_SILENCE_END_MS", TURN_SILENCE_END_MS)
+}
+pub fn turn_silence_quiet_ms() -> u64 {
+    env_ms("UNLEASHD_TURN_SILENCE_QUIET_MS", TURN_SILENCE_QUIET_MS)
+}
+
 fn env_ms(name: &str, default: u64) -> u64 {
     env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).filter(|ms| *ms > 0).unwrap_or(default)
 }

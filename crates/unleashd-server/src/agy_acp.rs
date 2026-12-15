@@ -12,8 +12,11 @@
 //! The driver is a child process, not a task inside the backend: the execution journal names it,
 //! so a turn survives a backend exit exactly as every other harness does (turn adoption).
 //!
-//! Stdout rows: `{"event":"init","conversation_id"}`, `{"event":"acp_update","update"}` and one
-//! final `{"event":"result","result":{"status":"SUCCESS"|"ERROR",…}}`.
+//! Stdout rows: `{"event":"init","conversation_id"}`, `{"event":"acp_update","update"}`,
+//! `{"event":"usage","usage"}` (agy's own count for the prompt, from the `session/prompt` result:
+//! `turnUsage` in its capabilities, measured on agy 1.5.31) and one final
+//! `{"event":"result","result":{"status":"SUCCESS"|"ERROR",…}}`. An error that is agy not having
+//! the session to resume says so with `"sessionGone":true` (the host starts a new session once).
 
 use crate::turns::MCP_AUTH_ENV;
 use serde::{Deserialize, Serialize};
@@ -122,6 +125,7 @@ pub fn main(launch: &str) -> i32 {
         permissions: launch.permissions,
         denied: Vec::new(),
         spoke_since_denial: false,
+        session_gone: false,
     };
     let ran = acp.turn(&launch, authorization, &prompt);
     let code = match &ran {
@@ -130,12 +134,31 @@ pub fn main(launch: &str) -> i32 {
             0
         }
         Err(message) => {
-            emit(&json!({ "event": "result", "result": { "status": "ERROR", "error": message } }));
+            let mut result = json!({ "status": "ERROR", "error": message });
+            if acp.session_gone {
+                result["sessionGone"] = json!(true);
+            }
+            emit(&json!({ "event": "result", "result": result }));
             1
         }
     };
     finish(&mut child, acp.stdin.take(), ran.is_err());
     code
+}
+
+/// The arguments (after the program) that delete one agy conversation.
+pub const CLEAN_CONVERSATION: [&str; 3] = ["conversations", "clean", "--yes"];
+
+/// Delete an agy conversation this driver created and the host will never hear of (it is announced
+/// by `init`, which has not been sent): agy keeps every ACP session as a conversation file, and
+/// ingest would list it as the owner's chat. Fix-guard (2026-12-16): a failed `session/set_model`
+/// left one behind per failed turn. Guard: tests/agy_driver.rs `a_failed_set_model_deletes_the_conversation_it_created`.
+fn forget_conversation(binary: &str, id: &str) {
+    let cleaned =
+        Command::new(binary).args(CLEAN_CONVERSATION).arg(id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).status();
+    if !cleaned.is_ok_and(|status| status.success()) {
+        eprintln!("agy-acp: could not delete agy conversation {id} after a failed set_model");
+    }
 }
 
 /// Close agy's stdin so it exits; a failed turn may have left it mid-request, so it is killed.
@@ -214,7 +237,13 @@ struct Acp {
     /// Tools refused during the current prompt, and whether the model said anything after the last.
     denied: Vec<String>,
     spoke_since_denial: bool,
+    /// `session/resume` failed because agy has no such session (see `SESSION_GONE`).
+    session_gone: bool,
 }
+
+/// What agy answers `session/resume` for a session it does not hold (probed on agy 1.5.31,
+/// 2026-12-16: `Failed to read session <id>; retry, or load it with session/load`).
+const SESSION_GONE: &str = "Failed to read session";
 
 impl Acp {
     fn turn(&mut self, launch: &Launch, authorization: Option<String>, prompt: &str) -> Result<(), String> {
@@ -225,7 +254,10 @@ impl Acp {
             Some(id) => {
                 let mut params = params;
                 params["sessionId"] = json!(id);
-                self.request("session/resume", params)?;
+                if let Err(message) = self.request("session/resume", params) {
+                    self.session_gone = message.contains(SESSION_GONE);
+                    return Err(message);
+                }
                 id.clone()
             }
             None => {
@@ -235,21 +267,33 @@ impl Acp {
         };
         self.session = Some(session.clone());
         // agy's model ids carry the effort (`gemini-4-neon-high`); effort alone is a config option.
-        match (&launch.model, &launch.effort) {
+        let configured = match (&launch.model, &launch.effort) {
             (Some(model), effort) => {
                 let model_id = effort.as_ref().map_or_else(|| model.clone(), |effort| format!("{model}-{effort}"));
-                self.request("session/set_model", json!({ "sessionId": session, "modelId": model_id }))?;
+                self.request("session/set_model", json!({ "sessionId": session, "modelId": model_id })).map(drop)
             }
-            (None, Some(effort)) => {
-                self.request("session/set_config_option", json!({ "sessionId": session, "configId": "thought_level", "value": effort }))?;
+            (None, Some(effort)) => self
+                .request("session/set_config_option", json!({ "sessionId": session, "configId": "thought_level", "value": effort }))
+                .map(drop),
+            (None, None) => Ok(()),
+        };
+        // A conversation this turn created and could not configure was never announced: delete it
+        // (a resumed one is the owner's history and stays).
+        if let Err(message) = configured {
+            if launch.resume.is_none() {
+                forget_conversation(&launch.binary, &session);
             }
-            (None, None) => {}
+            return Err(message);
         }
         emit(&json!({ "event": "init", "conversation_id": session }));
         self.prompting = true;
         let mut text = prompt.to_string();
         for round in 0..=MAX_CONTINUES {
             let result = self.request("session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }))?;
+            // agy counts the prompt's tokens itself (`turnUsage`); an agy that does not say leaves no row.
+            if result["usage"].is_object() {
+                emit(&json!({ "event": "usage", "usage": result["usage"] }));
+            }
             match result["stopReason"].as_str() {
                 Some("end_turn") => {}
                 other => return Err(format!("agy acp stopped: {}", other.unwrap_or("without a stop reason"))),

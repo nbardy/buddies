@@ -15,7 +15,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
 use crate::turns::{
-    self, ADOPT_POLL, Access, Adopted, Found, Harness, Journal, McpAccess, RunSeat, Seal, TurnContext, TurnOutcome, TurnSpec, now_iso,
+    self, ADOPT_POLL, Access, Adopted, Found, Harness, Journal, McpAccess, RunSeat, Seal, Termination, TurnContext, TurnOutcome, TurnSpec,
+    now_iso,
 };
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
@@ -1286,8 +1287,62 @@ impl Core {
     ) -> TurnOutcome {
         // An owner turn (it has a queue message) shows its prompt as typed; a Buddy turn's prompt is a briefing.
         let echo = queue_message_id.is_some().then(|| prompt.clone());
-        let outcome = self.run_prepared(id, prompt, max_runtime_ms, access, queue_message_id, stop).await;
+        let fresh = access.fresh_prompt.clone();
+        let mut outcome = self.run_prepared(id, prompt.clone(), max_runtime_ms, access.clone(), queue_message_id.clone(), stop).await;
+        if outcome.reason == Termination::SessionGone.as_str() {
+            outcome = self.start_over(id, outcome, fresh.unwrap_or(prompt), max_runtime_ms, access, queue_message_id).await;
+        }
         self.note_failure(id, echo, &outcome).await;
+        outcome
+    }
+
+    /// The CLI rejected the stored provider session (expired or unknown: the one error each harness
+    /// names, `Termination::SessionGone`; a network or auth error never reaches here), and the turn
+    /// did nothing before that. Clear it (its transcript stays in the history), say so in the
+    /// transcript, and run the same turn once on a new session. A second rejection is the turn's failure.
+    async fn start_over(
+        self: &Arc<Self>,
+        id: &str,
+        rejected: TurnOutcome,
+        prompt: String,
+        max_runtime_ms: u64,
+        access: Access,
+        queue_message_id: Option<String>,
+    ) -> TurnOutcome {
+        let Some(old) = rejected.resumed.clone() else { return rejected };
+        let (owned, session) = (id.to_string(), old.clone());
+        if let Err(error) = self.db(move |records, _| Ok(records.invalidate_current_session(&owned, &session, now_ms())?)).await {
+            tracing::warn!(%error, conversation = %id, "could not clear a rejected provider session");
+            return rejected;
+        }
+        let notice = format!(
+            "The provider no longer has this conversation's saved session ({}). Started a new session; earlier messages stay in the history, but the provider does not remember them.",
+            old.chars().take(8).collect::<String>()
+        );
+        self.events.broadcast_frame(&ServerFrame::Message {
+            conversation_id: id.to_string(),
+            role: "system".into(),
+            body: json!({ "t": "text", "text": notice }),
+        });
+        self.note_history(id, Vec::new(), &notice).await;
+        // The Stop of the first attempt was spent with it: a new one for this.
+        let (tx, stop) = oneshot::channel();
+        if let Some(l) = self.live.lock().await.get_mut(id) {
+            l.stop = Some(tx);
+        }
+        let access = Access { fresh_prompt: None, ..access };
+        let mut outcome = self.run_prepared(id, prompt, max_runtime_ms, access, queue_message_id, stop).await;
+        if outcome.reason == Termination::SessionGone.as_str() {
+            // A new session cannot be "gone": whatever this is, it is a failure, said once.
+            outcome.reason = Termination::Error.as_str().to_string();
+            if let Some(error) = &outcome.error {
+                self.events.broadcast_frame(&ServerFrame::Message {
+                    conversation_id: id.to_string(),
+                    role: "system".into(),
+                    body: json!({ "t": "text", "text": error }),
+                });
+            }
+        }
         outcome
     }
 
@@ -1297,7 +1352,12 @@ impl Core {
     async fn note_failure(&self, id: &str, echo: Option<String>, outcome: &TurnOutcome) {
         let Some(error) = outcome.error.clone() else { return };
         let echo = echo.filter(|_| outcome.reason == "spawn_failed");
-        let owned = id.to_string();
+        self.note_history(id, echo.into_iter().collect(), &error).await;
+    }
+
+    /// Notes at the end of the conversation's transcript: `echoed` user lines, then one system line.
+    async fn note_history(&self, id: &str, echoed: Vec<String>, system: &str) {
+        let (owned, system) = (id.to_string(), system.to_string());
         let written = self
             .db(move |records, reader| {
                 let Some(record) = records.get(&owned)? else { return Ok(()) };
@@ -1305,13 +1365,13 @@ impl Core {
                 let refs: Vec<&SessionRow> = sessions.iter().collect();
                 let prefixes = prefixes(&refs);
                 let anchor = if prefixes.is_empty() { 0 } else { reader.merged_page(&prefixes, -1, 0)?.total };
-                let mut notes: Vec<(&str, &str)> = echo.iter().map(|text| ("user", text.as_str())).collect();
-                notes.push(("system", &error));
+                let mut notes: Vec<(&str, &str)> = echoed.iter().map(|text| ("user", text.as_str())).collect();
+                notes.push(("system", &system));
                 Ok(records.add_notes(&owned, anchor, &notes, now_ms())?)
             })
             .await;
         if let Err(error) = written {
-            tracing::warn!(%error, conversation = %id, "failed turn could not be recorded as history");
+            tracing::warn!(%error, conversation = %id, "a system note could not be recorded as history");
         }
     }
 
@@ -1338,12 +1398,15 @@ impl Core {
         let provider = spec.harness.provider();
         let (core, owner) = (self.clone(), id.to_string());
         let on_session = move |session_id: &str| core.bind_session(&owner, provider, session_id);
-        let outcome = turns::run_turn(&ctx, spec, stop, &on_session).await;
+        let resumed = spec.resume_session_id.clone();
+        let mut outcome = turns::run_turn(&ctx, spec, stop, &on_session).await;
+        outcome.resumed = resumed;
         // The grant's token is readable by the agent's shell: revoke it at settle.
         if let (Some(token), Some(app)) = (grant, self.app.get()) {
             app.grants.revoke(&token);
         }
-        if let Some(session_id) = &outcome.session_id {
+        // Not a rejected session: `start_over` clears it, and binding it first would race that write.
+        if let (Some(session_id), false) = (&outcome.session_id, outcome.reason == Termination::SessionGone.as_str()) {
             self.bind_session(id, provider, session_id);
         }
         self.observe_turn(id, provider, &outcome).await;
@@ -1741,6 +1804,15 @@ impl Core {
         let outcome = self.execute(conversation_id, prompt.to_string(), max_runtime_ms, access, None, stop).await;
         self.release_buddy_seat(conversation_id).await;
         Ok(serde_json::to_value(&outcome)?)
+    }
+
+    /// The model and effort the conversation's next turn runs, after the family roll-forward
+    /// (`effective_config`, resolved exactly as `prepare` resolves them): what a run records as
+    /// having run, separate from the pick. `None`: the conversation is gone.
+    pub async fn ran_config(&self, conversation_id: &str) -> Option<unleashd_buddies::types::RanConfig> {
+        let record = self.record(conversation_id).await.ok().flatten()?;
+        let resolved = resolve(&effective_config(&record.kind, &record.config).0, record.last_resolved_config.as_ref());
+        Some(unleashd_buddies::types::RanConfig { model: resolved.model_id, reasoning_effort: resolved.reasoning_effort })
     }
 
     /// A turn is running in this conversation.
@@ -2294,6 +2366,7 @@ mod tests {
             error: None,
             usage: Some(usage.clone()),
             observed_model: Some("claude-opus-5-5".into()),
+            resumed: None,
         };
         state.conversations.observe_turn("c1", Provider::Claude, &outcome).await;
         let frames = frames_until(&mut bus, |seen| !seen.is_empty()).await;

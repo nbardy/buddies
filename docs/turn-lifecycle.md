@@ -183,6 +183,22 @@ interval contained no old-boot heartbeat or progress; adoption drained a resume 
 scoped API evidence: `agent_notes/2026-10-08_hung-turn-liveness.md`. Adoption replays with a fresh
 idle observation window; elapsed downtime alone never licenses killing a live turn.
 
+Rust server (2026-12-16): the provider idle clock is not ported as a clock. A silent turn is noticed after 15
+minutes and ended only on process-tree evidence ([provider-silence](patterns.md#provider-silence)).
+
+## session-gone
+
+A stored provider session the CLI no longer has (expired, deleted, unknown) used to fail every later turn of the
+conversation the same way. `Termination::SessionGone` is classified once, where the stream is read, from the one
+signal each harness gives: Claude `startup_failure_reason: resume_target_not_found`, Codex stderr
+`no rollout found for thread id`, agy's `session/resume` error `Failed to read session` (the driver sets
+`sessionGone`). Only a turn that resumed a session, said nothing and ran no tool qualifies, and a network or auth
+error never does. `conversations::execute` then clears the session (`invalidate_current_session`: its transcript
+stays in the history), writes a system note to the transcript, and runs the same turn once on a new session (a
+Buddy turn gets its full briefing, `Access::fresh_prompt`). A second rejection is the turn's failure. Opencode
+accepts any session id (it starts one), and Pi's rejection is not known, so neither resets. Probed 2026-12-16.
+Guards: `turns::tests::only_the_named_session_errors_reset_a_session`, `agy_driver.rs`.
+
 ## background-idle
 
 A running turn has one in-memory activity beside its persisted phase (`turns/background-work.ts`

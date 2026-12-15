@@ -25,6 +25,7 @@ pub mod events;
 pub mod expedition;
 pub mod http_core;
 pub mod palettes;
+pub mod silence;
 pub mod state;
 #[cfg(test)]
 mod test_support;

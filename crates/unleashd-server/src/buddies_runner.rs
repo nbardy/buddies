@@ -272,7 +272,11 @@ impl Runner {
             // The gate renews this process's runs before it expires lapsed leases (a 306 s sleep
             // outlasted the 300 s lease, 2026-10-06).
             let held = self.held();
-            let claim = self.state.buddies_write(move |s| s.claim_run(policy::run_budgets(), &held)).await?;
+            // Seats a deferred run waits on are not claimed again until they free (`await_seat`
+            // wakes us): a seat busy with a turn no run holds is invisible to the gate, and each
+            // re-claim at the 5 s backstop showed "X is replying" (2026-12-16).
+            let busy: Vec<String> = lock(&self.waiting).iter().cloned().collect();
+            let claim = self.state.buddies_write(move |s| s.claim_run_skipping(&now_iso(), policy::run_budgets(), &held, &busy)).await?;
             let Some(claim) = claim else { return Ok(()) };
             let hold = Hold { lease_token: claim.lease_token.clone(), conversation_id: None, stopping: false };
             lock(&self.holds).insert(claim.run.id.clone(), hold);
@@ -327,7 +331,11 @@ impl Runner {
         self.responding_changed(&run).await;
         let mut deferred = false;
         match self.run_turn(&run, &lease_token).await {
-            Ok(Turned::Deferred) => deferred = true,
+            // The claim above showed "replying"; the run is queued again, so say so once.
+            Ok(Turned::Deferred) => {
+                deferred = true;
+                self.responding_changed(&run).await;
+            }
             Ok(Turned::Skipped(reason)) => self.settle(&run, &lease_token, Outcome::Cancelled { reason }).await,
             Ok(Turned::Ran { conversation_id, owner, outcome }) => {
                 self.finish(&run, &lease_token, &conversation_id, owner, outcome).await;
@@ -442,7 +450,11 @@ impl Runner {
         }
         let briefing = self.briefing(run).await.map_err(|error| Failure { code: "briefing_failed".into(), error })?;
         let seen = lock(&self.sessions).get(&conversation_id).cloned();
-        let (prompt, briefed) = policy::briefed_prompt(&policy::context_json(run), seen.as_ref(), &briefing, &content);
+        let context = policy::context_json(run);
+        let (prompt, briefed) = policy::briefed_prompt(&context, seen.as_ref(), &briefing, &content);
+        // If the CLI no longer has the session this prompt assumes (`Termination::SessionGone`), the
+        // turn starts over on a new one, and a new session needs the whole briefing.
+        let fresh_prompt = seen.is_some().then(|| policy::briefed_prompt(&context, None, &briefing, &content).0);
         // Reserve the seat BEFORE anything is marked executed. Busy here means a turn the gate
         // cannot see (one an older build left running, or a run still being placed): the run goes
         // back to its queue and is woken when the seat frees, never failed and never retried hot
@@ -479,11 +491,20 @@ impl Runner {
         if let Some(hold) = lock(&self.holds).get_mut(&run.id) {
             hold.conversation_id = Some(conversation_id.clone());
         }
+        // What this turn will actually run on, beside the pick (the family roll-forward is decided
+        // per turn in `conversations::effective_config`): the run says so even after the catalog moves.
+        if let Some(ran) = self.state.conversations.ran_config(&conversation_id).await {
+            let (id, token) = (run.id.clone(), lease_token.to_string());
+            if let Err(error) = self.state.buddies_write(move |s| s.record_run_ran(&id, &token, &ran)).await {
+                tracing::warn!(run = %run.id, %error, "[buddies-runner] could not record the model a run ran on");
+            }
+        }
         let heartbeat = self.spawn_heartbeat(&run.id, lease_token, false);
         // The run travels with the turn (its sealed grant file): a successor backend renews and settles it.
         let access = Access {
             bearer: Some(grant.grant.token.clone()),
             run: Some(RunSeat { run_id: run.id.clone(), lease_token: lease_token.to_string(), owner }),
+            fresh_prompt,
         };
         let result = self.state.conversations.run_buddy_turn(&conversation_id, &prompt, max_runtime_ms, access, stop).await;
         heartbeat.abort();

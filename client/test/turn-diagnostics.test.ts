@@ -152,6 +152,26 @@ test('status component renders heartbeat-only startup as waiting, not generic ac
   }
 });
 
+test('the server\'s silence notice reads "No output for N min" while the turn still runs', () => {
+  // The notice is the running attempt's lastActivity (crates/unleashd-server/src/silence.rs).
+  const diagnostics = turnDiagnosticsFromAttempt({
+    ...baseAttempt,
+    state: 'running',
+    lastActivityAt: '2026-07-29T00:20:00.000Z',
+    lastActivity: {
+      source: 'agent_cli_heartbeat',
+      providerEventType: 'silence',
+      heartbeat: { rawStdoutSilentSeconds: 1_020, phase: 'running' },
+    },
+  });
+  const view = buildTurnDiagnosticsViewModel(
+    diagnostics,
+    new Date('2026-07-29T00:20:05.000Z').getTime()
+  );
+  assert.equal(view.label, 'No output for 17 min');
+  assert.equal(view.tone, 'warning');
+});
+
 test('header presentation drops routine activity text but never hides a stall', () => {
   // Regression guard: the chat header renders TurnStatus presentation="header"
   // to kill "Running 7s Provider output just now". Compacting must not also

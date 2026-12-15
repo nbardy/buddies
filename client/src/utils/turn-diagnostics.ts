@@ -155,6 +155,16 @@ export function buildTurnDiagnosticsViewModel(
       if (input.activity?.kind === 'bridge_heartbeat' && input.activity.phase === 'startup') {
         return viewModel('warning', 'Waiting for provider output', duration, lastActivity, reason);
       }
+      // The server's silence notice (`crates/unleashd-server/src/silence.rs`): a provider that has
+      // written nothing for a quarter hour or more. Shown, never a verdict: long thinking is legitimate.
+      if (
+        input.activity?.kind === 'bridge_heartbeat' &&
+        input.activity.providerEventType === 'silence' &&
+        input.activity.rawStdoutSilentSeconds !== undefined
+      ) {
+        const minutes = Math.floor(input.activity.rawStdoutSilentSeconds / 60);
+        return viewModel('warning', `No output for ${minutes} min`, duration, lastActivity, reason);
+      }
       if (input.activity?.kind === 'native_progress') {
         return viewModel('active', 'Working', duration, lastActivity, reason);
       }

@@ -131,11 +131,25 @@ fn read_db(path: &Path, ctx: &Ctx) -> rusqlite::Result<Option<Doc>> {
         if role == Role::Assistant {
             for call in blobs(body, 7) {
                 let Some(name) = text(call, 2) else { continue };
-                // Native ACP names have an ambiguous single separator. The
-                // Buddy server has a known name; leave other names as recorded.
-                let canonical = name.strip_prefix("mcp_unleashd_buddy_").map(|tool| format!("mcp__unleashd_buddy__{tool}"));
-                let name = canonical.as_deref().unwrap_or(name);
                 let input = text(call, 3).and_then(|input| serde_json::from_str::<Value>(input).ok());
+                // Fix-guard (2026-12-16, real Neon turn): agy stores an MCP call as the tool
+                // `call_mcp_tool` with `{ServerName, ToolName, Arguments}` as its input, so every
+                // ingested Buddy tool call read "call_mcp_tool". It is the `mcp__<server>__<tool>`
+                // every other harness reports, with the tool's own arguments (as live `turns.rs` `agy`
+                // does). Guard: `an_antigravity_mcp_call_keeps_its_real_name`.
+                let wrapped = match (name, input.as_ref()) {
+                    ("call_mcp_tool", Some(wrapper)) => wrapper["ServerName"]
+                        .as_str()
+                        .zip(wrapper["ToolName"].as_str())
+                        .map(|(server, tool)| (format!("mcp__{server}__{tool}"), wrapper["Arguments"].clone())),
+                    _ => None,
+                };
+                // Older ACP names have an ambiguous single separator. The Buddy server has a known
+                // name; leave other names as recorded.
+                let (name, input) = wrapped.unwrap_or_else(|| {
+                    let canonical = name.strip_prefix("mcp_unleashd_buddy_").map(|tool| format!("mcp__unleashd_buddy__{tool}"));
+                    (canonical.unwrap_or_else(|| name.to_string()), input.unwrap_or(Value::Null))
+                });
                 let parts = json!([{ "t": "tool", "name": name, "input": input }]);
                 messages.push(DocMessage { role, at, completed_at: None, content: String::new(), parts_json: Some(parts.to_string()) });
             }
@@ -177,6 +191,52 @@ mod tests {
         let mut bytes = vec![tag, child.len().try_into().unwrap()];
         bytes.extend_from_slice(child);
         bytes
+    }
+
+    /// A length-delimited protobuf field with a varint length (calls are longer than 127 bytes).
+    fn delimited(tag: &[u8], child: &[u8]) -> Vec<u8> {
+        let mut bytes = tag.to_vec();
+        let mut length = child.len();
+        while length >= 128 {
+            bytes.push((length & 127) as u8 | 128);
+            length >>= 7;
+        }
+        bytes.push(length as u8);
+        bytes.extend_from_slice(child);
+        bytes
+    }
+
+    #[test]
+    fn an_antigravity_mcp_call_keeps_its_real_name() {
+        // The shape of a real agy 1.5.31 assistant step (2026-12-16): field 20 holds the step, whose
+        // field 7 is a call {1: id, 2: "call_mcp_tool", 3: JSON of ServerName/ToolName/Arguments}.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("neon.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps(idx, step_type, status, step_format, metadata, step_payload);
+                 CREATE TABLE trajectory_metadata_blob(id, data);",
+            )
+            .unwrap();
+        writer.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)", [field(58, b"file:///w")]).unwrap();
+        let insert = "INSERT INTO steps VALUES (?1, ?2, 3, 0, NULL, ?3)";
+        // Field 19 (the user step) and 20 (the assistant step) have two-byte tags.
+        let user = delimited(&[0x9a, 1], &delimited(&[0x12], b"call your tool"));
+        writer.execute(insert, rusqlite::params![0, 14, user]).unwrap();
+        let json = br#"{"Arguments":{"kind":"working"},"ServerName":"unleashd_buddy","ToolName":"doc_read"}"#;
+        let mut call = delimited(&[0x0a], b"call_1");
+        call.extend(delimited(&[0x12], b"call_mcp_tool"));
+        call.extend(delimited(&[0x1a], json));
+        let assistant = delimited(&[0xa2, 1], &delimited(&[0x3a], &call));
+        writer.execute(insert, rusqlite::params![1, 15, assistant]).unwrap();
+        let resolver = ProjectDirResolver::default();
+        let outcome = read_source(Format::Agy, &path, &resolver, None, None).unwrap();
+        let tool = outcome.messages.iter().find_map(|m| m.parts_json.as_deref()).expect("a tool part");
+        let part: Value = serde_json::from_str(tool).unwrap();
+        assert_eq!(part[0]["name"], "mcp__unleashd_buddy__doc_read", "{part}");
+        assert_eq!(part[0]["input"], json!({ "kind": "working" }));
     }
 
     #[test]

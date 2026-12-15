@@ -39,6 +39,7 @@ crates/unleashd-server/            → THE server: native Rust binary (axum), th
   src/conversations.rs             → Conversation: record + queue + runner + kind policy, config
                                      resolution, execution adoption at boot
   src/turns.rs                     → turn queue/runner (event fold), watchdog, deadlines
+  src/silence.rs                   → a silent provider: notice after 15 min, end only on idle-tree evidence
   src/ws.rs, events.rs             → WS command routing and row patches (protocol v3/v4)
   src/http_core.rs                 → REST routes, error journal, static client, upstream status
   src/auth.rs                      → shared-secret gate (policy, session cookie, pairing)
@@ -147,7 +148,7 @@ client/src/views/expedition/       → the owner's expedition view (/expeditions
   nothing sweeps runs at boot. Never make the lease the deadline's length again:
   with a 24 h lease, dead holders' runs stayed `running` for up to 9.5 h
   (2026-09-30). Never derive a deadline from the lease, either: that was the
-  09-10 incident. Guard: `crates/unleashd-server/tests/run_lease.rs` (real backends sharing one Buddies store: a dead holder's run ends `lease_expired` within the lease, a live one survives another backend's boot and a freeze longer than the lease). Not ported: the provider idle timer, which the Rust turn runner does not have.
+  09-10 incident. Guard: `crates/unleashd-server/tests/run_lease.rs` (real backends sharing one Buddies store: a dead holder's run ends `lease_expired` within the lease, a live one survives another backend's boot and a freeze longer than the lease). The Node provider idle timer is replaced, not ported: a silent turn is noticed after 15 min and ended only on idle-process-tree evidence (`docs/patterns.md#provider-silence`).
 
 - A new name must buy a new capability (global rule 3). On any surface a Buddy, a leader or the
   owner writes against (an expedition plan file, a tool's input, a config file), the writer

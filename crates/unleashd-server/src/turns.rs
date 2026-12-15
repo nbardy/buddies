@@ -8,6 +8,7 @@
 use crate::buddies_mcp::SealedRole;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
+use crate::silence;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -25,7 +26,7 @@ use unleashd_ingest::records::ProviderTurnUsage;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
     /// `Termination::as_str`: success | error | out_of_tokens | user_stop | max_runtime_timeout
-    /// | spawn_failed | process_exit.
+    /// | provider_idle_timeout | session_gone | spawn_failed | process_exit.
     pub reason: String,
     pub text: String,
     pub session_id: Option<String>,
@@ -37,6 +38,10 @@ pub struct TurnOutcome {
     /// The model the provider reported running; server-side only.
     #[serde(skip)]
     pub observed_model: Option<String>,
+    /// The provider session this turn tried to resume; server-side only. With `session_gone` it is
+    /// the one to clear.
+    #[serde(skip)]
+    pub resumed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +51,12 @@ pub enum Termination {
     OutOfTokens,
     UserStop,
     MaxRuntime,
+    /// A provider that wrote nothing for hours, with an idle process tree (`silence.rs`). Never
+    /// `UserStop`: the owner did not ask for it.
+    ProviderIdle,
+    /// The CLI said the stored session it was asked to resume does not exist (and the turn did
+    /// nothing else): the host starts a new one once (`conversations::execute`).
+    SessionGone,
     SpawnFailed,
     ProcessExit,
 }
@@ -58,6 +69,8 @@ impl Termination {
             Self::OutOfTokens => "out_of_tokens",
             Self::UserStop => "user_stop",
             Self::MaxRuntime => "max_runtime_timeout",
+            Self::ProviderIdle => "provider_idle_timeout",
+            Self::SessionGone => "session_gone",
             Self::SpawnFailed => "spawn_failed",
             Self::ProcessExit => "process_exit",
         }
@@ -68,8 +81,8 @@ impl Termination {
         match self {
             Self::Success => "success",
             Self::OutOfTokens => "out_of_tokens",
-            Self::UserStop | Self::MaxRuntime => "killed",
-            Self::Error | Self::SpawnFailed | Self::ProcessExit => "error",
+            Self::UserStop | Self::MaxRuntime | Self::ProviderIdle => "killed",
+            Self::Error | Self::SessionGone | Self::SpawnFailed | Self::ProcessExit => "error",
         }
     }
 
@@ -81,6 +94,8 @@ impl Termination {
             Self::OutOfTokens => ("failed", "out_of_tokens"),
             Self::UserStop => ("cancelled", "user_stop"),
             Self::MaxRuntime => ("failed", "max_runtime_timeout"),
+            Self::ProviderIdle => ("failed", "provider_idle_timeout"),
+            Self::SessionGone => ("failed", "provider_error"),
             Self::SpawnFailed => ("failed", "spawn_failed"),
             Self::ProcessExit => ("failed", "process_exit"),
         }
@@ -154,6 +169,10 @@ pub struct RunSeat {
 pub struct Access {
     pub bearer: Option<String>,
     pub run: Option<RunSeat>,
+    /// The prompt for a brand-new provider session, when `prompt` was written for a resumed one (a
+    /// Buddy turn sends only what changed since its session was briefed). Used once, if the CLI
+    /// rejects the stored session and the turn starts over (`conversations::execute`).
+    pub fresh_prompt: Option<String>,
 }
 
 /// What a journaled turn leaves for the next backend: its grant's role and its run. Written beside
@@ -339,8 +358,19 @@ pub enum CliEvent {
     Complete,
     Failed {
         message: String,
-        out_of_tokens: bool,
+        kind: FailKind,
     },
+}
+
+/// Why a provider turn failed, classified once where the stream is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    Other,
+    OutOfTokens,
+    /// The CLI rejected the session it was asked to resume because it has no such session. Only the
+    /// per-harness signals in `Fold::claude`, `agy` and `conclude` say this: a network or auth
+    /// error never does, so a transient failure never drops a conversation's history.
+    SessionGone,
 }
 
 /// The running fold of one turn's stdout.
@@ -360,7 +390,9 @@ pub struct Fold {
     /// Last write wins; it may go down on compaction (docs/turn-lifecycle.md#provider-usage).
     pub usage: Option<ProviderTurnUsage>,
     /// `None` = the stream never said how the turn ended.
-    pub completion: Option<Result<(), (String, bool)>>,
+    pub completion: Option<Result<(), (String, FailKind)>>,
+    /// Tool calls seen: a turn that ran any tool did something, so its session is never reset.
+    pub tools: usize,
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -371,10 +403,15 @@ fn failed(message: impl Into<String>) -> CliEvent {
     let message = message.into();
     let lower = message.to_lowercase();
     let out_of_tokens = lower.contains("prompt is too long") || lower.contains("context_length_exceeded");
-    CliEvent::Failed { message, out_of_tokens }
+    CliEvent::Failed { message, kind: if out_of_tokens { FailKind::OutOfTokens } else { FailKind::Other } }
 }
 
 impl Fold {
+    /// The turn did something a retry on a new session would repeat or contradict: it spoke or ran a tool.
+    pub fn produced(&self) -> bool {
+        !self.text.is_empty() || self.tools > 0
+    }
+
     pub fn new(harness: Harness) -> Self {
         Self {
             harness,
@@ -388,6 +425,7 @@ impl Fold {
             model: None,
             usage: None,
             completion: None,
+            tools: 0,
         }
     }
 
@@ -405,11 +443,11 @@ impl Fold {
             match event {
                 CliEvent::Session(id) => self.session_id = Some(id.clone()),
                 CliEvent::Text(t) => self.text.push_str(t),
-                CliEvent::Tool { .. } => {}
+                CliEvent::Tool { .. } => self.tools += 1,
                 CliEvent::Denied { tool } => self.denied.push(tool.clone()),
                 CliEvent::Complete => self.completion = Some(Ok(())),
-                CliEvent::Failed { message, out_of_tokens } => {
-                    self.completion = Some(Err((message.clone(), *out_of_tokens)));
+                CliEvent::Failed { message, kind } => {
+                    self.completion = Some(Err((message.clone(), *kind)));
                 }
             }
         }
@@ -445,9 +483,25 @@ impl Fold {
                 opencode(v, &mut out)
             }
             Harness::Pi => self.pi(v, &mut out),
-            Harness::Agy => agy(v, &mut out),
+            Harness::Agy => {
+                if s(v, "event") == Some("usage") {
+                    self.agy_usage(&v["usage"]);
+                }
+                agy(v, &mut out)
+            }
         }
         out
+    }
+
+    /// agy's own count for a prompt (the `session/prompt` result's `usage`, forwarded by the driver).
+    /// Cache is counted beside the input, not inside it, as for Claude: a real multi-request turn
+    /// reported `inputTokens` 18824 with `cachedReadTokens` 28710 (2026-12-16), which a subset cannot
+    /// be. The counts are the whole prompt's (every model request of its tool loop), so the context
+    /// meter over-reads a tool-heavy turn: what agy gives. No `usage` event, no usage: "not
+    /// reported", never a zero.
+    fn agy_usage(&mut self, usage: &Value) {
+        let n = |key: &str| usage.get(key).and_then(Value::as_u64);
+        self.note_usage(n("inputTokens"), n("outputTokens"), n("cachedReadTokens"), n("cachedWriteTokens"));
     }
 
     /// One request's usage (agent-cli `claudeUsageEvents` / pi `request` usage): the context is
@@ -525,7 +579,14 @@ impl Fold {
             // Claude 2.1.282 reports a 429 as subtype "success" with is_error true (parsers/claude.ts).
             Some("result") => {
                 if s(v, "subtype") != Some("success") || v["is_error"] == json!(true) {
-                    out.push(failed(s(v, "result").unwrap_or("Claude returned an error")));
+                    // `claude --resume <unknown>` ends `error_during_execution` with no `result` text, the
+                    // cause in `errors[0]` and `startup_failure_reason: resume_target_not_found` (probed on
+                    // claude 2.x, 2026-12-16): the one signal for a session the CLI does not have.
+                    let message = s(v, "result").or_else(|| v["errors"][0].as_str()).unwrap_or("Claude returned an error");
+                    out.push(match s(v, "startup_failure_reason") {
+                        Some("resume_target_not_found") => CliEvent::Failed { message: message.to_string(), kind: FailKind::SessionGone },
+                        _ => failed(message),
+                    });
                 } else {
                     out.push(CliEvent::Complete);
                 }
@@ -676,9 +737,11 @@ fn agy(v: &Value, out: &mut Vec<CliEvent>) {
         Some("permission_denied") => out.push(CliEvent::Denied { tool: s(v, "tool").unwrap_or("a tool").to_string() }),
         Some("result") => {
             let result = &v["result"];
-            out.push(match s(result, "status") {
-                Some("SUCCESS") => CliEvent::Complete,
-                _ => failed(s(result, "error").unwrap_or("Antigravity turn failed")),
+            let message = s(result, "error").unwrap_or("Antigravity turn failed");
+            out.push(match (s(result, "status"), result["sessionGone"] == json!(true)) {
+                (Some("SUCCESS"), _) => CliEvent::Complete,
+                (_, true) => CliEvent::Failed { message: message.to_string(), kind: FailKind::SessionGone },
+                _ => failed(message),
             });
         }
         _ => {}
@@ -712,6 +775,9 @@ struct Attempt<'a> {
     queue_message_id: Option<String>,
     created_at: String,
     stamps: Map<String, Value>,
+    /// The `lastActivity` the next snapshot carries (a silence notice, `silence.rs`); `None` is
+    /// plain lifecycle and clears a notice the client holds.
+    activity: Option<Value>,
 }
 
 impl<'a> Attempt<'a> {
@@ -723,6 +789,7 @@ impl<'a> Attempt<'a> {
             queue_message_id: queue_message_id.map(str::to_owned),
             created_at: now_iso(),
             stamps: Map::new(),
+            activity: None,
         }
     }
 
@@ -748,7 +815,9 @@ impl<'a> Attempt<'a> {
 
     fn record(&mut self, state: &str, cause: Option<&str>, session: Option<&str>) {
         let now = now_iso();
-        self.stamps.insert(state.to_string(), Value::String(now.clone()));
+        // A state's stamp is when it FIRST began: a silence notice records `running` again, and
+        // `startedAt` must not move with it.
+        self.stamps.entry(state.to_string()).or_insert_with(|| Value::String(now.clone()));
         let mut snapshot = json!({
             "attemptId": self.attempt_id,
             "conversationId": self.conversation_id,
@@ -769,6 +838,10 @@ impl<'a> Attempt<'a> {
             if let Some(value) = value {
                 snapshot[key] = Value::String(value.to_string());
             }
+        }
+        if let (Some(activity), None) = (&self.activity, cause) {
+            snapshot["lastActivityAt"] = Value::String(now.clone());
+            snapshot["lastActivity"] = activity.clone();
         }
         let event = attempt_event(&self.attempt_id, &self.conversation_id, state, cause, &now);
         append_attempt(&self.ctx.attempts, &snapshot, &event);
@@ -926,10 +999,23 @@ fn conclude(ended: Ended, fold: &Fold, program: &str, exit: &str, stderr_tail: &
     match ended {
         Ended::Deadline => (Termination::MaxRuntime, Some(format!("turn exceeded {} ms", budget.as_millis()))),
         Ended::Stopped => (Termination::UserStop, None),
+        Ended::Silent(silent) => (
+            Termination::ProviderIdle,
+            Some(format!(
+                "{program} wrote nothing for {} min, used no CPU and had no child process for {} min: ended as a hung provider (provider_idle_timeout)",
+                silent.as_secs() / 60,
+                crate::config::turn_silence_quiet_ms() / 60_000
+            )),
+        ),
         Ended::Exited => match fold.completion.clone() {
             Some(Ok(())) => (Termination::Success, None),
-            Some(Err((message, true))) => (Termination::OutOfTokens, Some(message)),
-            Some(Err((message, false))) => (Termination::Error, Some(message)),
+            Some(Err((message, FailKind::OutOfTokens))) => (Termination::OutOfTokens, Some(message)),
+            Some(Err((message, FailKind::SessionGone))) if !fold.produced() => (Termination::SessionGone, Some(message)),
+            Some(Err((message, FailKind::SessionGone | FailKind::Other))) => (Termination::Error, Some(message)),
+            // Codex prints this to stderr alone and exits (probed on codex-cli, 2026-12-16).
+            None if fold.harness == Harness::Codex && !fold.produced() && stderr_tail.contains("no rollout found for thread id") => {
+                (Termination::SessionGone, Some(stderr_tail.to_string()))
+            }
             None => (Termination::ProcessExit, Some(format!("{program} exited ({exit}) without completing: {stderr_tail}"))),
         },
     }
@@ -939,6 +1025,8 @@ enum Ended {
     Exited,
     Deadline,
     Stopped,
+    /// `silence::Watch` found strong evidence of a hung provider; the silence it measured.
+    Silent(Duration),
 }
 
 const STDERR_TAIL: usize = 4096;
@@ -1039,15 +1127,28 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             false => tokio::time::sleep(spec.max_runtime).await,
         }
     };
+    // Pattern: provider-silence (docs/patterns.md#provider-silence)
+    let pid = child.id();
+    let silence = async {
+        let (tuning, started) = (silence::Tuning::current(), std::time::SystemTime::now());
+        let mut look = Look::new(silence::Watch::new(tuning, spec.harness != Harness::Agy), &[&out_path, &err_path], started, pid);
+        loop {
+            tokio::time::sleep(tuning.poll).await;
+            if let Some(silent) = look.once(&mut attempt, &spec.conversation_id).await {
+                return silent;
+            }
+        }
+    };
     let lifecycle = async {
         let (ended, exited) = tokio::select! {
             status = child.wait() => (Ended::Exited, status.ok()),
             () = stopped => (Ended::Stopped, None),
             () = budget => (Ended::Deadline, None),
+            silent = silence => (Ended::Silent(silent), None),
         };
         let status = match ended {
             Ended::Exited => exited,
-            Ended::Deadline | Ended::Stopped => {
+            Ended::Deadline | Ended::Stopped | Ended::Silent(_) => {
                 let _ = child.start_kill();
                 tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(Result::ok)
             }
@@ -1094,6 +1195,76 @@ async fn tail_of(path: &Path) -> String {
     String::from_utf8_lossy(&all[start..]).trim().to_string()
 }
 
+/// One provider's silence, looked at from the outside: the newest write to its output files, and
+/// while it is quiet, its process tree (`silence::Watch` decides). Output files rather than the
+/// event fold: they are what an adopting backend also has, and any byte counts as speech.
+struct Look {
+    watch: silence::Watch,
+    files: Vec<PathBuf>,
+    started: std::time::SystemTime,
+    pid: Option<u32>,
+    began: std::time::Instant,
+    /// The error-journal entry is written once per turn.
+    journaled: bool,
+}
+
+impl Look {
+    fn new(watch: silence::Watch, files: &[&Path], started: std::time::SystemTime, pid: Option<u32>) -> Self {
+        Self {
+            watch,
+            files: files.iter().map(|f| f.to_path_buf()).collect(),
+            started,
+            pid,
+            began: std::time::Instant::now(),
+            journaled: false,
+        }
+    }
+
+    async fn silent_for(&self) -> Duration {
+        let mut last = self.started;
+        for file in &self.files {
+            if let Ok(modified) = tokio::fs::metadata(file).await.and_then(|m| m.modified()) {
+                last = last.max(modified);
+            }
+        }
+        std::time::SystemTime::now().duration_since(last).unwrap_or_default()
+    }
+
+    /// One look. `Some(silence)`: end the turn, the evidence is strong. A notice, or taking one
+    /// down, is shown on the attempt (the `running` snapshot's `lastActivity`) as a side effect.
+    async fn once(&mut self, attempt: &mut Attempt<'_>, conversation_id: &str) -> Option<Duration> {
+        let silent = self.silent_for().await;
+        let at = self.began.elapsed();
+        let tree = match (self.watch.wants_sample(silent, at), self.pid) {
+            (true, Some(pid)) => Some(silence::sample(pid).await),
+            (true, None) => Some(None),
+            (false, _) => None,
+        };
+        match self.watch.step(silent, at, tree) {
+            silence::Step::Nothing => {}
+            silence::Step::Notice { silent, first } => {
+                attempt.activity = Some(silence::notice_activity(silent));
+                attempt.record("running", None, None);
+                if first && !std::mem::replace(&mut self.journaled, true) {
+                    // One error-journal entry (`ErrorFeed` turns ERROR events into occurrences).
+                    tracing::error!(
+                        conversation = %conversation_id,
+                        attempt = %attempt.attempt_id,
+                        silent_minutes = silent.as_secs() / 60,
+                        "a provider turn has written no output; it is only noticed, and ended only if its process tree stays idle"
+                    );
+                }
+            }
+            silence::Step::Cleared => {
+                attempt.activity = None;
+                attempt.record("running", None, None);
+            }
+            silence::Step::End { silent } => return Some(silent),
+        }
+        None
+    }
+}
+
 /// A turn's journal, its two output files and its grant file.
 pub async fn remove_execution_files(dir: &Path, execution_id: &str) {
     for extension in ["json", "out", "err", "grant"] {
@@ -1128,13 +1299,15 @@ pub fn fail_unstarted(ctx: &TurnContext, conversation_id: &str, queue_message_id
 /// assistant message, so streamed text is kept).
 fn settle(attempt: &mut Attempt<'_>, termination: Termination, fold: Fold, error: Option<String>) -> TurnOutcome {
     let (state, cause) = termination.attempt();
+    attempt.activity = None;
     attempt.record(state, Some(cause), fold.session_id.as_deref());
     let (events, conversation_id) = (&attempt.ctx.events, attempt.conversation_id.clone());
     events.broadcast_frame(&ServerFrame::MessageComplete {
         conversation_id: conversation_id.clone(),
         reason: Some(termination.wire_reason().to_string()),
     });
-    if let Some(message) = &error {
+    // A reset session is not the owner's failure: `conversations::execute` says what it did instead.
+    if let (Some(message), false) = (&error, termination == Termination::SessionGone) {
         events.broadcast_frame(&ServerFrame::Message {
             conversation_id,
             role: "system".into(),
@@ -1148,6 +1321,7 @@ fn settle(attempt: &mut Attempt<'_>, termination: Termination, fold: Fold, error
         error,
         usage: fold.usage,
         observed_model: fold.model,
+        resumed: None,
     }
 }
 
@@ -1348,6 +1522,11 @@ pub async fn follow_adopted(
     // Replayed silently up to what was already there when this backend looked (see `pump`).
     let muted = tokio::fs::metadata(&out_path).await.map_or(0, |m| m.len());
     let overdue = || journal.deadline.is_some_and(|d| chrono::Utc::now() >= d);
+    // The attempt the dead backend opened: its silence notices and its end both land on it. A fresh
+    // watch: downtime alone never ends a live turn, so the quiet window starts when this backend looks.
+    let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
+    let started = journal.started.map_or_else(std::time::SystemTime::now, std::time::SystemTime::from);
+    let may_end = harness != Harness::Agy;
     let lifecycle = async {
         let pid = match (journal.pid, found) {
             (None, _) | (_, Found::Gone) => return Ended::Exited,
@@ -1356,9 +1535,17 @@ pub async fn follow_adopted(
             (Some(pid), Found::Ours | Found::Unverified) => pid,
         };
         let (mut stop, mut stopped, mut ended, mut told_at) = (stop, false, Ended::Exited, None::<std::time::Instant>);
+        let mut look = Look::new(silence::Watch::new(silence::Tuning::current(), may_end), &[&out_path, &err_path], started, Some(pid));
         loop {
             if process_gone(pid).await {
                 return ended;
+            }
+            if matches!(ended, Ended::Exited)
+                && let Some(silent) = look.once(&mut attempt, &journal.conversation_id).await
+            {
+                (ended, told_at) = (Ended::Silent(silent), Some(std::time::Instant::now()));
+                revoke();
+                signal_process(pid, "TERM").await;
             }
             if matches!(ended, Ended::Exited) && overdue() {
                 (ended, told_at) = (Ended::Deadline, Some(std::time::Instant::now()));
@@ -1392,7 +1579,6 @@ pub async fn follow_adopted(
         return Adopted::Lost;
     }
     let (termination, error) = conclude(ended, &fold, &journal.program, "unknown", &stderr_tail, journal.max_runtime);
-    let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
     Adopted::Ended(settle(&mut attempt, termination, fold, error))
 }
 
@@ -1528,7 +1714,8 @@ fn restricted(mut call: Invocation, spec: &TurnSpec, tools: &str) -> Invocation 
 /// chat; a one-shot's is deleted once it ends (a timeout included).
 async fn forget_agy_conversation(id: &str) {
     let clean = Command::new(crate::http_core::resolve_program(Harness::Agy.binary()))
-        .args(["conversations", "clean", "--yes", id])
+        .args(crate::agy_acp::CLEAN_CONVERSATION)
+        .arg(id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1637,6 +1824,54 @@ mod tests {
         }
     }
 
+    /// What each harness really printed for a stored session it does not have (probed 2026-12-16).
+    fn ended_as(harness: Harness, lines: &[&str], stderr: &str) -> Termination {
+        let mut fold = Fold::new(harness);
+        lines.iter().for_each(|line| drop(fold.line(line)));
+        conclude(Ended::Exited, &fold, "cli", "1", stderr, Duration::ZERO).0
+    }
+
+    #[test]
+    fn only_the_named_session_errors_reset_a_session() {
+        let claude_gone = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: x"],"startup_failure_reason":"resume_target_not_found"}"#;
+        assert_eq!(ended_as(Harness::Claude, &[claude_gone], ""), Termination::SessionGone);
+        // The same subtype for any other cause (a 429, a network error) keeps the session.
+        let claude_other = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["429 rate limited"]}"#;
+        assert_eq!(ended_as(Harness::Claude, &[claude_other], ""), Termination::Error);
+        let codex_stderr = "Error: thread/resume: thread/resume failed: no rollout found for thread id 0742 (code -32600)";
+        assert_eq!(ended_as(Harness::Codex, &[], codex_stderr), Termination::SessionGone);
+        assert_eq!(ended_as(Harness::Codex, &[], "Error: 401 Unauthorized"), Termination::ProcessExit);
+        let agy_gone = r#"{"event":"result","result":{"status":"ERROR","error":"Failed to read session 0000","sessionGone":true}}"#;
+        let agy_other = r#"{"event":"result","result":{"status":"ERROR","error":"agy acp exited during session/prompt"}}"#;
+        assert_eq!(ended_as(Harness::Agy, &[agy_gone], ""), Termination::SessionGone);
+        assert_eq!(ended_as(Harness::Agy, &[agy_other], ""), Termination::Error);
+        // A turn that already said or did something is never started over: that would repeat it.
+        let spoke = r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"partial"}}}"#;
+        assert_eq!(ended_as(Harness::Agy, &[spoke, agy_gone], ""), Termination::Error);
+    }
+
+    #[test]
+    fn a_hung_provider_ends_as_its_own_cause_never_a_stop() {
+        let fold = Fold::new(Harness::Claude);
+        let (termination, error) = conclude(Ended::Silent(Duration::from_secs(4 * 3600)), &fold, "claude", "?", "", Duration::ZERO);
+        assert_eq!((termination, termination.attempt()), (Termination::ProviderIdle, ("failed", "provider_idle_timeout")));
+        assert_eq!(termination.as_str(), "provider_idle_timeout");
+        assert!(error.is_some_and(|e| e.contains("240 min")));
+    }
+
+    #[test]
+    fn agy_reports_usage_from_its_prompt_result_and_otherwise_none() {
+        // The driver forwards `session/prompt`'s `usage` (agy 1.5.31, real turn 2026-12-16).
+        let usage = r#"{"event":"usage","usage":{"inputTokens":12129,"outputTokens":23,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":21,"totalTokens":12152}}"#;
+        let mut fold = Fold::new(Harness::Agy);
+        fold.line(usage);
+        let got = fold.usage.expect("usage");
+        assert_eq!((got.context_tokens, got.output_tokens, got.cached_input_tokens), (12129, 23, Some(0)));
+        let mut silent = Fold::new(Harness::Agy);
+        silent.line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#);
+        assert!(silent.usage.is_none(), "an agy that says nothing is not reported, never a zero");
+    }
+
     #[test]
     fn claude_argv_keeps_the_bearer_out_of_argv() {
         let call = invocation(&spec(Harness::Claude));
@@ -1727,7 +1962,7 @@ mod tests {
         let mut failed = Fold::new(Harness::Agy);
         failed.line("not json from an old print-mode turn");
         failed.line(r#"{"event":"result","result":{"status":"ERROR","error":"agy acp exited"}}"#);
-        assert_eq!((failed.text.as_str(), failed.completion), ("", Some(Err(("agy acp exited".into(), false)))));
+        assert_eq!((failed.text.as_str(), failed.completion), ("", Some(Err(("agy acp exited".into(), FailKind::Other)))));
     }
 
     #[test]
@@ -1756,7 +1991,7 @@ mod tests {
     fn claude_error_result_with_success_subtype_fails() {
         let mut fold = Fold::new(Harness::Claude);
         fold.line(r#"{"type":"result","subtype":"success","is_error":true,"result":"429 limit"}"#);
-        assert_eq!(fold.completion, Some(Err(("429 limit".into(), false))));
+        assert_eq!(fold.completion, Some(Err(("429 limit".into(), FailKind::Other))));
     }
 
     #[test]

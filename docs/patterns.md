@@ -187,6 +187,7 @@ release moves every Buddy and worker on its next turn with no migration. An owne
 into its conversations as `{mode:'explicit', modelId, exact: true}`. Chats run their model as named.
 The UI shows what runs: `buddyModelLabel` ("GPT-6.3 Astra (auto-latest Astra)", "… (pinned)").
 A provider default must be its family's newest, or the picker lists the old one beside it.
+A run records what actually ran beside its pick (`run.ran`, `Store::record_run_ran`, written by the runner just before the spawn from `conversations::ran_config`): the pick (`run.config` or the profile) is never rewritten, and `WorkersStarted` shows "Ran <model> <effort>" under it. Guard: crate `a_run_records_what_ran_beside_its_pick`.
 Incident: gpt-6.3-astra shipped 2026-12-15 and 36 Buddies pinned to gpt-6.2-astra stayed there
 until the owner re-pinned them by hand. Guards: `crates/unleashd-server/tests/model_family.rs`
 (profile rolls, exact pin stays, worker pick rolls with effort fallback),
@@ -442,8 +443,30 @@ the lease while the other backend stays up and its live run survives that backen
 its lease; a live turn keeps its run across a SIGSTOP of its backend longer than the lease), plus crate tests
 `an_expired_lease_ends_its_run_like_a_failed_settle`, `a_renewed_lease_outlives_its_first_term` and
 `a_held_run_is_renewed_by_the_gate_before_it_can_expire`. The Node test's fourth case, the provider idle timer
-(`provider_idle_timeout`), has no Rust counterpart: `turns.rs` has no idle clock, so a silent hung provider is
-ended only by its deadline (a background run has none).
+(`provider_idle_timeout`), has a Rust counterpart since 2026-12-16 that is NOT a silence timer: see
+[provider-silence](#provider-silence).
+
+## provider-silence
+**Smell:** a turn whose provider has written nothing for an hour looks exactly like a hung one and like a
+persistent-effort think or a long build. A watchdog that kills on silence ends legitimate work (the Node idle
+timer's 60 minutes was a guess); no watchdog leaves a hung CLI holding its seat, its run and its lease for the
+whole 24 h deadline, with the owner seeing "Running" and nothing else.
+**Pattern:** two thresholds and an evidence rule, never silence alone. After `TURN_SILENCE_NOTICE_MS` (15 min)
+of no output the running attempt shows "No output for N min" (`lastActivity` of kind `silence`, rendered by
+`turn-diagnostics.ts`) and ONE error-journal entry is written. The turn is ended only after
+`TURN_SILENCE_END_MS` (3 h) of silence AND `TURN_SILENCE_QUIET_MS` (30 min) of an idle process tree: no child
+process and no CPU use (2 s tolerance) at every look. The end is its own termination,
+`provider_idle_timeout`, never `user_stop`. A Codex turn waiting on a build or on `agent-build` has that child,
+so it is never ended however long it waits. Gemini (agy) is only ever noticed: its driver always has the `agy`
+child. Output is the newest write to the turn's `.out`/`.err` files, so an adopting backend measures the same
+silence; its quiet window starts when it looks, so downtime alone never ends a live turn.
+**Here:** `silence.rs` (`Watch::step` is pure and unit-tested; `sample` reads the process table with an async
+`ps`), `turns.rs` `Look` (called from `run_turn`'s lifecycle and `follow_adopted`'s poll), `config.rs`
+`turn_silence_*_ms` (test knobs `UNLEASHD_TURN_SILENCE_*_MS`).
+Guards: `silence.rs` tests, `crates/unleashd-server/tests/silence.rs` (real backend, fake CLIs: an idle tree is
+noticed then ended as `provider_idle_timeout`; a tree with a child is noticed and never ended).
+Not done: a process-GROUP kill (the turn's own follow-up `fix/turn-process-group`); evidence is the CLI's
+descendants, which is why nothing with a child is ended.
 
 ## execution-adoption
 **Smell:** a turn that outlives its backend is kept alive but loses what made it a Buddy turn: its tools, its
