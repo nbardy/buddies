@@ -113,6 +113,8 @@ export function viewOfState(s: PersistedState, reserved = 0): ExpeditionView {
   return {
     id: s.id,
     workspaceId: s.workspaceId,
+    at: s.at,
+    repo: s.repo,
     managerId: s.contract.leader.startsWith('buddy:') ? s.contract.leader.slice(6) : '',
     goal: s.contract.goal,
     budget: s.contract.budget,

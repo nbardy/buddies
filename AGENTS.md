@@ -43,6 +43,8 @@ crates/unleashd-server/            → THE server: native Rust binary (axum), th
   src/http_core.rs                 → REST routes, error journal, static client, upstream status
   src/auth.rs                      → shared-secret gate (policy, session cookie, pairing)
   src/catalog.rs                   → provider catalog (models from the generated catalog)
+  src/expedition.rs                → the bridge to bin/expedition.mjs (Buddy tool and owner routes
+                                     share it) + owner REST /api/expeditions (list, one, answer)
   src/buddies_*.rs                 → Buddy server over the crate: routes, mcp (one HTTP
                                      endpoint), runner, channels, mentions, policy
 server/src/expedition/             → the remaining TypeScript server code: the expedition host
@@ -64,8 +66,9 @@ client/src/atoms/*                 → jotai atoms, derived views, WS actions
 client/src/components/{Sidebar,Chat,ConversationConfigPicker}.tsx → main desktop UI
 client/src/mobile/*                → mobile view tree (second shell, same core)
 client/src/atoms/ui.ts             → device-local UI prefs + NEW-badge seen indexes
-shared/src/expedition.ts           → proposal and view types (no client view or owner route
-                                     since the Rust cutover; the shared mutations were removed)
+shared/src/expedition.ts           → proposal and view types, ExpeditionRow (the owner route's row)
+client/src/views/expedition/       → the owner's expedition view (/expeditions/:id, both trees),
+                                     linked from the workspace Activity panel
 ```
 
 ## Hard rules (each records an incident; break one only by changing it here, with the reason)

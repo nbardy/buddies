@@ -269,23 +269,20 @@ async function discoverConversation(baseUrl, token) {
 }
 
 /**
- * Expeditions to shoot: the live one that
- * shows the most (waiting on the owner first, then running), a finished one, and a step transcript. Each opens in the
- * workspace it was launched in. A backend without the route (404: older code) has none.
+ * Expeditions to shoot: the live one that shows the most (waiting on the owner first, then
+ * running); finished runs leave the Activity panel. Each opens from its chip in the workspace Activity panel.
+ * A backend without the route (404: older code) has none.
  */
 async function discoverExpeditions(api) {
-  const rows = await api('/api/buddies/expeditions').catch((error) => {
+  const rows = await api('/api/expeditions').catch((error) => {
     if (/HTTP 404/.test(error.message)) return [];
     throw error;
   });
-  const placed = rows;
   const pick = (row) => (row ? { id: row.id, workspaceId: row.workspaceId } : null);
-  const live = placed.filter((row) => !['met', 'stopped'].includes(row.status));
-  const withSteps = placed.find((row) => row.steps.some((step) => step.conversationId));
+  const done = (row) => ['met', 'stopped'].includes(row.status);
+  const live = rows.filter((row) => !done(row));
   return {
     expeditionLive: pick(live.find((row) => row.questions.length) ?? live[0]),
-    expeditionFinished: pick(placed.find((row) => ['met', 'stopped'].includes(row.status))),
-    expeditionWithSteps: pick(withSteps),
   };
 }
 
@@ -552,9 +549,13 @@ export function buildScreens(found, focus) {
   const thread = found.threadRootId && `${channels}?${channel}&thread=${enc(found.threadRootId)}`;
   const noThread = noChannel ?? (thread ? null : 'no thread with replies in this channel');
   const noFocus = noThread ?? (focus ? null : 'needs --focus <text in a thread post>');
-  /** One expedition, in the Channels pane of its own workspace. */
-  const expeditionPath = (k) =>
-    k && `/buddies/workspaces/${enc(k.workspaceId)}/channels?expedition=${enc(k.id)}`;
+  /** An expedition's modal, opened from its chip in the Activity panel of its workspace. */
+  const expeditionViews = (k) =>
+    k &&
+    onBoth(
+      `/buddies/workspaces/${enc(k.workspaceId)}`,
+      clickThen('.expedition-toggle', '.expedition-overlay')
+    );
 
   return [
     // ── Conversations ──
@@ -757,28 +758,9 @@ export function buildScreens(found, focus) {
     { name: 'landing', missing: null, views: onBoth(`${channels}?view=home`) },
     {
       name: 'expedition',
-      missing: found.expeditionLive ? null : 'no unfinished expedition with a workspace',
+      missing: found.expeditionLive ? null : 'no unfinished expedition',
       settleMs: 1000,
-      views: onBoth(expeditionPath(found.expeditionLive)),
-    },
-    {
-      name: 'expedition-finished',
-      missing: found.expeditionFinished ? null : 'no finished expedition with a workspace',
-      settleMs: 1000,
-      views: onBoth(expeditionPath(found.expeditionFinished)),
-    },
-    {
-      name: 'expedition-step',
-      missing: found.expeditionWithSteps ? null : 'no expedition with a step conversation',
-      views: onBoth(
-        `${expeditionPath(found.expeditionWithSteps)}&tab=attempts`,
-        prep(`
-          const link = document.querySelector('.expedition-step a[href*="&conversation="]');
-          if (!link) return 'SKIP';
-          link.click();
-          await tick(1000);
-          return has('[aria-label="Step transcript"]');`)
-      ),
+      views: expeditionViews(found.expeditionLive),
     },
     {
       name: 'landing-mentions',

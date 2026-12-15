@@ -1,3 +1,4 @@
+import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { Link, useParams } from 'react-router-dom';
 import { listField, rowFamily } from '../../atoms/conversations';
@@ -5,6 +6,8 @@ import { useBuddyOverview } from '../../hooks/useBuddyData';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
+import { ExpeditionStarted } from './ExpeditionStarted';
+import { expeditionsResource } from './expedition-data';
 import { activeBuddies, findWorkspace } from './roster';
 import type { Run, RunInput, RunStatus } from './types';
 import { initials } from './ui-contract';
@@ -15,6 +18,7 @@ import './BuddyWorkspaceActivity.css';
 
 const NO_CONVERSATION_ID = '__workspace_run_without_conversation__';
 const NO_RUNS: readonly Run[] = [];
+const NO_EXPEDITIONS: readonly ExpeditionRow[] = [];
 
 export function liveRunsUrl(workspaceId: string): string {
   return `/api/buddies/runs?liveInWorkspace=${encodeURIComponent(workspaceId)}`;
@@ -58,6 +62,41 @@ function RunRow({ run, available }: { run: Run; available: boolean }) {
     </Link>
   ) : (
     <div className="buddy-workspace-job">{body}</div>
+  );
+}
+
+/**
+ * The workspace's expeditions still in play: running, waiting on the owner, or held. A standalone
+ * run has no workspace ('local'); it belongs to the workspace whose folder holds its repo.
+ */
+const inWorkspace = (row: ExpeditionRow, workspaceId: string, rootPath?: string) =>
+  row.workspaceId === workspaceId ||
+  (row.workspaceId === 'local' &&
+    !!rootPath &&
+    !!row.repo &&
+    (row.repo === rootPath || row.repo.startsWith(`${rootPath}/`)));
+
+function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPath?: string }) {
+  const expeditions = usePolledFetch(expeditionsResource(), 10_000);
+  if (expeditions.kind === 'failed')
+    return (
+      <p className="buddy-workspace-state ui-card ui-muted">
+        Expeditions: {expeditions.error.message}
+      </p>
+    );
+  const live = (expeditions.data ?? NO_EXPEDITIONS).filter(
+    (row) =>
+      inWorkspace(row, workspaceId, rootPath) && !['done', 'stopped'].includes(expeditionState(row))
+  );
+  if (!live.length) return null;
+  return (
+    <section className="buddy-workspace-member ui-card" aria-label="Expeditions">
+      <div className="buddy-workspace-jobs">
+        {live.map((row) => (
+          <ExpeditionStarted key={row.id} id={row.id} />
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -115,6 +154,7 @@ export function BuddyWorkspaceActivity() {
           </button>
         </div>
       )}
+      <ExpeditionRows workspaceId={workspaceId} rootPath={workspace?.rootPath} />
       {workspace && (
         <section className="buddy-workspace-members" aria-label="Buddies and live runs">
           {activeBuddies(workspace).map((member) => {

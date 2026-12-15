@@ -18,6 +18,7 @@ pub mod context_meter;
 pub mod conversations;
 pub mod error;
 pub mod error_journal;
+pub mod expedition;
 pub mod etag;
 pub mod events;
 pub mod http_core;
@@ -174,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ws::router())
         .merge(conversations::router())
         .merge(buddies_routes::router())
+        .merge(expedition::router())
         .merge(palettes::router())
         .merge(upstream::router())
         .merge(http_core::router(state.config.client_dist.clone()))

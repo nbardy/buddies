@@ -44,6 +44,8 @@ export type ExpeditionDiscussion = { channelId: string; rootId: string };
 export type ExpeditionView = {
   id: string;
   workspaceId: string;
+  at: number;
+  repo: string;
   managerId: string;
   status: 'running' | 'held' | 'met' | 'stopped';
   goal: string;
@@ -56,3 +58,50 @@ export type ExpeditionView = {
   discussion?: ExpeditionDiscussion;
   reason?: string;
 };
+
+/** One row of `GET /api/expeditions`: the host's view plus what the server knows around it. */
+export const ExpeditionRow = z.object({
+  id: z.string(),
+  workspaceId: z.string(),
+  at: z.number(),
+  /** The git checkout the plan runs in; a run with no recorded workspace belongs to the one holding it. */
+  repo: z.string().optional(),
+  managerId: z.string(),
+  status: z.enum(['running', 'held', 'met', 'stopped']),
+  goal: z.string(),
+  budget: z.object({ usd: z.number(), hours: z.number() }),
+  spend: z.number(),
+  reserved: z.number(),
+  reason: z.string().optional(),
+  steps: z.array(
+    z.object({
+      key: z.string(),
+      who: z.string(),
+      state: z.string(),
+      cost: z.number(),
+      attempt: z.number().optional(),
+      why: z.string().optional(),
+      conversationId: z.string().optional(),
+      commit: z.string().optional(),
+    })
+  ),
+  questions: z.array(
+    z.object({ key: z.string(), question: z.string(), kind: z.enum(['text', 'confirm']) })
+  ),
+  /** When the run's state last changed (ms). */
+  updatedAt: z.number().optional(),
+  workspaceName: z.string().optional(),
+  managerName: z.string().optional(),
+});
+export type ExpeditionRow = z.infer<typeof ExpeditionRow>;
+
+/** What the owner sees: a running run with a question open is waiting on the owner. */
+export type ExpeditionState = 'running' | 'waiting' | 'held' | 'done' | 'stopped';
+export const expeditionState = (
+  row: Pick<ExpeditionRow, 'status' | 'questions'>
+): ExpeditionState =>
+  row.status === 'met'
+    ? 'done'
+    : row.status === 'running' && row.questions.length > 0
+      ? 'waiting'
+      : row.status;

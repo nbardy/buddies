@@ -144,13 +144,19 @@ export async function startServer({ root, binary = DEFAULT_BINARY, clientDist, r
   const home = path.join(root, 'home');
   const checkout = path.join(root, 'checkout');
   for (const dir of [home, checkout]) fs.mkdirSync(dir, { recursive: true });
+  // The expedition routes run `node bin/expedition.mjs`; PATH holds node and nothing else (no
+  // agent CLIs), so node alone is linked into a bin dir of the root.
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.rmSync(path.join(bin, 'node'), { force: true });
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
   const port = await freePort();
   const token = randomBytes(24).toString('hex');
   const logFile = path.join(root, 'server.log');
   const log = fs.openSync(logFile, 'a');
 
   const env = {
-    PATH: '/usr/bin:/bin',
+    PATH: `${bin}:/usr/bin:/bin`,
     HOME: home,
     TMPDIR: os.tmpdir(),
     UNLEASHD_DATA_DIR: path.join(root, 'agent-viewer'),

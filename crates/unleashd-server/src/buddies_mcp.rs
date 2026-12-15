@@ -14,6 +14,7 @@
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 
 use crate::error::{ApiError, ApiResult};
+use crate::expedition::{self, unavailable};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
 use axum::Router;
@@ -26,8 +27,6 @@ use serde::de::{DeserializeOwned, Deserializer};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -531,7 +530,7 @@ fn worker_config(worker: Option<RunConfig>) -> ApiResult<Option<RunConfig>> {
 
 // Fix-guard: slim tool views (`tasks get` was 60-95k chars). Guard: buddies-v2 "slim read surface".
 const PREVIEW_CHARS: usize = 300;
-const ERROR_CHARS: usize = 500;
+pub(crate) const ERROR_CHARS: usize = 500;
 const EVIDENCE_MAX_ENTRIES: usize = 32;
 const EVIDENCE_MAX_CHARS: usize = 500;
 const TAIL_MAX: usize = 20;
@@ -540,7 +539,7 @@ const TAIL_ARGS_CHARS: usize = 200;
 const TAIL_ROWS_PER_ENTRY: usize = 4; // an assistant turn is text then a row per tool call
 const PREVIEW_KEYS: &str = "id channelId author rootId replyToId taskId purpose request createdAt";
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -1415,78 +1414,6 @@ enum ExpeditionAction {
     },
 }
 
-// A call that answers at once (list/status/abort/stop) gets this long; continue/rewrite host the
-// run until it settles, so they are answered after a short grace and left running.
-const EXPEDITION_CLI_TIMEOUT: Duration = Duration::from_secs(60);
-const EXPEDITION_HOST_GRACE: Duration = Duration::from_secs(5);
-
-fn unavailable(message: impl Into<String>) -> ApiError {
-    ApiError::Conflict { code: "unavailable".into(), message: message.into() }
-}
-
-/// `bin/expedition.mjs` of this install: `UNLEASHD_CHECKOUT_ROOT`, the crate's checkout, then the
-/// working directory and its ancestors.
-fn expedition_cli() -> ApiResult<PathBuf> {
-    let mut roots: Vec<PathBuf> = std::env::var_os("UNLEASHD_CHECKOUT_ROOT").map(PathBuf::from).into_iter().collect();
-    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.extend(cwd.ancestors().map(Path::to_path_buf));
-    }
-    roots
-        .into_iter()
-        .map(|root| root.join("bin/expedition.mjs"))
-        .find(|cli| cli.is_file())
-        .ok_or_else(|| unavailable("bin/expedition.mjs is absent: this install has no expedition host"))
-}
-
-/// The CLI's run folder for `id` (its `runHome()`: `EXPEDITION_HOME` or `~/.expedition/runs`).
-fn expedition_folder(id: &str) -> ApiResult<PathBuf> {
-    let home = match std::env::var_os("EXPEDITION_HOME") {
-        Some(home) => PathBuf::from(home),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| unavailable("HOME is unset"))?).join(".expedition/runs"),
-    };
-    Ok(home.join(id))
-}
-
-fn json_or_text(output: &str) -> Value {
-    serde_json::from_str(output.trim()).unwrap_or_else(|_| json!({ "output": clip(output.trim(), ERROR_CHARS) }))
-}
-
-/// One CLI call that answers at once. `Err(text)` is the CLI's failure, which the TS tool
-/// returned as `{issues}`.
-async fn expedition_call(args: &[&str]) -> ApiResult<Result<Value, String>> {
-    let mut command = tokio::process::Command::new("node");
-    command.arg(expedition_cli()?).args(args).arg("--json").stdin(Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(EXPEDITION_CLI_TIMEOUT, command.output())
-        .await
-        .map_err(|_| ApiError::Internal(format!("expedition {} timed out", args[0])))??;
-    if out.status.success() {
-        return Ok(Ok(json_or_text(&String::from_utf8_lossy(&out.stdout))));
-    }
-    Ok(Err(clip(String::from_utf8_lossy(&out.stderr).trim(), ERROR_CHARS)))
-}
-
-/// A CLI call that hosts the run (continue, rewrite): a fast failure is reported; one still up
-/// after the grace keeps running as the run's host, its output in `log`.
-async fn expedition_host(id: &str, args: &[&str]) -> ApiResult<Value> {
-    let log = std::env::temp_dir().join(format!("expedition-{id}-{}-{}.log", args[0], uuid::Uuid::new_v4().simple()));
-    let file = std::fs::File::create(&log)?;
-    let mut child = tokio::process::Command::new("node")
-        .arg(expedition_cli()?)
-        .args(args)
-        .arg("--json")
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file)
-        .spawn()?;
-    let Ok(status) = tokio::time::timeout(EXPEDITION_HOST_GRACE, child.wait()).await else {
-        return Ok(json!({ "id": id, "running": true, "pid": child.id(), "log": log }));
-    };
-    let output = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&log);
-    Ok(if status?.success() { json_or_text(&output) } else { json!({ "issues": [clip(output.trim(), ERROR_CHARS)] }) })
-}
-
 async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> ApiResult<Value> {
     let issues = |message: String| Ok(json!({ "issues": [message] }));
     // Fix-guard: proposing type-loads a TS workflow and posts the owner's Launch card; there is no
@@ -1494,7 +1421,7 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
     if let ExpeditionAction::Propose { .. } = a.action {
         return Err(unavailable("propose needs the TypeScript expedition host; this backend cannot check a workflow file"));
     }
-    let here = match expedition_call(&["status"]).await? {
+    let here = match expedition::call(&["status"]).await? {
         Ok(Value::Array(rows)) => rows.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect::<Vec<_>>(),
         Ok(other) => return Err(ApiError::Internal(format!("expedition status returned {other}"))),
         Err(error) => return Err(ApiError::Internal(error)),
@@ -1524,18 +1451,18 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
         return Err(ApiError::Forbidden(format!("expeditions are disabled on this backend: {why}")));
     }
     let answered = match a.action {
-        ExpeditionAction::Abort { key, why, .. } => expedition_call(&["abort", &id, &key, "--why", &why]).await?,
-        ExpeditionAction::Stop { why, .. } => expedition_call(&["stop", &id, "--why", &why]).await?,
+        ExpeditionAction::Abort { key, why, .. } => expedition::call(&["abort", &id, &key, "--why", &why]).await?,
+        ExpeditionAction::Stop { why, .. } => expedition::call(&["stop", &id, "--why", &why]).await?,
         // `run --id` with no plan boots the run and continues it when held.
-        ExpeditionAction::Continue { .. } => return expedition_host(&id, &["run", "--id", &id]).await,
+        ExpeditionAction::Continue { .. } => return expedition::host(&id, &["run", "--id", &id]).await,
         ExpeditionAction::Rewrite { why, .. } => {
             // The CLI copies its argument over plan.expedition.ts: hand it a snapshot, never the
             // file itself (a copy onto itself can truncate it).
-            let plan = expedition_folder(&id)?.join("plan.expedition.ts");
+            let plan = expedition::folder(&id)?.join("plan.expedition.ts");
             let snapshot = std::env::temp_dir().join(format!("expedition-{id}-{}.ts", uuid::Uuid::new_v4().simple()));
             std::fs::copy(&plan, &snapshot).map_err(|e| bad(format!("cannot read {}: {e}", plan.display())))?;
             let snapshot = snapshot.to_string_lossy().into_owned();
-            return expedition_host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await;
+            return expedition::host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await;
         }
         ExpeditionAction::List | ExpeditionAction::Status { .. } | ExpeditionAction::Propose { .. } => unreachable!("answered above"),
     };

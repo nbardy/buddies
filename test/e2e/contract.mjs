@@ -93,6 +93,24 @@ const ROUTES = [
     use: 'buddies/UpstreamUpdatePrompt.tsx',
     zod: S.UpstreamStatusSchema,
   },
+  // expeditions
+  {
+    m: 'GET',
+    p: '/api/expeditions',
+    use: 'components/buddies/expedition-data.ts',
+    zod: z.array(S.ExpeditionRow),
+  },
+  {
+    m: 'GET',
+    p: '/api/expeditions/:expeditionId',
+    use: 'components/buddies/expedition-data.ts',
+    zod: S.ExpeditionRow,
+  },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/answer',
+    use: 'components/buddies/expedition-data.ts',
+  },
   // conversations
   {
     m: 'GET',
@@ -443,6 +461,7 @@ async function discoverIds(ids) {
     ids.taskId ??= w?.tasks?.[0];
     ids.buddyId ??= m.buddies?.[0];
     ids.conversationId ??= m.conversations?.[0];
+    ids.expeditionId ??= m.expeditions?.[0];
   }
   const overview = (await call('GET', '/api/buddies/overview')).json;
   const roster = Array.isArray(overview)

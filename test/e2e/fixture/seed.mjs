@@ -371,6 +371,43 @@ function codexChats(home, cwd) {
   return chats;
 }
 
+/**
+ * Two expedition run folders in the host's default home (<home>/.expedition/runs): one waiting on
+ * the owner's `x.ask`, one done. Only `state.json` is read by `expedition status`; nothing runs.
+ */
+function expeditions(home, workspace, buddyId, conversationId) {
+  const run = (id, goal, status, steps, questions) => {
+    const state = {
+      id,
+      workspaceId: workspace.id,
+      contract: { goal, leader: `buddy:${buddyId}`, budget: { usd: 5, hours: 2 } },
+      repo: workspace.rootPath,
+      base: 'seed',
+      baseLine: 'seed',
+      at: Date.parse('2026-12-14T09:00:00.000Z'),
+      versions: [1],
+      status,
+      spend: 1.25,
+      steps,
+      questions,
+      answers: {},
+    };
+    write(path.join(home, '.expedition/runs', id, 'state.json'), JSON.stringify(state));
+  };
+  const step = (key, state, extra = {}) => ({
+    [key]: { sid: key, key, hash: key, who: 'claude:opus', state, cost: 0.5, attempt: 1, ...extra },
+  });
+  run(
+    'seed-waiting',
+    'Port the importer and ask which schema to keep',
+    'running',
+    { ...step('survey', 'passed', { conversationId }), ...step('port', 'running') },
+    { schema: { key: 'schema', question: 'Keep the v2 schema or migrate to v3?', kind: 'text' } }
+  );
+  run('seed-done', 'Audit the release notes', 'met', step('audit', 'passed'), {});
+  return ['seed-waiting', 'seed-done'];
+}
+
 /** Seeds `root` and returns the manifest (also written to <root>/manifest.json). */
 export async function seed(rootArg, { binary } = {}) {
   const root = path.resolve(rootArg);
@@ -396,8 +433,10 @@ export async function seed(rootArg, { binary } = {}) {
       ids: [chat.id],
     };
   }
+  const expeditionIds = expeditions(home, buddies.workspaces[0], buddies.buddies[0], chats[0].id);
   const manifest = {
     root,
+    expeditions: expeditionIds,
     workspaces: buddies.workspaces,
     buddies: buddies.buddies,
     conversations: chats.map((c) => c.id),

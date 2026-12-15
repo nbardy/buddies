@@ -31,6 +31,14 @@ expedition stop <id> [--keep-worktrees]
 
 Reflection lives **outside** the engine (or inline inside `run()`): any model, Buddy, or script can poll `expedition status <id> --json` and issue `expedition abort` or `expedition rewrite`.
 
+## Owner view
+
+`GET /api/expeditions` (list), `GET /api/expeditions/:id` and `POST /api/expeditions/:id/answer {key, value}`
+(`crates/unleashd-server/src/expedition.rs`) read the same `expedition status` the Buddy tool reads and answer
+through the same `expedition answer`. The client shows a run at `/expeditions/:id` and lists unfinished
+runs in the workspace Activity panel. A standalone run has workspace `local`; the panel places it in the
+workspace whose folder holds its repo.
+
 ## Verification
 
 - `pnpm test:server expedition-call expedition`

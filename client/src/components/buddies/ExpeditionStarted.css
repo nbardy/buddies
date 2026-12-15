@@ -1,0 +1,54 @@
+.expedition-header {
+  justify-content: space-between;
+}
+
+.expedition-toggle > .ui-truncate {
+  max-width: 40ch;
+}
+
+.expedition-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  font-size: var(--fs-2);
+}
+
+.expedition-state--waiting {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.expedition-note,
+.expedition-question {
+  margin: 0;
+  padding: var(--sp-6);
+}
+
+.expedition-question,
+.expedition-actions {
+  gap: var(--sp-4);
+}
+
+.expedition-answer-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.expedition-step {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(0, 1fr) auto;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-6);
+  color: inherit;
+  text-decoration: none;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+[data-device='mobile'] .expedition-step {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+[data-device='mobile'] .expedition-step-who {
+  display: none;
+}

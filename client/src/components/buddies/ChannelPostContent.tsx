@@ -21,6 +21,8 @@ import {
   wholePostIn,
 } from './channel-data';
 import { EmojiPicker } from './EmojiPicker';
+import { ExpeditionStarted } from './ExpeditionStarted';
+import { expeditionOfPost } from './expedition-data';
 import { ReplyRetry } from './HarnessPicker';
 import { ReplyStatus } from './ReplyStatus';
 import type { ClippedPost, ThreadPage } from './types';
@@ -204,6 +206,8 @@ function PostBody(props: {
   initiallyExpanded: boolean;
 }) {
   const { post, directory } = props;
+  const expeditionId = expeditionOfPost(post);
+  if (expeditionId) return <ExpeditionStarted id={expeditionId} />;
   if (post.workerParentRunId)
     return (
       <WorkersStarted
