@@ -243,6 +243,34 @@ fn working_appends_and_evicts_oldest_entries() {
     assert_eq!(r.doc.content, "# Now\n- a\n- b\n- c\n\nA paragraph.");
 }
 
+// 2026-12-16 review: every turn leaves a receipt, so a Buddy with 200 turns since its last refine
+// lost the watermark when only the newest 200 were searched, and re-refined all it ever evicted.
+#[test]
+fn the_refine_watermark_outlives_any_number_of_turn_receipts() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let ic = buddy("ic");
+    let workspace_id = s.get_buddy("ic").unwrap().workspace_id;
+    let mut receipt = |n: usize, payload: &str| {
+        let input = EventInput {
+            workspace_id: workspace_id.clone(),
+            op: "memory_review".into(),
+            payload: payload.into(),
+            key: Some(format!("r{n}")),
+            buddy_id: Some("ic".into()),
+            task_id: None,
+        };
+        s.append_event(&ic, input).unwrap();
+    };
+    receipt(0, r#"{"status":"complete","consumedThrough":7}"#);
+    for n in 1..=201 {
+        receipt(n, r#"{"status":"complete"}"#);
+    }
+    receipt(202, r#"{"status":"failed"}"#);
+    let found = s.latest_consuming_receipt("ic", "memory_review").unwrap().expect("the watermark");
+    assert!(found.payload.contains("\"consumedThrough\":7"), "{}", found.payload);
+}
+
 #[test]
 fn entries_are_bullets_with_nested_lines_paragraphs_and_headed_blocks() {
     use unleashd_buddies::docs::{entries, join_entries};

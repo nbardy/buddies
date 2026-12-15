@@ -247,7 +247,8 @@ impl Store {
             if let Some(claim) = placeholder(content) {
                 return Err(CoreError::DocPlaceholder(claim));
             }
-            let added = entries(content);
+            // An indented first line would read as a continuation of the entry before it.
+            let added = entries(content.trim_start());
             if added.is_empty() {
                 return Err(CoreError::Invalid("nothing to append: write at least one bullet or paragraph".into()));
             }
@@ -291,7 +292,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT r.revision, r.provenance FROM doc_revision r JOIN doc d ON d.id = r.doc_id
              WHERE d.buddy_id = ?1 AND d.kind = 'working' AND d.scope_kind = 'buddy' AND r.revision > ?2
-               AND coalesce(json_extract(r.provenance, '$.append.evicted'), '[]') != '[]'
+               AND CASE WHEN json_valid(r.provenance) THEN coalesce(json_extract(r.provenance, '$.append.evicted'), '[]') != '[]' END
              ORDER BY r.revision",
         )?;
         let rows: Vec<(i64, String)> = collect(stmt.query_map(params![buddy_id, after], |r| Ok((r.get(0)?, r.get(1)?)))?)?;

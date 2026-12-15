@@ -174,7 +174,10 @@ fn memory_curation_cases() {
     assert!(stores.read_marker("mcp.overreach").contains("[denied] post"), "{}", stores.read_marker("mcp.overreach"));
 
     // 4. overcap: a long_term over 4,000 characters is refused, and says where detail goes.
-    let (buddy, _) = case.refine("overcap");
+    let (buddy, receipt) = case.refine("overcap");
+    // Nothing was saved, so it is not complete and consumes no evicted entries.
+    assert_eq!(receipt["status"], "failed", "{receipt}");
+    assert!(receipt.get("consumedThrough").is_none() && receipt["attempts"][0]["error"].as_str().unwrap().contains("write refused"), "{receipt}");
     let reply = stores.read_marker("mcp.overcap");
     assert!(reply.contains("[doc_too_large]") && reply.contains("agent_notes"), "{reply}");
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
@@ -187,7 +190,8 @@ fn memory_curation_cases() {
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
 
     // 6. placeholder: a write claiming text it does not contain is refused.
-    let (buddy, _) = case.refine("placeholder");
+    let (buddy, receipt) = case.refine("placeholder");
+    assert_eq!(receipt["status"], "failed", "{receipt}");
     assert!(stores.read_marker("mcp.placeholder").contains("[doc_placeholder]"), "{}", stores.read_marker("mcp.placeholder"));
     assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
 }

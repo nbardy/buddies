@@ -119,6 +119,20 @@ impl Store {
         collect(self.conn.prepare_cached(&sql)?.query_map(params![buddy_id, op, limit], event_row)?)
     }
 
+    // Fix-guard (2026-12-16 review): the watermark was searched in the newest 200 receipts, so 200
+    // turn reviews after a refine lost it and every eviction ever made was refined again. Guard:
+    // `the_refine_watermark_outlives_any_number_of_turn_receipts`.
+    /// The Buddy's newest complete receipt (event `op`) that consumed evicted working entries.
+    pub fn latest_consuming_receipt(&self, buddy_id: &str, op: &str) -> Result<Option<Event>> {
+        let sql = format!(
+            "SELECT {EVENT_COLS} FROM event WHERE buddy_id = ?1 AND op = ?2
+               AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.status') = 'complete'
+                        AND json_extract(payload, '$.consumedThrough') IS NOT NULL END
+             ORDER BY seq DESC LIMIT 1"
+        );
+        Ok(self.conn.prepare_cached(&sql)?.query_row(params![buddy_id, op], event_row).optional()?)
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let mut stmt = self
             .conn

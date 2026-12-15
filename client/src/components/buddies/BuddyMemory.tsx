@@ -589,7 +589,7 @@ function RefineDetail({ review }: { review: MemoryReview }) {
           </strong>
           {items.length > 0 && (
             <ul>
-              {items.map((item) => (
+              {[...new Set(items)].map((item) => (
                 <li key={item}>{item}</li>
               ))}
             </ul>

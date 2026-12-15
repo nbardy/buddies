@@ -187,13 +187,17 @@ is a FIFO and is not counted a breach). It reads long_term and the evicted entri
 workspace's newest agent_notes files and `git log --all`, promotes only what is durable
 (decisions, owner preferences and directions, lessons, facts with pointers), merges duplicates,
 corrects stale facts, replaces evidence with one-line pointers to files that exist, and may
-discard finished or transient entries. Its own long_term write wakes no refine. Soul is never
-touched, by the refine or any model here.
+discard finished or transient entries. Its own long_term write wakes no refine. After a complete
+refine and its pause the server looks once more, so entries evicted while it ran do not wait for
+another write. If a refine ends above 80%, size wakes the next one only when long_term has grown
+past what it left. Soul is never touched, by the refine or any model here.
 
 *The one server check.* A long_term write by a refine that lacks an open `OWNER:` line (one that
 was in the previous long_term or in the evicted batch and has no `OWNER (answered ...)` line
 repeating its question) is refused as `owner_line_dropped`, with the reason, so the model retries;
-a refine that ends without it is a failed rung, so the next model runs on the same batch.
+a refine that ends without it is a failed rung, so the next model runs on the same batch. A refine
+whose last long_term write was refused for any reason (the cap, a placeholder, a conflict) is a
+failed rung too: it never consumes evicted entries it did not save.
 Guard: `crates/unleashd-server/tests/memory_fifo.rs`.
 
 *After a turn.* The review runs as before (owner turns always; schedules never; other turns only

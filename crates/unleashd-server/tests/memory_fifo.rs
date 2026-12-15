@@ -10,7 +10,8 @@
 //! and its key is replayed once); the turn reviewer reads and writes nothing; the refine does what
 //! `$FAKE_DIR/agy.refine` says (`owner`: first writes a long_term without the OWNER line, which is
 //! refused, then one with it; `fail`: reads nothing, so every rung fails; `big`: writes 3,500
-//! characters, over the size trigger).
+//! characters, over the size trigger; `slow`: the Buddy evicts five more entries while the first
+//! refine runs, each side waiting for the other through files).
 
 mod common;
 
@@ -48,6 +49,11 @@ while IFS= read -r line; do
         append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
         for i in 2 3 4 5 6 7 8; do append "- entry $i $pad" fill-$i; done
         append "- OWNER: should we ship the v2 engine?\\n  - entry 1 $pad" fill-1
+        if [ "$refine_case" = slow ]; then
+          until [ -s "$FAKE_DIR/agy.prompts.refine" ]; do sleep 0.1; done
+          for i in 9 10 11 12 13; do append "- entry $i $pad" fill-$i; done
+          touch "$FAKE_DIR/agy.filled"
+        fi
       elif [ "$kind" = review ] || [ "$refine_case" != fail ]; then
         mcp doc_read '{"kind":"working"}'
         mcp doc_read '{"kind":"long_term"}'; rev=$(rev_of)
@@ -56,6 +62,9 @@ while IFS= read -r line; do
             owner)
               long_term '- Decision (owner, 2026-12-16): engine v2 ships first; detail agent_notes/engine.md' "$rev" a
               long_term '- OWNER: should we ship the v2 engine?\n- Decision (owner, 2026-12-16): engine v2 ships first; detail agent_notes/engine.md' "$rev" b ;;
+            slow)
+              until [ -f "$FAKE_DIR/agy.filled" ]; do sleep 0.1; done
+              long_term '- OWNER: should we ship the v2 engine?' "$rev" s ;;
             big) long_term "$(printf 'y%.0s' $(seq 1 3500))" "$rev" big ;;
           esac
         fi
@@ -238,6 +247,26 @@ fn evicted_entries_wait_through_a_failed_refine_and_a_restart() {
     assert!(w.doc(&buddy, "long_term")["content"].as_str().unwrap().contains(OWNER_LINE));
 }
 
+// 2026-12-16 review: a write during a refine starts nothing, and nothing looked again after it.
+#[test]
+fn entries_evicted_during_a_refine_wake_the_next_one() {
+    let stores = stores_with_agy();
+    let backend = start(&stores);
+    let workspace = create_workspace(&backend, &stores, "during");
+    let w = World { stores: &stores, backend: &backend };
+    w.refine_case("slow");
+    let buddy = w.gemini_buddy(&workspace, "during");
+    w.wake(&workspace, &buddy);
+    let complete = || w.reviews(&buddy, "refine").into_iter().filter(|r| r["status"] == "complete").collect::<Vec<_>>();
+    // Thirteen appends and no write after them: the second refine comes from the first one's look.
+    let refines = eventually("a second refine", Duration::from_secs(90), complete, |r| r.len() >= 2);
+    assert_eq!(w.doc(&buddy, "working")["revision"], 13);
+    assert!(refines[1]["consumedThrough"].as_i64().unwrap() <= 8, "the first read only what was evicted before it: {refines:?}");
+    assert_eq!(refines[0]["consumedThrough"], 13, "the second consumed the rest: {refines:?}");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(complete().len(), 2, "and then nothing is due");
+}
+
 #[test]
 fn a_refines_own_write_wakes_no_refine_even_over_the_size_trigger() {
     let stores = stores_with_agy();
@@ -254,9 +283,14 @@ fn a_refines_own_write_wakes_no_refine_even_over_the_size_trigger() {
     assert_eq!(status, 202, "{started}");
     let refine = w.refine(&buddy, "complete");
     assert_eq!((refine["trigger"].as_str(), refine["characters"]["longTerm"]["after"].as_i64()), (Some("owner"), Some(3_500)), "{refine}");
-    // Left at 3,500 (over the size trigger) its own write woke nothing, and the pause is 0 here, so
-    // nothing but the refine's own write could have started another.
+    // Left at 3,500 (over the size trigger) its own write woke nothing, and neither does a later
+    // working write: long_term has not grown since. The pause is 0 here, so nothing hides a loop.
+    w.put(&buddy, "working", "- a later entry", 0, "later");
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(w.reviews(&buddy, "refine").len(), 1, "{:?}", w.reviews(&buddy, "refine"));
     assert_eq!(w.prompts("refine"), 1);
+    // Growth past what the refine left is due again.
+    let revision = w.doc(&buddy, "long_term")["revision"].as_i64().unwrap();
+    w.put(&buddy, "long_term", &"z".repeat(3_900), revision, "grown");
+    eventually("a size refine", Duration::from_secs(90), || w.reviews(&buddy, "refine"), |r| r.iter().any(|v| v["trigger"] == "size"));
 }

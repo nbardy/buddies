@@ -97,6 +97,9 @@ pub struct ReviewerUsage {
     pub read_working: AtomicBool,
     pub read_long_term: AtomicBool,
     pub writes: AtomicU32,
+    /// Its last doc_write of the doc it owns was refused (over the cap, a placeholder, a conflict,
+    /// a dropped owner question), so what it meant to save was not saved.
+    pub write_refused: AtomicBool,
     /// Calls outside the grant: another tool, another Buddy's doc, soul or a shared doc.
     pub refused: AtomicU32,
     /// Tools the reviewer's read-only agy session asked for and the driver refused (written once,
@@ -1244,7 +1247,10 @@ async fn reviewer_call(
             },
         },
         "doc_write" => match parse::<DocWriteArgs>(args) {
-            Err(error) => Err(error),
+            Err(error) => {
+                usage.write_refused.store(true, Ordering::SeqCst);
+                Err(error)
+            }
             Ok(mut write) => match memory(own(&write.doc)) {
                 None => return refuse(format!("doc_write of {}", write.doc.kind.as_str())),
                 // The other memory doc is the other half's: told why, not a breach of the grant.
@@ -1255,6 +1261,7 @@ async fn reviewer_call(
                     });
                 }
                 Some(kind) => {
+                    usage.write_refused.store(true, Ordering::SeqCst); // until this write lands
                     // The refine's one server-checked rule: an open owner question survives it.
                     if let ReviewMode::Refine { owner_lines } = mode {
                         let lost = policy::lost_owner_lines(owner_lines, &write.content);
@@ -1276,6 +1283,7 @@ async fn reviewer_call(
                     // The refine's own long_term write never wakes another refine.
                     let written = doc_write(state, &seat, write, kind == DocKind::Working).await;
                     if written.is_ok() {
+                        usage.write_refused.store(false, Ordering::SeqCst);
                         usage.writes.fetch_add(1, Ordering::SeqCst);
                         state.notify_buddies_changed();
                     }

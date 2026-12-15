@@ -10,7 +10,8 @@
 //!
 //! A refine (the one model-curated half) runs per Buddy, never two at once, debounced, when
 //! long_term passes 80% of its cap or the pending evicted entries pass `EVICTED_TRIGGER`
-//! characters, or when the owner asks. Its own write wakes nothing.
+//! characters, or when the owner asks. Its own write wakes nothing; a complete refine looks once more
+//! after its pause, for what was evicted while it ran.
 //!
 //! A review is complete only when its reviewer read both memory docs through its own grant and
 //! answered (`verdict`). The CLI exiting 0 proves nothing: a Codex reviewer refused its MCP tools
@@ -287,14 +288,27 @@ fn start(state: &AppState, buddy_id: &str, workspace_id: &str, why: RefineWhy) -
             Ok(_slot) => Some(review(&state, &job).await),
             Err(_) => None,
         };
-        let ok = receipt.as_ref().is_some_and(|r| r.status == Status::Complete);
-        if let Some(receipt) = &receipt {
-            record(&state, receipt).await;
-        }
+        // An unrecorded refine consumed nothing, so it counts as failed (or it would look, and run, forever).
+        let ok = match &receipt {
+            Some(receipt) => record(&state, receipt).await && receipt.status == Status::Complete,
+            None => false,
+        };
         // Receipt first, then free the Buddy: the next look at the pending set sees what this consumed.
-        let mut up = upkeep();
-        up.active.remove(&job.buddy_id);
-        up.quiet_until.insert(job.buddy_id.clone(), Instant::now() + quiet_after(ok));
+        let until = Instant::now() + quiet_after(ok);
+        {
+            let mut up = upkeep();
+            up.active.remove(&job.buddy_id);
+            up.quiet_until.insert(job.buddy_id.clone(), until);
+        }
+        // Fix-guard (2026-12-16 review): writes during a refine or its pause start nothing, so
+        // entries evicted then (or past EVICTED_PROMPT_MAX) waited for a later write that might
+        // never come. Look once more. No loop: a complete refine always moves the watermark past
+        // what it read, and Size needs growth (`due`). A failed one waits for a write or a boot.
+        // Guard: `entries_evicted_during_a_refine_wake_the_next_one`.
+        if ok {
+            tokio::time::sleep_until(until.into()).await;
+            look(&state, &job.buddy_id, &job.workspace_id);
+        }
     });
     Some(review_id)
 }
@@ -315,26 +329,41 @@ pub fn written(state: &AppState, doc: &Doc) {
     if !relevant || !state.config.execution_enabled {
         return;
     }
-    let (state, buddy_id, workspace_id) = (state.clone(), doc.buddy_id.clone(), doc.workspace_id.clone());
+    look(state, &doc.buddy_id, &doc.workspace_id);
+}
+
+/// `consider` in the background.
+fn look(state: &AppState, buddy_id: &str, workspace_id: &str) {
+    let (state, buddy_id, workspace_id) = (state.clone(), buddy_id.to_string(), workspace_id.to_string());
     tokio::spawn(async move { consider(&state, &buddy_id, &workspace_id).await });
+}
+
+// Fix-guard (2026-12-16 review): a refine that ended above 80% (its model kept the text) was due
+// again on every later working write, one model run per pause, forever. Size now needs long_term to
+// have grown past what the last complete refine left. Guard:
+// `a_refines_own_write_wakes_no_refine_even_over_the_size_trigger`.
+/// Which trigger holds, if any.
+fn due(long_term: usize, pending: &Pending) -> Option<RefineWhy> {
+    let evicted: usize = pending.evicted.iter().map(|e| e.entry.chars().count()).sum();
+    if long_term > LONG_TERM_TRIGGER.max(pending.settled) {
+        Some(RefineWhy::Size)
+    } else if evicted > EVICTED_TRIGGER {
+        Some(RefineWhy::Evicted)
+    } else {
+        None
+    }
 }
 
 /// Start a refine for the Buddy if a trigger holds.
 async fn consider(state: &AppState, buddy_id: &str, workspace_id: &str) {
     let (b, w) = (buddy_id.to_string(), workspace_id.to_string());
-    let due = state
+    let why = state
         .buddies_read(move |s| {
             let Ok(now) = read_buddy_state(s, &b, &w)? else { return Ok(None) };
-            let (_, evicted) = pending(s, &b)?;
-            let pending_chars: usize = evicted.iter().map(|e| e.entry.chars().count()).sum();
-            Ok(match (chars(now.long_term.as_ref()) > LONG_TERM_TRIGGER, pending_chars > EVICTED_TRIGGER) {
-                (true, _) => Some(RefineWhy::Size),
-                (false, true) => Some(RefineWhy::Evicted),
-                (false, false) => None,
-            })
+            Ok(due(chars(now.long_term.as_ref()), &pending(s, &b)?))
         })
         .await;
-    match due {
+    match why {
         Ok(Some(why)) => {
             start(state, buddy_id, workspace_id, why);
         }
@@ -369,17 +398,26 @@ pub fn resume(state: AppState) {
     });
 }
 
-/// The working revision up to which evicted entries were consumed by a complete refine, and the
-/// entries evicted after it, oldest first. Read from the receipts and the revision history.
-fn pending(s: &Store, buddy_id: &str) -> Result<(i64, Vec<Evicted>), CoreError> {
-    let consumed = s
-        .list_buddy_events(buddy_id, RECEIPT_OP, 200)?
-        .iter()
-        .filter_map(|e| serde_json::from_str::<Value>(&e.payload).ok())
-        .find_map(|r| (r["status"] == "complete").then(|| r["consumedThrough"].as_i64()).flatten())
-        .unwrap_or(0);
+/// What the last complete refine left, and what has been evicted since.
+struct Pending {
+    /// The working revision up to which evicted entries were consumed.
+    consumed: i64,
+    /// long_term's characters when that refine ended.
+    settled: usize,
+    /// Entries evicted after `consumed`, oldest first.
+    evicted: Vec<Evicted>,
+}
+
+/// Read from the receipts and the revision history.
+fn pending(s: &Store, buddy_id: &str) -> Result<Pending, CoreError> {
+    let last: Value = match s.latest_consuming_receipt(buddy_id, RECEIPT_OP)? {
+        Some(event) => serde_json::from_str(&event.payload)?,
+        None => Value::Null,
+    };
+    let consumed = last["consumedThrough"].as_i64().unwrap_or(0);
+    let settled = last["characters"]["longTerm"]["after"].as_u64().unwrap_or(0) as usize;
     let evicted = s.working_evictions(&Actor::Buddy { id: buddy_id.to_string() }, buddy_id, consumed)?;
-    Ok((consumed, evicted))
+    Ok(Pending { consumed, settled, evicted })
 }
 
 fn chars(doc: Option<&Doc>) -> usize {
@@ -480,7 +518,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         Subject::Turn { .. } => (None, Vec::new()),
         Subject::Refine { .. } => {
             let buddy_id = job.buddy_id.clone();
-            let (consumed, evicted) = match state.buddies_read(move |s| pending(s, &buddy_id)).await {
+            let Pending { consumed, evicted, .. } = match state.buddies_read(move |s| pending(s, &buddy_id)).await {
                 Ok(read) => read,
                 Err(error) => return skip(receipt, format!("the pending evicted entries are unreadable: {error}")),
             };
@@ -500,7 +538,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             notes: &notes,
             commits: &commits,
             evicted: &batch.entries,
-            aim: (*why != RefineWhy::Evicted).then_some(REFINE_AIM),
+            aim: (*why != RefineWhy::Evicted || chars(before.long_term.as_ref()) > LONG_TERM_TRIGGER).then_some(REFINE_AIM),
         },
         (Subject::Refine { .. }, None) => return skip(receipt, "a refine without its batch".into()),
     };
@@ -550,6 +588,12 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         .map_err(|e| e.to_string());
         state.grants.revoke(&grant.token);
         let mut judged = verdict(answer.as_deref().map_err(Clone::clone), &usage);
+        // Fix-guard (2026-12-16 review): a refine whose write was refused (over the cap, a
+        // conflict) and that then reported anyway was complete, and its receipt consumed evicted
+        // entries that had landed nowhere. Guard: memory_curation.rs `overcap` and `placeholder`.
+        if judged.is_ok() && matches!(job.subject, Subject::Refine { .. }) && usage.write_refused.load(Ordering::SeqCst) {
+            judged = Err("ended with its long_term write refused, so nothing it promoted was saved".into());
+        }
         // A refine whose long_term ended without an open owner question did not finish, whether
         // its write was refused or it wrote nothing: the next rung runs on the same batch.
         if judged.is_ok() && !owner_lines.is_empty() {
@@ -633,8 +677,8 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
     receipt
 }
 
-/// Append the receipt and log it. A review whose every rung failed is an error-journal entry.
-async fn record(state: &AppState, receipt: &Receipt) {
+/// Append the receipt and log it; whether it was stored. A review whose every rung failed is an error-journal entry.
+async fn record(state: &AppState, receipt: &Receipt) -> bool {
     let payload = serde_json::to_string(receipt).unwrap_or_else(|_| "{}".into());
     match receipt.status {
         Status::Complete => tracing::info!(
@@ -658,8 +702,12 @@ async fn record(state: &AppState, receipt: &Receipt) {
         task_id: None,
     };
     let actor = Actor::Buddy { id: receipt.buddy_id.clone() };
-    if let Err(error) = state.buddies_write(move |s| s.append_event(&actor, input)).await {
-        tracing::warn!(review = %receipt.id, %error, "[memory-review] receipt failed");
+    match state.buddies_write(move |s| s.append_event(&actor, input)).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(review = %receipt.id, %error, "[memory-review] receipt failed");
+            false
+        }
     }
 }
 
