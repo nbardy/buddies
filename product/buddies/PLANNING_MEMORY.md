@@ -24,8 +24,9 @@ For team setup and assignment, start with the [operator guide](TEAM_OPERATOR_GUI
 | Legacy owner defaults and file notes | `@nbardy/buddies/src/store.js` |
 | Document resources, note/recall tools and owner routes | `server/src/buddies/operations.ts`, `routes.ts`, `mcp-server.ts` |
 | Full dense-memory snapshot and derived recent activity | `server/src/buddies/integration.ts` |
-| Independent review after completed Buddy turns; owner refine pass; receipts; liveness alarm | `crates/unleashd-server/src/buddies_memory.rs` (prompt and ladder: `buddies_policy.rs`) |
-| Reviewer grant: doc_read/doc_write on its own working and long-term memory, 32 calls | `buddies_mcp.rs` `TurnGrantRole::Reviewer` |
+| Independent review after completed Buddy turns; long-term refine (automatic and the owner's); receipts; liveness alarm | `crates/unleashd-server/src/buddies_memory.rs` (prompt and ladder: `buddies_policy.rs`) |
+| Reviewer grant: doc_read of its Buddy's memory; doc_write of working (turn review) or long_term (refine) by `ReviewMode`; 32 calls | `buddies_mcp.rs` `TurnGrantRole::Reviewer` |
+| Working memory as a FIFO: append, whole-entry eviction in the write's transaction, the evicted set kept on the revision | `crates/unleashd-buddies/src/docs.rs` `append_working`, `working_evictions` |
 | Caps and placeholder rejection at write time | `crates/unleashd-buddies/src/docs.rs` `check_content` |
 | Scope selection, shared loading/saving, editors, notes and recall | `BuddyMemoryWorkspace` + `BuddyMemoryPanel` in both shells |
 
@@ -35,8 +36,8 @@ There is one authority for each fact:
 | Layer | Holds | Access |
 |---|---|---|
 | Soul | Owner-directed identity, style and role | Owner UI or direct chat writes; injected |
-| Long-term memory | Confirmed durable operating knowledge | Buddy or reviewer rewrites; injected |
-| Working memory | Hypotheses, fragile context, pending learning | Buddy or reviewer rewrites; injected |
+| Long-term memory | Confirmed durable operating knowledge | Refined and compressed by the reviewer ladder from what working evicts; the Buddy or the owner may replace it; injected |
+| Working memory | Recent entries, newest wins | A plain FIFO: Buddy and reviewer append, the server evicts the oldest; the owner may replace it; injected |
 | Workspace `agent_notes/` | Detailed evidence, decisions, attempts | Append only; searched on demand |
 | Project/todo store | Ownership, status, blockers, next actions | Canonical work operations |
 | Audit events | What the Buddy recently did | Derived briefing projection |
@@ -125,11 +126,12 @@ ledger; ordinary learning and additions to published briefs create no second
 authority state. See the [repair evidence](IMPLEMENTATION_RESOURCE_REPAIR_2026-09-12.md).
 
 Working and long-term caps are 2,000 and 4,000 characters, enforced by the crate at write
-time (`doc_too_large`, which tells the writer to move detail into agent_notes). A doc written
+time (`doc_too_large`, which tells the writer to move detail into agent_notes; for working, one
+appended entry over the cap, since an append otherwise evicts to fit). A doc written
 before the caps stays readable, and the briefing shows its first 2,000/4,000 characters with a
-note that it is over; its next write must fit. A write that claims to keep text it does not
+note that it is over; a long_term replace, or the next working append, must fit. A write that claims to keep text it does not
 contain ("prior content preserved verbatim", "rest unchanged") is refused as `doc_placeholder`:
-doc_write replaces the whole doc. The rest of this paragraph is the Node-era contract. Note bodies are limited
+a replace drops what it leaves out, and an append never keeps earlier text outside itself. The rest of this paragraph is the Node-era contract. Note bodies are limited
 to 16,000 UTF-8 bytes; the server and package share the same exported limit. All
 bounds are write-time rejections. No successful update silently trims content.
 The common scoped resource boundary applies the note-body bound to document
@@ -153,35 +155,75 @@ content in the current documents and note format.
 
 ## Independent memory review
 
-**Current (Rust, 2026-12-15).** After a settled Buddy turn that owes one (owner turns always;
-schedules never; other turns only if they posted), `buddies_memory.rs` runs the reviewer ladder
-`MEMORY_REVIEW_MODELS`: Gemini 4 Neon through agy (effort low), then Codex `gpt-6-luna` (low),
-then Claude `sonnet`. Each rung gets its own `TurnGrantRole::Reviewer` grant: doc_read and
-doc_write on that Buddy's working and long-term memory only (plus doc_read of its soul, for
-context), at most 32 calls; any other call is refused and counted. Its doc_write keys are scoped to
-the review and rung, so a key a model reuses on every review never replays an earlier write. A rung counts only if it read both docs, stayed inside its grant and
-answered; otherwise the next rung runs, so a reviewer refused its tools is a visible failure,
-never a silent "complete". The agy rung runs a read-only ACP session (`--sandbox`, only its own
-MCP server and reads approved; the server deletes the session's agy conversation afterwards); the Codex rung
-approves its own MCP server (`default_tools_approval_mode="approve"`), restricted to a read-only
-sandbox.
+**Current (Rust, 2026-12-16): working is a FIFO, long-term is refined.** The owner's decision, in
+their words: "working memory is like just FIFO and long term memory is the one that gets refined
+and compressed". There is one model-curated half.
 
-The owner's **refine pass** (`POST /api/buddies/memory/refine` with `{buddyId}` or
-`{workspaceId}`, the Buddy page's "Refine memory" button) runs the same ladder in refine mode over
-the current docs plus the workspace's newest agent_notes files and `git log --all`, and rewrites
-each doc compactly under the caps. Every earlier revision stays in the doc's history.
+*Working memory (no model).* A Buddy's or reviewer's `doc_write` of kind working APPENDS its
+content as the newest entries; no `baseRevision` (an append cannot conflict) and the idempotency
+key makes a replay append once. An entry is a top-level bullet with its nested lines, or a
+paragraph; a heading travels with the entry below it (`docs.rs` `entries`). In the same transaction
+the crate evicts whole entries from the oldest end until the doc fits 2,000 characters, so the
+newest entries win when two disagree (the tool description and the briefing each say both facts in
+one sentence). One entry longer than the cap is refused as `doc_too_large`. The owner's Memory tab
+still replaces the whole doc (cap 2,000, as before), and the FIFO rule applies to the next append.
+Existing docs are read as they are: no migration. A doc written over its cap before this shows its
+first 2,000 characters in the briefing and is trimmed by its next append.
 
-Every review leaves a receipt (event op `memory_review`): mode, status, model, revisions written,
-characters before and after, each rung's calls and error, and the reviewer's report.
-`GET /api/buddies/{buddyId}/memory-reviews` lists them. A review whose every rung failed is an
-error-journal entry, and an hourly check journals `[memory] Buddy turns completed in the last
-24 h, but no memory review completed and no memory doc was written` when that holds.
+*What was evicted is kept.* The evicted entries are stored on the new revision
+(`doc_revision.provenance`, `{"append":{"evicted":[...]}}`), beside the revision history that
+already holds the text, so there is no extra table. The pending set is every eviction after the
+`consumedThrough` of the latest complete refine receipt (`buddies_memory::pending`); a crash
+between eviction and refine loses nothing, and boot looks again (`buddies_memory::resume`).
 
-The prompt (`MEMORY_RULES`, `MEMORY_REVIEW_INSTRUCTIONS`, `MEMORY_REFINE_INSTRUCTIONS`): working
-memory is current state, not a log; long-term holds durable decisions, verified facts and
-pointers; long results become one-line pointers; branch, commit and deploy claims are checked with
-git first; numbers keep their source; superseded facts are deleted; check-ins go to posts. Its
-regression cases are `crates/unleashd-server/tests/memory_curation.rs`.
+*Long-term memory (the refine).* One refine per Buddy, never two at once, debounced (2 minutes
+after a refine, 30 after one that failed; `UNLEASHD_MEMORY_REFINE_QUIET_MS` scales both, tests set
+0). It wakes on a write (`buddies_memory::written`) when long_term passes 80% of 4,000 characters
+(it then aims at 50%) or the pending evicted entries pass 1,000 characters, and when the owner asks
+(`POST /api/buddies/memory/refine`, the Buddy page's "Refine memory"). The reviewer ladder runs it
+(Gemini 4 Neon first, then Codex `gpt-6-luna`, then Claude `sonnet`) with a narrow grant
+(`ReviewMode::Refine`: doc_read, and doc_write of long_term only; a working write is told working
+is a FIFO and is not counted a breach). It reads long_term and the evicted entries plus the
+workspace's newest agent_notes files and `git log --all`, promotes only what is durable
+(decisions, owner preferences and directions, lessons, facts with pointers), merges duplicates,
+corrects stale facts, replaces evidence with one-line pointers to files that exist, and may
+discard finished or transient entries. Its own long_term write wakes no refine. Soul is never
+touched, by the refine or any model here.
+
+*The one server check.* A long_term write by a refine that lacks an open `OWNER:` line (one that
+was in the previous long_term or in the evicted batch and has no `OWNER (answered ...)` line
+repeating its question) is refused as `owner_line_dropped`, with the reason, so the model retries;
+a refine that ends without it is a failed rung, so the next model runs on the same batch.
+Guard: `crates/unleashd-server/tests/memory_fifo.rs`.
+
+*After a turn.* The review runs as before (owner turns always; schedules never; other turns only
+if they posted) with `ReviewMode::Turn`: it may append to working only what the turn left out, and
+no longer rewrites working or touches long_term. Lasting facts reach long_term by being evicted
+and refined.
+
+*The ladder and grant, unchanged.* Each rung gets its own grant, at most 32 calls; any call
+outside the grant is refused and counted. Its doc_write keys are scoped to the review and rung, so a
+key a model reuses on every review never replays an earlier write. A rung counts only if it read
+both docs, stayed inside its grant and answered; otherwise the next rung runs, so a reviewer refused
+its tools is a visible failure, never a silent "complete". The agy rung runs a read-only ACP
+session (`--sandbox`, only its own MCP server and reads approved; the server deletes the session's
+agy conversation afterwards); the Codex rung approves its own MCP server
+(`default_tools_approval_mode="approve"`), restricted to a read-only sandbox.
+
+*Receipts.* Every review leaves a receipt (event op `memory_review`): mode (`turn` | `refine`),
+trigger (`owner` | `size` | `evicted`), status, model, revisions written, characters before and
+after, the working entries evicted (by a turn review's appends, or the batch a refine read), a
+refine's own `PROMOTED:` and `DISCARDED:` report lines, `consumedThrough`, each rung's calls and
+error, and the report. `GET /api/buddies/{buddyId}/memory-reviews` lists them and the Memory tab
+shows the last refine's lists. A review whose every rung failed is an error-journal entry, and an
+hourly check journals `[memory] Buddy turns completed in the last 24 h, but no memory review
+completed and no memory doc was written` when that holds.
+
+The prompt (`MEMORY_RULES`, `MEMORY_REVIEW_INSTRUCTIONS`, `MEMORY_REFINE_INSTRUCTIONS`): long-term
+holds durable decisions, verified facts and pointers; long results become one-line pointers to
+files that exist; branch, commit and deploy claims are checked with git first; numbers keep their
+source; superseded facts are replaced; check-ins go to posts. Its regression cases are
+`crates/unleashd-server/tests/memory_curation.rs`.
 
 Everything below in this section describes the Node reviewer (removed 2026-12-10) and is history.
 

@@ -665,7 +665,11 @@ async fn doc_write(State(s): State<AppState>, Path((buddy_id, kind)): Ids, body:
     let doc = DocRef { buddy_id, scope: doc_scope(&b.scope, b.scope_id)?, kind: doc_kind(&kind)?, name: b.name };
     let (reason, key) = (filled("reason", &b.reason)?, key(&b.key)?);
     let input = DocWrite { doc, content: b.content, base_revision: b.base_revision, reason, key };
-    ok(write(&s, move |st| st.write_doc(&OWNER, input)).await?)
+    let doc = write(&s, move |st| st.write_doc(&OWNER, input)).await?;
+    // The owner's replace of a memory doc is a write like any other: a long_term it leaves over
+    // 80% of its cap wakes a refine (`buddies_memory::written`).
+    crate::buddies_memory::written(&s, &doc);
+    ok(doc)
 }
 
 /// `POST /api/buddies/memory/refine`: `{buddyId}` or `{workspaceId}` (its active Buddies).
@@ -674,9 +678,9 @@ enum RefineTarget {
     Workspace(String),
 }
 
-/// The owner's refine pass: the memory reviewer rewrites each Buddy's working and long-term
-/// memory compactly under the caps (`buddies_memory::refine`). Earlier text stays in each doc's
-/// revision history. Refused where Buddies do not execute (a copied store must launch nothing).
+/// The owner's refine: the memory reviewer refines each Buddy's long-term memory from its pending
+/// evicted entries (`buddies_memory::refine`); working memory is a FIFO and is left alone.
+/// Earlier text stays in the doc's revision history. Refused where Buddies do not execute (a copied store must launch nothing).
 async fn memory_refine(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     if !s.config.execution_enabled {
         let why = s.config.execution_disabled_reason.clone().unwrap_or_else(|| "Buddy execution is disabled".into());

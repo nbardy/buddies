@@ -1,16 +1,26 @@
-//! Buddy memory upkeep: the reviewer after a completed turn, the owner's refine pass, their
-//! receipts, and the liveness alarm. Port of `memory-review.ts` / `memory-review-runner.ts`.
-//! The prompt, the ladder and which turns owe a review are decisions in `buddies_policy.rs`; the
-//! reviewer's narrow grant is `buddies_mcp::TurnGrantRole::Reviewer`.
+//! Buddy memory upkeep: the reviewer after a completed turn, the long-term refine (automatic and
+//! the owner's), their receipts, and the liveness alarm. Port of `memory-review.ts` /
+//! `memory-review-runner.ts`, reshaped on 2026-12-16 by the owner's decision: "working memory is
+//! like just FIFO and long term memory is the one that gets refined and compressed".
+//!
+//! Working memory is a FIFO the crate trims in the write's own transaction (`append_working`);
+//! no model touches it except by appending. What it evicts rides on the revision, so the pending
+//! set is derived from history (`pending`), never kept in a table: a crash between eviction and
+//! refine loses nothing, and boot looks again (`resume`).
+//!
+//! A refine (the one model-curated half) runs per Buddy, never two at once, debounced, when
+//! long_term passes 80% of its cap or the pending evicted entries pass `EVICTED_TRIGGER`
+//! characters, or when the owner asks. Its own write wakes nothing.
 //!
 //! A review is complete only when its reviewer read both memory docs through its own grant and
 //! answered (`verdict`). The CLI exiting 0 proves nothing: a Codex reviewer refused its MCP tools
 //! exited 0 and was recorded complete with no writes (2026-12-15 memory audit, B2).
 //!
 //! Every review leaves one receipt: an `event` row, op `memory_review`, payload `Receipt`, read
-//! back by `GET /api/buddies/{buddyId}/memory-reviews`.
+//! back by `GET /api/buddies/{buddyId}/memory-reviews`. A complete refine's receipt also carries
+//! `consumedThrough`, the working revision up to which evicted entries are no longer pending.
 
-use crate::buddies_mcp::{REVIEWER_CALL_CAP, ReviewerUsage, TurnGrantRole};
+use crate::buddies_mcp::{REVIEWER_CALL_CAP, ReviewMode, ReviewerUsage, TurnGrantRole};
 use crate::buddies_policy::{
     self as policy, MEMORY_REFINE_TIMEOUT_MS, MEMORY_REVIEW_MODELS, MEMORY_REVIEW_TIMEOUT_MS, ReviewSources, ReviewSubject,
 };
@@ -20,16 +30,17 @@ use crate::state::AppState;
 use crate::turns::{Ephemeral, McpAccess, run_ephemeral_cli_prompt};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use unleashd_buddies::docs::MemoryLiveness;
+use unleashd_buddies::docs::{Evicted, LONG_TERM_MAX_CHARS, MemoryLiveness};
 use unleashd_buddies::store::now_iso;
-use unleashd_buddies::types::{Actor, Doc, EventInput};
+use unleashd_buddies::types::{Actor, BuddyStatus, Doc, DocKind, DocScope, EventInput};
+use unleashd_buddies::{CoreError, Store};
 
 /// Reviews at once, turn reviews and refine passes together (memory-review.ts `concurrency ?? 2`).
 const MAX_CONCURRENT_REVIEWS: usize = 2;
@@ -46,13 +57,46 @@ const REPORT_MAX_CHARS: usize = 1_500;
 /// The event op of a receipt.
 pub const RECEIPT_OP: &str = "memory_review";
 
+/// long_term past this (80% of its cap) wakes a refine, which aims at `REFINE_AIM` (50%): the gap
+/// is the hysteresis that keeps a refined doc from waking the next refine on its next write.
+const LONG_TERM_TRIGGER: usize = LONG_TERM_MAX_CHARS * 4 / 5;
+const REFINE_AIM: usize = LONG_TERM_MAX_CHARS / 2;
+/// Pending evicted entries past this many characters wake a refine (about half of working's cap).
+const EVICTED_TRIGGER: usize = 1_000;
+/// A refine reads at most this much evicted text; the rest stays pending for the next one.
+const EVICTED_PROMPT_MAX: usize = 20_000;
+/// A receipt lists this many entries per list, each clipped.
+const RECEIPT_ITEMS: usize = 20;
+const RECEIPT_ITEM_CHARS: usize = 200;
+
 /// What one review looks at.
 #[derive(Debug, Clone)]
 pub enum Subject {
     /// A completed turn (the runner's `finish`).
     Turn { conversation_id: String, attempt_id: String },
-    /// The owner's refine pass over the Buddy's whole memory.
-    Refine,
+    /// A long-term refine over the Buddy's long_term and its pending evicted entries.
+    Refine { why: RefineWhy },
+}
+
+/// What woke a refine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefineWhy {
+    /// The owner's refine action.
+    Owner,
+    /// long_term passed 80% of its cap: the refine aims at 50%.
+    Size,
+    /// Evicted entries are waiting.
+    Evicted,
+}
+
+impl RefineWhy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Size => "size",
+            Self::Evicted => "evicted",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +150,9 @@ pub struct Receipt {
     pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    /// What woke a refine: `owner` | `size` | `evicted`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<&'static str>,
     /// The model of the rung that completed it; the last rung tried otherwise; `none` if skipped.
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,6 +160,18 @@ pub struct Receipt {
     /// New revisions of each doc during the review.
     pub writes: Writes,
     pub characters: Characters,
+    /// Working entries pushed out: by a turn review's appends, or the batch a refine read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evicted: Vec<String>,
+    /// A refine's own account of the evicted entries it kept (`PROMOTED:` lines) and let go
+    /// (`DISCARDED:` lines).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub discarded: Vec<String>,
+    /// A complete refine: evicted entries up to this working revision are no longer pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_through: Option<i64>,
     pub attempts: Vec<Attempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
@@ -154,7 +213,7 @@ pub fn verdict(answer: Result<&str, String>, usage: &ReviewerUsage) -> Result<St
     Ok(reply.chars().take(REPORT_MAX_CHARS).collect())
 }
 
-/// Start one review in the background, bounded by `SLOTS`; its receipt is written when it ends.
+/// Start one turn review in the background, bounded by `SLOTS`; its receipt is written when it ends.
 pub fn spawn(state: AppState, job: Job) {
     tokio::spawn(async move {
         let Ok(_slot) = SLOTS.acquire().await else { return };
@@ -163,8 +222,29 @@ pub fn spawn(state: AppState, job: Job) {
     });
 }
 
-/// Refine passes in flight, by Buddy: a second ask for the same Buddy waits for none.
-static REFINING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Buddies with a refine in flight, and when each may next be woken by a write: a second ask for
+/// the same Buddy waits for none, and a refine that just ended (or failed) is not woken again by
+/// the very next write.
+#[derive(Default)]
+struct Upkeep {
+    active: HashSet<String>,
+    quiet_until: HashMap<String, Instant>,
+}
+
+static UPKEEP: LazyLock<Mutex<Upkeep>> = LazyLock::new(Mutex::default);
+
+fn upkeep() -> std::sync::MutexGuard<'static, Upkeep> {
+    UPKEEP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// After a refine, a write that crosses a trigger waits this long (default 2 minutes; 15x after a
+/// refine that failed, so a dead ladder is not retried on every write). Tests set it to 0 to
+/// prove a refine's own write wakes nothing, not merely nothing inside the pause.
+fn quiet_after(ok: bool) -> Duration {
+    static BASE_MS: LazyLock<u64> =
+        LazyLock::new(|| std::env::var("UNLEASHD_MEMORY_REFINE_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000));
+    Duration::from_millis(if ok { *BASE_MS } else { *BASE_MS * 15 })
+}
 
 /// What a refine request did for one Buddy.
 #[derive(Debug, Clone, Serialize)]
@@ -174,31 +254,132 @@ pub enum RefineStart {
     AlreadyRunning { buddy_id: String },
 }
 
-/// Queue a refine pass for each Buddy (the owner's `POST /api/buddies/memory/refine`).
+/// Queue a refine for each Buddy (the owner's `POST /api/buddies/memory/refine`).
 pub fn refine(state: &AppState, buddies: Vec<(String, String)>) -> Vec<RefineStart> {
     buddies
         .into_iter()
-        .map(|(buddy_id, workspace_id)| {
-            if !REFINING.lock().unwrap_or_else(|e| e.into_inner()).insert(buddy_id.clone()) {
-                return RefineStart::AlreadyRunning { buddy_id };
-            }
-            let review_id = format!("refine-{}", uuid::Uuid::new_v4());
-            let job = Job { review_id: review_id.clone(), buddy_id: buddy_id.clone(), workspace_id, subject: Subject::Refine };
-            let state = state.clone();
-            tokio::spawn(async move {
-                let buddy = job.buddy_id.clone();
-                let receipt = match SLOTS.acquire().await {
-                    Ok(_slot) => Some(review(&state, &job).await),
-                    Err(_) => None,
-                };
-                if let Some(receipt) = receipt {
-                    record(&state, &receipt).await;
-                }
-                REFINING.lock().unwrap_or_else(|e| e.into_inner()).remove(&buddy);
-            });
-            RefineStart::Started { buddy_id, review_id }
+        .map(|(buddy_id, workspace_id)| match start(state, &buddy_id, &workspace_id, RefineWhy::Owner) {
+            Some(review_id) => RefineStart::Started { buddy_id, review_id },
+            None => RefineStart::AlreadyRunning { buddy_id },
         })
         .collect()
+}
+
+/// Begin a refine unless one is running for this Buddy (or, for a write-woken one, one just ended).
+fn start(state: &AppState, buddy_id: &str, workspace_id: &str, why: RefineWhy) -> Option<String> {
+    {
+        let mut up = upkeep();
+        let quiet = why != RefineWhy::Owner && up.quiet_until.get(buddy_id).is_some_and(|until| Instant::now() < *until);
+        if quiet || !up.active.insert(buddy_id.to_string()) {
+            return None;
+        }
+    }
+    let review_id = format!("refine-{}", uuid::Uuid::new_v4());
+    let job = Job {
+        review_id: review_id.clone(),
+        buddy_id: buddy_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        subject: Subject::Refine { why },
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let receipt = match SLOTS.acquire().await {
+            Ok(_slot) => Some(review(&state, &job).await),
+            Err(_) => None,
+        };
+        let ok = receipt.as_ref().is_some_and(|r| r.status == Status::Complete);
+        if let Some(receipt) = &receipt {
+            record(&state, receipt).await;
+        }
+        // Receipt first, then free the Buddy: the next look at the pending set sees what this consumed.
+        let mut up = upkeep();
+        up.active.remove(&job.buddy_id);
+        up.quiet_until.insert(job.buddy_id.clone(), Instant::now() + quiet_after(ok));
+    });
+    Some(review_id)
+}
+
+// Pattern: wake-on-write (docs/patterns.md#wake-on-write)
+// Owner, 2026-12-16: long-term memory is the half a model refines, and it is refined when there is
+// something to refine: a write that leaves long_term over 80% of its cap, or working evicting
+// entries that now total EVICTED_TRIGGER characters. The refine's own write never comes here.
+// Guard: tests/memory_fifo.rs.
+/// A memory doc was just written by a Buddy, its reviewer or the owner: wake a refine if due.
+pub fn written(state: &AppState, doc: &Doc) {
+    let relevant = matches!(doc.scope, DocScope::Buddy)
+        && match doc.kind {
+            DocKind::Working => true,
+            DocKind::LongTerm => doc.content.chars().count() > LONG_TERM_TRIGGER,
+            DocKind::Soul | DocKind::Shared => false,
+        };
+    if !relevant || !state.config.execution_enabled {
+        return;
+    }
+    let (state, buddy_id, workspace_id) = (state.clone(), doc.buddy_id.clone(), doc.workspace_id.clone());
+    tokio::spawn(async move { consider(&state, &buddy_id, &workspace_id).await });
+}
+
+/// Start a refine for the Buddy if a trigger holds.
+async fn consider(state: &AppState, buddy_id: &str, workspace_id: &str) {
+    let (b, w) = (buddy_id.to_string(), workspace_id.to_string());
+    let due = state
+        .buddies_read(move |s| {
+            let Ok(now) = read_buddy_state(s, &b, &w)? else { return Ok(None) };
+            let (_, evicted) = pending(s, &b)?;
+            let pending_chars: usize = evicted.iter().map(|e| e.entry.chars().count()).sum();
+            Ok(match (chars(now.long_term.as_ref()) > LONG_TERM_TRIGGER, pending_chars > EVICTED_TRIGGER) {
+                (true, _) => Some(RefineWhy::Size),
+                (false, true) => Some(RefineWhy::Evicted),
+                (false, false) => None,
+            })
+        })
+        .await;
+    match due {
+        Ok(Some(why)) => {
+            start(state, buddy_id, workspace_id, why);
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(buddy = buddy_id, %error, "[memory-refine] could not read the Buddy"),
+    }
+}
+
+/// At boot, once the MCP endpoint listens: a refine that was due when the last backend stopped
+/// (evicted entries wait in revision history, long_term may already be over) runs now.
+pub fn resume(state: AppState) {
+    tokio::spawn(async move {
+        for _ in 0..300 {
+            if state.mcp_addr.read().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let buddies = state
+            .buddies_read(|s| {
+                let mut out = Vec::new();
+                for workspace in s.list_workspaces()? {
+                    out.extend(s.list_buddies(&workspace.id)?.into_iter().filter(|b| b.status == BuddyStatus::Active).map(|b| (b.id, b.workspace_id)));
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+        for (buddy_id, workspace_id) in buddies {
+            consider(&state, &buddy_id, &workspace_id).await;
+        }
+    });
+}
+
+/// The working revision up to which evicted entries were consumed by a complete refine, and the
+/// entries evicted after it, oldest first. Read from the receipts and the revision history.
+fn pending(s: &Store, buddy_id: &str) -> Result<(i64, Vec<Evicted>), CoreError> {
+    let consumed = s
+        .list_buddy_events(buddy_id, RECEIPT_OP, 200)?
+        .iter()
+        .filter_map(|e| serde_json::from_str::<Value>(&e.payload).ok())
+        .find_map(|r| (r["status"] == "complete").then(|| r["consumedThrough"].as_i64()).flatten())
+        .unwrap_or(0);
+    let evicted = s.working_evictions(&Actor::Buddy { id: buddy_id.to_string() }, buddy_id, consumed)?;
+    Ok((consumed, evicted))
 }
 
 fn chars(doc: Option<&Doc>) -> usize {
@@ -210,11 +391,50 @@ async fn buddy_state(state: &AppState, job: &Job) -> Result<BuddyState, String> 
     state.buddies_read(move |s| read_buddy_state(s, &buddy_id, &workspace_id)).await.map_err(|e| e.to_string())?
 }
 
+/// The refine's input: the evicted entries it reads (whole revisions, at most `EVICTED_PROMPT_MAX`
+/// characters), and the working revision they run through.
+struct Batch {
+    entries: Vec<String>,
+    through: i64,
+}
+
+fn batch(consumed: i64, evicted: Vec<Evicted>) -> Batch {
+    let (mut entries, mut through, mut size) = (Vec::new(), consumed, 0);
+    let mut iter = evicted.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        // A revision's entries go together, so `through` never splits one.
+        let mut group = vec![first];
+        while iter.peek().is_some_and(|e| e.revision == group[0].revision) {
+            group.extend(iter.next());
+        }
+        let group_size: usize = group.iter().map(|e| e.entry.chars().count()).sum();
+        if size > 0 && size + group_size > EVICTED_PROMPT_MAX {
+            break;
+        }
+        size += group_size;
+        through = group[0].revision;
+        entries.extend(group.into_iter().map(|e| e.entry));
+    }
+    Batch { entries, through }
+}
+
+/// A refine's `PROMOTED:` / `DISCARDED:` report lines, clipped.
+fn report_lines(report: &str, tag: &str) -> Vec<String> {
+    report
+        .lines()
+        .map(|l| l.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '•')))
+        .filter_map(|l| l.strip_prefix(tag))
+        .map(|l| l.trim().chars().take(RECEIPT_ITEM_CHARS).collect::<String>())
+        .filter(|l| !l.is_empty())
+        .take(RECEIPT_ITEMS)
+        .collect()
+}
+
 /// One review: the ladder over the Buddy's state and its subject.
 async fn review(state: &AppState, job: &Job) -> Receipt {
-    let (conversation_id, attempt_id, mode) = match &job.subject {
-        Subject::Turn { conversation_id, attempt_id } => (Some(conversation_id.clone()), Some(attempt_id.clone()), "turn"),
-        Subject::Refine => (None, None, "refine"),
+    let (conversation_id, attempt_id, mode, trigger) = match &job.subject {
+        Subject::Turn { conversation_id, attempt_id } => (Some(conversation_id.clone()), Some(attempt_id.clone()), "turn", None),
+        Subject::Refine { why } => (None, None, "refine", Some(why.as_str())),
     };
     let mut receipt = Receipt {
         id: job.review_id.clone(),
@@ -224,10 +444,15 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         workspace_id: job.workspace_id.clone(),
         conversation_id,
         attempt_id,
+        trigger,
         model: "none".into(),
         fallback_from: None,
         writes: Writes::default(),
         characters: Characters::default(),
+        evicted: Vec::new(),
+        promoted: Vec::new(),
+        discarded: Vec::new(),
+        consumed_through: None,
         attempts: Vec::new(),
         report: None,
         error: None,
@@ -248,14 +473,40 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             Ok(messages) => (messages, Vec::new(), String::new(), MEMORY_REVIEW_TIMEOUT_MS),
             Err(error) => return skip(receipt, format!("the turn's transcript is unreadable: {error}")),
         },
-        Subject::Refine => (Vec::new(), recent_notes(&root).await, recent_commits(&root).await, MEMORY_REFINE_TIMEOUT_MS),
+        Subject::Refine { .. } => (Vec::new(), recent_notes(&root).await, recent_commits(&root).await, MEMORY_REFINE_TIMEOUT_MS),
+    };
+    // A refine's input, and the open owner questions its long_term must keep.
+    let (refine_batch, owner_lines) = match &job.subject {
+        Subject::Turn { .. } => (None, Vec::new()),
+        Subject::Refine { .. } => {
+            let buddy_id = job.buddy_id.clone();
+            let (consumed, evicted) = match state.buddies_read(move |s| pending(s, &buddy_id)).await {
+                Ok(read) => read,
+                Err(error) => return skip(receipt, format!("the pending evicted entries are unreadable: {error}")),
+            };
+            let batch = batch(consumed, evicted);
+            let (long_term, working) = (before.long_term.as_ref().map_or("", |d| d.content.as_str()), before.working.as_ref().map_or("", |d| d.content.as_str()));
+            let evicted_text = batch.entries.join("\n");
+            let owner_lines = policy::open_owner_lines(&[long_term, evicted_text.as_str()], &[long_term, evicted_text.as_str(), working]);
+            (Some(batch), owner_lines)
+        }
     };
     let Some(addr) = *state.mcp_addr.read().await else {
         return skip(receipt, "the Buddy MCP endpoint is not listening".into());
     };
-    let subject = match &job.subject {
-        Subject::Turn { conversation_id, .. } => ReviewSubject::Turn { conversation_id, messages: &messages },
-        Subject::Refine => ReviewSubject::Refine { notes: &notes, commits: &commits },
+    let subject = match (&job.subject, &refine_batch) {
+        (Subject::Turn { conversation_id, .. }, _) => ReviewSubject::Turn { conversation_id, messages: &messages },
+        (Subject::Refine { why }, Some(batch)) => ReviewSubject::Refine {
+            notes: &notes,
+            commits: &commits,
+            evicted: &batch.entries,
+            aim: (*why != RefineWhy::Evicted).then_some(REFINE_AIM),
+        },
+        (Subject::Refine { .. }, None) => return skip(receipt, "a refine without its batch".into()),
+    };
+    let review_mode = match &job.subject {
+        Subject::Turn { .. } => ReviewMode::Turn,
+        Subject::Refine { .. } => ReviewMode::Refine { owner_lines: owner_lines.clone() },
     };
     let prompt = policy::memory_review_prompt(&ReviewSources {
         buddy: &before.buddy,
@@ -267,6 +518,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
     });
     let url = format!("http://127.0.0.1:{}/mcp", addr.port());
     let mut report = None;
+    let mut full_reply = String::new();
     for (index, rung) in MEMORY_REVIEW_MODELS.iter().enumerate() {
         // One grant per rung: a killed process can never reach the next rung's tools.
         let usage = Arc::new(ReviewerUsage::default());
@@ -275,10 +527,11 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             workspace_id: job.workspace_id.clone(),
             review: format!("{}#{index}", job.review_id),
             usage: Arc::clone(&usage),
+            mode: review_mode.clone(),
         });
         let effort = match job.subject {
             Subject::Turn { .. } => rung.effort,
-            Subject::Refine => rung.effort.map(|_| "medium"),
+            Subject::Refine { .. } => rung.effort.map(|_| "medium"),
         };
         let scope = Ephemeral::Reviewer {
             cwd: root.clone(),
@@ -296,7 +549,18 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         .await
         .map_err(|e| e.to_string());
         state.grants.revoke(&grant.token);
-        let judged = verdict(answer.as_deref().map_err(Clone::clone), &usage);
+        let mut judged = verdict(answer.as_deref().map_err(Clone::clone), &usage);
+        // A refine whose long_term ended without an open owner question did not finish, whether
+        // its write was refused or it wrote nothing: the next rung runs on the same batch.
+        if judged.is_ok() && !owner_lines.is_empty() {
+            judged = match buddy_state(state, job).await {
+                Ok(now) => match policy::lost_owner_lines(&owner_lines, now.long_term.as_ref().map_or("", |d| d.content.as_str())).as_slice() {
+                    [] => judged,
+                    lost => Err(format!("long_term does not keep the open owner question(s): {}", lost.join(" | "))),
+                },
+                Err(error) => Err(error),
+            };
+        }
         receipt.attempts.push(Attempt {
             provider: rung.provider.as_str().to_string(),
             model: rung.model.to_string(),
@@ -308,6 +572,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         receipt.model = rung.model.to_string();
         match judged {
             Ok(text) => {
+                full_reply = answer.unwrap_or_default();
                 report = Some(text);
                 break;
             }
@@ -326,9 +591,31 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         after: after.as_ref().map_or(chars(pick(&before)), |a| chars(pick(a))),
     };
     receipt.characters = Characters { working: sizes(|b| b.working.as_ref()), long_term: sizes(|b| b.long_term.as_ref()) };
+    if matches!(job.subject, Subject::Refine { .. }) {
+        // A refine's grant cannot write working: revisions the Buddy appended meanwhile are not its writes.
+        receipt.writes.working = 0;
+    }
+    let clip = |entry: &String| entry.chars().take(RECEIPT_ITEM_CHARS).collect::<String>();
+    match &refine_batch {
+        Some(batch) => receipt.evicted = batch.entries.iter().take(RECEIPT_ITEMS).map(clip).collect(),
+        None => {
+            // A turn review's own appends may have pushed entries out.
+            let (buddy_id, after_revision) = (job.buddy_id.clone(), revision(before.working.as_ref()));
+            let pushed = state
+                .buddies_read(move |s| s.working_evictions(&Actor::Buddy { id: buddy_id.clone() }, &buddy_id, after_revision))
+                .await
+                .unwrap_or_default();
+            receipt.evicted = pushed.iter().take(RECEIPT_ITEMS).map(|e| clip(&e.entry)).collect();
+        }
+    }
     match report {
         Some(text) => {
             receipt.status = Status::Complete;
+            if let Some(batch) = &refine_batch {
+                receipt.consumed_through = Some(batch.through);
+                receipt.promoted = report_lines(&full_reply, "PROMOTED:");
+                receipt.discarded = report_lines(&full_reply, "DISCARDED:");
+            }
             receipt.report = Some(text);
             let first = MEMORY_REVIEW_MODELS[0].model;
             if receipt.model != first {

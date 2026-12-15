@@ -1,5 +1,5 @@
-//! The memory curation regression: five fixture cases through a real backend, each an owner
-//! refine pass (`POST /api/buddies/memory/refine`) run by a fake `agy` reviewer. No model runs.
+//! The memory curation regression: fixture cases through a real backend, each an owner
+//! refine (a long-term refine) (`POST /api/buddies/memory/refine`) run by a fake `agy` reviewer. No model runs.
 //!
 //! Incidents (2026-12-15 memory audit): reviewers refused their MCP tools were recorded complete
 //! (B2); the reviewer held a full Buddy grant; the 2,000/4,000 caps were never enforced; four docs
@@ -26,8 +26,8 @@ mcp() {
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" >> "$FAKE_DIR/mcp.$case_name"
   echo >> "$FAKE_DIR/mcp.$case_name"
 }
-write_working() {
-  mcp doc_write "{\"kind\":\"working\",\"content\":\"$1\",\"baseRevision\":1,\"reason\":\"refine\",\"key\":\"$case_name\"}"
+write_long_term() {
+  mcp doc_write "{\"kind\":\"long_term\",\"content\":\"$1\",\"baseRevision\":1,\"reason\":\"refine\",\"key\":\"$case_name\"}"
 }
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
@@ -52,10 +52,11 @@ while IFS= read -r line; do
         mcp doc_read '{"kind":"long_term"}'
       fi
       case "$case_name" in
-        compact|denied) write_working '- Current: refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
+        compact|denied) write_long_term '- Decision (owner, 2026-12-09): refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
         overreach) mcp post '{"channel":{"direct":[]},"body":"hi","key":"p"}' ;;
-        overcap) write_working "$(printf 'x%.0s' $(seq 1 2100))" ;;
-        placeholder) write_working '[all earlier working memory preserved verbatim]' ;;
+        overcap) write_long_term "$(printf 'x%.0s' $(seq 1 4100))" ;;
+        placeholder) write_long_term '[all earlier long-term memory preserved verbatim]' ;;
+        working) mcp doc_write '{"kind":"working","content":"- no","reason":"r","key":"w"}' ;;
       esac
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"report"}}}}'
       fi
@@ -65,7 +66,7 @@ while IFS= read -r line; do
 done
 "#;
 
-const LEGACY_WORKING: &str = "## 2026-12-09\nRecorded 09 Dec 01:30 KST check-in. gt/integrate not on main. 0.78% F1.";
+const LEGACY_LONG_TERM: &str = "## 2026-12-09\nRecorded 09 Dec 01:30 KST check-in. gt/integrate not on main. 0.78% F1.";
 
 struct Case<'a> {
     stores: &'a Stores,
@@ -74,11 +75,11 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
-    /// Hire a Buddy with one working revision, run a refine pass on it as `name`, return its receipt.
+    /// Hire a Buddy with one long_term revision, run a refine on it as `name`, return its receipt.
     fn refine(&self, name: &str) -> (String, Value) {
         let buddy = hire(self.backend, self.workspace, name);
-        let seed = json!({ "content": LEGACY_WORKING, "baseRevision": 0, "reason": "legacy", "key": format!("seed-{name}") });
-        let (status, doc) = self.backend.api("PUT", &format!("/api/buddies/{buddy}/docs/working"), Some(seed));
+        let seed = json!({ "content": LEGACY_LONG_TERM, "baseRevision": 0, "reason": "legacy", "key": format!("seed-{name}") });
+        let (status, doc) = self.backend.api("PUT", &format!("/api/buddies/{buddy}/docs/long_term"), Some(seed));
         assert_eq!(status, 200, "{doc}");
         std::fs::write(self.stores.fake().join("agy.case"), name).unwrap();
         let (status, started) = self.backend.api("POST", "/api/buddies/memory/refine", Some(json!({ "buddyId": buddy })));
@@ -94,8 +95,8 @@ impl Case<'_> {
         (buddy, reviews["reviews"][0].clone())
     }
 
-    fn working(&self, buddy: &str) -> String {
-        let (_, doc) = self.backend.api("GET", &format!("/api/buddies/{buddy}/docs/working"), None);
+    fn long_term(&self, buddy: &str) -> String {
+        let (_, doc) = self.backend.api("GET", &format!("/api/buddies/{buddy}/docs/long_term"), None);
         doc["content"].as_str().unwrap_or_default().to_string()
     }
 }
@@ -111,16 +112,16 @@ fn memory_curation_cases() {
     let workspace = create_workspace(&backend, &stores, "curation");
     let case = Case { stores: &stores, backend: &backend, workspace: &workspace };
 
-    // 1. compact: Neon reads both docs and rewrites working as current state plus a pointer.
+    // 1. compact: Neon reads both docs and rewrites long_term as a decision plus a pointer.
     let (buddy, receipt) = case.refine("compact");
     assert_eq!(receipt["status"], "complete", "{receipt}\n{}", backend.log());
     assert_eq!((receipt["mode"].as_str(), receipt["model"].as_str()), (Some("refine"), Some("gemini-4-neon")), "{receipt}");
-    assert_eq!(receipt["writes"]["working"], 1, "{receipt}");
-    assert_eq!(receipt["characters"]["working"]["before"], LEGACY_WORKING.chars().count(), "{receipt}");
-    assert!(case.working(&buddy).starts_with("- Current: refine shipped"), "{}", case.working(&buddy));
-    let (_, doc) = backend.api("GET", &format!("/api/buddies/{buddy}/docs/working"), None);
+    assert_eq!((receipt["writes"]["longTerm"].as_i64(), receipt["writes"]["working"].as_i64(), receipt["trigger"].as_str()), (Some(1), Some(0), Some("owner")), "{receipt}");
+    assert_eq!(receipt["characters"]["longTerm"]["before"], LEGACY_LONG_TERM.chars().count(), "{receipt}");
+    assert!(case.long_term(&buddy).starts_with("- Decision (owner, 2026-12-09): refine shipped"), "{}", case.long_term(&buddy));
+    let (_, doc) = backend.api("GET", &format!("/api/buddies/{buddy}/docs/long_term"), None);
     let (_, revisions) = backend.api("GET", &format!("/api/buddies/docs/{}/revisions", doc["id"].as_str().unwrap()), None);
-    assert_eq!(revisions[0]["content"], LEGACY_WORKING, "the old text stays in the revision history");
+    assert_eq!(revisions[0]["content"], LEGACY_LONG_TERM, "the old text stays in the revision history");
     assert_eq!(revisions[1]["reason"], "[memory review] refine", "{revisions}");
     // The grant's shape: a read-only agy session (no bypass), the Buddy MCP server, and the
     // conversation deleted afterwards.
@@ -130,9 +131,11 @@ fn memory_curation_cases() {
     // The prompt's shape: the refine instructions, the curation rules and the workspace evidence.
     let prompt = stores.read_marker("agy.prompt");
     for rule in [
-        "refining one Buddy's memory",
-        "CURRENT STATE, not a log",
+        "refining one Buddy's long-term memory",
+        "FIFO",
         "durable decisions",
+        "EVIDENCE_JSON.evicted",
+        "PROMOTED:",
         "Pointers, not payloads",
         "Verify before you record",
         "keeps its source",
@@ -155,7 +158,7 @@ fn memory_curation_cases() {
     assert_eq!(receipt["attempts"][0]["denied"], json!(["write_file"]), "{receipt}");
     assert!(stores.read_marker("agy.answer").contains(r#""optionId":"deny""#), "{}", stores.read_marker("agy.answer"));
     assert!(stores.read_marker("agy.prompts.denied").contains("write_file was refused"), "{}", stores.read_marker("agy.prompts.denied"));
-    assert!(case.working(&buddy).starts_with("- Current: refine shipped"), "{}", case.working(&buddy));
+    assert!(case.long_term(&buddy).starts_with("- Decision (owner, 2026-12-09): refine shipped"), "{}", case.long_term(&buddy));
 
     // 2. silent: a reviewer that answers without reading memory is a failure, never `complete`.
     let (_, receipt) = case.refine("silent");
@@ -170,16 +173,23 @@ fn memory_curation_cases() {
     assert!(receipt["attempts"][0]["error"].as_str().unwrap().contains("outside the reviewer grant"), "{receipt}");
     assert!(stores.read_marker("mcp.overreach").contains("[denied] post"), "{}", stores.read_marker("mcp.overreach"));
 
-    // 4. overcap: a working doc over 2,000 characters is refused, and says where detail goes.
+    // 4. overcap: a long_term over 4,000 characters is refused, and says where detail goes.
     let (buddy, _) = case.refine("overcap");
     let reply = stores.read_marker("mcp.overcap");
     assert!(reply.contains("[doc_too_large]") && reply.contains("agent_notes"), "{reply}");
-    assert_eq!(case.working(&buddy), LEGACY_WORKING);
+    assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
 
-    // 5. placeholder: a write claiming text it does not contain is refused.
+    // 5. working: a refine does not write working memory (a FIFO); told so, not counted a breach.
+    let (buddy, receipt) = case.refine("working");
+    assert_eq!(receipt["status"], "complete", "{receipt}");
+    assert!(stores.read_marker("mcp.working").contains("[working_is_fifo]"), "{}", stores.read_marker("mcp.working"));
+    assert_eq!(receipt["writes"]["working"], 0, "{receipt}");
+    assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
+
+    // 6. placeholder: a write claiming text it does not contain is refused.
     let (buddy, _) = case.refine("placeholder");
     assert!(stores.read_marker("mcp.placeholder").contains("[doc_placeholder]"), "{}", stores.read_marker("mcp.placeholder"));
-    assert_eq!(case.working(&buddy), LEGACY_WORKING);
+    assert_eq!(case.long_term(&buddy), LEGACY_LONG_TERM);
 }
 
 #[test]

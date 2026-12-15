@@ -83,10 +83,24 @@ A replay returns the original result.
 **Pattern:** wake the worker when the thing it waits for is written (enqueue, settle, file change), plus ONE slow
 backstop tick. Shared clocks run only while someone subscribes.
 **Here:** `client/src/hooks/useTimeTick.ts` (8 intervals → 1); Buddy runner (T11); the shared chat-admission tick
-(`buddies/turn-policy.ts`); (the swarm observer, one async poller per folder, was deleted 2026-11-12). Ingest crate `watch.rs` +
+(`buddies/turn-policy.ts`); (the swarm observer, one async poller per folder, was deleted 2026-11-12). A Buddy's long-term refine wakes on the
+write that makes it due (`buddies_memory::written`), with a boot look (`resume`) as its backstop. Ingest crate `watch.rs` +
 `filewatch.rs`: FSEvents for discovery, a kqueue watch on each file that is being written, and a batch that closes
 2 ms after its last event (was a fixed 50 ms window: append → onChange p50 68 ms → 4–6 ms). The 10-minute rescan is
 the backstop.
+
+## fifo-working-memory
+**Smell:** a model curating a small rolling doc by rewriting it. It re-edited working memory every turn, wrote
+"preserved verbatim" over text it had dropped, and 44 docs ran 46% over their cap (2026-12-15 audit).
+**Pattern:** the half of memory that is just recent history is a plain FIFO the server owns: an append lands as the
+newest whole entries and the oldest are evicted in the same transaction; no model decides what leaves. What leaves is
+kept on the revision (`doc_revision.provenance`), not in a table, and is the input to the one half a model refines
+(long-term), which a write wakes when it is due (wake-on-write) and boot looks for again, so a crash between eviction
+and refine loses nothing. The one thing the server checks about the refine is that an open `OWNER:` question survives.
+**Here:** `crates/unleashd-buddies/src/docs.rs` (`entries`, `append_working`, `working_evictions`),
+`crates/unleashd-server/src/buddies_mcp.rs` (`doc_write`, `ReviewMode`), `buddies_memory.rs` (`written`, `pending`,
+`resume`). Guards: `working_appends_and_evicts_oldest_entries` (crate tests/core.rs) and
+`crates/unleashd-server/tests/memory_fifo.rs`. Doc: `product/buddies/PLANNING_MEMORY.md`.
 
 ## patches-not-snapshots
 **Smell:** resending whole objects on small changes (5 MB on "mark done").

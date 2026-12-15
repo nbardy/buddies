@@ -59,6 +59,7 @@ pub fn spawn_runner(state: AppState) {
         reviews: Mutex::default(),
     });
     crate::buddies_memory::spawn_liveness_monitor(runner.state.clone());
+    crate::buddies_memory::resume(runner.state.clone());
     tokio::spawn(runner.run_claim_loop());
 }
 

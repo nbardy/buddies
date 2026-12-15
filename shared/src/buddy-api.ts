@@ -423,9 +423,17 @@ export const MemoryReviewSchema = z
     workspaceId: z.string(),
     conversationId: z.string().optional(),
     attemptId: z.string().optional(),
+    /** What woke a refine: the owner's action, long_term over 80% of its cap, or evicted entries waiting. */
+    trigger: z.enum(['owner', 'size', 'evicted']).optional(),
     model: z.string(),
     fallbackFrom: z.string().optional(),
     writes: z.object({ working: z.number(), longTerm: z.number() }).strict(),
+    /** Working entries pushed out: by a turn review's appends, or the batch a refine read. */
+    evicted: z.array(z.string()).default([]),
+    /** A refine's own account (its PROMOTED: and DISCARDED: report lines) of those entries. */
+    promoted: z.array(z.string()).default([]),
+    discarded: z.array(z.string()).default([]),
+    consumedThrough: z.number().optional(),
     characters: z
       .object({ working: MemoryDocSizesSchema, longTerm: MemoryDocSizesSchema })
       .strict()
@@ -438,6 +446,7 @@ export const MemoryReviewSchema = z
             model: z.string(),
             calls: z.number(),
             writes: z.number(),
+            denied: z.array(z.string()).optional(),
             error: z.string().optional(),
           })
           .strict()

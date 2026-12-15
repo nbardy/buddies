@@ -8,8 +8,9 @@
 //! Transport: MCP Streamable HTTP, stateless, JSON responses only (no SSE stream, no session id).
 //! Tool visibility is presentation only: the crate's `authorize` decides every call.
 //!
-//! The memory reviewer holds its own narrow grant (`TurnGrantRole::Reviewer`): doc_read and
-//! doc_write on its Buddy's working and long-term memory, at most `REVIEWER_CALL_CAP` calls.
+//! The memory reviewer holds its own narrow grant (`TurnGrantRole::Reviewer`), at most
+//! `REVIEWER_CALL_CAP` calls: doc_read of its Buddy's memory and, by `ReviewMode`, doc_write of
+//! working (the after-turn review appends) or of long_term (the refine replaces it).
 //!
 //! Not ported here: @Name body rewriting (`buddies_mentions` owns
 //! mentions), the native-hook endpoints, and expedition `propose` (it type-loads a TS workflow).
@@ -17,6 +18,7 @@
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 
 use crate::error::{ApiError, ApiResult};
+use crate::buddies_policy as policy;
 use crate::expedition::{self, unavailable};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
@@ -60,15 +62,28 @@ pub enum TurnGrantRole {
     // Fix-guard (2026-12-15 memory audit, Rust port table): the reviewer ran on a full Buddy grant
     // and could post, write tasks and start workers. Node's `role: 'reviewer'` is back: its own
     // working and long-term memory only. Guard: `the_reviewer_grant_reads_and_writes_only_its_memory`.
-    /// The memory reviewer of one Buddy: doc_read and doc_write on that Buddy's working and
-    /// long-term memory, doc_read of its soul, nothing else, at most `REVIEWER_CALL_CAP` calls.
+    /// The memory reviewer of one Buddy: doc_read of its working and long-term memory and soul,
+    /// doc_write of the one memory doc its `ReviewMode` owns, nothing else, at most
+    /// `REVIEWER_CALL_CAP` calls.
     Reviewer {
         buddy_id: String,
         workspace_id: String,
         /// The review and rung this grant serves: it scopes the reviewer's idempotency keys.
         review: String,
         usage: Arc<ReviewerUsage>,
+        mode: ReviewMode,
     },
+}
+
+/// What a reviewer may write. Working memory is a FIFO nobody curates; long-term memory is the
+/// half a model refines (docs/patterns.md#fifo-working-memory).
+#[derive(Debug, Clone)]
+pub enum ReviewMode {
+    /// After a turn: append to working what the turn left out. long_term is not written.
+    Turn,
+    /// Refine: replace long_term. `owner_lines` are the open `OWNER:` questions of the current
+    /// long_term and the evicted batch; a write that loses one is refused.
+    Refine { owner_lines: Vec<String> },
 }
 
 /// A memory review's tool calls are capped (memory-review-tools.ts `MAX_TOOL_CALLS`).
@@ -258,8 +273,8 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
         return tool_error(format!("[retired] {name}: {why}"));
     }
     let args = if args.is_null() { json!({}) } else { args };
-    if let TurnGrantRole::Reviewer { buddy_id, workspace_id, review, usage } = &grant.role {
-        return reviewer_call(state, grant, (buddy_id, workspace_id, review), usage, name, args).await;
+    if let TurnGrantRole::Reviewer { buddy_id, workspace_id, review, usage, mode } = &grant.role {
+        return reviewer_call(state, grant, (buddy_id, workspace_id, review), (usage, mode), name, args).await;
     }
     let Some(tool) = visible(grant).find(|tool| tool.name == name) else {
         return tool_error(format!("[denied] {name} is not available to this turn"));
@@ -394,7 +409,7 @@ static TOOLS: &[Tool] = &[
         SEAT | REVIEWER,
         true,
         || doc_schema(true),
-        "Replace a whole doc (compare-and-swap on baseRevision); text left out is gone, never \"preserved\". working (max 2,000 chars) is CURRENT STATE, not a log: rewrite it and delete what is done or superseded. long_term (max 4,000): durable decisions, verified facts, pointers. Long results, tables and derivations go in an agent_notes file; memory keeps a one-line pointer (path, commit SHA, task id). Check branch/commit/deploy claims with git first; give each number its source. Check-ins and task status go in posts and tasks, not memory."
+        "working (max 2,000 chars) is a FIFO: your content is APPENDED as its newest entries (top-level bullets with nested lines, or paragraphs; no baseRevision) and the oldest whole entries are evicted to fit. When two entries disagree the newest wins. soul, long_term (max 4,000: durable decisions, verified facts, pointers; the server refines it from what working evicts) and shared docs are replaced whole, compare-and-swap on baseRevision; text left out is gone, never \"preserved\". Long results, tables and derivations go in an agent_notes file; memory keeps a one-line pointer (path, commit SHA, task id). Check branch/commit/deploy claims with git first; give each number its source. Check-ins and task status go in posts and tasks, not memory. An open question for the owner is its own line `OWNER: ...`; the refine keeps it until answered (then write `OWNER (answered ...)`)."
     ),
     tool!(
         "runs",
@@ -454,7 +469,7 @@ async fn dispatch(state: &AppState, grant: &TurnGrant, name: &str, args: Value) 
         "channel" => channel(state, seat, parse(args)?).await,
         "channel_read" => channel_read(state, seat, parse(args)?).await,
         "doc_read" => doc_read(state, seat, parse(args)?).await,
-        "doc_write" => doc_write(state, seat, parse(args)?).await,
+        "doc_write" => doc_write(state, seat, parse(args)?, true).await,
         "runs" => runs(state, seat, parse(args)?).await,
         "schedule" => schedule(state, seat, parse(args)?).await,
         "expedition" => expedition(state, seat, parse(args)?).await,
@@ -1125,7 +1140,8 @@ struct DocWriteArgs {
     #[serde(flatten)]
     doc: DocArg,
     content: String,
-    base_revision: i64,
+    /// Required except for working memory, which appends.
+    base_revision: Option<i64>,
     reason: String,
     key: String,
 }
@@ -1143,25 +1159,46 @@ async fn doc_read(state: &AppState, seat: &Seat, a: DocArg) -> ApiResult<Value> 
     to_json(&state.buddies_read(move |s| s.read_doc(&actor, doc)).await?)
 }
 
-async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs) -> ApiResult<Value> {
+// Pattern: fifo-working-memory (docs/patterns.md#fifo-working-memory)
+/// A doc_write. Working memory APPENDS (no base revision, the server evicts the oldest entries);
+/// every other doc is replaced whole, compare-and-swap. A memory doc left past a refine trigger
+/// wakes the refine (`buddies_memory::written`) unless `wake` is false (the refine's own write).
+async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs, wake: bool) -> ApiResult<Value> {
     len_in("content", &a.content, 0, 40_000)?;
     len_in("reason", &a.reason, 1, 2000)?;
-    if a.base_revision < 0 {
-        return Err(bad("baseRevision must be 0 (new) or the revision you read"));
-    }
     let key = idem_key(a.key)?;
-    let input = DocWrite { doc: doc_ref(seat, a.doc), content: a.content, base_revision: a.base_revision, reason: a.reason, key };
     let actor = seat.actor.clone();
-    to_json(&state.buddies_write(move |s| s.write_doc(&actor, input)).await?)
+    let appends = a.doc.kind == DocKind::Working && matches!(a.doc.scope, DocAudience::Buddy) && a.doc.name.as_deref().unwrap_or("").is_empty();
+    let doc = doc_ref(seat, a.doc);
+    let (written, evicted) = if appends {
+        let (buddy_id, content, reason) = (doc.buddy_id.clone(), a.content, a.reason);
+        let appended = state.buddies_write(move |s| s.append_working(&actor, &buddy_id, &content, &reason, &key)).await?;
+        (appended.doc, Some(appended.evicted.len()))
+    } else {
+        let base_revision = match a.base_revision {
+            Some(base) if base >= 0 => base,
+            _ => return Err(bad("baseRevision must be 0 (new) or the revision you read")),
+        };
+        let input = DocWrite { doc, content: a.content, base_revision, reason: a.reason, key };
+        (state.buddies_write(move |s| s.write_doc(&actor, input)).await?, None)
+    };
+    if wake {
+        crate::buddies_memory::written(state, &written);
+    }
+    let mut view = to_json(&written)?;
+    if let Some(evicted) = evicted {
+        view["evictedEntries"] = json!(evicted);
+    }
+    Ok(view)
 }
 
-/// One reviewer tool call: the call cap, then doc_read / doc_write on its own Buddy's working and
-/// long-term memory. Anything else is refused and counted (`ReviewerUsage::refused`).
+/// One reviewer tool call: the call cap, then doc_read of its own Buddy's memory and doc_write of
+/// the one doc its mode owns. Anything else is refused and counted (`ReviewerUsage::refused`).
 async fn reviewer_call(
     state: &AppState,
     grant: &TurnGrant,
     (buddy_id, workspace_id, review): (&String, &String, &String),
-    usage: &ReviewerUsage,
+    (usage, mode): (&ReviewerUsage, &ReviewMode),
     name: &str,
     args: Value,
 ) -> Value {
@@ -1210,7 +1247,24 @@ async fn reviewer_call(
             Err(error) => Err(error),
             Ok(mut write) => match memory(own(&write.doc)) {
                 None => return refuse(format!("doc_write of {}", write.doc.kind.as_str())),
-                Some(_) => {
+                // The other memory doc is the other half's: told why, not a breach of the grant.
+                Some(kind) if !matches!((mode, kind), (ReviewMode::Turn, DocKind::Working) | (ReviewMode::Refine { .. }, DocKind::LongTerm)) => {
+                    return tool_error(match mode {
+                        ReviewMode::Turn => "[long_term_is_refined] long_term is refined by the server from evicted working entries: append what the turn left out to working".into(),
+                        ReviewMode::Refine { .. } => "[working_is_fifo] working is a FIFO the server trims: write long_term only".into(),
+                    });
+                }
+                Some(kind) => {
+                    // The refine's one server-checked rule: an open owner question survives it.
+                    if let ReviewMode::Refine { owner_lines } = mode {
+                        let lost = policy::lost_owner_lines(owner_lines, &write.content);
+                        if !lost.is_empty() {
+                            return tool_error(format!(
+                                "[owner_line_dropped] this long_term loses unanswered owner question(s): {}. Keep each `OWNER:` line exactly as written; only an `OWNER (answered ...)` line that repeats the question may replace it",
+                                lost.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
+                            ));
+                        }
+                    }
                     // The revision ledger records the Buddy as author; the reason says who wrote it.
                     write.reason = format!("[memory review] {}", write.reason);
                     // Fix-guard (2026-12-15 review): the grant's actor is the Buddy, so a key a
@@ -1219,7 +1273,8 @@ async fn reviewer_call(
                     if !write.key.trim().is_empty() {
                         write.key = format!("{review}:{}", write.key.trim());
                     }
-                    let written = doc_write(state, &seat, write).await;
+                    // The refine's own long_term write never wakes another refine.
+                    let written = doc_write(state, &seat, write, kind == DocKind::Working).await;
                     if written.is_ok() {
                         usage.writes.fetch_add(1, Ordering::SeqCst);
                         state.notify_buddies_changed();
@@ -1903,10 +1958,10 @@ fn doc_schema(write: bool) -> Value {
         return obj(props, &["kind"]);
     }
     props["content"] = bounded(0, 40_000);
-    props["baseRevision"] = desc(int(0), "The revision you read (0 = new); a stale write conflicts: re-read");
+    props["baseRevision"] = desc(int(0), "The revision you read (0 = new); a stale write conflicts: re-read. Not for working, which appends");
     props["reason"] = bounded(1, 2000);
     props["key"] = key_schema();
-    obj(props, &["kind", "content", "baseRevision", "reason", "key"])
+    obj(props, &["kind", "content", "reason", "key"])
 }
 
 fn runs_schema() -> Value {
@@ -2158,6 +2213,7 @@ pub(crate) mod tests {
             workspace_id,
             review: "rv#0".into(),
             usage: Arc::clone(&usage),
+            mode: ReviewMode::Turn,
         });
         assert_eq!(grant.actor, Actor::Buddy { id: me.clone() });
         let mut names = tool_names(&rpc(&state, &grant.token, "tools/list", json!({})).await);
@@ -2168,7 +2224,10 @@ pub(crate) mod tests {
         assert!(!usage.read_both(), "one doc read is not both");
         call(&state, &grant.token, "doc_read", json!({ "kind": "long_term" })).await;
         assert!(usage.read_both());
-        let write = json!({ "kind": "working", "content": "- current state", "baseRevision": 0, "reason": "seed", "key": "k1" });
+        let write = json!({ "kind": "working", "content": "- current state", "reason": "seed", "key": "k1" });
+        // A turn review appends to working only: long_term is told why, and that is not a refusal.
+        let long_term = json!({ "kind": "long_term", "content": "x", "baseRevision": 0, "reason": "r", "key": "kl" });
+        assert!(call(&state, &grant.token, "doc_write", long_term).await.to_string().contains("[long_term_is_refined]"));
         assert!(call(&state, &grant.token, "doc_write", write).await["isError"].is_null());
         assert_eq!(usage.writes.load(Ordering::SeqCst), 1);
         let (my_id, read_me) = (me.clone(), Actor::Owner);
@@ -2182,6 +2241,7 @@ pub(crate) mod tests {
             workspace_id: workspace_id_again.clone(),
             review: "rv2#0".into(),
             usage: Arc::new(ReviewerUsage::default()),
+            mode: ReviewMode::Turn,
         });
         let again = json!({ "kind": "working", "content": "- newer state", "baseRevision": 1, "reason": "seed", "key": "k1" });
         let reply = call(&state, &next.token, "doc_write", again).await;
@@ -2224,9 +2284,11 @@ pub(crate) mod tests {
             run_id: None,
             subscribes_self: true,
         });
-        let write = |content: String| json!({ "kind": "working", "content": content, "baseRevision": 0, "reason": "r", "key": "k" });
+        let write = |content: String| json!({ "kind": "working", "content": content, "reason": "r", "key": "k" });
         let over = call(&state, &grant.token, "doc_write", write("x".repeat(2_001))).await;
-        assert!(over.to_string().contains("[doc_too_large]") && over.to_string().contains("agent_notes"), "{over}");
+        assert!(over.to_string().contains("[doc_too_large]") && over.to_string().contains("agent_notes"), "one entry over the cap: {over}");
+        let long_term = json!({ "kind": "long_term", "content": "x".repeat(4_001), "reason": "r", "key": "k2" });
+        assert!(call(&state, &grant.token, "doc_write", long_term).await.to_string().contains("baseRevision must be"), "replace needs a base");
         let placeholder = call(&state, &grant.token, "doc_write", write("[all earlier working memory preserved verbatim]".into())).await;
         assert!(placeholder.to_string().contains("[doc_placeholder]"), "{placeholder}");
     }

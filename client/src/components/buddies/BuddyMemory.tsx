@@ -77,7 +77,10 @@ type PortableKind = Exclude<DocKind, 'shared'>;
 const PORTABLE_KINDS: readonly PortableKind[] = ['soul', 'working', 'long_term'];
 const PORTABLE_DOC: { [K in PortableKind]: { label: string; hint: string } } = {
   soul: { label: 'Soul', hint: 'Who this Buddy is. New turns read the saved revision.' },
-  working: { label: 'Working memory', hint: 'What the Buddy is in the middle of.' },
+  working: {
+    label: 'Working memory',
+    hint: 'What the Buddy is in the middle of: a FIFO of entries, the oldest evicted past 2,000 characters.',
+  },
   long_term: { label: 'Long-term memory', hint: 'What the Buddy keeps across work.' },
 };
 
@@ -555,7 +558,11 @@ function reviewSummary(review: MemoryReview): string {
   const what = review.mode === 'refine' ? 'Refine' : 'Review';
   switch (review.status) {
     case 'complete':
-      return `${what} by ${review.model}: ${review.writes.working} working, ${review.writes.longTerm} long-term revisions.`;
+      if (review.mode === 'refine' && review.characters) {
+        const { before, after } = review.characters.longTerm;
+        return `${what} by ${review.model}: long-term ${before} to ${after} characters from ${review.evicted.length} evicted entries${review.trigger ? ` (${review.trigger})` : ''}.`;
+      }
+      return `${what} by ${review.model}: ${review.writes.working} working, ${review.writes.longTerm} long-term revisions${review.evicted.length ? `, ${review.evicted.length} entries evicted` : ''}.`;
     case 'failed':
       return `${what} failed: ${review.error ?? 'no reviewer read the memory'}`;
     case 'skipped':
@@ -565,18 +572,50 @@ function reviewSummary(review: MemoryReview): string {
   }
 }
 
+/** What a refine did with the entries working memory evicted: kept, let go, and which they were. */
+function RefineDetail({ review }: { review: MemoryReview }) {
+  const lists: [string, string[]][] = [
+    ['Evicted from working', review.evicted],
+    ['Promoted to long-term', review.promoted],
+    ['Discarded', review.discarded],
+  ];
+  return (
+    <details className="buddy-memory__disclosure">
+      <summary>Last refine: evicted, promoted and discarded entries</summary>
+      {lists.map(([title, items]) => (
+        <div key={title}>
+          <strong>
+            {title} ({items.length})
+          </strong>
+          {items.length > 0 && (
+            <ul>
+              {items.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ))}
+    </details>
+  );
+}
+
 /**
- * The last memory review, and the owner's refine pass: the reviewer rewrites working and
- * long-term memory as compact current state under the caps. Earlier text stays in History.
+ * The last memory review, and the owner's refine: working memory is a FIFO that evicts its oldest
+ * entries; the refine promotes what is durable from them into long-term memory and compresses it.
+ * Earlier text stays in History.
  */
 function MemoryUpkeep({ buddyId }: { buddyId: string }) {
   const reviews = usePolledFetch<MemoryReviewList>(
-    `/api/buddies/${encodeURIComponent(buddyId)}/memory-reviews?limit=1`,
+    `/api/buddies/${encodeURIComponent(buddyId)}/memory-reviews?limit=10`,
     15_000
   );
   const action = useBuddyAction(reviews.refetch);
   const [started, setStarted] = useState(false);
   const last = reviews.data?.reviews[0];
+  const lastRefine = reviews.data?.reviews.find(
+    (r) => r.mode === 'refine' && r.status === 'complete'
+  );
   // Offered only once the server says it can run one (a copied store executes nothing).
   const refused = reviews.data ? reviews.data.refineRefused : 'Loading…';
   return (
@@ -591,7 +630,7 @@ function MemoryUpkeep({ buddyId }: { buddyId: string }) {
       <button
         type="button"
         disabled={action.busy || refused !== null}
-        title={refused ?? 'Rewrite working and long-term memory as compact current state'}
+        title={refused ?? 'Refine long-term memory from the entries working memory evicted'}
         onClick={() =>
           void action
             .run('refine', () => buddyWrite('memory.refine', {}, { buddyId }))
@@ -602,6 +641,7 @@ function MemoryUpkeep({ buddyId }: { buddyId: string }) {
       </button>
       {started && <span role="status">Refine started; it reports here when done.</span>}
       <ActionError state={action.state} />
+      {lastRefine && <RefineDetail review={lastRefine} />}
     </section>
   );
 }

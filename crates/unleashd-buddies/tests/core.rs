@@ -207,6 +207,51 @@ fn memory_caps_and_placeholders_are_write_time_rejections() {
     s.write_doc(&buddy("ic"), write("ic", "compact current state", 2, "compact")).unwrap();
 }
 
+// Owner, 2026-12-16: working memory is a FIFO. An append lands as the newest entries, the oldest
+// whole entries leave in the same transaction (and are kept on the revision), a replayed key
+// appends once, and one entry over the cap is refused. A heading travels with the entry below it.
+#[test]
+fn working_appends_and_evicts_oldest_entries() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let ic = buddy("ic");
+    let entry = |n: usize| format!("- entry {n} {}\n  - nested {n}", "x".repeat(400));
+    let mut evicted = Vec::new();
+    for n in 1..=6 {
+        let r = s.append_working(&ic, "ic", &entry(n), "test", &format!("k{n}")).unwrap();
+        evicted.extend(r.evicted);
+        assert!(r.doc.content.chars().count() <= 2_000, "n={n}: {}", r.doc.content.chars().count());
+    }
+    let doc = s.read_doc(&ic, soul("ic")).unwrap().unwrap();
+    assert_eq!(doc.revision, 6);
+    assert!(doc.content.ends_with(&entry(6)) && !doc.content.contains("entry 1 "), "{}", doc.content);
+    assert_eq!(evicted.len(), 2, "{evicted:?}");
+    assert!(evicted[0].starts_with("- entry 1 ") && evicted[0].ends_with("nested 1"), "whole entries with their nested lines: {evicted:?}");
+    // The history keeps what left, and the pending set is derived from it.
+    let pending = s.working_evictions(&ic, "ic", 0).unwrap();
+    assert_eq!(pending.iter().map(|e| e.entry.clone()).collect::<Vec<_>>(), evicted);
+    assert_eq!(s.working_evictions(&ic, "ic", pending[0].revision).unwrap().len(), 1, "only evictions after the watermark");
+    // A replayed key appends once and evicts nothing the second time.
+    let again = s.append_working(&ic, "ic", &entry(6), "test", "k6").unwrap();
+    assert_eq!((again.doc.revision, again.evicted.len()), (6, 0));
+    // One entry longer than the cap is refused.
+    let err = s.append_working(&ic, "ic", &format!("- {}", "y".repeat(2_001)), "test", "big").unwrap_err();
+    assert!(matches!(err, CoreError::DocTooLarge { kind: "working", cap: 2_000, .. }), "{err}");
+    // The owner's replace is whole-doc, and the next append applies the FIFO rule to it.
+    s.write_doc(&Actor::Owner, write("ic", "# Now\n- a\n- b", 6, "owner")).unwrap();
+    let r = s.append_working(&ic, "ic", "- c\n\nA paragraph.", "test", "c").unwrap();
+    assert_eq!(r.doc.content, "# Now\n- a\n- b\n- c\n\nA paragraph.");
+}
+
+#[test]
+fn entries_are_bullets_with_nested_lines_paragraphs_and_headed_blocks() {
+    use unleashd_buddies::docs::{entries, join_entries};
+    let doc = "Intro line.\n\n## Now\n- one\n  - nested\n- two\ncontinued\n\nA paragraph\nof two lines.\n1. numbered\n## Tail";
+    let e = entries(doc);
+    assert_eq!(e, ["Intro line.", "## Now\n- one\n  - nested", "- two\ncontinued", "A paragraph\nof two lines.", "1. numbered", "## Tail"]);
+    assert_eq!(entries(&join_entries(&e)), e, "joining and splitting round-trips");
+}
+
 // 2026-09-26: memory scoped per chat left 519 copies and new chats opened empty. A memory kind
 // has one address, the Buddy; any other scope is refused, never silently stored as a second copy.
 #[test]
