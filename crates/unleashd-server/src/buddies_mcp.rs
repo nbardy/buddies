@@ -84,6 +84,9 @@ pub struct ReviewerUsage {
     pub writes: AtomicU32,
     /// Calls outside the grant: another tool, another Buddy's doc, soul or a shared doc.
     pub refused: AtomicU32,
+    /// Tools the reviewer's read-only agy session asked for and the driver refused (written once,
+    /// when the run ends): a refusal ends an agy turn silently, so the receipt must name it.
+    pub denied: std::sync::Mutex<Vec<String>>,
 }
 
 impl ReviewerUsage {

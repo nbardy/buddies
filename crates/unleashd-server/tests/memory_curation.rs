@@ -38,17 +38,27 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' "$line" > "$FAKE_DIR/agy.prompt"
+      printf '%s\n' "$line" >> "$FAKE_DIR/agy.prompts.$case_name"
+      if [ "$case_name" = denied ] && [ ! -f "$FAKE_DIR/agy.asked" ]; then
+        # What agy 1.5.31 does when its permission request is refused: the tool fails and the turn
+        # ends as a success with no text. Only another prompt in the session reaches the model.
+        touch "$FAKE_DIR/agy.asked"
+        printf '%s\n' '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"fake-session","toolCall":{"name":"write_file","kind":"edit","title":"File b.txt","rawInput":{"Path":"/w/b.txt","Content":"x"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
+        IFS= read -r answer
+        printf '%s\n' "$answer" > "$FAKE_DIR/agy.answer"
+      else
       if [ "$case_name" != silent ]; then
         mcp doc_read '{"kind":"working"}'
         mcp doc_read '{"kind":"long_term"}'
       fi
       case "$case_name" in
-        compact) write_working '- Current: refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
+        compact|denied) write_working '- Current: refine shipped; detail agent_notes/2026-12-01_engine.md' ;;
         overreach) mcp post '{"channel":{"direct":[]},"body":"hi","key":"p"}' ;;
         overcap) write_working "$(printf 'x%.0s' $(seq 1 2100))" ;;
         placeholder) write_working '[all earlier working memory preserved verbatim]' ;;
       esac
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"report"}}}}'
+      fi
       ;;
   esac
   [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session","stopReason":"end_turn"}}\n' "$id"
@@ -135,6 +145,17 @@ fn memory_curation_cases() {
         assert!(prompt.contains(rule), "the refine prompt lost {rule:?}");
     }
     assert!(!prompt.contains("server/test/fixtures/memory-curation"), "the deleted benchmark's README is not pointed to");
+
+    // 2a. denied: agy ends the turn silently when the driver refuses a permission request (the
+    // incident: every Neon review "ended without a report" and fell back to Luna). The driver names
+    // the refusal in the receipt and prompts the session again, so Neon completes and writes.
+    let (buddy, receipt) = case.refine("denied");
+    assert_eq!((receipt["status"].as_str(), receipt["model"].as_str()), (Some("complete"), Some("gemini-4-neon")), "{receipt}");
+    assert!(receipt.get("fallbackFrom").is_none(), "{receipt}");
+    assert_eq!(receipt["attempts"][0]["denied"], json!(["write_file"]), "{receipt}");
+    assert!(stores.read_marker("agy.answer").contains(r#""optionId":"deny""#), "{}", stores.read_marker("agy.answer"));
+    assert!(stores.read_marker("agy.prompts.denied").contains("write_file was refused"), "{}", stores.read_marker("agy.prompts.denied"));
+    assert!(case.working(&buddy).starts_with("- Current: refine shipped"), "{}", case.working(&buddy));
 
     // 2. silent: a reviewer that answers without reading memory is a failure, never `complete`.
     let (_, receipt) = case.refine("silent");

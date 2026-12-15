@@ -640,6 +640,7 @@ const TOOL_INPUT_MAX: usize = 400;
 // The curation contract, shared by a turn review and a refine pass. The regression cases that pin
 // its shape are tests/memory_curation.rs; change them with it.
 pub const MEMORY_RULES: &str = "MEMORY RULES
+- This session is read-only: you cannot create or edit files or run commands, and a refused attempt can end your review. doc_write is the only way to write; read the workspace with read, search and read-only git only.
 - working (at most 2,000 characters) is CURRENT STATE, not a log: what is in flight now, open questions, the next decision, fragile context. Rewrite it; never append per-turn receipts, check-in snapshots or \"Recorded ...\" entries. Remove an item once it is done, merged, stopped or superseded.
 - long_term (at most 4,000 characters) holds durable decisions (who decided, when), verified facts and pointers. Promote only what will still be true and useful in a month, never for age or repetition alone.
 - Pointers, not payloads: a long result, table, derivation, log or list of ids becomes one line naming where it lives (an agent_notes/<file>.md path, a commit SHA, a task id). If no file holds the detail, keep only the conclusion; never invent a path.

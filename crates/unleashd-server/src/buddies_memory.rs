@@ -79,6 +79,9 @@ pub struct Attempt {
     pub model: String,
     pub calls: u32,
     pub writes: u32,
+    /// Tools a read-only reviewer asked for and was refused (agy only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub denied: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -277,7 +280,11 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             Subject::Turn { .. } => rung.effort,
             Subject::Refine => rung.effort.map(|_| "medium"),
         };
-        let scope = Ephemeral::Reviewer { cwd: root.clone(), mcp: McpAccess { url: url.clone(), bearer: grant.token.clone() } };
+        let scope = Ephemeral::Reviewer {
+            cwd: root.clone(),
+            mcp: McpAccess { url: url.clone(), bearer: grant.token.clone() },
+            usage: Arc::clone(&usage),
+        };
         let answer = run_ephemeral_cli_prompt(
             rung.provider,
             Some(rung.model.to_string()),
@@ -295,6 +302,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             model: rung.model.to_string(),
             calls: usage.calls.load(Ordering::SeqCst).min(REVIEWER_CALL_CAP + 1),
             writes: usage.writes.load(Ordering::SeqCst),
+            denied: usage.denied.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             error: judged.as_ref().err().cloned(),
         });
         receipt.model = rung.model.to_string();

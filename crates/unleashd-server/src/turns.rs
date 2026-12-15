@@ -291,6 +291,8 @@ pub enum CliEvent {
     Session(String),
     Text(String),
     Tool { name: String, input: Value },
+    /// The agy driver refused a permission request (a read-only session); never published.
+    Denied { tool: String },
     Complete,
     Failed { message: String, out_of_tokens: bool },
 }
@@ -305,6 +307,8 @@ pub struct Fold {
     /// Claude repeats a multi-block message's usage under one id: counted once.
     measured: HashSet<String>,
     pub text: String,
+    /// Tools the agy driver refused, in order.
+    pub denied: Vec<String>,
     pub session_id: Option<String>,
     pub model: Option<String>,
     /// Last write wins; it may go down on compaction (docs/turn-lifecycle.md#provider-usage).
@@ -333,6 +337,7 @@ impl Fold {
             pi_failure: None,
             measured: HashSet::new(),
             text: String::new(),
+            denied: Vec::new(),
             session_id: None,
             model: None,
             usage: None,
@@ -355,6 +360,7 @@ impl Fold {
                 CliEvent::Session(id) => self.session_id = Some(id.clone()),
                 CliEvent::Text(t) => self.text.push_str(t),
                 CliEvent::Tool { .. } => {}
+                CliEvent::Denied { tool } => self.denied.push(tool.clone()),
                 CliEvent::Complete => self.completion = Some(Ok(())),
                 CliEvent::Failed { message, out_of_tokens } => {
                     self.completion = Some(Err((message.clone(), *out_of_tokens)));
@@ -608,11 +614,20 @@ fn agy(v: &Value, out: &mut Vec<CliEvent>) {
                     let name = s(update, "name").or_else(|| s(update, "title")).unwrap_or("tool");
                     // agy 1.5.31 sends a tool's input as `args` (measured 2026-12-15); ACP names it `rawInput`.
                     let input = update.get("rawInput").or_else(|| update.get("args")).cloned().unwrap_or(Value::Null);
-                    out.push(CliEvent::Tool { name: name.to_string(), input });
+                    // agy wraps an MCP call as `call_mcp_tool {ServerName, ToolName, Arguments}`: report it
+                    // as every other harness does, `mcp__<server>__<tool>` with the tool's own arguments.
+                    out.push(match (name, s(&input, "ServerName"), s(&input, "ToolName")) {
+                        ("call_mcp_tool", Some(server), Some(tool)) => CliEvent::Tool {
+                            name: format!("mcp__{server}__{tool}"),
+                            input: input.get("Arguments").cloned().unwrap_or(Value::Null),
+                        },
+                        _ => CliEvent::Tool { name: name.to_string(), input },
+                    });
                 }
                 _ => {}
             }
         }
+        Some("permission_denied") => out.push(CliEvent::Denied { tool: s(v, "tool").unwrap_or("a tool").to_string() }),
         Some("result") => {
             let result = &v["result"];
             out.push(match s(result, "status") {
@@ -770,7 +785,7 @@ fn publish(ctx: &TurnContext, conversation_id: &str, event: &CliEvent, streaming
             body: json!({ "t": "parts", "parts": [crate::content::tool_part(name, Some(input), None)] }),
         },
         CliEvent::Session(id) => ServerFrame::Patch { id: conversation_id.to_string(), patch: json!({ "t": "session", "sessionId": id }) },
-        CliEvent::Complete | CliEvent::Failed { .. } => return,
+        CliEvent::Complete | CliEvent::Failed { .. } | CliEvent::Denied { .. } => return,
     };
     ctx.events.broadcast_frame(&frame);
 }
@@ -1078,7 +1093,7 @@ pub enum Ephemeral {
     /// The follow-up gate: no tools and no MCP, in a scratch directory removed afterwards.
     Gate,
     /// The memory reviewer: read-only file tools in the Buddy's workspace plus its MCP doc tools.
-    Reviewer { cwd: PathBuf, mcp: McpAccess },
+    Reviewer { cwd: PathBuf, mcp: McpAccess, usage: Arc<crate::buddies_mcp::ReviewerUsage> },
 }
 
 /// The bytes of a one-shot CLI's stderr a failure carries.
@@ -1102,9 +1117,13 @@ pub async fn run_ephemeral_cli_prompt(
     };
     let scratch = std::env::temp_dir().join(format!("unleashd-ephemeral-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&scratch).await?;
+    let mut denied = None;
     let (cwd, mcp, tools) = match scope {
         Ephemeral::Gate => (scratch.clone(), None, ""),
-        Ephemeral::Reviewer { cwd, mcp } => (cwd, Some(mcp), "Read,Grep,Glob"),
+        Ephemeral::Reviewer { cwd, mcp, usage } => {
+            denied = Some(usage);
+            (cwd, Some(mcp), "Read,Grep,Glob")
+        }
     };
     let spec = TurnSpec {
         execution_id: String::new(),
@@ -1122,7 +1141,7 @@ pub async fn run_ephemeral_cli_prompt(
     };
     let call = restricted(invocation(&spec), &spec, tools);
     let session = Mutex::new(None);
-    let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness, &session)).await;
+    let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness, &session, denied.as_deref())).await;
     let _ = tokio::fs::remove_dir_all(&scratch).await;
     let session = session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let (Harness::Agy, Some(id)) = (harness, session) {
@@ -1184,7 +1203,13 @@ async fn forget_agy_conversation(id: &str) {
 
 /// The child is killed when this future is dropped (the caller's timeout). `session` receives
 /// the provider's session id as soon as the stream names it, so a timed-out run still knows it.
-async fn one_shot(call: Invocation, cwd: &Path, harness: Harness, session: &Mutex<Option<String>>) -> ApiResult<String> {
+async fn one_shot(
+    call: Invocation,
+    cwd: &Path,
+    harness: Harness,
+    session: &Mutex<Option<String>>,
+    reviewer: Option<&crate::buddies_mcp::ReviewerUsage>,
+) -> ApiResult<String> {
     let mut child = Command::new(crate::http_core::resolve_program(&call.program))
         .args(&call.args)
         .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -1220,6 +1245,10 @@ async fn one_shot(call: Invocation, cwd: &Path, harness: Harness, session: &Mute
             }
         })
         .await;
+    }
+    if let Some(reviewer) = reviewer {
+        // The receipt names every tool the read-only session refused (see agy_acp `deny`).
+        *reviewer.denied.lock().unwrap_or_else(|e| e.into_inner()) = fold.denied.clone();
     }
     let status = child.wait().await?;
     let tail = match stderr {
@@ -1340,6 +1369,12 @@ mod tests {
         assert_eq!(events[0], CliEvent::Session("conv-1".into()));
         assert_eq!(events[2], CliEvent::Tool { name: "mcp__unleashd_buddy__doc_write".into(), input: json!({ "kind": "working" }) });
         assert_eq!((fold.text.as_str(), fold.session_id.as_deref(), fold.completion.clone()), ("Saved.", Some("conv-1"), Some(Ok(()))));
+        // agy's MCP wrapper reads as the real tool, and a driver refusal is kept, never published.
+        let mut wrapped = Fold::new(Harness::Agy);
+        let events = wrapped.line(r#"{"event":"acp_update","update":{"sessionUpdate":"tool_call","name":"call_mcp_tool","args":{"ServerName":"unleashd_buddy","ToolName":"doc_read","Arguments":{"kind":"working"}}}}"#);
+        assert_eq!(events, vec![CliEvent::Tool { name: "mcp__unleashd_buddy__doc_read".into(), input: json!({ "kind": "working" }) }]);
+        wrapped.line(r#"{"event":"permission_denied","tool":"write_file","kind":"edit"}"#);
+        assert_eq!(wrapped.denied, ["write_file"]);
         let mut failed = Fold::new(Harness::Agy);
         failed.line("not json from an old print-mode turn");
         failed.line(r#"{"event":"result","result":{"status":"ERROR","error":"agy acp exited"}}"#);

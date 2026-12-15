@@ -436,13 +436,26 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
         }
       },
       {
-        "id": "gemini-3.8-flash",
-        "displayName": "Gemini 3.8 Flash",
+        "id": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon",
         "reasoning": {
           "levels": [
             "low",
             "medium",
             "high"
+          ],
+          "defaultEffort": "medium"
+        }
+      },
+      {
+        "id": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen",
+        "reasoning": {
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
           ],
           "defaultEffort": "medium"
         }
@@ -453,8 +466,9 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
     "aliases": {
       "gemini-3.1-pro-preview": "gemini-4-neon",
       "gemini-2.5-pro": "gemini-4-neon",
-      "gemini-2.5-flash": "gemini-3.8-flash",
-      "gemini-2.0-flash": "gemini-3.8-flash"
+      "gemini-2.5-flash": "gemini-4-hydrogen",
+      "gemini-2.0-flash": "gemini-4-hydrogen",
+      "gemini-3.8-flash": "gemini-4-hydrogen"
     }
   },
   {

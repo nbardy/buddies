@@ -120,6 +120,8 @@ pub fn main(launch: &str) -> i32 {
         prompting: false,
         server: launch.mcp.as_ref().map(|m| m.name.clone()),
         permissions: launch.permissions,
+        denied: Vec::new(),
+        spoke_since_denial: false,
     };
     let ran = acp.turn(&launch, authorization, &prompt);
     let code = match &ran {
@@ -180,10 +182,7 @@ pub fn permission_outcome(params: &Value, permissions: Permissions, server: Opti
     if permissions == Permissions::Bypass {
         return cancelled;
     }
-    let call = &params["toolCall"];
-    let input = call.get("rawInput").filter(|v| v.is_object()).or_else(|| call.get("args")).unwrap_or(&Value::Null);
-    let own_mcp = call["name"] == "call_mcp_tool" && server.is_some_and(|server| input["ServerName"] == server);
-    let allowed = own_mcp || matches!(call["kind"].as_str(), Some("read" | "search"));
+    let allowed = permits(params, server);
     let wanted: &[&str] = if allowed { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
     let options = params["options"].as_array().map(Vec::as_slice).unwrap_or_default();
     wanted
@@ -193,6 +192,17 @@ pub fn permission_outcome(params: &Value, permissions: Permissions, server: Opti
         .map_or(cancelled, |id| json!({ "outcome": { "outcome": "selected", "optionId": id } }))
 }
 
+/// Whether a `ReadOnly` session allows this request: its own MCP server, or a read/search kind.
+fn permits(params: &Value, server: Option<&str>) -> bool {
+    let call = &params["toolCall"];
+    let input = call.get("rawInput").filter(|v| v.is_object()).or_else(|| call.get("args")).unwrap_or(&Value::Null);
+    let own_mcp = call["name"] == "call_mcp_tool" && server.is_some_and(|server| input["ServerName"] == server);
+    own_mcp || matches!(call["kind"].as_str(), Some("read" | "search"))
+}
+
+/// How many times a turn that ended on a refusal is told to carry on.
+const MAX_CONTINUES: usize = 3;
+
 struct Acp {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -201,6 +211,9 @@ struct Acp {
     prompting: bool,
     server: Option<String>,
     permissions: Permissions,
+    /// Tools refused during the current prompt, and whether the model said anything after the last.
+    denied: Vec<String>,
+    spoke_since_denial: bool,
 }
 
 impl Acp {
@@ -234,11 +247,42 @@ impl Acp {
         }
         emit(&json!({ "event": "init", "conversation_id": session }));
         self.prompting = true;
-        let result = self.request("session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": prompt }] }))?;
-        match result["stopReason"].as_str() {
-            Some("end_turn") => Ok(()),
-            other => Err(format!("agy acp stopped: {}", other.unwrap_or("without a stop reason"))),
+        let mut text = prompt.to_string();
+        for round in 0..=MAX_CONTINUES {
+            let result = self.request("session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }))?;
+            match result["stopReason"].as_str() {
+                Some("end_turn") => {}
+                other => return Err(format!("agy acp stopped: {}", other.unwrap_or("without a stop reason"))),
+            }
+            // Fix-guard (2026-12-15, Neon reviews all failed "ended without a report"): when this
+            // driver refuses a request, agy marks the tool failed and ENDS the turn as a success
+            // with no text (probed on agy 1.5.31: reject and cancel alike), so the model never
+            // sees the refusal. The only way back to it is another prompt in the same session.
+            // Guard: tests/memory_curation.rs case `denied`.
+            if self.denied.is_empty() || self.spoke_since_denial || round == MAX_CONTINUES {
+                return Ok(());
+            }
+            text = format!(
+                "Your request to use {} was refused: this session is read-only, so you cannot create or edit files or run commands. Do not retry it. Continue the task with only reads and this session's MCP tools, and finish with your report.",
+                self.denied.join(", ")
+            );
+            self.denied.clear();
         }
+        Ok(())
+    }
+
+    /// Record a refused permission request: named in the stream (the turn's receipt), never silent.
+    fn deny(&mut self, params: &Value) {
+        let call = &params["toolCall"];
+        let input = call.get("rawInput").filter(|v| v.is_object()).or_else(|| call.get("args")).unwrap_or(&Value::Null);
+        let name = match (call["name"].as_str(), input["ToolName"].as_str()) {
+            (Some("call_mcp_tool"), Some(tool)) => format!("call_mcp_tool {}.{tool}", input["ServerName"].as_str().unwrap_or("?")),
+            (Some(name), _) => name.to_string(),
+            _ => call["title"].as_str().unwrap_or("a tool").to_string(),
+        };
+        emit(&json!({ "event": "permission_denied", "tool": name, "kind": call["kind"], "title": call["title"] }));
+        self.denied.push(name);
+        self.spoke_since_denial = false;
     }
 
     fn send(&mut self, message: &Value) -> Result<(), String> {
@@ -266,6 +310,9 @@ impl Acp {
                     let reply = match asked {
                         "session/request_permission" => {
                             let outcome = permission_outcome(&message["params"], self.permissions, self.server.as_deref());
+                            if self.permissions == Permissions::ReadOnly && !permits(&message["params"], self.server.as_deref()) {
+                                self.deny(&message["params"]);
+                            }
                             json!({ "jsonrpc": "2.0", "id": request_id, "result": outcome })
                         }
                         _ => {
@@ -285,13 +332,16 @@ impl Acp {
         }
     }
 
-    fn update(&self, params: &Value) {
+    fn update(&mut self, params: &Value) {
         if !self.prompting || params["sessionId"].as_str() != self.session.as_deref() {
             return;
         }
         let mut update = params["update"].clone();
         if !update.is_object() {
             return;
+        }
+        if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"].as_str().is_some_and(|t| !t.trim().is_empty()) {
+            self.spoke_since_denial = true;
         }
         if update["sessionUpdate"] == "tool_call"
             && let Some(name) = update["name"].as_str().and_then(|n| canonical_tool(n, self.server.as_deref()))
