@@ -145,7 +145,7 @@ async fn generate(
     let Some(description) = description else { return Err(ApiError::bad_request("description is required")) };
     let name = query.get("provider").map_or("claude", String::as_str);
     let provider = Provider::parse(name).ok_or_else(|| ApiError::bad_request(format!("unknown provider {name}")))?;
-    let reply = run_ephemeral_cli_prompt(provider, None, build_prompt(description), GENERATION_TIMEOUT, Ephemeral::Gate)
+    let reply = run_ephemeral_cli_prompt(provider, None, None, build_prompt(description), GENERATION_TIMEOUT, Ephemeral::Gate)
         .await
         .map_err(generation_error)?;
     let palette = parse_reply(&reply).map_err(|e| ApiError::Internal(format!("Failed to parse palette from {name} response: {e}")))?;

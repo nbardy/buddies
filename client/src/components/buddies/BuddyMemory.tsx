@@ -8,13 +8,18 @@ import { ChannelMarkdown } from './ChannelMarkdown';
 import type { ChannelTask } from './channel-text';
 import { readMemoryDoc } from './memory-doc';
 import { type SoulMergeBlock, mergeSoulDraft } from './soul-merge';
-import type { Doc, DocKind, DocRevision, DocScope } from './types';
+import type { Doc, DocKind, DocRevision, DocScope, MemoryReview, MemoryReviewList } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
 import './BuddyMemory.css';
 import './BuddySoulConflict.css';
 
-/** The server's DocWriteSchema bound (server/src/buddies/routes.ts). */
+/**
+ * The server's write bounds: working and long-term memory have caps (crate docs.rs
+ * `DocKind::cap`); soul and shared docs the route's 40,000 (shared DocWriteSchema).
+ */
 const DOC_MAX_CHARACTERS = 40_000;
+const docMaxCharacters = (kind: DocKind): number =>
+  kind === 'working' ? 2_000 : kind === 'long_term' ? 4_000 : DOC_MAX_CHARACTERS;
 
 /** A memory doc names no Buddies or Tasks; stable empties keep ChannelMarkdown's memo warm. */
 const NO_NAMES: Readonly<Record<string, string>> = {};
@@ -211,7 +216,8 @@ function BuddyDocEditor({
   const [notice, setNotice] = useState<string | null>(null);
   const current: Draft = draft ?? { base: baseOf(stored), content: baseOf(stored).content };
   const dirty = current.content !== current.base.content;
-  const tooLong = current.content.length > DOC_MAX_CHARACTERS;
+  const maxCharacters = docMaxCharacters(kind);
+  const tooLong = current.content.length > maxCharacters;
 
   async function save(edited: Draft) {
     setBusy(true);
@@ -252,7 +258,7 @@ function BuddyDocEditor({
       {conflict ? (
         <BuddySoulConflict
           label={label}
-          maxCharacters={DOC_MAX_CHARACTERS}
+          maxCharacters={maxCharacters}
           blocks={conflict.blocks}
           baseRevision={current.base.revision}
           savedRevision={conflict.saved.revision}
@@ -285,8 +291,7 @@ function BuddyDocEditor({
             onChange={(event) => setDraft({ ...current, content: event.target.value })}
           />
           <small className="ui-muted" role={tooLong ? 'alert' : undefined}>
-            {current.content.length.toLocaleString()} / {DOC_MAX_CHARACTERS.toLocaleString()}{' '}
-            characters
+            {current.content.length.toLocaleString()} / {maxCharacters.toLocaleString()} characters
           </small>
           <label>
             Reason for change
@@ -545,6 +550,60 @@ function SharedDocs({
   );
 }
 
+/** One receipt in a line: what the last review or refine did. */
+function reviewSummary(review: MemoryReview): string {
+  const what = review.mode === 'refine' ? 'Refine' : 'Review';
+  switch (review.status) {
+    case 'complete':
+      return `${what} by ${review.model}: ${review.writes.working} working, ${review.writes.longTerm} long-term revisions.`;
+    case 'failed':
+      return `${what} failed: ${review.error ?? 'no reviewer read the memory'}`;
+    case 'skipped':
+      return `${what} skipped: ${review.error ?? 'nothing to review'}`;
+  }
+}
+
+/**
+ * The last memory review, and the owner's refine pass: the reviewer rewrites working and
+ * long-term memory as compact current state under the caps. Earlier text stays in History.
+ */
+function MemoryUpkeep({ buddyId }: { buddyId: string }) {
+  const reviews = usePolledFetch<MemoryReviewList>(
+    `/api/buddies/${encodeURIComponent(buddyId)}/memory-reviews?limit=1`,
+    15_000
+  );
+  const action = useBuddyAction(reviews.refetch);
+  const [started, setStarted] = useState(false);
+  const last = reviews.data?.reviews[0];
+  // Offered only once the server says it can run one (a copied store executes nothing).
+  const refused = reviews.data ? reviews.data.refineRefused : 'Loading…';
+  return (
+    <section className="buddy-memory__meta ui-inline-row ui-muted" aria-label="Memory upkeep">
+      {last ? (
+        <span>
+          <Ago at={last.at} /> {reviewSummary(last)}
+        </span>
+      ) : (
+        <span>No memory review yet.</span>
+      )}
+      <button
+        type="button"
+        disabled={action.busy || refused !== null}
+        title={refused ?? 'Rewrite working and long-term memory as compact current state'}
+        onClick={() =>
+          void action
+            .run('refine', () => buddyWrite('memory.refine', {}, { buddyId }))
+            .then(setStarted)
+        }
+      >
+        Refine memory
+      </button>
+      {started && <span role="status">Refine started; it reports here when done.</span>}
+      <ActionError state={action.state} />
+    </section>
+  );
+}
+
 /** A portable doc (soul, working or long-term memory). Key it by Buddy and kind. */
 const PortableDoc = ({ buddyId, kind }: { buddyId: string; kind: PortableKind }) => (
   <BuddyDoc
@@ -566,6 +625,7 @@ export function BuddyMemory({ buddyId, workspaceId }: { buddyId: string; workspa
   return (
     <section className="buddy-memory" aria-label="Memory">
       <MemoryIndex buddyId={buddyId} shared={shared.data} />
+      <MemoryUpkeep key={buddyId} buddyId={buddyId} />
       <div className="buddy-memory__docs">
         {PORTABLE_KINDS.map((kind) => (
           <PortableDoc key={`${buddyId}:${kind}`} buddyId={buddyId} kind={kind} />

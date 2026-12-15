@@ -177,6 +177,12 @@ const ROUTES = [
   },
   {
     m: 'GET',
+    p: '/api/buddies/:buddyId/memory-reviews?limit=1',
+    use: 'buddies/BuddyMemory.tsx',
+    zod: S.MemoryReviewListSchema,
+  },
+  {
+    m: 'GET',
     p: '/api/buddies/workspaces/:workspaceId/inbox',
     use: 'buddies/channel-data.ts',
     ts: 'Inbox',

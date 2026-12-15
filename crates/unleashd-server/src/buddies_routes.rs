@@ -75,6 +75,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/runs/{runId}/workers", get(run_workers))
         .route("/api/buddies/runs/{runId}/cancel", post(run_cancel))
         .route("/api/buddies/docs/{docId}/revisions", get(doc_revisions))
+        .route("/api/buddies/memory/refine", post(memory_refine))
         // One buddy: static segments above win, so `/api/buddies/tasks` never reads as a buddy id.
         .route("/api/buddies/{buddyId}", get(buddy_get).patch(buddy_update).delete(buddy_archive))
         .route("/api/buddies/{buddyId}/direct", post(direct_open))
@@ -82,6 +83,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/buddies/{buddyId}/direct/new-chat", post(direct_new))
         .route("/api/buddies/{buddyId}/wake", post(wake))
         .route("/api/buddies/{buddyId}/docs/{kind}", get(docs_get).put(doc_write))
+        .route("/api/buddies/{buddyId}/memory-reviews", get(memory_reviews))
         .route("/api/buddies/{buddyId}/schedules", get(schedules_list).post(schedule_create))
         .route("/api/buddies/{buddyId}/schedules/{scheduleId}", put(schedule_update))
         .route("/api/buddies/{buddyId}/schedules/{scheduleId}/run", post(schedule_run))
@@ -309,6 +311,7 @@ bodies! {
         model_exact: Option<bool>, max_active_runs: Option<i64>, status: Option<BuddyStatus>, key: String,
     }
     NewDirectBody { config: Option<ConversationConfig>, message: Option<String>, key: String }
+    RefineBody { buddy_id: Option<String>, workspace_id: Option<String> }
     DocWriteBody {
         #[serde(default = "buddy_scope")] scope: String, scope_id: Option<String>,
         #[serde(default)] name: String,
@@ -663,6 +666,63 @@ async fn doc_write(State(s): State<AppState>, Path((buddy_id, kind)): Ids, body:
     let (reason, key) = (filled("reason", &b.reason)?, key(&b.key)?);
     let input = DocWrite { doc, content: b.content, base_revision: b.base_revision, reason, key };
     ok(write(&s, move |st| st.write_doc(&OWNER, input)).await?)
+}
+
+/// `POST /api/buddies/memory/refine`: `{buddyId}` or `{workspaceId}` (its active Buddies).
+enum RefineTarget {
+    Buddy(String),
+    Workspace(String),
+}
+
+/// The owner's refine pass: the memory reviewer rewrites each Buddy's working and long-term
+/// memory compactly under the caps (`buddies_memory::refine`). Earlier text stays in each doc's
+/// revision history. Refused where Buddies do not execute (a copied store must launch nothing).
+async fn memory_refine(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    if !s.config.execution_enabled {
+        let why = s.config.execution_disabled_reason.clone().unwrap_or_else(|| "Buddy execution is disabled".into());
+        return Err(ApiError::conflict("execution_disabled", format!("memory refine runs a reviewer: {why}")));
+    }
+    let target = match parse::<RefineBody>(&body) {
+        Ok(RefineBody { buddy_id: Some(id), workspace_id: None }) if !id.is_empty() => RefineTarget::Buddy(id),
+        Ok(RefineBody { buddy_id: None, workspace_id: Some(id) }) if !id.is_empty() => RefineTarget::Workspace(id),
+        _ => return Err(bad("refine takes exactly one of {buddyId} or {workspaceId}")),
+    };
+    let buddies = s
+        .buddies_read(move |st| match target {
+            RefineTarget::Buddy(buddy_id) => {
+                let buddy = st.get_buddy(&buddy_id)?;
+                match buddy.status {
+                    BuddyStatus::Active => Ok(vec![(buddy.id, buddy.workspace_id)]),
+                    BuddyStatus::Archived => Err(CoreError::Invalid(format!("Buddy {buddy_id} is archived"))),
+                }
+            }
+            RefineTarget::Workspace(workspace_id) => {
+                if !st.list_workspaces()?.iter().any(|w| w.id == workspace_id) {
+                    return Err(CoreError::not_found("workspace", &workspace_id));
+                }
+                let buddies = st.list_buddies(&workspace_id)?;
+                Ok(buddies.into_iter().filter(|b| b.status == BuddyStatus::Active).map(|b| (b.id, b.workspace_id)).collect())
+            }
+        })
+        .await?;
+    reply(StatusCode::ACCEPTED, json!({ "refines": crate::buddies_memory::refine(&s, buddies) }))
+}
+
+/// `GET /api/buddies/{buddyId}/memory-reviews?limit=`: the Buddy's review receipts, newest first,
+/// and why a refine would be refused here (`refineRefused`, null where it can run).
+async fn memory_reviews(State(s): State<AppState>, Path(buddy_id): Id, Query(q): Q) -> ApiResult<Response> {
+    let limit = q.get("limit").and_then(|l| l.parse::<i64>().ok()).unwrap_or(20).clamp(1, 100);
+    let events = s
+        .buddies_read(move |st| {
+            st.get_buddy(&buddy_id)?;
+            st.list_buddy_events(&buddy_id, crate::buddies_memory::RECEIPT_OP, limit)
+        })
+        .await?;
+    let reviews: Vec<Value> = events.iter().map(|e| crate::buddies_memory::receipt_view(&e.at, &e.payload)).collect();
+    // Where Buddies do not execute, the page says why it offers no refine (`memory_refine` refuses).
+    let refine_refused = (!s.config.execution_enabled)
+        .then(|| s.config.execution_disabled_reason.clone().unwrap_or_else(|| "Buddy execution is disabled".into()));
+    ok(json!({ "reviews": reviews, "refineRefused": refine_refused }))
 }
 
 async fn put_schedule(s: &AppState, buddy_id: String, id: Option<String>, body: &Bytes) -> ApiResult<Schedule> {

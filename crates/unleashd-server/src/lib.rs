@@ -8,6 +8,7 @@ pub mod agy_acp;
 pub mod auth;
 pub mod buddies_channels;
 pub mod buddies_mcp;
+pub mod buddies_memory;
 pub mod buddies_mentions;
 pub mod buddies_policy;
 pub mod buddies_routes;

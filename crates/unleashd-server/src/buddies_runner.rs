@@ -14,18 +14,17 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, MEMORY_REVIEW_TIMEOUT_MS, MemoryReviewTrigger,
-    ReplyGateDecision, ReviewSources, RunFacts, TurnPolicyDecision, lease_renew_ms,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, MemoryReviewTrigger, ReplyGateDecision,
+    RunFacts, TurnPolicyDecision, lease_renew_ms,
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::{Ephemeral, McpAccess, TurnOutcome, run_ephemeral_cli_prompt};
-use serde_json::{Value, json};
+use crate::turns::{Ephemeral, TurnOutcome, run_ephemeral_cli_prompt};
+use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -34,8 +33,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, EventInput,
-    Outcome, Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, Outcome,
+    Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 use unleashd_ingest::model::Provider;
@@ -46,10 +45,6 @@ const MAX_CONCURRENT_TURNS: usize = 16;
 const GATE_THREAD_TAIL: i64 = 12;
 /// Replies scanned for a turn's own post (runner.ts `thread(…, 200)`).
 const REPLY_SCAN: i64 = 200;
-/// Memory reviews at once (memory-review.ts `concurrency ?? 2`).
-const MAX_CONCURRENT_REVIEWS: usize = 2;
-/// The tail of a reviewed conversation the reviewer reads (bounded again by `review_transcript`).
-const REVIEW_MESSAGES: usize = 200;
 
 pub fn spawn_runner(state: AppState) {
     if !state.config.execution_enabled {
@@ -60,10 +55,10 @@ pub fn spawn_runner(state: AppState) {
         state,
         holds: Arc::default(),
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
-        review_slots: Semaphore::new(MAX_CONCURRENT_REVIEWS),
         sessions: Mutex::default(),
         reviews: Mutex::default(),
     });
+    crate::buddies_memory::spawn_liveness_monitor(runner.state.clone());
     tokio::spawn(runner.run_claim_loop());
 }
 
@@ -82,7 +77,6 @@ struct Runner {
     state: AppState,
     holds: Holds,
     slots: Arc<Semaphore>,
-    review_slots: Semaphore,
     /// conversation id → what its provider session was last briefed with (in memory: a restart
     /// re-briefs once, never more).
     sessions: Mutex<HashMap<String, BriefedSession>>,
@@ -161,17 +155,17 @@ async fn stop_turn(state: &AppState, holds: &Holds, run_id: &str) {
 }
 
 /// What a briefing and a memory review read about one Buddy (briefing.ts `readBuddyState`).
-struct BuddyState {
-    buddy: Buddy,
-    workspace: Workspace,
-    soul: Option<Doc>,
-    working: Option<Doc>,
-    long_term: Option<Doc>,
-    tasks: Vec<Task>,
+pub(crate) struct BuddyState {
+    pub buddy: Buddy,
+    pub workspace: Workspace,
+    pub soul: Option<Doc>,
+    pub working: Option<Doc>,
+    pub long_term: Option<Doc>,
+    pub tasks: Vec<Task>,
 }
 
 /// `Err`: the Buddy cannot take a turn (inactive, or its workspace is gone).
-fn read_buddy_state(s: &Store, buddy_id: &str, workspace_id: &str) -> unleashd_buddies::Result<Result<BuddyState, String>> {
+pub(crate) fn read_buddy_state(s: &Store, buddy_id: &str, workspace_id: &str) -> unleashd_buddies::Result<Result<BuddyState, String>> {
     let buddy = s.get_buddy(buddy_id)?;
     if buddy.status != BuddyStatus::Active {
         return Ok(Err(format!("Buddy is {}; only active Buddies can start conversations", buddy.status.as_str())));
@@ -452,7 +446,7 @@ impl Runner {
         let answer = match seat {
             Ok((provider, model)) => {
                 let timeout = Duration::from_millis(GATE_TIMEOUT_MS);
-                run_ephemeral_cli_prompt(provider, model, prompt, timeout, Ephemeral::Gate).await.map_err(|e| e.to_string())
+                run_ephemeral_cli_prompt(provider, model, None, prompt, timeout, Ephemeral::Gate).await.map_err(|e| e.to_string())
             }
             Err(error) => Err(error),
         };
@@ -538,115 +532,13 @@ impl Runner {
         }
     }
 
-    /// A settled turn that owes a memory review gets one in the background (bounded by
-    /// `review_slots`), and its receipt is an `event` row (op `memory_review`).
-    fn review_memory(self: &Arc<Self>, run: &Run, conversation_id: &str, owner: bool, posted: bool) {
+    /// A settled turn that owes a memory review gets one in the background (`buddies_memory`).
+    fn review_memory(&self, run: &Run, conversation_id: &str, owner: bool, posted: bool) {
         let origin = policy::turn_origin(run, owner);
         let Some(review_id) = lock(&self.reviews).review(conversation_id, &run.id, origin, posted) else { return };
-        let (me, run, conversation_id) = (Arc::clone(self), run.clone(), conversation_id.to_string());
-        tokio::spawn(async move {
-            let Ok(_slot) = me.review_slots.acquire().await else { return };
-            let mut receipt = me.memory_review(&review_id, &run, &conversation_id).await;
-            for (key, value) in [
-                ("id", json!(review_id)),
-                ("buddyId", json!(run.buddy_id)),
-                ("workspaceId", json!(run.workspace_id)),
-                ("conversationId", json!(conversation_id)),
-                ("attemptId", json!(run.id)),
-                ("finishedAt", json!(now_iso())),
-            ] {
-                receipt[key] = value;
-            }
-            let input = EventInput {
-                workspace_id: run.workspace_id.clone(),
-                op: "memory_review".into(),
-                payload: receipt.to_string(),
-                key: Some(format!("memory-review:{review_id}")),
-                buddy_id: Some(run.buddy_id.clone()),
-                task_id: None,
-            };
-            let actor = Actor::Buddy { id: run.buddy_id.clone() };
-            if let Err(error) = me.state.buddies_write(move |s| s.append_event(&actor, input)).await {
-                tracing::warn!(run = %run.id, %error, "[memory-review] receipt failed");
-            }
-        });
-    }
-
-    /// One review (memory-review.ts `review`): the reviewer ladder over the Buddy's state and the
-    /// turn's transcript. Returns the receipt's status, model and writes. Writes are counted by doc
-    /// revision: the MCP endpoint does not report a reviewer's calls back.
-    async fn memory_review(&self, review_id: &str, run: &Run, conversation_id: &str) -> Value {
-        let skipped =
-            |error: String| json!({ "status": "skipped", "model": "none", "writes": { "working": 0, "longTerm": 0 }, "error": error });
-        let before = match self.buddy_state(run).await {
-            Ok(state) => state,
-            Err(error) => return skipped(error),
-        };
-        let messages = match self.state.conversations.tail_messages(conversation_id, REVIEW_MESSAGES).await {
-            Ok(messages) => messages,
-            Err(error) => return skipped(format!("the turn's transcript is unreadable: {error}")),
-        };
-        let Some(addr) = *self.state.mcp_addr.read().await else {
-            return skipped("the Buddy MCP endpoint is not listening".into());
-        };
-        let prompt = policy::memory_review_prompt(&ReviewSources {
-            buddy: &before.buddy,
-            soul: before.soul.as_ref(),
-            working: before.working.as_ref(),
-            long_term: before.long_term.as_ref(),
-            tasks: &before.tasks,
-            conversation_id,
-            messages: &messages,
-        });
-        let (url, cwd) = (format!("http://127.0.0.1:{}/mcp", addr.port()), PathBuf::from(&before.workspace.root_path));
-        let mut failures: Vec<String> = Vec::new();
-        let mut answered = None;
-        for (provider, model) in policy::MEMORY_REVIEW_MODELS {
-            // One grant per rung: a killed process can never reach the next rung's tools.
-            let grant = GrantGuard {
-                state: &self.state,
-                grant: self.state.grants.issue(TurnGrantRole::Buddy {
-                    buddy_id: run.buddy_id.clone(),
-                    workspace_id: run.workspace_id.clone(),
-                    conversation_id: format!("memory-review:{review_id}"),
-                    run_id: None,
-                    subscribes_self: true,
-                }),
-            };
-            let scope = Ephemeral::Reviewer { cwd: cwd.clone(), mcp: McpAccess { url: url.clone(), bearer: grant.grant.token.clone() } };
-            let timeout = Duration::from_millis(MEMORY_REVIEW_TIMEOUT_MS);
-            match run_ephemeral_cli_prompt(provider, Some(model.to_string()), prompt.clone(), timeout, scope).await {
-                Ok(_) => {
-                    answered = Some(model);
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(%model, %error, "[memory-review] reviewer failed; trying the next rung");
-                    failures.push(format!("{model}: {error}"));
-                }
-            }
-        }
-        let after = self.buddy_state(run).await.ok();
-        let revision = |doc: Option<&Doc>| doc.map_or(0, |d| d.revision);
-        let written =
-            |pick: fn(&BuddyState) -> Option<&Doc>| after.as_ref().map_or(0, |a| (revision(pick(a)) - revision(pick(&before))).max(0));
-        let writes = json!({ "working": written(|b| b.working.as_ref()), "longTerm": written(|b| b.long_term.as_ref()) });
-        let first = policy::MEMORY_REVIEW_MODELS[0].1;
-        match answered {
-            Some(model) => {
-                let mut receipt = json!({ "status": "complete", "model": model, "writes": writes });
-                if model != first {
-                    receipt["fallbackFrom"] = json!(first);
-                }
-                receipt
-            }
-            None => json!({
-                "status": "failed",
-                "model": policy::MEMORY_REVIEW_MODELS.last().map_or(first, |m| m.1),
-                "writes": writes,
-                "error": failures.join("; "),
-            }),
-        }
+        let subject = crate::buddies_memory::Subject::Turn { conversation_id: conversation_id.to_string(), attempt_id: run.id.clone() };
+        let job = crate::buddies_memory::Job { review_id, buddy_id: run.buddy_id.clone(), workspace_id: run.workspace_id.clone(), subject };
+        crate::buddies_memory::spawn(self.state.clone(), job);
     }
 }
 
@@ -813,4 +705,25 @@ fn failure_notice(s: &mut Store, run: &Run, reason: &str) -> unleashd_buddies::R
     )?;
     let channel = s.open_channel(&Actor::Owner, ChannelRef::Id { id: notice.channel_id.clone() })?;
     Ok(Some((notice, channel)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // 108 Buddy runs failed "spawn_failed: " with no cause (2026-12-11..14, memory audit Phase A):
+    // a spawn failure's cause is in `error`, its `text` empty.
+    #[test]
+    fn a_spawn_failure_keeps_its_cause() {
+        let outcome = turn_outcome(Ok(json!({
+            "reason": "spawn_failed",
+            "text": "",
+            "session_id": null,
+            "error": "Couldn't start gemini: the `agy` command was not found on this server's PATH.",
+        })));
+        let Outcome::Failed { code, error } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(code, "execution_failed");
+        assert_eq!(error, "spawn_failed: Couldn't start gemini: the `agy` command was not found on this server's PATH.");
+    }
 }

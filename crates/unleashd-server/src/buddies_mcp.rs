@@ -8,7 +8,10 @@
 //! Transport: MCP Streamable HTTP, stateless, JSON responses only (no SSE stream, no session id).
 //! Tool visibility is presentation only: the crate's `authorize` decides every call.
 //!
-//! Not ported here: the memory-reviewer role, @Name body rewriting (`buddies_mentions` owns
+//! The memory reviewer holds its own narrow grant (`TurnGrantRole::Reviewer`): doc_read and
+//! doc_write on its Buddy's working and long-term memory, at most `REVIEWER_CALL_CAP` calls.
+//!
+//! Not ported here: @Name body rewriting (`buddies_mentions` owns
 //! mentions), the native-hook endpoints, and expedition `propose` (it type-loads a TS workflow).
 
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
@@ -27,7 +30,8 @@ use serde::de::{DeserializeOwned, Deserializer};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::types::{
@@ -53,6 +57,37 @@ pub enum TurnGrantRole {
     Builder {
         conversation_id: String,
     },
+    // Fix-guard (2026-12-15 memory audit, Rust port table): the reviewer ran on a full Buddy grant
+    // and could post, write tasks and start workers. Node's `role: 'reviewer'` is back: its own
+    // working and long-term memory only. Guard: `the_reviewer_grant_reads_and_writes_only_its_memory`.
+    /// The memory reviewer of one Buddy: doc_read and doc_write on that Buddy's working and
+    /// long-term memory, nothing else, at most `REVIEWER_CALL_CAP` calls.
+    Reviewer {
+        buddy_id: String,
+        workspace_id: String,
+        usage: Arc<ReviewerUsage>,
+    },
+}
+
+/// A memory review's tool calls are capped (memory-review-tools.ts `MAX_TOOL_CALLS`).
+pub const REVIEWER_CALL_CAP: u32 = 32;
+
+/// What a reviewer's grant did: the evidence a review read memory (`buddies_memory` decides
+/// completeness from it; the CLI's exit status proves nothing).
+#[derive(Debug, Default)]
+pub struct ReviewerUsage {
+    pub calls: AtomicU32,
+    pub read_working: AtomicBool,
+    pub read_long_term: AtomicBool,
+    pub writes: AtomicU32,
+    /// Calls outside the grant: another tool, another Buddy's doc, soul or a shared doc.
+    pub refused: AtomicU32,
+}
+
+impl ReviewerUsage {
+    pub fn read_both(&self) -> bool {
+        self.read_working.load(Ordering::SeqCst) && self.read_long_term.load(Ordering::SeqCst)
+    }
 }
 
 /// What one turn may do here. `actor` is both author and principal: an owner-authored Buddy turn
@@ -82,7 +117,7 @@ impl GrantStore {
     pub fn issue(&self, role: TurnGrantRole) -> TurnGrant {
         let token = format!("gr_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let actor = match &role {
-            TurnGrantRole::Buddy { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
+            TurnGrantRole::Buddy { buddy_id, .. } | TurnGrantRole::Reviewer { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
             TurnGrantRole::Builder { .. } => Actor::Owner,
         };
         let grant = TurnGrant { token: token.clone(), actor, role };
@@ -217,10 +252,13 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
     if let Some((_, why)) = RETIRED_TOOLS.iter().find(|(retired, _)| *retired == name) {
         return tool_error(format!("[retired] {name}: {why}"));
     }
+    let args = if args.is_null() { json!({}) } else { args };
+    if let TurnGrantRole::Reviewer { buddy_id, workspace_id, usage } = &grant.role {
+        return reviewer_call(state, grant, (buddy_id, workspace_id), usage, name, args).await;
+    }
     let Some(tool) = visible(grant).find(|tool| tool.name == name) else {
         return tool_error(format!("[denied] {name} is not available to this turn"));
     };
-    let args = if args.is_null() { json!({}) } else { args };
     match dispatch(state, grant, name, args).await {
         Ok(result) => {
             if tool.writes {
@@ -245,6 +283,7 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
 const WORKER: u8 = 1; // a Buddy-authored seat
 const OWNER: u8 = 2; // an owner-authored Buddy seat
 const BUILDER: u8 = 4; // the Buddy Builder chat
+const REVIEWER: u8 = 8; // the memory reviewer
 const SEAT: u8 = WORKER | OWNER;
 
 struct Tool {
@@ -264,6 +303,7 @@ impl Tool {
 fn audience(grant: &TurnGrant) -> u8 {
     match (&grant.role, &grant.actor) {
         (TurnGrantRole::Builder { .. }, _) => BUILDER,
+        (TurnGrantRole::Reviewer { .. }, _) => REVIEWER,
         (TurnGrantRole::Buddy { .. }, Actor::Owner) => OWNER,
         (TurnGrantRole::Buddy { .. }, Actor::Buddy { .. }) => WORKER,
     }
@@ -339,17 +379,17 @@ static TOOLS: &[Tool] = &[
     ),
     tool!(
         "doc_read",
-        SEAT,
+        SEAT | REVIEWER,
         false,
         || doc_schema(false),
         "Read soul, working or long-term memory, or a shared doc; returns the revision for doc_write. Notes are agent_notes/*.md files: use your own file tools."
     ),
     tool!(
         "doc_write",
-        SEAT,
+        SEAT | REVIEWER,
         true,
         || doc_schema(true),
-        "Replace a doc with its complete content (compare-and-swap on baseRevision). Never copy task status into memory."
+        "Replace a whole doc (compare-and-swap on baseRevision); text left out is gone, never \"preserved\". working (max 2,000 chars) is CURRENT STATE, not a log: rewrite it and delete what is done or superseded. long_term (max 4,000): durable decisions, verified facts, pointers. Long results, tables and derivations go in an agent_notes file; memory keeps a one-line pointer (path, commit SHA, task id). Check branch/commit/deploy claims with git first; give each number its source. Check-ins and task status go in posts and tasks, not memory."
     ),
     tool!(
         "runs",
@@ -1108,6 +1148,75 @@ async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs) -> ApiResult<
     let input = DocWrite { doc: doc_ref(seat, a.doc), content: a.content, base_revision: a.base_revision, reason: a.reason, key };
     let actor = seat.actor.clone();
     to_json(&state.buddies_write(move |s| s.write_doc(&actor, input)).await?)
+}
+
+/// One reviewer tool call: the call cap, then doc_read / doc_write on its own Buddy's working and
+/// long-term memory. Anything else is refused and counted (`ReviewerUsage::refused`).
+async fn reviewer_call(
+    state: &AppState,
+    grant: &TurnGrant,
+    (buddy_id, workspace_id): (&String, &String),
+    usage: &ReviewerUsage,
+    name: &str,
+    args: Value,
+) -> Value {
+    if usage.calls.fetch_add(1, Ordering::SeqCst) >= REVIEWER_CALL_CAP {
+        return tool_error(format!("[denied] this review's {REVIEWER_CALL_CAP}-call budget is spent: finish with your report"));
+    }
+    let seat = Seat {
+        actor: grant.actor.clone(),
+        buddy_id: buddy_id.clone(),
+        workspace_id: workspace_id.clone(),
+        conversation_id: String::new(),
+        run_id: None,
+        subscribes_self: true,
+    };
+    let refuse = |what: String| {
+        usage.refused.fetch_add(1, Ordering::SeqCst);
+        tool_error(format!("[denied] {what}: the memory reviewer reads and writes only its Buddy's working and long-term memory"))
+    };
+    let own = |doc: &DocArg| {
+        let mine = doc.buddy_id.as_ref().is_none_or(|id| id == buddy_id);
+        let plain = matches!(doc.scope, DocAudience::Buddy) && doc.name.as_deref().unwrap_or("").is_empty();
+        (mine && plain).then_some(doc.kind).filter(|kind| matches!(kind, DocKind::Working | DocKind::LongTerm))
+    };
+    let result = match name {
+        "doc_read" => match parse::<DocArg>(args) {
+            Err(error) => Err(error),
+            Ok(doc) => match own(&doc) {
+                None => return refuse(format!("doc_read of {}", doc.kind.as_str())),
+                Some(kind) => {
+                    let read = doc_read(state, &seat, doc).await;
+                    if read.is_ok() {
+                        let flag = if kind == DocKind::Working { &usage.read_working } else { &usage.read_long_term };
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    read
+                }
+            },
+        },
+        "doc_write" => match parse::<DocWriteArgs>(args) {
+            Err(error) => Err(error),
+            Ok(mut write) => match own(&write.doc) {
+                None => return refuse(format!("doc_write of {}", write.doc.kind.as_str())),
+                Some(_) => {
+                    // The revision ledger records the Buddy as author; the reason says who wrote it.
+                    write.reason = format!("[memory review] {}", write.reason);
+                    let written = doc_write(state, &seat, write).await;
+                    if written.is_ok() {
+                        usage.writes.fetch_add(1, Ordering::SeqCst);
+                        state.notify_buddies_changed();
+                    }
+                    written
+                }
+            },
+        },
+        other => return refuse(other.to_string()),
+    };
+    match result {
+        Ok(result) => json!({ "content": [text(result.to_string())] }),
+        Err(error) => tool_error(format!("[{}] {error}", error.status_and_code().1)),
+    }
 }
 
 // ---- runs / schedule --------------------------------------------------------------------------
@@ -1870,6 +1979,7 @@ pub(crate) mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+    use unleashd_buddies::types::WorkspaceInput;
 
     pub(crate) async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1984,9 +2094,110 @@ pub(crate) mod tests {
         }
     }
 
+    /// A workspace with two Buddies; returns their ids.
+    async fn two_buddies(state: &AppState) -> (String, String, String) {
+        state
+            .buddies_write(|s| {
+                let ws = s.create_workspace(
+                    &Actor::Owner,
+                    WorkspaceInput { repository_identity: None, name: "w".into(), root_path: "/tmp/w".into() },
+                )?;
+                let hire = |s: &mut Store, slug: &str| {
+                    s.create_buddy(
+                        &Actor::Owner,
+                        BuddyCreate {
+                            workspace_id: ws.id.clone(),
+                            slug: slug.into(),
+                            name: slug.into(),
+                            role: "r".into(),
+                            manager: ManagerRef::Nobody,
+                            provider: None,
+                            model: None,
+                            reasoning_effort: None,
+                            key: format!("hire-{slug}"),
+                        },
+                    )
+                };
+                let (a, b) = (hire(s, "a")?, hire(s, "b")?);
+                Ok((ws.id, a.id, b.id))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn call(state: &AppState, token: &str, name: &str, arguments: Value) -> Value {
+        rpc(state, token, "tools/call", json!({ "name": name, "arguments": arguments })).await["result"].clone()
+    }
+
+    // 2026-12-15 memory audit: the Rust reviewer held a full Buddy grant (post, tasks, workers).
+    #[tokio::test]
+    async fn the_reviewer_grant_reads_and_writes_only_its_memory() {
+        let (_dir, state) = test_state().await;
+        let (workspace_id, me, other) = two_buddies(&state).await;
+        let usage = Arc::new(ReviewerUsage::default());
+        let grant = state.grants.issue(TurnGrantRole::Reviewer { buddy_id: me.clone(), workspace_id, usage: Arc::clone(&usage) });
+        assert_eq!(grant.actor, Actor::Buddy { id: me.clone() });
+        let mut names = tool_names(&rpc(&state, &grant.token, "tools/list", json!({})).await);
+        names.sort();
+        assert_eq!(names, ["doc_read", "doc_write"]);
+
+        assert!(call(&state, &grant.token, "doc_read", json!({ "kind": "working" })).await["isError"].is_null());
+        assert!(!usage.read_both(), "one doc read is not both");
+        call(&state, &grant.token, "doc_read", json!({ "kind": "long_term" })).await;
+        assert!(usage.read_both());
+        let write = json!({ "kind": "working", "content": "- current state", "baseRevision": 0, "reason": "seed", "key": "k1" });
+        assert!(call(&state, &grant.token, "doc_write", write).await["isError"].is_null());
+        assert_eq!(usage.writes.load(Ordering::SeqCst), 1);
+        let (my_id, read_me) = (me.clone(), Actor::Owner);
+        let doc = state.buddies_read(move |s| s.list_docs(&read_me, &my_id, DocKind::Working)).await.unwrap().remove(0);
+        let revisions = state.buddies_read(move |s| s.doc_revisions(&Actor::Owner, &doc.id)).await.unwrap();
+        assert_eq!(revisions[0].reason, "[memory review] seed", "the ledger says the reviewer wrote it");
+
+        assert_eq!(usage.refused.load(Ordering::SeqCst), 0);
+        for (name, arguments) in [
+            ("post", json!({ "channel": { "direct": [] }, "body": "hi", "key": "p" })),
+            ("doc_read", json!({ "kind": "soul" })),
+            ("doc_read", json!({ "kind": "working", "buddyId": other })),
+            ("doc_write", json!({ "kind": "shared", "name": "x", "content": "x", "baseRevision": 0, "reason": "r", "key": "k2" })),
+            ("tasks", json!({ "action": { "kind": "list", "scope": { "workspace": "w" } } })),
+        ] {
+            let reply = call(&state, &grant.token, name, arguments).await;
+            assert_eq!(reply["isError"], true, "{name}: {reply}");
+            assert!(reply.to_string().contains("[denied]"), "{name}: {reply}");
+        }
+        assert_eq!(usage.refused.load(Ordering::SeqCst), 5, "every call outside the grant is counted");
+
+        // The cap: calls past REVIEWER_CALL_CAP are refused without running.
+        while usage.calls.load(Ordering::SeqCst) < REVIEWER_CALL_CAP {
+            call(&state, &grant.token, "doc_read", json!({ "kind": "working" })).await;
+        }
+        let over = call(&state, &grant.token, "doc_read", json!({ "kind": "working" })).await;
+        assert!(over.to_string().contains("budget is spent"), "{over}");
+    }
+
+    // A memory write over its cap, or one claiming text it does not contain, comes back to the
+    // writer as a typed tool error that says what to do.
+    #[tokio::test]
+    async fn doc_write_refuses_over_cap_and_placeholder_memory() {
+        let (_dir, state) = test_state().await;
+        let (workspace_id, me, _) = two_buddies(&state).await;
+        let grant = state.grants.issue(TurnGrantRole::Buddy {
+            buddy_id: me,
+            workspace_id,
+            conversation_id: "c".into(),
+            run_id: None,
+            subscribes_self: true,
+        });
+        let write = |content: String| json!({ "kind": "working", "content": content, "baseRevision": 0, "reason": "r", "key": "k" });
+        let over = call(&state, &grant.token, "doc_write", write("x".repeat(2_001))).await;
+        assert!(over.to_string().contains("[doc_too_large]") && over.to_string().contains("agent_notes"), "{over}");
+        let placeholder = call(&state, &grant.token, "doc_write", write("[all earlier working memory preserved verbatim]".into())).await;
+        assert!(placeholder.to_string().contains("[doc_placeholder]"), "{placeholder}");
+    }
+
     #[test]
     fn every_schema_is_an_object_and_names_are_unique_per_audience() {
-        for who in [WORKER, OWNER, BUILDER] {
+        for who in [WORKER, OWNER, BUILDER, REVIEWER] {
             let mut names: Vec<_> = TOOLS.iter().filter(|t| t.audience & who != 0).map(|t| t.name).collect();
             let all = names.len();
             names.sort();

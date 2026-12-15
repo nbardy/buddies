@@ -32,6 +32,8 @@ export type {
   FollowedThreads,
   Inbox,
   LiveReach,
+  MemoryReview,
+  MemoryReviewList,
   Post,
   PostPage,
   Run,

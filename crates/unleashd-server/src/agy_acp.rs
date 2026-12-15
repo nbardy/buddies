@@ -37,6 +37,22 @@ pub struct Launch {
     /// The agy conversation to continue; `None` starts a new one.
     pub resume: Option<String>,
     pub mcp: Option<LaunchMcp>,
+    /// Absent in a launch written before this field: `Bypass`, what every turn ran with.
+    #[serde(default)]
+    pub permissions: Permissions,
+}
+
+/// What agy may do without asking, and what the driver answers when it asks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permissions {
+    /// A Buddy turn: `--dangerously-skip-permissions`, agy approves every tool itself.
+    #[default]
+    Bypass,
+    /// The memory reviewer: `--sandbox`, and of the requests agy sends (it runs reads and
+    /// commands it judges read-only, such as `git log`, without asking; measured on agy 1.5.31,
+    /// 2026-12-15) only the launch's own MCP server and read/search kinds are allowed.
+    ReadOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,7 +77,10 @@ pub fn main(launch: &str) -> i32 {
     }
     let authorization = std::env::var(MCP_AUTH_ENV).ok();
     let mut child = match Command::new(&launch.binary)
-        .args(["acp", "--dangerously-skip-permissions"])
+        .args(match launch.permissions {
+            Permissions::Bypass => ["acp", "--dangerously-skip-permissions"],
+            Permissions::ReadOnly => ["acp", "--sandbox"],
+        })
         // The bearer reaches agy only inside `session/new`, never its env (and so its shell).
         .env_remove(MCP_AUTH_ENV)
         .stdin(Stdio::piped())
@@ -93,8 +112,15 @@ pub fn main(launch: &str) -> i32 {
             }
         }
     });
-    let mut acp =
-        Acp { stdin: Some(stdin), lines, next_id: 0, session: None, prompting: false, server: launch.mcp.as_ref().map(|m| m.name.clone()) };
+    let mut acp = Acp {
+        stdin: Some(stdin),
+        lines,
+        next_id: 0,
+        session: None,
+        prompting: false,
+        server: launch.mcp.as_ref().map(|m| m.name.clone()),
+        permissions: launch.permissions,
+    };
     let ran = acp.turn(&launch, authorization, &prompt);
     let code = match &ran {
         Ok(()) => {
@@ -145,6 +171,28 @@ pub fn canonical_tool(name: &str, server: Option<&str>) -> Option<String> {
     Some(format!("mcp__{}__{tool}", server?))
 }
 
+/// The answer to agy's `session/request_permission` (ACP `RequestPermissionOutcome`). `Bypass`
+/// cancels: a bypassed agy asks for nothing it may not do. `ReadOnly` allows a call of the
+/// launch's own MCP server (agy wraps it as `call_mcp_tool {ServerName, ToolName}`) and a
+/// read/search kind, and rejects everything else (an edit, a command agy did not run on its own).
+pub fn permission_outcome(params: &Value, permissions: Permissions, server: Option<&str>) -> Value {
+    let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
+    if permissions == Permissions::Bypass {
+        return cancelled;
+    }
+    let call = &params["toolCall"];
+    let input = call.get("rawInput").filter(|v| v.is_object()).or_else(|| call.get("args")).unwrap_or(&Value::Null);
+    let own_mcp = call["name"] == "call_mcp_tool" && server.is_some_and(|server| input["ServerName"] == server);
+    let allowed = own_mcp || matches!(call["kind"].as_str(), Some("read" | "search"));
+    let wanted: &[&str] = if allowed { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
+    let options = params["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+    wanted
+        .iter()
+        .find_map(|kind| options.iter().find(|o| o["kind"] == *kind))
+        .and_then(|o| o["optionId"].as_str())
+        .map_or(cancelled, |id| json!({ "outcome": { "outcome": "selected", "optionId": id } }))
+}
+
 struct Acp {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -152,6 +200,7 @@ struct Acp {
     session: Option<String>,
     prompting: bool,
     server: Option<String>,
+    permissions: Permissions,
 }
 
 impl Acp {
@@ -211,12 +260,13 @@ impl Acp {
             match (message.get("id"), message["method"].as_str()) {
                 (None, Some("session/update")) => self.update(&message["params"]),
                 (None, _) => {}
-                // A request from agy. Headless permission prompts are cancelled (the CLI's own
-                // bypass flag approves tools); other client-side operations are declined.
+                // A request from agy: a permission prompt is answered by the launch's permissions
+                // (`permission_outcome`); other client-side operations are declined.
                 (Some(request_id), Some(asked)) => {
                     let reply = match asked {
                         "session/request_permission" => {
-                            json!({ "jsonrpc": "2.0", "id": request_id, "result": { "outcome": { "outcome": "cancelled" } } })
+                            let outcome = permission_outcome(&message["params"], self.permissions, self.server.as_deref());
+                            json!({ "jsonrpc": "2.0", "id": request_id, "result": outcome })
                         }
                         _ => {
                             json!({ "jsonrpc": "2.0", "id": request_id, "error": { "code": -32601, "message": format!("Unsupported ACP client method: {asked}") } })
@@ -263,6 +313,40 @@ mod tests {
         assert_eq!(canonical_tool("mcp_other_tool", server), None);
         assert_eq!(canonical_tool("run_command", server), None);
         assert_eq!(canonical_tool("mcp_unleashd_buddy_post", None), None);
+    }
+
+    /// The two requests agy 1.5.31 really sent a non-bypassed session (probe, 2026-12-15).
+    fn permission_request(tool_call: Value) -> Value {
+        json!({ "sessionId": "s", "toolCall": tool_call, "options": [
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
+        ]})
+    }
+
+    #[test]
+    fn a_read_only_session_allows_its_own_mcp_server_and_rejects_edits_and_commands() {
+        let server = Some("unleashd_buddy");
+        let mcp = |server_name: &str| {
+            permission_request(json!({ "name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool doc_read",
+                "args": { "Arguments": { "kind": "working" }, "ServerName": server_name, "ToolName": "doc_read" },
+                "rawInput": { "Arguments": { "kind": "working" }, "ServerName": server_name, "ToolName": "doc_read" } }))
+        };
+        let edit = permission_request(json!({ "name": "write_file", "kind": "edit", "title": "File b.txt",
+            "rawInput": { "Content": "x", "Path": "/w/b.txt" } }));
+        let command = permission_request(json!({ "name": "run_command", "kind": "execute", "title": "touch c.txt",
+            "rawInput": { "CommandLine": "touch c.txt" } }));
+        let selected = |id: &str| json!({ "outcome": { "outcome": "selected", "optionId": id } });
+        assert_eq!(permission_outcome(&mcp("unleashd_buddy"), Permissions::ReadOnly, server), selected("allow"));
+        assert_eq!(permission_outcome(&mcp("other"), Permissions::ReadOnly, server), selected("deny"));
+        assert_eq!(permission_outcome(&edit, Permissions::ReadOnly, server), selected("deny"));
+        assert_eq!(permission_outcome(&command, Permissions::ReadOnly, server), selected("deny"));
+        let read = permission_request(json!({ "name": "read_file", "kind": "read", "rawInput": { "Path": "/w/a.txt" } }));
+        assert_eq!(permission_outcome(&read, Permissions::ReadOnly, server), selected("allow"));
+        assert_eq!(permission_outcome(&edit, Permissions::Bypass, server), json!({ "outcome": { "outcome": "cancelled" } }));
+        // A launch from before `permissions` existed is a bypassed Buddy turn.
+        let old: Launch =
+            serde_json::from_value(json!({ "binary": "agy", "model": null, "effort": null, "resume": null, "mcp": null })).unwrap();
+        assert_eq!(old.permissions, Permissions::Bypass);
     }
 
     #[test]

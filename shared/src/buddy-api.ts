@@ -145,6 +145,11 @@ const DocWriteSchema = z
   })
   .strict();
 const ScheduleSchema = ScheduleFieldsSchema.extend({ key }).strict();
+/** The owner's refine pass: one Buddy's memory, or every active Buddy's in a workspace. */
+const MemoryRefineSchema = z.union([
+  z.object({ buddyId: z.string().min(1) }).strict(),
+  z.object({ workspaceId: z.string().min(1) }).strict(),
+]);
 const WorkspaceSchema = z
   .object({
     name: z.string().trim().min(1).max(120).optional(),
@@ -264,6 +269,12 @@ export const buddyMutations = {
     path: '/api/buddies/:buddyId/docs/:kind',
     status: 200,
     body: DocWriteSchema,
+  },
+  'memory.refine': {
+    method: 'POST',
+    path: '/api/buddies/memory/refine',
+    status: 202,
+    body: MemoryRefineSchema,
   },
   'task.create': {
     method: 'POST',
@@ -390,6 +401,61 @@ export type ReplyRetryResult =
   | { buddyId: string; status: 'started' }
   | { buddyId: string; status: 'rejected'; reason: string };
 type ConversationOpened = { conversationId: string };
+export type MemoryRefineStart =
+  | { status: 'started'; buddyId: string; reviewId: string }
+  | { status: 'alreadyRunning'; buddyId: string };
+
+const MemoryDocSizesSchema = z.object({ before: z.number(), after: z.number() }).strict();
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+/**
+ * One memory review's receipt (crate event op `memory_review`, buddies_memory.rs `Receipt`), as
+ * GET /api/buddies/:buddyId/memory-reviews returns it. Receipts written before 2026-12-15 carry no
+ * mode, characters or attempts.
+ */
+export const MemoryReviewSchema = z
+  .object({
+    id: z.string(),
+    at: z.string(),
+    mode: z.enum(['turn', 'refine']).default('turn'),
+    status: z.enum(['complete', 'failed', 'skipped']),
+    buddyId: z.string(),
+    workspaceId: z.string(),
+    conversationId: z.string().optional(),
+    attemptId: z.string().optional(),
+    model: z.string(),
+    fallbackFrom: z.string().optional(),
+    writes: z.object({ working: z.number(), longTerm: z.number() }).strict(),
+    characters: z
+      .object({ working: MemoryDocSizesSchema, longTerm: MemoryDocSizesSchema })
+      .strict()
+      .optional(),
+    attempts: z
+      .array(
+        z
+          .object({
+            provider: z.string(),
+            model: z.string(),
+            calls: z.number(),
+            writes: z.number(),
+            error: z.string().optional(),
+          })
+          .strict()
+      )
+      .optional(),
+    report: z.string().optional(),
+    error: z.string().optional(),
+    finishedAt: z.string(),
+  })
+  .strict();
+export type MemoryReview = z.infer<typeof MemoryReviewSchema>;
+export const MemoryReviewListSchema = z
+  .object({
+    reviews: z.array(MemoryReviewSchema),
+    /** Why a refine pass cannot run on this backend (Buddy execution is off); null where it can. */
+    refineRefused: z.string().nullable(),
+  })
+  .strict();
+export type MemoryReviewList = z.infer<typeof MemoryReviewListSchema>;
 // Generated crate types are the domain source; only HTTP envelopes belong here.
 export interface BuddyMutationResults {
   'workspace.create': Workspace;
@@ -403,6 +469,7 @@ export interface BuddyMutationResults {
   'direct.new': ConversationOpened;
   'buddy.wake': ConversationOpened;
   'doc.write': Doc;
+  'memory.refine': { refines: MemoryRefineStart[] };
   'task.create': Task;
   'task.update': Task;
   'run.cancel': Run;

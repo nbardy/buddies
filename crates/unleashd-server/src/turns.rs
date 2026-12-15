@@ -263,20 +263,26 @@ pub fn invocation(spec: &TurnSpec) -> Invocation {
             // joined the run. agy takes per-session MCP servers only over ACP; the turn runs this
             // binary's ACP driver (agy_acp.rs), which spawns `agy acp`. Guards:
             // `agy_runs_the_acp_driver_with_the_buddy_server` and tests/agy_mcp.rs.
-            let launch = crate::agy_acp::Launch {
-                binary: crate::http_core::resolve_program(spec.harness.binary()).to_string_lossy().into_owned(),
-                model: spec.model.clone(),
-                effort: spec.effort.clone(),
-                resume: spec.resume_session_id.clone(),
-                mcp: spec.mcp.as_ref().map(|mcp| crate::agy_acp::LaunchMcp { name: MCP_SERVER.to_string(), url: mcp.url.clone() }),
-            };
             args.push(crate::agy_acp::SUBCOMMAND.to_string());
-            args.push(serde_json::to_string(&launch).unwrap_or_default());
+            args.push(agy_launch(spec, crate::agy_acp::Permissions::Bypass));
             let program = std::env::current_exe().map_or_else(|_| "unleashd-server".to_string(), |exe| exe.to_string_lossy().into_owned());
             return Invocation { program, args, env, stdin };
         }
     }
     Invocation { program: spec.harness.binary().to_string(), args, env, stdin }
+}
+
+/// The agy driver's one argument (JSON `agy_acp::Launch`).
+fn agy_launch(spec: &TurnSpec, permissions: crate::agy_acp::Permissions) -> String {
+    let launch = crate::agy_acp::Launch {
+        binary: crate::http_core::resolve_program(spec.harness.binary()).to_string_lossy().into_owned(),
+        model: spec.model.clone(),
+        effort: spec.effort.clone(),
+        resume: spec.resume_session_id.clone(),
+        mcp: spec.mcp.as_ref().map(|mcp| crate::agy_acp::LaunchMcp { name: MCP_SERVER.to_string(), url: mcp.url.clone() }),
+        permissions,
+    };
+    serde_json::to_string(&launch).unwrap_or_default()
 }
 
 /// One normalized event of a harness stream (agent-cli `UnifiedAgentEvent`, the subset a turn uses).
@@ -1075,17 +1081,23 @@ pub enum Ephemeral {
     Reviewer { cwd: PathBuf, mcp: McpAccess },
 }
 
-/// Run one prompt through a bare CLI call and return its reply text. Only Claude and Codex have
-/// restricted (read-only, no-persistence) flags; any other provider is refused, never run open.
+/// The bytes of a one-shot CLI's stderr a failure carries.
+const ONE_SHOT_STDERR_TAIL: usize = 2_000;
+
+/// Run one prompt through a bare CLI call and return its reply text. Claude and Codex have
+/// restricted (read-only, no-persistence) flags for both scopes; agy only for the reviewer, as a
+/// read-only ACP session whose conversation is deleted afterwards. Any other pairing is refused,
+/// never run open.
 pub async fn run_ephemeral_cli_prompt(
     provider: Provider,
     model: Option<String>,
+    effort: Option<String>,
     prompt: String,
     timeout: Duration,
     scope: Ephemeral,
 ) -> ApiResult<String> {
-    let harness = match Harness::for_provider(provider) {
-        Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
+    let harness = match (Harness::for_provider(provider), &scope) {
+        (Some(harness @ (Harness::Claude | Harness::Codex)), _) | (Some(harness @ Harness::Agy), Ephemeral::Reviewer { .. }) => harness,
         _ => return Err(ApiError::bad_request(format!("{} has no restricted one-shot mode", provider.as_str()))),
     };
     let scratch = std::env::temp_dir().join(format!("unleashd-ephemeral-{}", uuid::Uuid::new_v4()));
@@ -1102,14 +1114,26 @@ pub async fn run_ephemeral_cli_prompt(
         prompt,
         cwd,
         model,
-        effort: None,
+        effort,
         resume_session_id: None,
         new_session_id: None,
         mcp,
         max_runtime: timeout,
     };
-    let mut call = invocation(&spec);
-    match harness {
+    let call = restricted(invocation(&spec), &spec, tools);
+    let session = Mutex::new(None);
+    let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness, &session)).await;
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    let session = session.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let (Harness::Agy, Some(id)) = (harness, session) {
+        forget_agy_conversation(&id).await;
+    }
+    ran.map_err(|_| ApiError::GatewayTimeout(format!("no answer within {} s", timeout.as_secs())))?
+}
+
+/// A turn's argv narrowed to a one-shot: read-only tools, no persisted session.
+fn restricted(mut call: Invocation, spec: &TurnSpec, tools: &str) -> Invocation {
+    match spec.harness {
         Harness::Claude => {
             call.args.extend(["--tools".to_string(), tools.to_string()]);
             call.args.extend(strs(&["--setting-sources", "", "--no-session-persistence"]));
@@ -1118,27 +1142,56 @@ pub async fn run_ephemeral_cli_prompt(
                 call.args.push("--strict-mcp-config".into());
             }
         }
-        _ => {
+        Harness::Codex => {
             call.args.retain(|a| a != "--dangerously-bypass-approvals-and-sandbox");
+            let mut restrict: Vec<String> = strs(&["--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"]).collect();
+            // Fix-guard (2026-12-15 memory audit B2, a regression of the 2026-09-10 fix): without
+            // approval, headless Codex refuses a custom MCP server's calls, so the reviewer could
+            // not read memory and still exited 0. Node passed this setting. Guard:
+            // `a_codex_reviewer_approves_its_own_mcp_server`.
+            if spec.mcp.is_some() {
+                restrict.extend(["-c".to_string(), format!("mcp_servers.{MCP_SERVER}.default_tools_approval_mode=\"approve\"")]);
+            }
             let stdin_marker = call.args.len() - 1; // codex's trailing `-`
-            call.args
-                .splice(stdin_marker..stdin_marker, strs(&["--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"]));
+            call.args.splice(stdin_marker..stdin_marker, restrict);
         }
+        // The reviewer's agy session: `--sandbox`, only its MCP server and reads allowed.
+        Harness::Agy => {
+            if let Some(launch) = call.args.get_mut(1) {
+                *launch = agy_launch(spec, crate::agy_acp::Permissions::ReadOnly);
+            }
+        }
+        Harness::Opencode | Harness::Pi => {}
     }
-    let ran = tokio::time::timeout(timeout, one_shot(call, &spec.cwd, harness)).await;
-    let _ = tokio::fs::remove_dir_all(&scratch).await;
-    ran.map_err(|_| ApiError::GatewayTimeout(format!("no answer within {} s", timeout.as_secs())))?
+    call
 }
 
-/// The child is killed when this future is dropped (the caller's timeout).
-async fn one_shot(call: Invocation, cwd: &Path, harness: Harness) -> ApiResult<String> {
+/// agy keeps every ACP session as a conversation file, which ingest would list as the owner's
+/// chat; a one-shot's is deleted once it ends (a timeout included).
+async fn forget_agy_conversation(id: &str) {
+    let clean = Command::new(crate::http_core::resolve_program(Harness::Agy.binary()))
+        .args(["conversations", "clean", "--yes", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(Duration::from_secs(30), clean).await {
+        Ok(Ok(status)) if status.success() => {}
+        outcome => tracing::warn!(conversation = %id, ?outcome, "[ephemeral] could not delete the reviewer's agy conversation"),
+    }
+}
+
+/// The child is killed when this future is dropped (the caller's timeout). `session` receives
+/// the provider's session id as soon as the stream names it, so a timed-out run still knows it.
+async fn one_shot(call: Invocation, cwd: &Path, harness: Harness, session: &Mutex<Option<String>>) -> ApiResult<String> {
     let mut child = Command::new(crate::http_core::resolve_program(&call.program))
         .args(&call.args)
         .envs(call.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(cwd)
         .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| ApiError::Internal(format!("{} failed to start: {error}", call.program)))?;
@@ -1148,18 +1201,40 @@ async fn one_shot(call: Invocation, cwd: &Path, harness: Harness) -> ApiResult<S
             let _ = pipe.shutdown().await;
         });
     }
+    // Fix-guard (2026-12-15 memory audit B3): stderr went to /dev/null, so a refused or broken
+    // reviewer left no cause. Its bounded, redacted tail joins the failure.
+    let stderr = child.stderr.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all).await;
+            let start = all.len().saturating_sub(ONE_SHOT_STDERR_TAIL);
+            String::from_utf8_lossy(&all[start..]).trim().to_string()
+        })
+    });
     let mut fold = Fold::new(harness);
     if let Some(stdout) = child.stdout.take() {
         read_lines(stdout, |line| {
             fold.line(line);
+            if let Some(id) = &fold.session_id {
+                *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
+            }
         })
         .await;
     }
     let status = child.wait().await?;
+    let tail = match stderr {
+        Some(task) => task.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let tail = crate::error_journal::redact_and_bound(&tail, ONE_SHOT_STDERR_TAIL);
+    let with_tail = |message: String| match tail.is_empty() {
+        true => message,
+        false => format!("{message} (stderr: {tail})"),
+    };
     match fold.completion {
         Some(Ok(())) => Ok(fold.text),
-        Some(Err((message, _))) => Err(ApiError::Internal(message)),
-        None => Err(ApiError::Internal(format!("{} exited ({status}) without completing", call.program))),
+        Some(Err((message, _))) => Err(ApiError::Internal(with_tail(message))),
+        None => Err(ApiError::Internal(with_tail(format!("{} exited ({status}) without completing", call.program)))),
     }
 }
 
@@ -1204,6 +1279,37 @@ mod tests {
         assert!(!call.args.contains(&"-C".to_string()));
         assert_eq!(call.args.last().map(String::as_str), Some("-"));
         assert!(call.args.contains(&"mcp_servers.unleashd_buddy.url=\"http://127.0.0.1:9/mcp\"".to_string()));
+    }
+
+    #[test]
+    fn a_codex_reviewer_approves_its_own_mcp_server() {
+        let mut codex = spec(Harness::Codex);
+        codex.resume_session_id = None;
+        let call = restricted(invocation(&codex), &codex, "Read,Grep,Glob");
+        let approve = "mcp_servers.unleashd_buddy.default_tools_approval_mode=\"approve\"";
+        assert!(call.args.windows(2).any(|w| w[0] == "-c" && w[1] == approve), "{:?}", call.args);
+        assert!(call.args.windows(2).any(|w| w[0] == "-s" && w[1] == "read-only"), "{:?}", call.args);
+        assert!(!call.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"), "{:?}", call.args);
+        assert_eq!(call.args.last().map(String::as_str), Some("-"), "the prompt still comes on stdin");
+        // The gate has no MCP server, so nothing to approve.
+        let mut gate = codex.clone();
+        gate.mcp = None;
+        let call = restricted(invocation(&gate), &gate, "");
+        assert!(!call.args.iter().any(|a| a.contains("default_tools_approval_mode")), "{:?}", call.args);
+    }
+
+    #[test]
+    fn an_agy_reviewer_runs_read_only_and_a_buddy_turn_does_not() {
+        let agy = spec(Harness::Agy);
+        let launch = |call: &Invocation| serde_json::from_str::<crate::agy_acp::Launch>(&call.args[1]).unwrap().permissions;
+        assert_eq!(launch(&invocation(&agy)), crate::agy_acp::Permissions::Bypass);
+        assert_eq!(launch(&restricted(invocation(&agy), &agy, "Read,Grep,Glob")), crate::agy_acp::Permissions::ReadOnly);
+    }
+
+    #[tokio::test]
+    async fn agy_has_no_one_shot_gate() {
+        let refused = run_ephemeral_cli_prompt(Provider::Gemini, None, None, "x".into(), Duration::from_secs(1), Ephemeral::Gate).await;
+        assert!(refused.is_err_and(|e| e.to_string().contains("no restricted one-shot mode")));
     }
 
     #[test]

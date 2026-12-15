@@ -24,8 +24,9 @@ For team setup and assignment, start with the [operator guide](TEAM_OPERATOR_GUI
 | Legacy owner defaults and file notes | `@nbardy/buddies/src/store.js` |
 | Document resources, note/recall tools and owner routes | `server/src/buddies/operations.ts`, `routes.ts`, `mcp-server.ts` |
 | Full dense-memory snapshot and derived recent activity | `server/src/buddies/integration.ts` |
-| Independent Luna review after completed Buddy turns | `server/src/buddies/memory-review.ts`, `memory-review-runner.ts` |
-| Memory-only tool capability and stdio bridge | `control-server.ts`, `memory-review-mcp.ts`, `memory-review-tools.ts` |
+| Independent review after completed Buddy turns; owner refine pass; receipts; liveness alarm | `crates/unleashd-server/src/buddies_memory.rs` (prompt and ladder: `buddies_policy.rs`) |
+| Reviewer grant: doc_read/doc_write on its own working and long-term memory, 32 calls | `buddies_mcp.rs` `TurnGrantRole::Reviewer` |
+| Caps and placeholder rejection at write time | `crates/unleashd-buddies/src/docs.rs` `check_content` |
 | Scope selection, shared loading/saving, editors, notes and recall | `BuddyMemoryWorkspace` + `BuddyMemoryPanel` in both shells |
 
 Memory uses two storage primitives: a versioned document and an append-only note.
@@ -123,7 +124,12 @@ reuse. Retraction revisions are derived from the existing immutable document
 ledger; ordinary learning and additions to published briefs create no second
 authority state. See the [repair evidence](IMPLEMENTATION_RESOURCE_REPAIR_2026-09-12.md).
 
-Working and long-term caps are 2,000 and 4,000 characters. Note bodies are limited
+Working and long-term caps are 2,000 and 4,000 characters, enforced by the crate at write
+time (`doc_too_large`, which tells the writer to move detail into agent_notes). A doc written
+before the caps stays readable, and the briefing shows its first 2,000/4,000 characters with a
+note that it is over; its next write must fit. A write that claims to keep text it does not
+contain ("prior content preserved verbatim", "rest unchanged") is refused as `doc_placeholder`:
+doc_write replaces the whole doc. The rest of this paragraph is the Node-era contract. Note bodies are limited
 to 16,000 UTF-8 bytes; the server and package share the same exported limit. All
 bounds are write-time rejections. No successful update silently trims content.
 The common scoped resource boundary applies the note-body bound to document
@@ -146,6 +152,37 @@ compaction, their MCP tools and UI editor are removed; migration retains existin
 content in the current documents and note format.
 
 ## Independent memory review
+
+**Current (Rust, 2026-12-15).** After a settled Buddy turn that owes one (owner turns always;
+schedules never; other turns only if they posted), `buddies_memory.rs` runs the reviewer ladder
+`MEMORY_REVIEW_MODELS`: Gemini 4 Neon through agy (effort low), then Codex `gpt-6-luna` (low),
+then Claude `sonnet`. Each rung gets its own `TurnGrantRole::Reviewer` grant: doc_read and
+doc_write on that Buddy's working and long-term memory only, at most 32 calls; any other call is
+refused and counted. A rung counts only if it read both docs, stayed inside its grant and
+answered; otherwise the next rung runs, so a reviewer refused its tools is a visible failure,
+never a silent "complete". The agy rung runs a read-only ACP session (`--sandbox`, only its own
+MCP server and reads approved; agy deletes the session's conversation afterwards); the Codex rung
+approves its own MCP server (`default_tools_approval_mode="approve"`), restricted to a read-only
+sandbox.
+
+The owner's **refine pass** (`POST /api/buddies/memory/refine` with `{buddyId}` or
+`{workspaceId}`, the Buddy page's "Refine memory" button) runs the same ladder in refine mode over
+the current docs plus the workspace's newest agent_notes files and `git log --all`, and rewrites
+each doc compactly under the caps. Every earlier revision stays in the doc's history.
+
+Every review leaves a receipt (event op `memory_review`): mode, status, model, revisions written,
+characters before and after, each rung's calls and error, and the reviewer's report.
+`GET /api/buddies/{buddyId}/memory-reviews` lists them. A review whose every rung failed is an
+error-journal entry, and an hourly check journals `[memory] Buddy turns completed in the last
+24 h, but no memory review completed and no memory doc was written` when that holds.
+
+The prompt (`MEMORY_RULES`, `MEMORY_REVIEW_INSTRUCTIONS`, `MEMORY_REFINE_INSTRUCTIONS`): working
+memory is current state, not a log; long-term holds durable decisions, verified facts and
+pointers; long results become one-line pointers; branch, commit and deploy claims are checked with
+git first; numbers keep their source; superseded facts are deleted; check-ins go to posts. Its
+regression cases are `crates/unleashd-server/tests/memory_curation.rs`.
+
+Everything below in this section describes the Node reviewer (removed 2026-12-10) and is history.
 
 Capture remains selective: record a material correction, durable lesson, useful
 attempt, or changed hypothesis. The Buddy can do this during work. In addition,
