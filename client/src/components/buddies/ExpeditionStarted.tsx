@@ -12,14 +12,15 @@ import {
   approveExpedition,
   declineExpedition,
   expeditionResource,
+  isSettled,
 } from './expedition-data';
 import { ModalDialog } from './ModalDialog';
 import './ExpeditionStarted.css';
 
 // The chip a Buddy's expedition leaves in a channel or on the Activity panel (the sibling of
 // WorkersStarted): one line of status, and a modal with the read-only overview (steps, step
-// transcripts) and the owner's Answer control while a question is pending. The run is polled only
-// while the modal is open.
+// transcripts) and the owner's Answer control while a question is pending. A closed chip follows
+// its run slowly until the run is over (a poll starts no process); an open modal follows it closely.
 
 type Question = ExpeditionRow['questions'][number];
 
@@ -226,8 +227,11 @@ const progress = (row: ExpeditionRow) =>
 export function ExpeditionStarted({ id }: { id: string }) {
   const [open, setOpen] = useState(false);
   const ids = useAtomValue(listField('idSet'));
-  const run = usePolledFetch(expeditionResource(id), open ? 3_000 : 0);
+  const [over, setOver] = useState(false);
+  const run = usePolledFetch(expeditionResource(id), open ? 3_000 : over ? 0 : 10_000);
   const row = run.data;
+  const isOver = row ? isSettled(row) : run.kind === 'failed';
+  if (isOver !== over) setOver(isOver);
   const label = row
     ? `Expedition: ${row.goal}`
     : run.kind === 'failed'

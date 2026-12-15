@@ -41,6 +41,7 @@
 }
 
 .buddy-workspace-path {
+  overflow-wrap: anywhere;
   margin: 7px 0 0;
   font: 500 11px / 1.4 var(--font-mono);
 }

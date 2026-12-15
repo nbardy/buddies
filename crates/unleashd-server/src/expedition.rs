@@ -108,6 +108,9 @@ pub(crate) async fn host(id: &str, args: &[&str]) -> ApiResult<Value> {
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file)
+        // Its own group: a run lasts hours, and stopping the server's group (launchd, Ctrl-C on the
+        // dev supervisor) must not take it along.
+        .process_group(0)
         .spawn()?;
     let Ok(status) = tokio::time::timeout(HOST_GRACE, child.wait()).await else {
         return Ok(json!({ "id": id, "running": true, "pid": child.id(), "log": log }));
@@ -440,14 +443,26 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
     });
     {
         let _deciding = DECIDING.lock().await;
+        if home()?.join(&id).join("state.json").exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Ok(json!({ "id": id, "issues": [
+                format!("The owner already approved exactly this plan from this start: see status {id}. Change the plan to propose again.")
+            ] }));
+        }
         if dir.join("declined.json").exists() {
             let _ = std::fs::remove_dir_all(&scratch);
             return Ok(
                 json!({ "id": id, "issues": ["The owner declined exactly this plan from this start. Change the plan to propose again."] }),
             );
         }
-        if dir.exists() {
+        if let Some(mut kept) = read_json(&dir.join("proposal.json")) {
             let _ = std::fs::remove_dir_all(&scratch);
+            // The same plan may now come from another file; approval checks the file it came from.
+            kept["file"] = checked["file"].clone();
+            kept["source"] = checked["source"].clone();
+            let next = dir.join("proposal.json.tmp");
+            std::fs::write(&next, serde_json::to_vec_pretty(&without_nulls(kept))?)?;
+            std::fs::rename(&next, dir.join("proposal.json"))?;
         } else {
             std::fs::write(scratch.join("proposal.json"), serde_json::to_vec_pretty(&without_nulls(record))?)?;
             std::fs::rename(&scratch, &dir)?;
@@ -458,10 +473,9 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
         "Proposed expedition: {goal}\nBudget ${} over {} h. Nothing runs until you approve it from this card.",
         budget["usd"], budget["hours"]
     );
-    let key = format!("expedition:{id}");
     let evidence = vec![format!("expedition:{id}")];
     let (actor, run_id) = (who.actor.clone(), who.run_id.clone());
-    let from = who.conversation_id.clone();
+    let (from, proposal_id) = (who.conversation_id.clone(), id.clone());
     let (sent, channel) = state
         .buddies_write(move |s| {
             let (target, reply_to_id) = match run_id.map(|id| s.get_run(&id)).transpose()?.map(|run| run.input) {
@@ -472,6 +486,9 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
                 _ => (ChannelRef::Direct { members: vec![actor.clone(), Actor::Owner] }, None),
             };
             let channel = s.open_channel(&actor, target.clone())?;
+            // One card per thread: the store refuses a key reused for another destination, so
+            // proposing the same plan from a second channel failed with the proposal recorded.
+            let key = format!("expedition:{proposal_id}:{}", reply_to_id.as_deref().unwrap_or(&channel.id));
             let broadcast = reply_to_id.is_some();
             let input = PostInput {
                 kind: PostKind::Inform,
@@ -509,8 +526,8 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
 }
 
 /// Start the run the owner approved. The body names the plan's hash the card showed; a proposal
-/// whose plan is not that hash, or whose snapshot was edited since (the host refuses it at launch),
-/// starts nothing. Idempotent: an approved proposal answers with its run.
+/// whose plan is not that hash, or whose snapshot or plan file was edited since (the host refuses
+/// it at launch), starts nothing. Idempotent: an approved proposal answers with its run.
 async fn approve(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
     let body: Value = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let shown = body["hash"].as_str().ok_or_else(|| ApiError::bad_request("hash must name the plan the card showed"))?;
@@ -534,6 +551,10 @@ async fn approve(State(s): State<AppState>, Route(id): Route<String>, body: Byte
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while !started.exists() && launched["running"] == true && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !started.exists() && launched["running"] == true {
+        // Its host holds the run's lock, so a retry cannot start a second one.
+        return Err(unavailable("the expedition is still starting; look again in a moment"));
     }
     if !started.exists() {
         let why = launched["issues"][0].as_str().unwrap_or("the host did not start the run").to_string();
@@ -729,7 +750,7 @@ mod tests {
             .await
             .unwrap();
         let grant = state.grants.issue(TurnGrantRole::Buddy {
-            buddy_id,
+            buddy_id: buddy_id.clone(),
             workspace_id: workspace_id.clone(),
             conversation_id: "conv_a".into(),
             run_id: None,
@@ -756,6 +777,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(card.evidence, [format!("expedition:{id}")], "the chip the client renders");
+        // Proposed again while working in another thread: the same proposal, a card there too.
+        let (root, run_id) = state
+            .buddies_write({
+                let buddy = Actor::Buddy { id: buddy_id.clone() };
+                let ask = PostInput {
+                    kind: PostKind::Request,
+                    body: "plan it".into(),
+                    purpose: None,
+                    evidence: Vec::new(),
+                    reply_to_id: None,
+                    task_id: None,
+                    from_conversation_id: None,
+                    mentions: Vec::new(),
+                    run_config: None,
+                    broadcast: false,
+                    key: "ask".into(),
+                };
+                move |s| {
+                    let root = s.post(&Actor::Owner, ChannelRef::Direct { members: vec![Actor::Owner, buddy] }, ask)?.id;
+                    let runs = s.list_runs(unleashd_buddies::types::RunQuery::Buddy { buddy_id }, 5)?;
+                    let run = runs.into_iter().find(|r| matches!(&r.input, RunInput::Post { post_id } if *post_id == root)).unwrap();
+                    Ok((root, run.id))
+                }
+            })
+            .await
+            .unwrap();
+        let in_thread = state.grants.issue(TurnGrantRole::Buddy {
+            buddy_id: card.author.buddy_id().unwrap().to_string(),
+            workspace_id: workspace_id.clone(),
+            conversation_id: "conv_b".into(),
+            run_id: Some(run_id),
+            subscribes_self: true,
+        });
+        let there = tool(&state, &in_thread.token, json!({ "do": "propose", "file": file })).await;
+        assert_eq!(there["id"], id.as_str(), "{there}");
+        assert_ne!(there["card"], proposed["card"]);
+        let card_id = there["card"].as_str().unwrap().to_string();
+        let reply = state.buddies_read(move |s| s.get_post(&Actor::Owner, &card_id)).await.unwrap();
+        assert_eq!(reply.root_id.as_deref(), Some(root.as_str()), "in the thread it was working in");
         // A plan that does not load is the Buddy's to fix, not a proposal.
         std::fs::write(repo.join("bad.ts"), "export default 1;\n").unwrap();
         let refused = tool(&state, &grant.token, json!({ "do": "propose", "file": repo.join("bad.ts") })).await;
@@ -772,7 +832,17 @@ mod tests {
         let (status, body) = post(&state, &uri, json!({ "hash": hash })).await;
         assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("plan_changed")), "an edited snapshot: {body}");
         assert!(!home.join(&id).join("state.json").exists());
-        std::fs::write(&snapshot, original).unwrap();
+        std::fs::write(&snapshot, &original).unwrap();
+        std::fs::write(&file, plan("revised")).unwrap();
+        let (status, body) = post(&state, &uri, json!({ "hash": hash })).await;
+        assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("plan_changed")), "an edited plan file: {body}");
+        std::fs::write(&file, original).unwrap();
+        // The manager's own actions are for runs: none of them may start or touch a proposal.
+        for act in ["continue", "rewrite", "stop"] {
+            let reply = tool(&state, &grant.token, json!({ "do": act, "id": id, "why": "go" })).await;
+            assert!(reply["issues"][0].as_str().unwrap().starts_with("Not started"), "{act}: {reply}");
+            assert!(!home.join(&id).join("state.json").exists(), "{act} started the proposal");
+        }
         let (first, second) = tokio::join!(post(&state, &uri, json!({ "hash": hash })), post(&state, &uri, json!({ "hash": hash })));
         assert_eq!((first.0.as_u16(), second.0.as_u16()), (200, 200), "{} {}", first.1, second.1);
         assert_eq!(first.1["id"], second.1["id"]);
@@ -790,6 +860,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(rows(&state).await.unwrap()[0]["steps"][0]["state"], "passed");
+        let again = tool(&state, &grant.token, json!({ "do": "propose", "file": file })).await;
+        assert!(again["issues"][0].as_str().unwrap().contains("already approved"), "no promise of a second approval: {again}");
 
         // Decline is final for that plan and refuses a later approve; where Buddy execution is
         // disabled, approve is refused at the route.

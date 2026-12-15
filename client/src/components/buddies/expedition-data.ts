@@ -1,4 +1,4 @@
-import { ExpeditionRow, type ExpeditionState } from '@unleashd/shared';
+import { ExpeditionRow, type ExpeditionState, expeditionState } from '@unleashd/shared';
 import { z } from 'zod';
 import { wire } from '../../hooks/usePolledFetch';
 
@@ -21,6 +21,10 @@ export const EXPEDITION_STATE: Record<ExpeditionState, string> = {
   done: 'Done',
   stopped: 'Stopped',
 };
+
+/** Nothing more will happen to it: done, stopped, or a declined proposal. */
+export const isSettled = (row: ExpeditionRow) =>
+  ['done', 'stopped', 'declined'].includes(expeditionState(row));
 
 /** One owner POST on a run; a non-2xx answer throws the server's `{error}` text. */
 async function post(id: string, action: string, body: unknown): Promise<void> {

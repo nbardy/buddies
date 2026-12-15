@@ -1779,6 +1779,9 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
     if let ExpeditionAction::Status { .. } = a.action {
         return Ok(view);
     }
+    if !view["proposal"].is_null() {
+        return issues("Not started: only the owner decides on a proposal. To change the plan, propose it again.".into());
+    }
     // The CLI acts with the owner's authority, so the manager check is made here.
     if view["managerId"] != seat.buddy_id.as_str() {
         return issues("Only the manager may act".into());

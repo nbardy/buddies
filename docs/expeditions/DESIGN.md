@@ -67,8 +67,14 @@ record, so a double click or a retry answers with the one run. `POST .../decline
 While a proposal is open the row has `status: 'proposed'` and `proposal: {hash, preview}`; once the run
 exists the same id is the run's row, so the chip shows live progress.
 
-Residual risk, as before this change: `check` loads the plan module (top-level code runs) with the
-server's authority before the owner decides, exactly as `launch` does after.
+`check` loads the plan and dry-runs `run()` before the owner decides, so it does that in a child
+(`dry-run.mjs`) under node's permission model: reads only this install and the snapshot's folder, no file
+writes, no processes, no inherited environment, killed after 20 s. A plan that throws before its first
+wait is an issue for the Buddy, not a proposal. Node's model does not cover the network. Approval also
+re-reads the file the Buddy proposed: edited since (or the snapshot edited) is `plan_changed`; a deleted
+file runs the snapshot. The tool's `continue`, `rewrite`, `stop` and `abort` refuse a proposal.
+
+Deciding wakes nobody: the Buddy sees the result through `status`.
 
 ## Verification
 

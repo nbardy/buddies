@@ -1,4 +1,4 @@
-import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
+import type { ExpeditionRow } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { Link, useParams } from 'react-router-dom';
 import { listField, rowFamily } from '../../atoms/conversations';
@@ -7,7 +7,7 @@ import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ExpeditionStarted } from './ExpeditionStarted';
-import { expeditionsResource } from './expedition-data';
+import { expeditionsResource, isSettled } from './expedition-data';
 import { activeBuddies, findWorkspace } from './roster';
 import type { Run, RunInput, RunStatus } from './types';
 import { initials } from './ui-contract';
@@ -88,9 +88,7 @@ function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPa
       </p>
     );
   const live = (expeditions.data ?? NO_EXPEDITIONS).filter(
-    (row) =>
-      inWorkspace(row, workspaceId, rootPath) &&
-      !['done', 'stopped', 'declined'].includes(expeditionState(row))
+    (row) => inWorkspace(row, workspaceId, rootPath) && !isSettled(row)
   );
   if (!live.length) return null;
   return (

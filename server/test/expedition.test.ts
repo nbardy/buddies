@@ -6,10 +6,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { agent, ask, confirm, loadWorkflow, parallel, workflow } from '../src/expedition/author';
 import type { RunTurnOutcome, RunTurnRequest } from '../src/expedition/call';
-import { answerValue } from '../src/expedition/cli';
+import { answerValue, createStandaloneDeps } from '../src/expedition/cli';
 import { createExpeditions, readState } from '../src/expedition/engine';
 import { flockLocks, hash } from '../src/expedition/exec';
-import { checkPlan } from '../src/expedition/propose';
+import { assertUnchanged, checkPlan } from '../src/expedition/propose';
 
 function tempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-lean-'));
@@ -570,6 +570,108 @@ export default workflow({
       /must export default workflow/
     );
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Fix-guard (2026-12-16): `check` loaded the plan in the host's own process, so whatever the plan's
+// code did (write a file, start a process) happened before the owner had approved anything.
+test('check runs nothing the plan does itself', async () => {
+  const { dir, repo } = tempGitRepo();
+  try {
+    const check = (name: string, body: string) => {
+      const plan = path.join(repo, `${name}.ts`);
+      fs.writeFileSync(
+        plan,
+        `import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import { workflow, cmd } from 'expedition';
+const attempt = (f: () => void) => { try { f(); } catch (e) { console.log(String(e)); } };
+${body}
+`
+      );
+      return checkPlan(plan, repo, false, path.join(dir, name));
+    };
+    const wrote = path.join(dir, 'wrote'),
+      spawned = path.join(dir, 'spawned');
+    const acts = `attempt(() => fs.writeFileSync('${wrote}', 'x'));
+attempt(() => { execSync('touch ${spawned}'); });`;
+    const checked = await check(
+      'acts',
+      `${acts}
+export default workflow({ goal: 'g', run: async () => { ${acts} await cmd('one', 'echo'); } });`
+    );
+    assert.deepEqual(checked.preview.firstWave, [{ key: 'one', who: 'command', usd: 0 }]);
+    assert.equal(fs.existsSync(wrote), false, 'a plan wrote a file before approval');
+    assert.equal(fs.existsSync(spawned), false, 'a plan started a process before approval');
+    // Owner approval must not be asked for a plan that cannot get to its first step.
+    await assert.rejects(
+      check(
+        'throws',
+        `export default workflow({ goal: 'g', run: async () => { throw new Error('no data'); } });`
+      ),
+      /failed its check: no data/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an approval is refused once the proposed plan file changed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-changed-'));
+  try {
+    const file = path.join(dir, 'plan.ts');
+    fs.writeFileSync(file, 'one');
+    const p = { file, hash: hash('one') };
+    assertUnchanged(p);
+    fs.writeFileSync(file, 'two');
+    assert.throws(() => assertUnchanged(p), /Plan changed/);
+    assertUnchanged({ ...p, source: 'base' });
+    fs.rmSync(file);
+    assertUnchanged(p);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Fix-guard (2026-12-16): the host reported a random UUID, so a step's transcript link never opened.
+// The owner's list names a discovered transcript by the session id inside it.
+test('a turn reports the session id its transcript is listed under', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-session-'));
+  const bin = path.join(dir, 'bin');
+  const oldPath = process.env.PATH;
+  try {
+    fs.mkdirSync(bin);
+    const lines = [
+      { type: 'system', subtype: 'init', session_id: 'sess-real' },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'ok',
+        session_id: 'sess-real',
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    ];
+    fs.writeFileSync(
+      path.join(bin, 'claude'),
+      `#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n${lines.map((l) => JSON.stringify(l)).join('\n')}\nEOF\n`,
+      { mode: 0o755 }
+    );
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    const outcome = await createStandaloneDeps(path.join(dir, 'run')).runTurn({
+      key: 'k',
+      title: 'Expedition k',
+      provider: 'claude',
+      model: 'claude-haiku-5-5',
+      prompt: 'hi',
+      cwd: dir,
+      maxRuntimeMs: 20_000,
+    } as RunTurnRequest);
+    assert.equal(outcome.t, 'complete', JSON.stringify(outcome));
+    assert.equal(outcome.conversationId, 'sess-real');
+  } finally {
+    process.env.PATH = oldPath;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -25,7 +25,7 @@ import {
 } from './call';
 import { type CtlCommand, createExpeditions, graphOfState, readState, viewOfState } from './engine';
 import { exec, flockLocks, hash, readJson, writeJson } from './exec';
-import { checkPlan } from './propose';
+import { assertUnchanged, checkPlan } from './propose';
 
 // Standalone turn runner over @nbardy/agent-cli: journalDir gives detach & adoption for free.
 export function createStandaloneDeps(runFolder: string): CallDeps {
@@ -79,7 +79,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
     }, r.maxRuntimeMs);
     // Fix-guard: the host used to mint a random UUID here, so no step's transcript link ever
     // opened (2026-12-16). The owner's list names a discovered transcript by its harness session
-    // id, which the first `session.started` event carries.
+    // id, which `session.started` carries; a later one corrects an id agent-cli minted itself.
     let session: string | undefined;
     let text = '',
       final: string | undefined,
@@ -116,7 +116,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
     try {
       pulse();
       for await (const e of handle.events) {
-        if (e.type === 'session.started') session ??= e.sessionId;
+        if (e.type === 'session.started') session = e.sessionId;
         else if (e.type === 'text.delta') {
           text += e.text;
           last = text.slice(-160).trim();
@@ -386,15 +386,19 @@ export async function main(argv: string[]): Promise<number> {
     try {
       if (flags.proposal) {
         // The owner approved a proposal: run exactly the snapshot and base they were shown. The
-        // hash is the proposal's own, so a snapshot edited since refuses ("Plan changed").
+        // hash is the proposal's own, so a snapshot or a plan file edited since refuses
+        // ("Plan changed").
         const dir = path.resolve(flags.proposal);
         const p = readJson<{
+          file: string;
+          source?: string;
           hash: string;
           repo: string;
           workspaceId: string;
           preview: ExpeditionProposal['preview'];
         }>(path.join(dir, 'proposal.json'));
         if (!p) throw new Error(`No proposal in ${dir}`);
+        assertUnchanged(p);
         await host.launch({
           id,
           file: path.join(dir, 'plan.expedition.ts'),
