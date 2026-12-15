@@ -448,16 +448,18 @@ ended only by its deadline (a background run has none).
 **Smell:** a turn that outlives its backend is kept alive but loses what made it a Buddy turn: its tools, its
 run, its place in the queue.
 **Pattern:** everything a successor needs to treat a live process as the turn it is travels with the journal, and
-the successor revives it only for a live, journaled, unexpired execution. The MCP endpoint keeps its address
-(`<data dir>/buddy-mcp.json`: reuse the port when free, else bind another and log it; the file moves only when no
-`.grant` file names the old one), so the CLI's configured URL still answers. A journal written with tools has a
+the successor revives it only for a live, journaled, unexpired execution. The MCP endpoint keeps its address:
+it listens on the install's last port (`<data dir>/buddy-mcp.json`) and on every port a `.grant` file names (the
+last port moves when a second backend on the same stores finds it taken), so the CLI's configured URL still
+answers. It is bound before adoption and served after it: a call made during the boot waits, and is never told 401. A journal written with tools has a
 `<id>.grant` file beside it (mode 0600): the bearer's hash, the grant's role and scope, and the run's id, lease
-token and owner flag; no bearer. Adoption checks the file names this journal's execution and conversation, the
-pid is alive and the deadline has not passed, then `GrantStore::revive`s it. The grant is revoked when the turn
+token and owner flag, the endpoint port; no bearer. It is written before the spawn. Adoption checks the file names this journal's execution and conversation, the
+pid is alive and not recycled (`find_process`: a process younger than its journal is a stranger) and the deadline has not passed, then `GrantStore::revive`s it. The grant is revoked when the turn
 is told to end (Stop, deadline), when its process is found dead, and at settle; the files go with the journal.
 The runner holds the adopted run before its first claim (the gate renews held runs before it expires any), renews
 at once, and settles the run from the turn's output replayed through the live fold: success, its own error, Stop
-or deadline; `process_exit` only for a turn that left no completion. A turn from a build before sealing has no
+or deadline; `process_exit` only for a turn this backend saw alive that left no completion. A turn that died WITH
+its backend (`Adopted::Lost`) is not settled: its lease is let go, and the claim gate resumes its request once. A turn from a build before sealing has no
 grant file and is adopted as before (busy, then `interrupted`). Replaces the 2026-09 decision that an adopted
 turn's grant and lease die with the old backend "visibly".
 A Buddy turn never fails for a busy seat: the seat is reserved before the run is marked executed, and a busy one

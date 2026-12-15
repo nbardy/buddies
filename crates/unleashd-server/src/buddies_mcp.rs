@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -238,55 +237,58 @@ impl GrantStore {
 pub const MCP_SERVER_NAME: &str = "unleashd_buddy";
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Where the endpoint's last port is kept: one file per install (its data dir), so backends on
-/// different stores never share an address.
-fn port_file(data_dir: &std::path::Path) -> std::path::PathBuf {
-    data_dir.join("buddy-mcp.json")
-}
-
-/// Bind the loopback endpoint on this install's previous port, so a turn that outlived its backend
-/// (its CLI configured with this URL at launch) finds the endpoint where it left it. A taken port
-/// binds another and says so; the new port becomes the install's address unless live journals
-/// still name the old one (a second backend on the same data dir must not move it).
+/// The endpoint's sockets, the first one the address new turns are given: this install's last port
+/// (`<data dir>/buddy-mcp.json`), plus every port a grant file names, so each turn that outlived
+/// its backend (its CLI configured with a URL at launch) finds the endpoint where it left it. A
+/// taken port is skipped and said so. The grant files carry their own ports because the install's
+/// port can move under them: a second backend on the same stores finds it taken and remembers its
+/// own. A backend that may not execute (a copied store) adopts nothing, so it takes neither the
+/// original's port nor its file.
+/// Bound before adoption and served after it (`serve_endpoint`): a call that arrives while this
+/// backend boots waits in the socket, where a 401 could make the CLI drop the server for good.
 /// Incident 2026-12-15: a random port per boot left the owner's adopted codex turn calling a dead
 /// URL ("Transport send error") for hours. Guard: tests/execution_adoption.rs.
-async fn bind_endpoint(state: &AppState) -> ApiResult<tokio::net::TcpListener> {
-    let data_dir = &state.config.data_dir;
-    let file = port_file(data_dir);
-    let previous = std::fs::read(&file)
+pub async fn bind_endpoint(config: &crate::config::ServerConfig) -> ApiResult<Vec<tokio::net::TcpListener>> {
+    let any = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    if !config.execution_enabled {
+        return Ok(vec![any().await?]);
+    }
+    let file = config.data_dir.join("buddy-mcp.json");
+    let remembered = std::fs::read(&file)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v["port"].as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0));
-    if let Some(port) = previous {
+    let granted = crate::turns::granted_ports(&config.executions_dir).into_iter().filter(|port| Some(*port) != remembered);
+    let mut listeners = Vec::new();
+    for port in remembered.into_iter().chain(granted) {
         match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(listener) => return Ok(listener),
-            Err(error) => tracing::warn!(port, %error, "[mcp] the previous endpoint port is taken; binding another"),
+            Ok(listener) => listeners.push(listener),
+            Err(error) => tracing::warn!(port, %error, "[mcp] a previous endpoint port is taken"),
         }
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let in_use = previous.is_some()
-        && std::fs::read_dir(&state.config.executions_dir)
-            .is_ok_and(|entries| entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "grant")));
-    if in_use {
-        tracing::warn!(port, "[mcp] adoptable turns name the previous port; it stays the install's address");
-    } else if let Err(error) = std::fs::write(&file, json!({ "port": port }).to_string()) {
+    if listeners.is_empty() {
+        listeners.push(any().await?);
+    }
+    let port = listeners[0].local_addr()?.port();
+    if remembered != Some(port)
+        && let Err(error) = std::fs::write(&file, json!({ "port": port }).to_string())
+    {
         tracing::warn!(%error, "[mcp] could not remember the endpoint port");
     }
-    Ok(listener)
+    Ok(listeners)
 }
 
-/// Serve `/mcp` on this install's loopback port for the backend's life.
-pub async fn spawn_mcp_server(state: AppState) -> ApiResult<SocketAddr> {
-    let listener = bind_endpoint(&state).await?;
-    let addr = listener.local_addr()?;
+/// Serve `/mcp` on the bound sockets for the backend's life.
+pub fn serve_endpoint(listeners: Vec<tokio::net::TcpListener>, state: AppState) {
     let app = router(state);
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            tracing::error!(%error, "buddies MCP server stopped");
-        }
-    });
-    Ok(addr)
+    for listener in listeners {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::error!(%error, "buddies MCP server stopped");
+            }
+        });
+    }
 }
 
 fn router(state: AppState) -> Router {

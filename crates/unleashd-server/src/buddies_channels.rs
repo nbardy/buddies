@@ -545,7 +545,7 @@ async fn open_run_conversation(state: &AppState, buddy_id: &str, conversation_id
     let conversation = conversation_id.to_string();
     with_records(state, move |records| {
         // A deleted seat stays deleted (as `open_owner_branch`): the run fails naming why, instead
-        // of `dispatch_buddy_turn` reporting a bare "not found" on a record that exists.
+        // of `run_buddy_turn` reporting a bare "not found" on a record that exists.
         if let Some(existing) = records.get(&conversation)? {
             return match existing.status {
                 RecordStatus::Active => Ok(()),

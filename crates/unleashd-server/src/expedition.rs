@@ -110,7 +110,8 @@ pub(crate) async fn rows(state: &AppState) -> ApiResult<Vec<Value>> {
         .buddies_read(move |st| {
             let workspaces: HashMap<String, String> = st.list_workspaces()?.into_iter().map(|w| (w.id, w.name)).collect();
             // A manager the store no longer has simply has no name on the row.
-            let buddies: HashMap<String, String> = managers.into_iter().filter_map(|id| st.get_buddy(&id).ok().map(|b| (id, b.name))).collect();
+            let buddies: HashMap<String, String> =
+                managers.into_iter().filter_map(|id| st.get_buddy(&id).ok().map(|b| (id, b.name))).collect();
             Ok((workspaces, buddies))
         })
         .await?;
@@ -156,7 +157,8 @@ async fn answer(State(s): State<AppState>, Route(id): Route<String>, body: Bytes
         Value::Bool(flag) => flag.to_string(),
         _ => return Err(ApiError::bad_request("value must be a string or a boolean")),
     };
-    let view = rows(&s).await?.into_iter().find(|v| v["id"] == id.as_str()).ok_or_else(|| ApiError::NotFound(format!("No expedition {id}")))?;
+    let view =
+        rows(&s).await?.into_iter().find(|v| v["id"] == id.as_str()).ok_or_else(|| ApiError::NotFound(format!("No expedition {id}")))?;
     if !view["questions"].as_array().is_some_and(|qs| qs.iter().any(|q| q["key"] == key)) {
         return Err(ApiError::bad_request(format!("{id} is not waiting on {key}")));
     }

@@ -229,6 +229,9 @@ async fn a_buddy_turn_keeps_its_tools_its_run_and_its_queue_across_a_backend_res
     }
 
     a.kill();
+    // The install's port moves while the turn lives (a second backend on these stores found it
+    // taken and remembered its own): the turn's grant file still names the port it calls.
+    std::fs::write(stores.data().join("buddy-mcp.json"), json!({ "port": free_port() }).to_string()).unwrap();
     let b = Backend::start(&stores, &buddy_backend());
     eventually(
         "the turn to keep its tools",
@@ -236,10 +239,6 @@ async fn a_buddy_turn_keeps_its_tools_its_run_and_its_queue_across_a_backend_res
         || b.log(),
         |l| l.contains("[adopt] a previous backend's turn keeps its tools"),
     );
-    let kept: u16 = serde_json::from_slice::<Value>(&std::fs::read(stores.data().join("buddy-mcp.json")).unwrap()).unwrap()["port"]
-        .as_u64()
-        .unwrap() as u16;
-    assert!(url.contains(&format!(":{kept}/")), "the endpoint stayed on {url}, the file says {kept}");
     let (status, _) = mcp_call(&url, &bearer);
     assert_eq!(status, 200, "the old bearer works at the old address on the new backend:\n{}", b.log());
 
@@ -281,4 +280,94 @@ async fn a_buddy_turn_keeps_its_tools_its_run_and_its_queue_across_a_backend_res
         || journals(&stores),
         |j| !j.iter().any(|f| f.starts_with(grants_file.file_stem().unwrap().to_str().unwrap())),
     );
+}
+
+fn execution_file(stores: &Stores, extension: &str) -> std::path::PathBuf {
+    let entries = std::fs::read_dir(stores.data().join("executions")).unwrap();
+    entries.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == extension)).expect(extension)
+}
+
+fn edit_journal(stores: &Stores, fields: Value) {
+    let path = execution_file(stores, "json");
+    let mut journal: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (key, value) in fields.as_object().unwrap() {
+        journal[key] = value.clone();
+    }
+    std::fs::write(path, journal.to_string()).unwrap();
+}
+
+/// A Buddy turn mid-flight whose backend was then SIGKILLed: the stores, the Buddy, the CLI's pid.
+fn orphaned_turn(slug: &str) -> (Stores, String, u32) {
+    let stores = Stores::new();
+    stores.write_bin("claude", FAKE_BUDDY_CLAUDE);
+    let mut a = Backend::start(&stores, &buddy_backend());
+    let workspace = create_workspace(&a, &stores, slug);
+    let buddy = hire(&a, &workspace, slug);
+    ask(&a, &buddy, "tooluser");
+    eventually("the turn mid-flight", Duration::from_secs(60), || stores.marker("tooluser.midturn"), |m| *m);
+    a.kill();
+    let cli = stores.read_marker("tooluser.pid").trim().parse().expect("pid");
+    (stores, buddy, cli)
+}
+
+/// Decision G: a request whose worker died with its backend (a reboot) continues once. Adoption
+/// must hand such a run back to the claim gate, not settle it `process_exit`, which closes the
+/// request as failed. The journal's pid now names a stranger (this test process), as after a
+/// reboot: it is neither waited for (a background run has no deadline) nor signalled.
+#[test]
+fn a_dead_turns_request_resumes_once_though_its_pid_was_recycled() {
+    let (stores, buddy, cli) = orphaned_turn("rebooted");
+    signal_pid(cli, "KILL");
+    eventually("the CLI to die", Duration::from_secs(5), || process_alive(cli), |alive| !*alive);
+    edit_journal(&stores, json!({ "pid": std::process::id(), "startedAt": "2026-01-01T00:00:00.000Z" }));
+    stores.touch_marker("tooluser.go");
+
+    let b = Backend::start(&stores, &buddy_backend());
+    eventually("the resumed run to complete", Duration::from_secs(30), || run_status(&b, &buddy, 2), |s| s.as_deref() == Some("complete"));
+    let first = post_run(&b, &buddy, 1).unwrap();
+    assert_eq!(first["errorCode"], "lease_expired", "{first}\n{}", b.log());
+    assert_eq!(spawned(&stores, "tooluser"), 2);
+}
+
+/// A turn that finished while no backend ran is a success however late the next one starts: past
+/// its deadline too (the deadline ends only a running process), and it is not run again.
+#[test]
+fn a_turn_that_finished_with_no_backend_up_is_complete_even_past_its_deadline() {
+    let (stores, buddy, _) = orphaned_turn("finished");
+    stores.touch_marker("tooluser.go");
+    eventually("the CLI to finish alone", Duration::from_secs(20), || stores.marker("tooluser.exited"), |m| *m);
+    edit_journal(&stores, json!({ "maxRuntimeMs": 1 }));
+
+    let b = Backend::start(&stores, &buddy_backend());
+    eventually("the run to settle", Duration::from_secs(30), || run_status(&b, &buddy, 1), |s| s.as_deref() != Some("running"));
+    let run = post_run(&b, &buddy, 1).unwrap();
+    assert_eq!(run["status"], "complete", "{run}\n{}", b.log());
+    assert_eq!(spawned(&stores, "tooluser"), 1);
+}
+
+/// A live turn from a build before grant files: no run is adopted, so its request resumes into a
+/// conversation the claim gate believes free while the old process still holds it. The run waits
+/// for the seat (2026-12-15: it failed "is running a turn"), without claiming itself in a loop.
+/// The remembered port is this test's too: the old bearer is refused there, not unreachable.
+#[test]
+fn a_run_that_meets_a_busy_seat_waits_for_it_without_spinning() {
+    let (stores, buddy, cli) = orphaned_turn("unsealed");
+    std::fs::remove_file(execution_file(&stores, "grant")).unwrap();
+
+    let options = buddy_backend().env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "1000").env("RUST_LOG", "info,unleashd_server=debug");
+    let b = Backend::start(&stores, &options);
+    let (status, _) = mcp_call(stores.read_marker("tooluser.url").trim(), stores.read_marker("tooluser.auth").trim());
+    assert_eq!(status, 401, "an unsealed turn's grant is not revived");
+    let waits = || b.log().matches("seat busy; the run waits").count();
+    eventually("the resumed run to meet the busy seat", Duration::from_secs(30), waits, |n| *n > 0);
+    let before = waits();
+    std::thread::sleep(Duration::from_secs(5));
+    let claims = waits() - before;
+    assert!(claims <= 10, "{claims} claims of one waiting run in 5 s: it wakes itself");
+    assert!(process_alive(cli));
+    assert_eq!(spawned(&stores, "tooluser"), 1, "a second writer started beside the live turn");
+
+    stores.touch_marker("tooluser.go");
+    eventually("the waiting run to complete", Duration::from_secs(30), || run_status(&b, &buddy, 2), |s| s.as_deref() == Some("complete"));
+    assert_eq!(spawned(&stores, "tooluser"), 2);
 }

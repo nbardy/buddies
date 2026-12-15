@@ -169,6 +169,8 @@ struct GrantFile {
     execution_id: String,
     conversation_id: String,
     token_hash: String,
+    /// The endpoint port in this turn's CLI configuration: the next backend listens there again.
+    port: u16,
     seal: Seal,
 }
 
@@ -963,6 +965,22 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
     };
+    // The grant file goes BEFORE the spawn: nothing but the journal write may stand between a live
+    // process and its journal (a backend that dies there leaves a turn nobody adopts). A grant file
+    // without a journal is swept at boot (`scan_journals`).
+    let grant_path = ctx.executions_dir.join(format!("{}.grant", spec.execution_id));
+    if let (Some(seal), Some(mcp)) = (&spec.seal, &spec.mcp) {
+        let sealed = GrantFile {
+            execution_id: spec.execution_id.clone(),
+            conversation_id: spec.conversation_id.clone(),
+            token_hash: crate::buddies_mcp::token_hash(&mcp.bearer),
+            port: mcp.url.parse::<axum::http::Uri>().ok().and_then(|url| url.port_u16()).unwrap_or(0),
+            seal: seal.clone(),
+        };
+        if let Err(error) = write_private(&grant_path, &sealed).await {
+            tracing::warn!(%error, "grant file write failed: this turn will not be adoptable with its tools");
+        }
+    }
     let mut command = Command::new(crate::http_core::resolve_program(&call.program));
     command
         .args(&call.args)
@@ -974,8 +992,7 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let _ = tokio::fs::remove_file(&out_path).await;
-            let _ = tokio::fs::remove_file(&err_path).await;
+            remove_execution_files(&ctx.executions_dir, &spec.execution_id).await;
             let message = spawn_failure(&spec, &call.program, &error);
             return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
@@ -985,19 +1002,6 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             let _ = pipe.write_all(prompt.as_bytes()).await;
             let _ = pipe.shutdown().await;
         });
-    }
-    // The grant file goes BEFORE the journal: a journal never exists without the grant its turn
-    // holds, and a grant file without a journal is swept at boot (`scan_journals`).
-    if let (Some(seal), Some(mcp)) = (&spec.seal, &spec.mcp) {
-        let sealed = GrantFile {
-            execution_id: spec.execution_id.clone(),
-            conversation_id: spec.conversation_id.clone(),
-            token_hash: crate::buddies_mcp::token_hash(&mcp.bearer),
-            seal: seal.clone(),
-        };
-        if let Err(error) = write_private(&ctx.executions_dir.join(format!("{}.grant", spec.execution_id)), &sealed).await {
-            tracing::warn!(%error, "grant file write failed: this turn will not be adoptable with its tools");
-        }
     }
     let journal = ctx.executions_dir.join(format!("{}.json", spec.execution_id));
     let entry = json!({
@@ -1086,7 +1090,7 @@ async fn tail_of(path: &Path) -> String {
     String::from_utf8_lossy(&all[start..]).trim().to_string()
 }
 
-/// A turn's journal and its two output files.
+/// A turn's journal, its two output files and its grant file.
 pub async fn remove_execution_files(dir: &Path, execution_id: &str) {
     for extension in ["json", "out", "err", "grant"] {
         let _ = tokio::fs::remove_file(dir.join(format!("{execution_id}.{extension}"))).await;
@@ -1153,6 +1157,7 @@ pub struct Journal {
     pub execution_id: String,
     pub conversation_id: String,
     pub pid: Option<u32>,
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
     /// The turn's own deadline; `None` = no absolute cutoff.
     pub deadline: Option<chrono::DateTime<chrono::Utc>>,
     pub harness: Option<Harness>,
@@ -1198,13 +1203,14 @@ pub fn scan_journals(dir: &Path) -> Vec<Journal> {
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        let started = s(v, "startedAt").and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let started = s(v, "startedAt").and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|at| at.with_timezone(&chrono::Utc));
         let budget = v["maxRuntimeMs"].as_i64().filter(|ms| *ms > 0);
         out.push(Journal {
             execution_id: execution_id.to_string(),
             conversation_id: conversation_id.to_string(),
             pid: v["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0),
-            deadline: started.zip(budget).map(|(at, ms)| at.with_timezone(&chrono::Utc) + chrono::TimeDelta::milliseconds(ms)),
+            started,
+            deadline: started.zip(budget).map(|(at, ms)| at + chrono::TimeDelta::milliseconds(ms)),
             harness: serde_json::from_value(v["harness"].clone()).ok(),
             program: s(v, "program").unwrap_or("the CLI").to_string(),
             max_runtime: Duration::from_millis(v["maxRuntimeMs"].as_u64().unwrap_or(0)),
@@ -1230,44 +1236,127 @@ fn read_seal(journal: &Path, execution_id: &str, conversation_id: &str) -> Optio
     parsed.map(|g| Sealed { token_hash: g.token_hash, seal: g.seal })
 }
 
+/// The endpoint ports that grant files in `dir` name: where turns a previous backend left running
+/// still call their tools.
+pub fn granted_ports(dir: &Path) -> Vec<u16> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut ports: Vec<u16> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "grant"))
+        .filter_map(|p| serde_json::from_slice::<GrantFile>(&std::fs::read(p).ok()?).ok())
+        .map(|grant| grant.port)
+        .filter(|port| *port > 0)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 async fn write_private(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let mut file = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).await?;
     file.write_all(&serde_json::to_vec(value).unwrap_or_default()).await?;
     file.flush().await
 }
 
+/// What a journal's pid names when this backend first looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// The turn's own process: alive, and started no later than its journal says.
+    Ours,
+    /// No such process, or a younger one that got a recycled pid.
+    Gone,
+    /// Alive, but `ps` could not say since when: held like `Ours`, never signalled past its deadline.
+    Unverified,
+}
+
+/// A process this much younger than its journal is a stranger with a recycled pid.
+const RECYCLED_AFTER: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// A pid alone is not a process: after a reboot it names a stranger, and a background turn (no
+/// deadline) then held its conversation, its run and its lease forever, with a Stop signalling
+/// the stranger. Guard: tests/execution_adoption.rs `a_dead_turns_request_resumes_...`.
+pub async fn find_process(journal: &Journal) -> Found {
+    let Some(pid) = journal.pid else { return Found::Gone };
+    if process_gone(pid).await {
+        return Found::Gone;
+    }
+    match (journal.started, process_age(pid).await) {
+        (Some(started), Some(age)) if chrono::Utc::now() - age > started + RECYCLED_AFTER => Found::Gone,
+        (Some(_), Some(_)) => Found::Ours,
+        _ => Found::Unverified,
+    }
+}
+
+/// `ps -o etime=`: how long ago a process started. `None`: ps failed or answered something else.
+async fn process_age(pid: u32) -> Option<chrono::TimeDelta> {
+    let ps = Command::new("ps").args(["-o", "etime=", "-p", &pid.to_string()]).stdin(Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(Duration::from_secs(5), ps).await.ok()?.ok()?;
+    parse_etime(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `[[dd-]hh:]mm:ss`.
+fn parse_etime(text: &str) -> Option<chrono::TimeDelta> {
+    let (days, clock) = match text.trim().split_once('-') {
+        Some((days, clock)) => (days.parse::<i64>().ok()?, clock),
+        None => (0, text.trim()),
+    };
+    let parts = clock.split(':').map(|part| part.parse::<i64>().ok()).collect::<Option<Vec<i64>>>()?;
+    let seconds = match parts[..] {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(chrono::TimeDelta::seconds(days * 86_400 + seconds))
+}
+
+/// How an adopted turn ended.
+#[derive(Debug)]
+pub enum Adopted {
+    /// The turn's own end, as its output and process tell it.
+    Ended(TurnOutcome),
+    /// Its process was already gone when this backend looked, and its output holds no completion: it
+    /// died with its backend (a reboot, a crash). Not the turn's failure: its run is left to the
+    /// claim gate, which continues a request once (crate `resume`, decision G).
+    Lost,
+}
+
 /// An adopted, sealed turn to its end: its process is watched by pid (it is no child of this
 /// backend, so there is no exit status), its output file is replayed through the SAME fold a live
 /// turn uses, and the attempt the dead backend opened ends as what the turn actually did:
-/// success, its own error, a Stop or the deadline; `process_exit` only when it left no completion.
+/// success, its own error, a Stop or the deadline; `process_exit` only when this backend saw it
+/// alive and it left no completion. A turn that finished while no backend ran is a success however
+/// late this backend looks: the deadline ends only a process that is still running.
 /// `revoke` is called the moment the turn is told to end (Stop, deadline): its grant dies with the
 /// signal, not with the exit. Stop sends TERM (this backend never started the process group), then
 /// KILL after `ADOPT_KILL_AFTER`.
 pub async fn follow_adopted(
     ctx: &TurnContext,
     journal: &Journal,
+    found: Found,
     harness: Harness,
     stop: oneshot::Receiver<()>,
     revoke: &(dyn Fn() + Send + Sync),
     on_session: OnSession<'_>,
-) -> TurnOutcome {
-    let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
+) -> Adopted {
     let out_path = ctx.executions_dir.join(format!("{}.out", journal.execution_id));
     let err_path = ctx.executions_dir.join(format!("{}.err", journal.execution_id));
     // Replayed silently up to what was already there when this backend looked (see `pump`).
     let muted = tokio::fs::metadata(&out_path).await.map_or(0, |m| m.len());
+    let overdue = || journal.deadline.is_some_and(|d| chrono::Utc::now() >= d);
     let lifecycle = async {
-        let Some(pid) = journal.pid else { return Ended::Exited };
-        // Past the deadline a pid may have been recycled: released, never signalled.
-        if journal.deadline.is_some_and(|d| chrono::Utc::now() >= d) {
-            return Ended::Deadline;
-        }
+        let pid = match (journal.pid, found) {
+            (None, _) | (_, Found::Gone) => return Ended::Exited,
+            // Perhaps a stranger's pid: released, never signalled.
+            (Some(_), Found::Unverified) if overdue() => return Ended::Deadline,
+            (Some(pid), Found::Ours | Found::Unverified) => pid,
+        };
         let (mut stop, mut stopped, mut ended, mut told_at) = (stop, false, Ended::Exited, None::<std::time::Instant>);
         loop {
-            if !signal_process(pid, "0").await {
+            if process_gone(pid).await {
                 return ended;
             }
-            if matches!(ended, Ended::Exited) && journal.deadline.is_some_and(|d| chrono::Utc::now() >= d) {
+            if matches!(ended, Ended::Exited) && overdue() {
                 (ended, told_at) = (Ended::Deadline, Some(std::time::Instant::now()));
                 revoke();
                 signal_process(pid, "TERM").await;
@@ -1291,14 +1380,21 @@ pub async fn follow_adopted(
     };
     let (ended, fold) = follow(ctx, &journal.conversation_id, harness, &out_path, muted, on_session, lifecycle).await;
     let stderr_tail = tail_of(&err_path).await;
-    let (termination, error) = conclude(ended, &fold, &journal.program, "unknown", &stderr_tail, journal.max_runtime);
     remove_execution_files(&ctx.executions_dir, &journal.execution_id).await;
-    settle(&mut attempt, termination, fold, error)
+    if found == Found::Gone && fold.completion.is_none() {
+        if let Some(snapshot) = interrupt_attempt(&ctx.attempts, &journal.execution_id, &journal.conversation_id) {
+            ctx.events.broadcast_frame(&attempt_patch(&journal.conversation_id, snapshot));
+        }
+        return Adopted::Lost;
+    }
+    let (termination, error) = conclude(ended, &fold, &journal.program, "unknown", &stderr_tail, journal.max_runtime);
+    let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
+    Adopted::Ended(settle(&mut attempt, termination, fold, error))
 }
 
-/// `kill -<signal> <pid>` (this crate links no libc). True = delivered, so signal "0" is the
-/// liveness probe. Async: never spawn synchronously on the event loop (CLAUDE.md, 2026-10-23).
-pub async fn signal_process(pid: u32, signal: &str) -> bool {
+/// `kill -<signal> <pid>` (this crate links no libc). Async: never spawn synchronously on the
+/// event loop (CLAUDE.md, 2026-10-23).
+async fn kill(pid: u32, signal: &str) -> std::io::Result<std::process::ExitStatus> {
     Command::new("kill")
         .arg(format!("-{signal}"))
         .arg(pid.to_string())
@@ -1307,7 +1403,19 @@ pub async fn signal_process(pid: u32, signal: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .await
-        .is_ok_and(|status| status.success())
+}
+
+pub async fn signal_process(pid: u32, signal: &str) {
+    if let Err(error) = kill(pid, signal).await {
+        tracing::warn!(pid, signal, %error, "[adopt] could not signal an adopted turn");
+    }
+}
+
+/// `kill` itself said the process is not there. A probe that could not run (no process slot on a
+/// loaded machine) says nothing: read as an exit, it would free the seat of a live turn and start
+/// a second writer on its session.
+pub async fn process_gone(pid: u32) -> bool {
+    kill(pid, "0").await.is_ok_and(|status| status.code().is_some_and(|code| code != 0))
 }
 
 // ── Ephemeral one-shot prompts (reply gate, memory reviewer) ─────────────────
@@ -1497,6 +1605,15 @@ async fn one_shot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etime_reads_every_shape_ps_prints() {
+        let seconds = |text| parse_etime(text).map(|age| age.num_seconds());
+        assert_eq!(seconds("   00:07\n"), Some(7));
+        assert_eq!(seconds("02:03:04"), Some(7384));
+        assert_eq!(seconds("10-02:03:04"), Some(871_384));
+        assert_eq!(seconds(""), None);
+    }
 
     fn spec(harness: Harness) -> TurnSpec {
         TurnSpec {

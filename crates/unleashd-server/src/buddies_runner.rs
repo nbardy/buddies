@@ -23,7 +23,7 @@ use crate::conversations::{AdoptedRun, SeatBusy};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::{Access, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
+use crate::turns::{Access, Adopted, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -348,17 +348,39 @@ impl Runner {
         let outcome = outcome.await;
         heartbeat.abort();
         let outcome = match outcome {
-            Ok(outcome) => turn_outcome(serde_json::to_value(&outcome).map_err(ApiError::from)),
+            Ok(Adopted::Ended(outcome)) => turn_outcome(serde_json::to_value(&outcome).map_err(ApiError::from)),
+            Ok(Adopted::Lost) => return self.give_up(&run_id, &lease_token).await,
             Err(_) => {
                 Outcome::Failed { code: "execution_failed".into(), error: "the adopted turn's watcher ended without an outcome".into() }
             }
         };
         let id = run_id.clone();
         match self.state.buddies_read(move |s| s.get_run(&id)).await {
-            Ok(run) => self.finish(&run, &lease_token, &conversation_id, owner, outcome).await,
+            // The run can have ended without this turn (another backend on the same store settled it,
+            // or its gate expired it before this one booted). A late answer is still delivered (its
+            // key posts once); a late failure would be a false "Couldn't reply" beside the real end.
+            Ok(run) => match (&run.status, &outcome) {
+                (RunStatus::Running | RunStatus::CancelRequested, _) | (RunStatus::Failed, Outcome::Complete { .. }) => {
+                    self.finish(&run, &lease_token, &conversation_id, owner, outcome).await;
+                }
+                (status, _) => tracing::info!(run = %run_id, ?status, "[buddies-runner] an adopted turn's run had already ended"),
+            },
             Err(error) => tracing::warn!(run = %run_id, %error, "[buddies-runner] an adopted turn's run could not be read; not settled"),
         }
         lock(&self.holds).remove(&run_id);
+        self.state.runner_wake.notify_one();
+    }
+
+    /// The adopted turn died with its backend: let its lease lapse now, so the claim gate ends the
+    /// run as a dead holder's (`lease_expired`), which resumes a request once in its conversation
+    /// (crate `resume`, decision G). Settling it here as `process_exit` would close the request.
+    async fn give_up(&self, run_id: &str, lease_token: &str) {
+        lock(&self.holds).remove(run_id);
+        let (id, token) = (run_id.to_string(), lease_token.to_string());
+        // 1 ms in the past: the gate expires a lease strictly before now.
+        if let Err(error) = self.state.buddies_write(move |s| s.renew_run(&id, &token, -1)).await {
+            tracing::warn!(run = %run_id, %error, "[buddies-runner] a lost turn's lease was not released; it lapses by itself");
+        }
         self.state.runner_wake.notify_one();
     }
 
@@ -430,6 +452,7 @@ impl Runner {
             Err(SeatBusy) => {
                 let (id, token, conversation) = (run.id.clone(), lease_token.to_string(), conversation_id.clone());
                 self.state.buddies_write(move |s| s.defer_run(&id, &token, &conversation)).await?;
+                tracing::debug!(run = %run.id, conversation = %conversation_id, "[buddies-runner] seat busy; the run waits");
                 self.await_seat(&conversation_id);
                 return Ok(Turned::Deferred);
             }

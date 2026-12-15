@@ -14,7 +14,9 @@ use crate::context_meter;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{EventBus, ServerFrame};
 use crate::state::AppState;
-use crate::turns::{self, ADOPT_POLL, Access, Harness, Journal, McpAccess, RunSeat, Seal, TurnContext, TurnOutcome, TurnSpec, now_iso};
+use crate::turns::{
+    self, ADOPT_POLL, Access, Adopted, Found, Harness, Journal, McpAccess, RunSeat, Seal, TurnContext, TurnOutcome, TurnSpec, now_iso,
+};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -45,7 +47,6 @@ const SUBAGENT_LIMIT: usize = 10;
 /// A `Default` model the catalog cannot name (an unknown provider, an unloaded catalog) resolves
 /// to this id, and a turn with it passes no model flag, so the CLI picks its own default.
 const DEFAULT_MODEL_ID: &str = "default";
-/// How often an adopted turn's process is probed (`kill -0`).
 const CATALOG_REVISION: &str = "unleashd-server";
 
 // ── Wire model ───────────────────────────────────────────────────────────────
@@ -781,7 +782,7 @@ pub struct Core {
     sub_agents: Mutex<HashMap<String, Vec<Value>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
     loaded: AtomicBool,
-    /// Set by `spawn_ingest_watcher`: grants and the MCP address. A process-lifetime cycle
+    /// Set by `adopt_executions` at boot: grants and the MCP address. A process-lifetime cycle
     /// (AppState → manager → AppState), which is fine for the one manager a server has.
     app: OnceLock<AppState>,
     /// Runs whose live turns this backend adopted at boot; the Buddy runner takes them over.
@@ -794,11 +795,11 @@ pub struct Core {
 pub struct SeatBusy;
 
 /// A run whose turn outlived the backend that claimed it (see `adopt_executions`). `outcome` is sent
-/// once the conversation is free again, the moment `dispatch_buddy_turn` would have returned.
+/// once the conversation is free again, the moment `run_buddy_turn` would have returned.
 pub struct AdoptedRun {
     pub conversation_id: String,
     pub seat: RunSeat,
-    pub outcome: oneshot::Receiver<TurnOutcome>,
+    pub outcome: oneshot::Receiver<Adopted>,
 }
 
 pub struct ConversationManager(Arc<Core>);
@@ -1504,9 +1505,10 @@ impl Core {
     /// only for a turn with Buddy tools) is adopted whole, as a Buddy turn keeps working:
     /// - its grant is revived under the same bearer, role and scope (never for a dead process, a
     ///   passed deadline or a grant file that is not this journal's), so its tools work again at the
-    ///   endpoint's remembered address;
+    ///   address it was given; before this returns, so the endpoint never answers it 401;
     /// - its run is handed to the runner (`take_adopted_runs`), which renews the run's lease from
-    ///   its first claim and settles the run from the turn's real outcome;
+    ///   its first claim and settles the run from the turn's real outcome (a turn that died with its
+    ///   backend has none: its run goes back to the claim gate, `Adopted::Lost`);
     /// - Stop works, and the turn ends as what it did (its output replayed through the live fold),
     ///   not as `interrupted`.
     /// Replaces the 2026-09 decision to leave an adopted turn's grant and lease to die with the old
@@ -1514,41 +1516,43 @@ impl Core {
     /// (dead URL), its run (`lease_expired` while the turn lived) and, through the freed seat, four
     /// replies as "Couldn't reply: ... is running a turn". A turn from before sealing has neither
     /// file and is held busy, then retired as interrupted, exactly as before.
-    fn adopt_executions(self: &Arc<Self>) {
-        let mut by_conversation: HashMap<String, Vec<Journal>> = HashMap::new();
-        for journal in turns::scan_journals(&self.config.executions_dir) {
-            by_conversation.entry(journal.conversation_id.clone()).or_default().push(journal);
+    /// Returns how many conversations hold an adopted turn.
+    async fn adopt_executions(self: &Arc<Self>) -> usize {
+        let mut by_conversation: HashMap<String, Vec<(Journal, Found)>> = HashMap::new();
+        let journals = turns::scan_journals(&self.config.executions_dir);
+        let found = futures_util::future::join_all(journals.iter().map(turns::find_process)).await;
+        for (journal, found) in journals.into_iter().zip(found) {
+            by_conversation.entry(journal.conversation_id.clone()).or_default().push((journal, found));
         }
-        if by_conversation.is_empty() {
-            return;
-        }
-        // Uncontended at boot: nothing has touched `live` yet.
-        let Ok(mut live) = self.live.try_lock() else {
-            return tracing::error!("[adopt] turn state is locked at boot; journals left for the next boot");
-        };
+        let count = by_conversation.len();
+        let mut live = self.live.lock().await;
         for (id, mut journals) in by_conversation {
             let (tx, rx) = oneshot::channel();
             let l = live.entry(id.clone()).or_default();
             (l.busy, l.stop, l.run) = (true, Some(tx), RunState::Running);
             // One writer per session, so at most one journal of a conversation is a live turn; the
-            // first sealed one is adopted whole and any other is retired as before.
-            let sealed = journals.iter().position(|j| j.sealed.is_some() && j.harness.is_some()).map(|at| journals.remove(at));
-            let sealed = sealed.map(|journal| {
+            // first sealed one (a live one before a dead one) is adopted whole and any other is
+            // retired as before.
+            journals.sort_by_key(|(_, found)| *found == Found::Gone);
+            let sealed = journals.iter().position(|(j, _)| j.sealed.is_some() && j.harness.is_some()).map(|at| journals.remove(at));
+            let sealed = sealed.map(|(journal, found)| {
                 let (report, outcome) = oneshot::channel();
                 if let Some(seat) = journal.sealed.as_ref().and_then(|s| s.seal.run.clone()) {
                     locked(&self.adopted).push(AdoptedRun { conversation_id: id.clone(), seat, outcome });
                 }
-                (journal, report)
+                self.revive_grant(&journal, found);
+                (journal, found, report)
             });
             tokio::spawn(self.clone().watch_adopted(id, journals, sealed, rx));
         }
+        count
     }
 
     async fn watch_adopted(
         self: Arc<Self>,
         id: String,
-        journals: Vec<Journal>,
-        sealed: Option<(Journal, oneshot::Sender<TurnOutcome>)>,
+        journals: Vec<(Journal, Found)>,
+        sealed: Option<(Journal, Found, oneshot::Sender<Adopted>)>,
         mut stop: oneshot::Receiver<()>,
     ) {
         let outcome = match sealed {
@@ -1556,47 +1560,44 @@ impl Core {
                 self.adopt_legacy(&id, journals, &mut stop).await;
                 None
             }
-            Some((journal, report)) => {
+            Some((journal, found, report)) => {
                 // Stop belongs to the sealed turn; a leftover journal beside it is never stopped.
                 let (_, mut never) = oneshot::channel::<()>();
-                let (outcome, ()) = tokio::join!(self.adopt_sealed(&id, journal, stop), self.adopt_legacy(&id, journals, &mut never));
+                let (outcome, ()) =
+                    tokio::join!(self.adopt_sealed(&id, journal, found, stop), self.adopt_legacy(&id, journals, &mut never));
                 Some((outcome, report))
             }
         };
         self.finish(&id, None).await;
         self.pump(&id).await;
-        // After the seat is free, as `dispatch_buddy_turn` does: the runner settles the run next.
+        // After the seat is free, as `run_buddy_turn` does: the runner settles the run next.
         if let Some((outcome, report)) = outcome {
             let _ = report.send(outcome);
         }
     }
 
-    /// A sealed turn to its end: tools back, output followed, grant gone when it is over.
-    async fn adopt_sealed(self: &Arc<Self>, id: &str, journal: Journal, stop: oneshot::Receiver<()>) -> TurnOutcome {
-        let (Some(sealed), Some(harness)) = (journal.sealed.clone(), journal.harness) else {
+    /// Only for a live process inside its deadline: a dead turn's tools stay dead.
+    fn revive_grant(&self, journal: &Journal, found: Found) {
+        let live = found != Found::Gone && journal.deadline.is_none_or(|d| chrono::Utc::now() < d);
+        if let (true, Some(sealed), Some(app)) = (live, &journal.sealed, self.app.get()) {
+            app.grants.revive(sealed.token_hash.clone(), sealed.seal.role.clone().role());
+            tracing::info!(conversation = %journal.conversation_id, execution = %journal.execution_id, "[adopt] a previous backend's turn keeps its tools");
+        }
+    }
+
+    /// A sealed turn to its end: its output followed, its (revived) grant gone when it is over.
+    async fn adopt_sealed(self: &Arc<Self>, id: &str, journal: Journal, found: Found, stop: oneshot::Receiver<()>) -> Adopted {
+        let (Some(sealed), Some(harness)) = (&journal.sealed, journal.harness) else {
             unreachable!("adopt_executions sends only sealed journals with a harness here")
         };
         let provider = harness.provider();
-        let app = self.app.get().cloned();
-        let hash = sealed.token_hash.clone();
-        let revoke = {
-            let (app, hash) = (app.clone(), hash.clone());
-            move || {
-                if let Some(app) = &app {
-                    app.grants.revoke_hash(&hash);
-                }
+        let (app, hash) = (self.app.get().cloned(), sealed.token_hash.clone());
+        let revoke = move || {
+            if let Some(app) = &app {
+                app.grants.revoke_hash(&hash);
             }
         };
-        // Revived only for a live process inside its deadline: a dead turn's tools stay dead.
-        let live = match journal.pid {
-            Some(pid) if journal.deadline.is_none_or(|d| chrono::Utc::now() < d) => turns::signal_process(pid, "0").await,
-            _ => false,
-        };
-        if let (true, Some(app)) = (live, &app) {
-            app.grants.revive(hash, sealed.seal.role.clone().role());
-            tracing::info!(conversation = %id, execution = %journal.execution_id, "[adopt] a previous backend's turn keeps its tools");
-        }
-        tracing::info!(conversation = %id, live, "[adopt] a previous backend's turn is still running");
+        tracing::info!(conversation = %id, ?found, "[adopt] following a previous backend's turn");
         let ctx = TurnContext {
             events: self.events.clone(),
             attempts: self.attempts.clone(),
@@ -1604,23 +1605,29 @@ impl Core {
         };
         let (core, owner) = (self.clone(), id.to_string());
         let on_session = move |session_id: &str| core.bind_session(&owner, provider, session_id);
-        let outcome = turns::follow_adopted(&ctx, &journal, harness, stop, &revoke, &on_session).await;
+        let adopted = turns::follow_adopted(&ctx, &journal, found, harness, stop, &revoke, &on_session).await;
         // Settle: the grant dies with the turn (the token is readable by the agent's shell).
         revoke();
-        if let Some(session_id) = &outcome.session_id {
-            self.bind_session(id, provider, session_id);
+        match &adopted {
+            Adopted::Ended(outcome) => {
+                if let Some(session_id) = &outcome.session_id {
+                    self.bind_session(id, provider, session_id);
+                }
+                self.observe_turn(id, provider, outcome).await;
+                self.note_failure(id, None, outcome).await;
+                tracing::info!(conversation = %id, reason = %outcome.reason, "[adopt] an adopted turn settled");
+            }
+            Adopted::Lost => tracing::warn!(conversation = %id, "[adopt] a previous backend's turn died with it"),
         }
-        self.observe_turn(id, provider, &outcome).await;
-        tracing::info!(conversation = %id, reason = %outcome.reason, "[adopt] an adopted turn settled");
-        outcome
+        adopted
     }
 
     /// Turns from before sealing: held busy until their processes exit, then retired as interrupted.
-    async fn adopt_legacy(&self, id: &str, journals: Vec<Journal>, stop: &mut oneshot::Receiver<()>) {
+    async fn adopt_legacy(&self, id: &str, journals: Vec<(Journal, Found)>, stop: &mut oneshot::Receiver<()>) {
         let mut running = Vec::new();
-        for journal in journals {
-            match journal.pid {
-                Some(pid) if turns::signal_process(pid, "0").await => running.push((pid, journal)),
+        for (journal, found) in journals {
+            match journal.pid.filter(|_| found != Found::Gone) {
+                Some(pid) => running.push((pid, journal)),
                 _ => self.retire(journal).await,
             }
         }
@@ -1645,7 +1652,7 @@ impl Core {
             let mut still = Vec::new();
             for (pid, journal) in running {
                 // Past the turn's deadline a pid may have been recycled: released, never signalled.
-                let alive = journal.deadline.is_none_or(|d| now < d) && turns::signal_process(pid, "0").await;
+                let alive = journal.deadline.is_none_or(|d| now < d) && !turns::process_gone(pid).await;
                 if alive {
                     still.push((pid, journal));
                 } else {
@@ -1982,14 +1989,21 @@ impl Core {
     }
 }
 
-/// Start ingesting on a background thread and bridge its commits onto the WebSocket.
-pub fn spawn_ingest_watcher(state: AppState) {
+/// Boot: give the conversations their grants and endpoint address, then adopt every turn the last
+/// backend left running (`Core::adopt_executions`). Returns how many conversations hold one.
+pub async fn adopt_executions(state: &AppState) -> usize {
     let core: Arc<Core> = state.conversations.0.clone();
     let _ = core.app.set(state.clone());
     // The copied-store guard: a copy never signals or deletes the processes its journals name.
-    if core.config.execution_enabled {
-        core.adopt_executions();
+    match core.config.execution_enabled {
+        true => core.adopt_executions().await,
+        false => 0,
     }
+}
+
+/// Start ingesting on a background thread and bridge its commits onto the WebSocket.
+pub fn spawn_ingest_watcher(state: AppState) {
+    let core: Arc<Core> = state.conversations.0.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IngestEvent>();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
     let (holder, db_path) = (core.clone(), core.config.ingest_db.clone());

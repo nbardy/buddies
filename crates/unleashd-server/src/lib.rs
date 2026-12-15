@@ -20,9 +20,9 @@ pub mod context_meter;
 pub mod conversations;
 pub mod error;
 pub mod error_journal;
-pub mod expedition;
 pub mod etag;
 pub mod events;
+pub mod expedition;
 pub mod http_core;
 pub mod palettes;
 pub mod state;
@@ -195,14 +195,25 @@ pub fn build_router(state: AppState) -> Router {
 
 /// Boot MCP server, ingest watcher, Buddy runner (if enabled), and listen on the configured socket.
 pub async fn serve(config: ServerConfig) -> ApiResult<()> {
+    // The port first: a backend that cannot have it (one already runs there) must exit before it
+    // adopts a live turn or claims a run. Requests wait in the socket until `axum::serve`.
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
+        .parse()
+        .map_err(|e| crate::error::ApiError::BadRequest(format!("invalid bind address: {e}")))?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let state = init_state(config.clone()).await?;
 
-    // 1. Start the loopback-only Buddy MCP HTTP server on an ephemeral port.
-    let mcp_addr = buddies_mcp::spawn_mcp_server(state.clone()).await?;
+    // 1. Bind the loopback-only Buddy MCP endpoint; it is served once adopted turns have their grants.
+    let endpoint = buddies_mcp::bind_endpoint(&state.config).await?;
+    let mcp_addr = endpoint[0].local_addr()?;
     *state.mcp_addr.write().await = Some(mcp_addr);
-    tracing::info!(%mcp_addr, "buddies MCP server listening on loopback");
 
-    // 2. Start transcript ingestion watcher.
+    // 2. Adopt the turns the last backend left running, then start transcript ingestion.
+    let started = std::time::Instant::now();
+    let adopted = conversations::adopt_executions(&state).await;
+    boot_phase(&state.config, "adopt_executions", started.elapsed(), serde_json::json!({ "conversations": adopted }));
+    buddies_mcp::serve_endpoint(endpoint, state.clone());
+    tracing::info!(%mcp_addr, "buddies MCP server listening on loopback");
     conversations::spawn_ingest_watcher(state.clone());
 
     // The home workspace and the 6-hourly fetch-only check; neither blocks startup.
@@ -215,10 +226,6 @@ pub async fn serve(config: ServerConfig) -> ApiResult<()> {
         tracing::info!(reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"), "[buddies] Execution disabled");
     }
 
-    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
-        .parse()
-        .map_err(|e| crate::error::ApiError::BadRequest(format!("invalid bind address: {e}")))?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "unleashd-server listening");
 
     axum::serve(listener, build_router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
