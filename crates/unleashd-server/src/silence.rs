@@ -77,11 +77,15 @@ pub struct Watch {
     quiet: Option<(Duration, f64)>,
     /// When the process table was last sampled.
     sampled: Option<Duration>,
+    /// When output was last heard, on the watch's own clock (`at`), which stops while the machine
+    /// sleeps. `silent` is wall time, so a laptop asleep for 3 h would otherwise supply the whole
+    /// end silence, and a turn that woke into a long think would need only the quiet window.
+    heard: Duration,
 }
 
 impl Watch {
     pub fn new(tuning: Tuning, may_end: bool) -> Self {
-        Self { tuning, may_end, noticed: None, quiet: None, sampled: None }
+        Self { tuning, may_end, noticed: None, quiet: None, sampled: None, heard: Duration::ZERO }
     }
 
     /// Whether the process table should be sampled now (`at`: time since the watch began).
@@ -96,6 +100,7 @@ impl Watch {
     /// `tree`: `None` = not sampled this time; `Some(None)` = sampled and unreadable or the process
     /// is gone (which restarts the quiet streak, never counts as evidence).
     pub fn step(&mut self, silent: Duration, at: Duration, tree: Option<Option<Tree>>) -> Step {
+        self.heard = self.heard.max(at.saturating_sub(silent));
         if silent < self.tuning.notice {
             self.quiet = None;
             return match self.noticed.take() {
@@ -112,7 +117,7 @@ impl Watch {
             Some(_) => self.quiet = None,
         }
         let idle = self.quiet.is_some_and(|(since, _)| at.saturating_sub(since) >= self.tuning.quiet);
-        if self.may_end && silent >= self.tuning.end && idle {
+        if self.may_end && at.saturating_sub(self.heard) >= self.tuning.end && idle {
             return Step::End { silent };
         }
         match self.noticed {
@@ -227,6 +232,19 @@ mod tests {
         }
         // Silent from minute 0, idle since the first look at 16: the end silence (180) is the binding limit.
         assert_eq!(ended.map(|(minute, _)| minute), Some(181));
+    }
+
+    #[test]
+    fn time_the_machine_slept_or_no_backend_watched_never_ends_a_turn() {
+        // Output at minute 10, then 8 h asleep: wall silence jumps while the watch's clock does not.
+        // (An adopting backend is the same case: the file is old, its own clock starts at zero.)
+        let mut watch = Watch::new(tuning(), true);
+        watch.step(Duration::ZERO, 10 * MIN, None);
+        for minute in (11..189).step_by(1) {
+            let step = watch.step((480 + minute - 10) * MIN, minute * MIN, Some(Some(IDLE)));
+            assert!(!matches!(step, Step::End { .. }), "ended {minute} watched minutes in");
+        }
+        assert!(matches!(watch.step(660 * MIN, 190 * MIN, Some(Some(IDLE))), Step::End { .. }), "3 watched hours are enough");
     }
 
     #[test]

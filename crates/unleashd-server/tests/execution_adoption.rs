@@ -368,7 +368,8 @@ fn a_run_that_meets_a_busy_seat_waits_for_it_without_spinning() {
     let before = waits();
     std::thread::sleep(Duration::from_secs(5));
     let claims = waits() - before;
-    assert!(claims <= 10, "{claims} claims of one waiting run in 5 s: it wakes itself");
+    // Not once: each claim shows "X is replying" (2026-12-16: one per backstop tick).
+    assert_eq!(claims, 0, "claims of one waiting run in 5 s (the backstop is 1 s)");
     assert!(process_alive(cli));
     assert_eq!(spawned(&stores, "tooluser"), 1, "a second writer started beside the live turn");
 

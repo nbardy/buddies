@@ -839,6 +839,9 @@ impl ConversationManager {
     }
 }
 
+/// Leads a Buddy turn started over on a new provider session (`Core::start_over`).
+const LOST_SESSION_NOTE: &str = "NOTE: the provider lost this conversation's earlier session, so you do not remember its earlier turns, and anything below that says you do is wrong. Before acting, read back what you need: the thread (channel_read), the task, and your notes.";
+
 impl Core {
     /// Both stores on a blocking thread, always locked records-then-ingest.
     async fn db<T, F>(&self, f: F) -> ApiResult<T>
@@ -1310,6 +1313,13 @@ impl Core {
         queue_message_id: Option<String>,
     ) -> TurnOutcome {
         let Some(old) = rejected.resumed.clone() else { return rejected };
+        // The first attempt's Stop went with it: arm a new one before anything else. A missing sender
+        // means the owner stopped (or deleted) it while the rejection settled, so nothing starts over.
+        let (tx, stop) = oneshot::channel();
+        match self.live.lock().await.get_mut(id) {
+            Some(l) if l.stop.is_some() => l.stop = Some(tx),
+            _ => return TurnOutcome { reason: Termination::UserStop.as_str().into(), error: None, ..rejected },
+        }
         let (owned, session) = (id.to_string(), old.clone());
         if let Err(error) = self.db(move |records, _| Ok(records.invalidate_current_session(&owned, &session, now_ms())?)).await {
             tracing::warn!(%error, conversation = %id, "could not clear a rejected provider session");
@@ -1325,25 +1335,14 @@ impl Core {
             body: json!({ "t": "text", "text": notice }),
         });
         self.note_history(id, Vec::new(), &notice).await;
-        // The Stop of the first attempt was spent with it: a new one for this.
-        let (tx, stop) = oneshot::channel();
-        if let Some(l) = self.live.lock().await.get_mut(id) {
-            l.stop = Some(tx);
-        }
+        // A Buddy turn's prompt holds only the posts it had not read, and may say "this conversation
+        // still holds what you did": on a new session neither is true unless it is told.
+        let prompt = match access.run.is_some() {
+            true => format!("{LOST_SESSION_NOTE}\n\n{prompt}"),
+            false => prompt,
+        };
         let access = Access { fresh_prompt: None, ..access };
-        let mut outcome = self.run_prepared(id, prompt, max_runtime_ms, access, queue_message_id, stop).await;
-        if outcome.reason == Termination::SessionGone.as_str() {
-            // A new session cannot be "gone": whatever this is, it is a failure, said once.
-            outcome.reason = Termination::Error.as_str().to_string();
-            if let Some(error) = &outcome.error {
-                self.events.broadcast_frame(&ServerFrame::Message {
-                    conversation_id: id.to_string(),
-                    role: "system".into(),
-                    body: json!({ "t": "text", "text": error }),
-                });
-            }
-        }
-        outcome
+        self.run_prepared(id, prompt, max_runtime_ms, access, queue_message_id, stop).await
     }
 
     /// Persist a failed turn's text so a reload shows it (the live frame is not history). When the
@@ -1351,6 +1350,15 @@ impl Core {
     /// Fix-guard: both lived only in the live view. Guard: tests::a_failed_spawn_is_history_after_a_reload.
     async fn note_failure(&self, id: &str, echo: Option<String>, outcome: &TurnOutcome) {
         let Some(error) = outcome.error.clone() else { return };
+        // `settle` left a rejected session unsaid in case the turn started over. It did not (an
+        // adopted turn, a second rejection, a failed clear), so an open chat hears it here.
+        if outcome.reason == Termination::SessionGone.as_str() {
+            self.events.broadcast_frame(&ServerFrame::Message {
+                conversation_id: id.to_string(),
+                role: "system".into(),
+                body: json!({ "t": "text", "text": error }),
+            });
+        }
         let echo = echo.filter(|_| outcome.reason == "spawn_failed");
         self.note_history(id, echo.into_iter().collect(), &error).await;
     }

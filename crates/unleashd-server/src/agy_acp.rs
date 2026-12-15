@@ -242,8 +242,28 @@ struct Acp {
 }
 
 /// What agy answers `session/resume` for a session it does not hold (probed on agy 1.5.31,
-/// 2026-12-16: `Failed to read session <id>; retry, or load it with session/load`).
+/// 2026-12-16: `Failed to read session <id>; retry, or load it with session/load`). It says exactly
+/// the same for a conversation it HAS and could not read (an unreadable or damaged file, same probe),
+/// so the words alone would drop the owner's history on a read error: `not_stored` must agree.
 const SESSION_GONE: &str = "Failed to read session";
+
+/// agy's store was listed and holds no conversation `id`. Any doubt (no HOME, an unlistable
+/// directory) is `false`: the turn fails and the session is kept.
+/// Guard: tests/agy_driver.rs `a_session_agy_holds_but_cannot_read_is_never_reported_gone`.
+fn not_stored(id: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let Ok(entries) = std::fs::read_dir(std::path::Path::new(&home).join(".gemini/antigravity-cli/conversations")) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some((stem, extension)) = name.to_str().and_then(|name| name.split_once('.')) else { continue };
+        // SQLite's side files outlive a deleted conversation.
+        if stem == id && !extension.ends_with("-wal") && !extension.ends_with("-shm") {
+            return false;
+        }
+    }
+    true
+}
 
 impl Acp {
     fn turn(&mut self, launch: &Launch, authorization: Option<String>, prompt: &str) -> Result<(), String> {
@@ -255,7 +275,7 @@ impl Acp {
                 let mut params = params;
                 params["sessionId"] = json!(id);
                 if let Err(message) = self.request("session/resume", params) {
-                    self.session_gone = message.contains(SESSION_GONE);
+                    self.session_gone = message.contains(SESSION_GONE) && not_stored(id);
                     return Err(message);
                 }
                 id.clone()

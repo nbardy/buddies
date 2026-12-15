@@ -4,7 +4,8 @@
 //!    by `init`, so nothing else would): 2026-12-16, a failed `session/set_model` left one agy
 //!    conversation behind per failed turn. A resumed one is the owner's history and stays.
 //! 2. The prompt result's `usage` is forwarded as a `usage` row (agy reports it over ACP: `turnUsage`).
-//! 3. A `session/resume` agy answers "Failed to read session" ends the turn with `sessionGone`.
+//! 3. A `session/resume` agy answers "Failed to read session" ends the turn with `sessionGone` only when
+//!    agy's store really has no such conversation: agy says the same for one it cannot read.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -41,12 +42,17 @@ fn drive(mode: &str, model: Option<&str>, resume: Option<&str>) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let agy = dir.path().join("agy");
     std::fs::write(&agy, FAKE_AGY).unwrap();
+    let store = dir.path().join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("held.db"), "damaged").unwrap();
+    std::fs::write(store.join("s0.db-wal"), "").unwrap();
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     let launch = json!({ "binary": agy, "model": model, "effort": null, "resume": resume, "mcp": null });
     let mut child = Command::new(env!("CARGO_BIN_EXE_unleashd-server"))
         .args(["agy-acp", &launch.to_string()])
         .env("FAKE_DIR", dir.path())
         .env("FAKE_MODE", mode)
+        .env("HOME", dir.path())
         .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -92,4 +98,11 @@ fn a_session_agy_does_not_hold_is_reported_gone() {
     let ran = drive("no_session", None, Some("s0"));
     assert_eq!(result(&ran)["status"], "ERROR");
     assert_eq!(result(&ran)["sessionGone"], true, "{:?}", ran.rows);
+}
+
+#[test]
+fn a_session_agy_holds_but_cannot_read_is_never_reported_gone() {
+    let ran = drive("no_session", None, Some("held"));
+    assert_eq!(result(&ran)["status"], "ERROR");
+    assert!(result(&ran)["sessionGone"].is_null(), "its history would be dropped: {:?}", ran.rows);
 }

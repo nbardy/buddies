@@ -686,7 +686,11 @@ fn turn_outcome(result: ApiResult<Value>) -> Outcome {
             "success" | "complete" => Outcome::Complete { text },
             "cancelled" | "user_stop" => Outcome::Cancelled { reason: reason.clone() },
             // Inactivity and the deadline stay typed run causes, not a generic provider failure.
-            "provider_idle_timeout" | "max_runtime_timeout" => Outcome::Failed { code: reason.clone(), error: text },
+            // The cause is in `error`: `text` is what the turn had streamed, usually nothing, and the
+            // owner's notice then read "Couldn't reply: " and no more.
+            "provider_idle_timeout" | "max_runtime_timeout" => {
+                Outcome::Failed { code: reason.clone(), error: error.filter(|e| !e.is_empty()).unwrap_or(text) }
+            }
             // Fix-guard: a spawn failure carries its cause in `error` and an empty `text`; the run
             // once said only "spawn_failed: " and the owner could not tell why nothing ran.
             other => Outcome::Failed {

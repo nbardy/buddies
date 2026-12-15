@@ -458,15 +458,16 @@ of no output the running attempt shows "No output for N min" (`lastActivity` of 
 process and no CPU use (2 s tolerance) at every look. The end is its own termination,
 `provider_idle_timeout`, never `user_stop`. A Codex turn waiting on a build or on `agent-build` has that child,
 so it is never ended however long it waits. Gemini (agy) is only ever noticed: its driver always has the `agy`
-child. Output is the newest write to the turn's `.out`/`.err` files, so an adopting backend measures the same
-silence; its quiet window starts when it looks, so downtime alone never ends a live turn.
+child. The same holds in practice for Codex: every real `codex exec` keeps helper processes (`codex-code-mode-host`,
+`node_repl`) for its whole life (2026-12-16), so a hung one is noticed, not ended. Output is the newest write to the
+turn's `.out`/`.err` files, so an adopting backend shows the same silence. The END silence counts only time a backend
+watched with the machine awake (`Watch::heard`): neither downtime nor a sleeping laptop ends a live turn.
 **Here:** `silence.rs` (`Watch::step` is pure and unit-tested; `sample` reads the process table with an async
 `ps`), `turns.rs` `Look` (called from `run_turn`'s lifecycle and `follow_adopted`'s poll), `config.rs`
 `turn_silence_*_ms` (test knobs `UNLEASHD_TURN_SILENCE_*_MS`).
 Guards: `silence.rs` tests, `crates/unleashd-server/tests/silence.rs` (real backend, fake CLIs: an idle tree is
 noticed then ended as `provider_idle_timeout`; a tree with a child is noticed and never ended).
-Not done: a process-GROUP kill (the turn's own follow-up `fix/turn-process-group`); evidence is the CLI's
-descendants, which is why nothing with a child is ended.
+The end kills the CLI alone, not its process group: the evidence is that it has no descendants.
 
 ## execution-adoption
 **Smell:** a turn that outlives its backend is kept alive but loses what made it a Buddy turn: its tools, its

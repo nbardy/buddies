@@ -1306,7 +1306,8 @@ fn settle(attempt: &mut Attempt<'_>, termination: Termination, fold: Fold, error
         conversation_id: conversation_id.clone(),
         reason: Some(termination.wire_reason().to_string()),
     });
-    // A reset session is not the owner's failure: `conversations::execute` says what it did instead.
+    // A rejected session may still be started over: `conversations::execute` says so, or `note_failure`
+    // says the rejection when nothing starts over.
     if let (Some(message), false) = (&error, termination == Termination::SessionGone) {
         events.broadcast_frame(&ServerFrame::Message {
             conversation_id,
@@ -1526,7 +1527,8 @@ pub async fn follow_adopted(
     // watch: downtime alone never ends a live turn, so the quiet window starts when this backend looks.
     let mut attempt = Attempt::resumed(ctx, &journal.execution_id, &journal.conversation_id);
     let started = journal.started.map_or_else(std::time::SystemTime::now, std::time::SystemTime::from);
-    let may_end = harness != Harness::Agy;
+    // Only a process known to be this turn's may be ended for silence: an unverified pid may be a stranger's.
+    let may_end = harness != Harness::Agy && found == Found::Ours;
     let lifecycle = async {
         let pid = match (journal.pid, found) {
             (None, _) | (_, Found::Gone) => return Ended::Exited,
