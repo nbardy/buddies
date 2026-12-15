@@ -29,6 +29,7 @@ XML
 unload() { launchctl bootout "$DOMAIN/$1" 2>/dev/null || true; }
 
 status() {
+  [ -f "$LOGS/update-blocked.txt" ] && { echo "!! UPDATES BLOCKED since $(sed -n 1p "$LOGS/update-blocked.txt"): $(sed -n 2p "$LOGS/update-blocked.txt")"; }
   for label in $LABELS; do
     echo "== $label"
     launchctl print "$DOMAIN/$label" 2>/dev/null | grep -E '^\t(state|pid|runs|last exit code) =' || echo "  not loaded"
