@@ -71,6 +71,11 @@ async fn a_turn_outlives_a_sigkilled_backend_and_the_next_backend_adopts_it() {
     let cli = start_turn_on(&a, &stores).await;
     assert!(journals(&stores).iter().any(|f| f.ends_with(".json")), "a running turn has a journal: {:?}", journals(&stores));
 
+    // Its own process group: launchd kills the service's whole group on a restart, and that took
+    // the owner's 7-hour turn with it (2026-12-16).
+    let ps = std::process::Command::new("ps").args(["-o", "pgid=", "-p", &cli.to_string()]).output().expect("ps");
+    assert_eq!(String::from_utf8_lossy(&ps.stdout).trim(), cli.to_string(), "the turn shares the backend's process group");
+
     // The abrupt death. The CLI must still be there, and must still be able to WRITE: a pipe to a
     // dead backend would kill it on its next line (SIGPIPE), which is what this guards.
     a.kill();

@@ -988,7 +988,11 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
         .current_dir(&spec.cwd)
         .stdin(if call.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
+        .stderr(Stdio::from(stderr_file))
+        // Fix-guard (2026-12-16): the turn leads its OWN process group. In the backend's group,
+        // `launchctl kickstart -k` (the auto-updater) killed it with the service: the owner's
+        // 7-hour codex turn died in the same second. Guard: tests/execution_adoption.rs.
+        .process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

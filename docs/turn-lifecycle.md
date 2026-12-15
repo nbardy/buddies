@@ -74,6 +74,8 @@ claim, renews its lease at once, honours Stop, and settles from the turn's real 
 backend goes back to the claim gate, which resumes a request once); the MCP endpoint listens again on its last port
 (`<data dir>/buddy-mcp.json`) and on every port a grant file names. A turn with no grant file (an older build) is held busy and retired as
 `interrupted`, as before. A Buddy turn that meets a busy seat is deferred, never failed.
+Every turn leads its own process group (`turns.rs` `run_turn`): launchd, the dev supervisor and Ctrl+C
+all signal the server's whole group, and on 2026-12-16 an auto-update restart killed a 7-hour turn that way.
 
 Design and history: `agent_notes/2026-09-30_execution-adoption-design.md`.
 Guards: `server/test/execution-adoption.test.ts` (real backend SIGKILLed mid-turn,
