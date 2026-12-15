@@ -81,8 +81,9 @@ pub enum TurnGrantRole {
 /// half a model refines (docs/patterns.md#fifo-working-memory).
 #[derive(Debug, Clone)]
 pub enum ReviewMode {
-    /// After a turn: append to working what the turn left out. long_term is not written.
-    Turn,
+    /// After a turn: append to working what the turn left out. long_term is not written. `since`
+    /// is the working revision when the review began (`unseen_entries`).
+    Turn { since: i64 },
     /// Refine: replace long_term. `owner_lines` are the open `OWNER:` questions of the current
     /// long_term and the evicted batch; a write that loses one is refused.
     Refine { owner_lines: Vec<String> },
@@ -1304,19 +1305,22 @@ async fn doc_write(state: &AppState, seat: &Seat, a: DocWriteArgs, wake: bool) -
     Ok(view)
 }
 
-/// The entries of `content` that the Buddy's working memory does not already hold (whitespace
-/// collapsed), joined; `None` when every one is held. Content with no entry at all is returned
-/// as it is, for the append to refuse.
-async fn unseen_entries(state: &AppState, seat: &Seat, content: &str) -> ApiResult<Option<String>> {
+/// The entries of `content` that the Buddy's working memory has not held since revision `since`
+/// (whitespace collapsed), joined; `None` when it held every one. What was evicted after `since`
+/// counts: an earlier rung's append may already have been pushed out, and waits for the refine.
+/// Content with no entry at all is returned as it is, for the append to refuse.
+async fn unseen_entries(state: &AppState, seat: &Seat, content: &str, since: i64) -> ApiResult<Option<String>> {
     let added = entries(content.trim_start());
     if added.is_empty() {
         return Ok(Some(content.to_string()));
     }
     let actor = seat.actor.clone();
     let doc = DocRef { buddy_id: seat.buddy_id.clone(), scope: DocScope::Buddy, kind: DocKind::Working, name: String::new() };
-    let have = state.buddies_read(move |s| s.read_doc(&actor, doc)).await?;
+    let (have, evicted) =
+        state.buddies_read(move |s| Ok((s.read_doc(&actor, doc.clone())?, s.working_evictions(&actor, &doc.buddy_id, since)?))).await?;
     let collapse = |entry: &str| entry.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut seen: HashSet<String> = have.iter().flat_map(|d| entries(&d.content)).map(|e| collapse(&e)).collect();
+    let mut seen: HashSet<String> =
+        have.iter().flat_map(|d| entries(&d.content)).chain(evicted.into_iter().map(|e| e.entry)).map(|e| collapse(&e)).collect();
     let fresh: Vec<String> = added.into_iter().filter(|e| seen.insert(collapse(e))).collect();
     Ok((!fresh.is_empty()).then(|| join_entries(&fresh)))
 }
@@ -1381,10 +1385,13 @@ async fn reviewer_call(
                 None => return refuse(format!("doc_write of {}", write.doc.kind.as_str())),
                 // The other memory doc is the other half's: told why, not a breach of the grant.
                 Some(kind)
-                    if !matches!((mode, kind), (ReviewMode::Turn, DocKind::Working) | (ReviewMode::Refine { .. }, DocKind::LongTerm)) =>
+                    if !matches!(
+                        (mode, kind),
+                        (ReviewMode::Turn { .. }, DocKind::Working) | (ReviewMode::Refine { .. }, DocKind::LongTerm)
+                    ) =>
                 {
                     return tool_error(match mode {
-                        ReviewMode::Turn => "[long_term_is_refined] long_term is refined by the server from evicted working entries: append what the turn left out to working".into(),
+                        ReviewMode::Turn { .. } => "[long_term_is_refined] long_term is refined by the server from evicted working entries: append what the turn left out to working".into(),
                         ReviewMode::Refine { .. } => "[working_is_fifo] working is a FIFO the server trims: write long_term only".into(),
                     });
                 }
@@ -1410,14 +1417,14 @@ async fn reviewer_call(
                     }
                     // Fix-guard (2026-12-16 follow-up): a rung that appended and then failed left the
                     // next rung (a fresh grant, so its keys differ) to append the same entries again.
-                    // A turn review appends only entries working does not already hold.
-                    // Guard: `the_reviewer_grant_reads_and_writes_only_its_memory`.
-                    if matches!(mode, ReviewMode::Turn) {
-                        match unseen_entries(state, &seat, &write.content).await {
+                    // A turn review appends only entries working has not held since the review began.
+                    // Guard: `a_turn_review_appends_only_entries_working_lacks`.
+                    if let ReviewMode::Turn { since } = mode {
+                        match unseen_entries(state, &seat, &write.content, *since).await {
                             Ok(Some(fresh)) => write.content = fresh,
                             Ok(None) => {
                                 usage.write_refused.store(false, Ordering::SeqCst);
-                                return json!({ "content": [text(json!({ "appended": 0, "note": "[already_present] every entry is already in working: nothing to append" }).to_string())] });
+                                return json!({ "content": [text(json!({ "appended": 0, "note": "[already_present] working already holds, or held during this review, every entry: nothing to append" }).to_string())] });
                             }
                             Err(error) => return tool_error(format!("[{}] {error}", error.status_and_code().1)),
                         }
@@ -2366,7 +2373,7 @@ pub(crate) mod tests {
                 workspace_id: workspace_id.clone(),
                 review: format!("rv#{rung}"),
                 usage: Arc::clone(&usage),
-                mode: ReviewMode::Turn,
+                mode: ReviewMode::Turn { since: 0 },
             });
             let reply =
                 call(&state, &grant.token, "doc_write", json!({ "kind": "working", "content": content, "reason": "r", "key": "same" }))
@@ -2379,6 +2386,31 @@ pub(crate) mod tests {
         let my_id = me.clone();
         let doc = state.buddies_read(move |s| s.list_docs(&Actor::Owner, &my_id, DocKind::Working)).await.unwrap().remove(0);
         assert_eq!((doc.content.as_str(), doc.revision), ("- alpha\n- beta\n- gamma", 2));
+
+        // An entry a rung appended stays appended once when later entries push it out of working.
+        let my_id = me.clone();
+        for i in 0..2 {
+            let (id, filler) = (me.clone(), format!("- filler {i} {}", "x".repeat(1_500)));
+            state.buddies_write(move |s| s.append_working(&Actor::Owner, &id, &filler, "r", &format!("f{i}"))).await.unwrap();
+        }
+        let append = |since: i64| {
+            let grant = state.grants.issue(TurnGrantRole::Reviewer {
+                buddy_id: me.clone(),
+                workspace_id: workspace_id.clone(),
+                review: format!("late-{since}"),
+                usage: Arc::default(),
+                mode: ReviewMode::Turn { since },
+            });
+            let state = &state;
+            async move {
+                call(state, &grant.token, "doc_write", json!({ "kind": "working", "content": "- alpha", "reason": "r", "key": "k" })).await
+            }
+        };
+        assert!(append(0).await.to_string().contains("[already_present]"));
+        let doc = state.buddies_read(move |s| s.list_docs(&Actor::Owner, &my_id, DocKind::Working)).await.unwrap().remove(0);
+        assert!(!doc.content.contains("alpha"), "{}", doc.content);
+        // A later review may note it again.
+        assert!(!append(doc.revision).await.to_string().contains("[already_present]"));
     }
 
     // 2026-12-15 memory audit: the Rust reviewer held a full Buddy grant (post, tasks, workers).
@@ -2393,7 +2425,7 @@ pub(crate) mod tests {
             workspace_id,
             review: "rv#0".into(),
             usage: Arc::clone(&usage),
-            mode: ReviewMode::Turn,
+            mode: ReviewMode::Turn { since: 0 },
         });
         assert_eq!(grant.actor, Actor::Buddy { id: me.clone() });
         let mut names = tool_names(&rpc(&state, &grant.token, "tools/list", json!({})).await);
@@ -2421,7 +2453,7 @@ pub(crate) mod tests {
             workspace_id: workspace_id_again.clone(),
             review: "rv2#0".into(),
             usage: Arc::new(ReviewerUsage::default()),
-            mode: ReviewMode::Turn,
+            mode: ReviewMode::Turn { since: 0 },
         });
         let again = json!({ "kind": "working", "content": "- newer state", "baseRevision": 1, "reason": "seed", "key": "k1" });
         let reply = call(&state, &next.token, "doc_write", again).await;

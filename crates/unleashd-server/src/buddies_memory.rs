@@ -260,7 +260,7 @@ fn retry_delay(failures: u32) -> Duration {
 }
 
 /// Failed refines in a row that are retried by themselves; after that the Buddy waits for a write
-/// (once the delay has passed) or a boot, so a dead ladder costs five model runs, not one per pause.
+/// (`rearm`) or a boot, so a dead ladder costs five retries, not one per pause.
 const RETRIES: u32 = 5;
 
 /// What a refine request did for one Buddy.
@@ -358,7 +358,33 @@ pub fn written(state: &AppState, doc: &Doc) {
     if !relevant || !state.config.execution_enabled {
         return;
     }
+    if let Some(until) = rearm(&doc.buddy_id) {
+        let (state, buddy_id, workspace_id) = (state.clone(), doc.buddy_id.clone(), doc.workspace_id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            consider(&state, &buddy_id, &workspace_id).await;
+        });
+        return;
+    }
     look(state, &doc.buddy_id, &doc.workspace_id);
+}
+
+// Fix-guard (2026-12-16 review): once the retries were spent, a write inside the last delay started
+// nothing and nothing looked again, and a write after it bought one try with no retry: an owner
+// question evicted then waited for yet another write. A write gives a failing Buddy its last two
+// tries back, at the longest delay. Guard:
+// `a_refine_that_keeps_failing_is_retried_five_times_and_then_waits_for_a_write`.
+/// Count a write against a Buddy's failed refines; when its retries were spent and no refine runs,
+/// the instant its delay ends, which the caller must look at (nothing else is waiting for it).
+fn rearm(buddy_id: &str) -> Option<Instant> {
+    let mut up = upkeep();
+    let spent = {
+        let failures = up.failures.get_mut(buddy_id)?;
+        let spent = *failures > RETRIES;
+        *failures = (*failures).min(RETRIES - 1);
+        spent
+    };
+    (spent && !up.active.contains(buddy_id)).then(|| up.quiet_until.get(buddy_id).copied()).flatten()
 }
 
 /// `consider` in the background.
@@ -373,7 +399,8 @@ fn look(state: &AppState, buddy_id: &str, workspace_id: &str) {
 // `a_refines_own_write_wakes_no_refine_even_over_the_size_trigger`.
 // Fix-guard (2026-12-16 follow-up): a lone short `OWNER:` entry evicted from working is far under
 // the size triggers and sat in neither memory. It is its own trigger; the FIFO stays pure (the
-// crate evicts by size only, this reads what it evicted). Guard: `an_evicted_owner_question_wakes_a_refine`.
+// crate evicts by size only, this reads what it evicted). Guard:
+// `an_evicted_owner_question_wakes_a_refine_and_an_answered_one_does_not`.
 /// Which trigger holds, if any.
 fn due(long_term: &str, working: &str, pending: &Pending) -> Option<RefineWhy> {
     let evicted: usize = pending.evicted.iter().map(|e| e.entry.chars().count()).sum();
@@ -581,7 +608,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         return skip(receipt, "the Buddy MCP endpoint is not listening".into());
     };
     let review_mode = match &job.subject {
-        Subject::Turn { .. } => ReviewMode::Turn,
+        Subject::Turn { .. } => ReviewMode::Turn { since: before.working.as_ref().map_or(0, |d| d.revision) },
         Subject::Refine { .. } => ReviewMode::Refine { owner_lines: owner_lines.clone() },
     };
     // The prompt quotes both memory docs, so it is built from the state at the rung's start.
@@ -613,9 +640,9 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         // Fix-guard (2026-12-16 follow-up): the first rung's prompt showed working as it was before
         // the review, so a rung that appended and then failed left the next rung a prompt without
         // those entries, and it appended them again. Each later rung is told the memory as it is
-        // now (the grant drops what working already holds too: `unseen_entries`).
-        // Guard: `a_rung_after_a_failed_one_is_told_what_it_appended` and
-        // `the_reviewer_grant_reads_and_writes_only_its_memory`.
+        // now (the grant drops what working held since the review began too: `unseen_entries`).
+        // Guards: `a_rung_after_a_failed_one_is_told_what_it_appended`,
+        // `a_turn_review_appends_only_entries_working_lacks`.
         let prompt = if index == 0 {
             first_prompt.clone()
         } else {

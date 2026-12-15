@@ -436,6 +436,19 @@ fn a_refine_that_keeps_failing_is_retried_five_times_and_then_waits_for_a_write(
     eventually("six failed refines", Duration::from_secs(90), failed, |n| *n >= 6);
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(failed(), 6, "no hot loop and no seventh try without a write: {:?}", w.reviews(&buddy, "refine"));
+
+    // A write buys a try and one retry, whether it comes after the last delay or inside it.
+    for (inside, total) in [(false, 8), (true, 10)] {
+        let revision = w.doc(&buddy, "working")["revision"].as_i64().unwrap();
+        w.put(&buddy, "working", "- a later entry", revision, &format!("later-{total}"));
+        eventually("two more failed refines", Duration::from_secs(60), failed, |n| *n >= total);
+        if inside {
+            std::thread::sleep(Duration::from_secs(5));
+        } else {
+            std::thread::sleep(Duration::from_millis(500)); // the retry settled; its 2.4 s delay runs
+        }
+        assert_eq!(failed(), total, "{:?}", w.reviews(&buddy, "refine"));
+    }
 }
 
 // 2026-12-16 follow-up: a fenced code block was cut at its first blank line or `- ` line, and

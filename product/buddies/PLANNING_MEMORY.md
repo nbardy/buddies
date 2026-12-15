@@ -130,10 +130,11 @@ time (`doc_too_large`, which tells the writer to move detail into agent_notes; f
 appended entry over the cap, since an append otherwise evicts to fit). A doc written
 before the caps stays readable, and the briefing shows its first 2,000/4,000 characters with a
 note that it is over; a long_term replace, or the next working append, must fit. A write that stands in for text it does not
-contain is refused as `doc_placeholder`: a line, sentence or bracketed span that says only that
+contain is refused as `doc_placeholder`: a line, clause or bracketed span that says only that
 other text is kept ("prior content preserved verbatim", "(rest of the doc unchanged)", "rest
 unchanged"). A replace drops what it leaves out, and an append never keeps earlier text outside
-itself. A sentence that says more ("the rest is unchanged since Monday", "prior content moved to
+itself. A clause that names no earlier text ("moved to v2; the rest is unchanged") counts only as a
+whole line or bracket. A sentence that says more ("the rest is unchanged since Monday", "prior content moved to
 agent_notes/x.md") is an ordinary write (`docs.rs` `placeholder`). The rest of this paragraph is the Node-era contract. Note bodies are limited
 to 16,000 UTF-8 bytes; the server and package share the same exported limit. All
 bounds are write-time rejections. No successful update silently trims content.
@@ -166,7 +167,7 @@ and compressed". There is one model-curated half.
 content as the newest entries; no `baseRevision` (an append cannot conflict) and the idempotency
 key makes a replay append once. An entry is a top-level bullet with its nested lines, or a
 paragraph; a heading travels with the entry below it, and a fenced code block stays whole inside the
-entry that opened it (`docs.rs` `entries`). In the same transaction
+entry that opened it; a fence left open is closed at the end of its own entry (`docs.rs` `entries`). In the same transaction
 the crate evicts whole entries from the oldest end until the doc fits 2,000 characters, so the
 newest entries win when two disagree (the tool description and the briefing each say both facts in
 one sentence). One entry longer than the cap is refused as `doc_too_large`. The owner's Memory tab
@@ -198,8 +199,9 @@ refine and its pause the server looks once more, so entries evicted while it ran
 another write. If a refine ends above 80%, size wakes the next one only when long_term has grown
 past what it left. A refine that failed is tried again by itself, without another write: after
 2, 4, 8, 16 and 16 minutes (`UNLEASHD_MEMORY_REFINE_RETRY_MS` is the base), five retries in all,
-each only if a trigger still holds; after that the Buddy waits for a write or a boot. A write inside
-the delay starts nothing. Soul is never touched, by the refine or any model here.
+each only if a trigger still holds; after that the Buddy waits for a write or a boot. A write then
+buys a try when the last delay ends and one retry 16 minutes later (`rearm`). A write inside a delay
+starts nothing at once; the look at the end of the delay sees it. Soul is never touched, by the refine or any model here.
 
 *The one server check.* A long_term write by a refine that lacks an open `OWNER:` line (one that
 was in the previous long_term or in the evicted batch and has no `OWNER (answered ...)` line
@@ -209,7 +211,8 @@ whose last long_term write was refused for any reason (the cap, a placeholder, a
 failed rung too: it never consumes evicted entries it did not save.
 
 *A turn review's rungs.* Each rung is told the memory as it is when the rung starts, and the turn
-review's grant appends only entries working does not already hold (whitespace collapsed), so a
+review's grant appends only entries working has not held since the review began (whitespace
+collapsed; one pushed out meanwhile counts, it waits for the refine), so a
 rung that appended and then failed cannot make the next one append them twice.
 Guard: `crates/unleashd-server/tests/memory_fifo.rs`.
 

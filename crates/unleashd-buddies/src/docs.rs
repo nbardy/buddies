@@ -68,74 +68,92 @@ fn is_bullet(line: &str) -> bool {
     }
 }
 
-/// A fence marker's character and run length when `line` opens a fenced code block (three or
-/// more backticks or tildes; a backtick fence's info string has no backtick, so a line of inline
-/// code that opens and closes with three backticks opens nothing).
-fn opens_fence(line: &str) -> Option<(char, usize)> {
-    let t = line.trim_start();
-    let ch = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let run = t.chars().take_while(|c| *c == ch).count();
-    (run >= 3 && !(ch == '`' && t[run..].contains('`'))).then_some((ch, run))
+/// An opening code fence: its marker's character and run length, and the column it starts at.
+#[derive(Clone, Copy)]
+struct Fence {
+    ch: char,
+    run: usize,
+    indent: usize,
 }
 
-/// Whether `line` closes the fence `(ch, run)`: at least as many of the same character, nothing else.
-fn closes_fence(line: &str, (ch, run): (char, usize)) -> bool {
+/// The fence `line` opens, as a line of its own or as a list item's first text (`- ```sh`): three
+/// or more backticks or tildes. A backtick fence's info string has no backtick, so a line of
+/// inline code that opens and closes with three backticks opens nothing.
+fn opens_fence(line: &str) -> Option<Fence> {
+    let mut t = line.trim_start();
+    while is_bullet(t) {
+        t = t.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start());
+    }
+    let ch = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = t.chars().take_while(|c| *c == ch).count();
+    let indent = line.chars().count() - t.chars().count();
+    (run >= 3 && !(ch == '`' && t[run..].contains('`'))).then_some(Fence { ch, run, indent })
+}
+
+/// Whether `line` closes `fence`: at least as many of the same character, nothing else.
+fn closes_fence(line: &str, fence: Fence) -> bool {
     let t = line.trim();
-    t.chars().count() >= run && t.chars().all(|c| c == ch)
+    t.chars().count() >= fence.run && t.chars().all(|c| c == fence.ch)
 }
 
 // Fix-guard (2026-12-16 review): a fenced block with a blank line or a line starting `- ` or `#`
 // inside it was cut into several entries, so FIFO eviction could push out half a code block and
-// the refine read the other half. Inside a fence nothing splits. Guard: `a_fenced_block_is_one_entry`.
+// the refine read the other half. A closed fence never splits. A fence nobody closed must not
+// either swallow the entries after it (the doc would become one entry, evicted all at once) or
+// pair with the fence of a later append, so its entry is closed here.
+// Guards: `a_fenced_block_is_one_entry`, `an_unclosed_fence_swallows_no_other_entry`.
 /// A working doc's entries, oldest first. An entry is a top-level bullet (or numbered item) with
 /// the lines nested under it, or a paragraph; a heading travels with the entry below it; a fenced
 /// code block stays inside the entry that opened it, blank lines and all. Text that is none of
 /// these (a trailing heading) is an entry of its own, so nothing is dropped.
 pub fn entries(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let mut out: Vec<String> = Vec::new();
     let mut heads: Vec<&str> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
+    let mut unclosed: Option<Fence> = None;
     let mut after_blank = false;
-    let mut fence: Option<(char, usize)> = None;
-    fn flush<'a>(current: &mut Vec<&'a str>, heads: &mut Vec<&'a str>, out: &mut Vec<String>) {
-        // An unterminated fence may end in blank lines; an entry never does.
-        while current.last().is_some_and(|l| l.is_empty()) {
-            current.pop();
-        }
+    fn flush<'a>(current: &mut Vec<&'a str>, heads: &mut Vec<&'a str>, unclosed: &mut Option<Fence>, out: &mut Vec<String>) {
         if !current.is_empty() {
             let lines: Vec<&str> = heads.drain(..).chain(current.drain(..)).collect();
-            out.push(lines.join("\n"));
+            let mut entry = lines.join("\n");
+            if let Some(fence) = unclosed.take() {
+                entry.push('\n');
+                entry.push_str(&" ".repeat(fence.indent));
+                entry.extend(std::iter::repeat_n(fence.ch, fence.run));
+            }
+            out.push(entry);
         }
     }
-    for line in text.lines().map(str::trim_end) {
-        if let Some(open) = fence {
-            current.push(line);
-            if closes_fence(line, open) {
-                fence = None;
-            }
-            continue;
-        }
+    let mut next = 0;
+    while let Some(&line) = lines.get(next) {
+        next += 1;
         if line.is_empty() {
             after_blank = true;
             continue;
         }
         let top_level = !line.starts_with(char::is_whitespace);
         if top_level && is_heading(line) {
-            flush(&mut current, &mut heads, &mut out);
+            flush(&mut current, &mut heads, &mut unclosed, &mut out);
             heads.push(line);
-        } else if top_level && is_bullet(line) {
-            flush(&mut current, &mut heads, &mut out);
-            current.push(line);
-        } else if top_level && after_blank {
-            flush(&mut current, &mut heads, &mut out);
-            current.push(line);
         } else {
+            if top_level && (after_blank || is_bullet(line)) {
+                flush(&mut current, &mut heads, &mut unclosed, &mut out);
+            }
             current.push(line);
+            if let Some(fence) = opens_fence(line) {
+                match lines[next..].iter().position(|l| closes_fence(l, fence)) {
+                    Some(close) => {
+                        current.extend(&lines[next..=next + close]);
+                        next += close + 1;
+                    }
+                    None => unclosed = unclosed.or(Some(fence)),
+                }
+            }
         }
-        fence = opens_fence(line);
         after_blank = false;
     }
-    flush(&mut current, &mut heads, &mut out);
+    flush(&mut current, &mut heads, &mut unclosed, &mut out);
     if !heads.is_empty() {
         out.push(heads.join("\n"));
     }
@@ -177,38 +195,47 @@ pub struct Evicted {
 // Fix-guard (2026-12-16 review): the first pattern matched the claim ANYWHERE in a sentence, so
 // "all sections kept in agent_notes/x.md" and "existing entries unchanged since the migration" were
 // refused, and "rest unchanged" (which the reviewer prompt names) was not. A placeholder STANDS IN
-// for text: it is a whole sentence, line or bracket that says only that. A sentence with a date,
-// a path or a reason after the claim says something else and passes. Guard:
-// `placeholders_are_whole_markers_not_sentences_that_mention_unchanged_text`.
-const PLACEHOLDER_NOUN: &str =
-    "content|contents|memory|memories|entries|items|sections|text|lines|bullets|context|details|doc|document|history";
-const PLACEHOLDER_QUALIFIER: &str = "prior|earlier|previous|existing|older|remaining|other";
-
-/// The first stand-in in `content`: a line, sentence or bracketed span that says only that other
+// for text: it is a whole line, bracket or clause that says only that. A clause with a date, a path
+// or a reason after the claim says something else and passes; so does a clause that names no
+// earlier text ("...to v2; the rest is unchanged"), which counts only as a whole line or bracket.
+// Guard: `placeholders_are_whole_markers_not_sentences_that_mention_unchanged_text`.
+/// The first stand-in in `content`: a line, clause or bracketed span that says only that other
 /// text is kept (`prior working content preserved verbatim`, `(rest of the doc unchanged)`,
 /// `rest unchanged`).
 pub fn placeholder(content: &str) -> Option<String> {
-    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
-        let (noun, q) = (PLACEHOLDER_NOUN, PLACEHOLDER_QUALIFIER);
-        let subject = format!(
-            r"(?:the\s+)?(?:rest|remainder)(?:\s+of\s+(?:the\s+)?(?:[a-z-]+\s+){{0,3}}?(?:{noun}))?|(?:all\s+(?:of\s+)?(?:the\s+)?(?:(?:{q})\s+)?|(?:the\s+)?(?:{q})\s+)(?:[a-z-]+\s+){{0,3}}?(?:{noun})"
-        );
+    const NOUN: &str =
+        "(?:content|contents|memory|memories|entries|items|sections|text|lines|bullets|context|details|doc|document|history)";
+    const QUALIFIER: &str = "(?:prior|earlier|previous|existing|older|remaining|other)";
+    // `<subject> [is|above|from|1-12 ...] <kept> [verbatim|below|for brevity ...]` and nothing else.
+    fn claim(subject: &str) -> Regex {
         Regex::new(&format!(
-            r"^(?:{subject})(?:\s+(?:is|are|was|were|remains?|stays?|has\s+been|have\s+been|being|left|here))*\s+(?:preserved|retained|kept|unchanged|omitted|elided|untouched|intact|as\s+before|as\s+is|the\s+same)(?:\s+(?:verbatim|as\s+before|as\s+is|here|above|below|intact|in\s+full|unchanged|from\s+before|the\s+same|exactly))*$"
+            r"^(?:{subject})(?:\s+(?:is|are|was|were|remains?|stays?|has|have|been|being|still|left|here|above|below|from|through|until|up|to|revision|[\d#][\w./:-]*))*\s+(?:preserved|retained|kept|unchanged|omitted|elided|untouched|intact|as[\s-]before|as[\s-]is|the\s+same)(?:\s+(?:verbatim|as[\s-]before|as[\s-]is|here|above|below|intact|in\s+full|unchanged|from\s+before|the\s+same|exactly|for\s+brevity))*$"
         ))
         .expect("placeholder pattern")
+    }
+    // Names earlier text: a stand-in wherever the clause is.
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        claim(&format!(
+            r"(?:the\s+)?(?:rest|remainder)\s+of\s+(?:the\s+)?(?:[a-z-]+\s+){{0,3}}?{NOUN}|(?:all\s+(?:of\s+)?)?(?:the\s+)?{QUALIFIER}\s+(?:[a-z-]+\s+){{0,3}}?{NOUN}"
+        ))
     });
+    // Could be about anything ("the rest", "all items"): a stand-in only on its own.
+    static BARE: LazyLock<Regex> =
+        LazyLock::new(|| claim(&format!(r"(?:the\s+)?(?:rest|remainder)|all\s+(?:of\s+)?(?:the\s+)?(?:[a-z-]+\s+){{0,3}}?{NOUN}")));
     static BRACKETED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]\n]{1,160})\]|\(([^)\n]{1,160})\)").expect("bracket pattern"));
-    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.;!?:]\s+|\s[\u2014\u2013-]\s|\.\.\.").expect("sentence pattern"));
+    static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.,;!?:]\s+|\s[—–-]\s|\.\.\.").expect("clause pattern"));
     static LIST_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[.)]\s+").expect("list pattern"));
-    let is_marker = |span: &str| {
+    let bare = |span: &str| {
         let span = span.trim_matches(|c: char| !c.is_alphanumeric());
-        let span = LIST_NUMBER.replace(span, "").to_lowercase();
-        MARKER.is_match(&span.split_whitespace().collect::<Vec<_>>().join(" "))
+        LIST_NUMBER.replace(span, "").to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
     };
     content.lines().find_map(|line| {
         let bracketed = BRACKETED.captures_iter(line).filter_map(|c| c.get(1).or_else(|| c.get(2))).map(|m| m.as_str());
-        std::iter::once(line).chain(bracketed).chain(SENTENCE.split(line)).find(|span| is_marker(span)).map(|span| span.trim().to_string())
+        std::iter::once(line)
+            .chain(bracketed)
+            .find(|span| NAMED.is_match(&bare(span)) || BARE.is_match(&bare(span)))
+            .or_else(|| CLAUSE.split(line).find(|span| NAMED.is_match(&bare(span))))
+            .map(|span| span.trim().to_string())
     })
 }
 
@@ -473,10 +500,24 @@ mod tests {
         // A paragraph that opens a fence, a longer fence that holds a shorter one, and a tilde fence.
         let nested = "Intro\n````md\n```\n- inner\n```\n\n# not a heading\n````";
         assert_eq!(entries(&format!("{nested}\n\n~~~\n- a\n\n- b\n~~~")), [nested, "~~~\n- a\n\n- b\n~~~"]);
-        // Unterminated: the rest of the doc stays in the entry, without trailing blank lines.
-        assert_eq!(entries("- a\n```\ncode\n\n- not new\n\n"), ["- a\n```\ncode\n\n- not new"]);
+        // A fence that is a list item's first text, at the top level or nested.
+        let listed = "- ```sh\n  make\n\n  run\n  ```";
+        assert_eq!(entries(&format!("{listed}\n- next\n\n- last")), [listed, "- next", "- last"]);
+        let deeper = "- a\n  - ~~~\n# b\n\nc\n    ~~~";
+        assert_eq!(entries(&format!("{deeper}\n- next")), [deeper, "- next"]);
         // Inline triple backticks on one line open no fence.
         assert_eq!(entries("```x``` inline\n- next"), ["```x``` inline", "- next"]);
+    }
+
+    #[test]
+    fn an_unclosed_fence_swallows_no_other_entry() {
+        let split = entries("- a\n```sh\ncode\n\n- new\n\n");
+        assert_eq!(split, ["- a\n```sh\ncode\n```", "- new"]);
+        // Closed on its own entry, so a later append's fence cannot pair with it.
+        let appended: Vec<String> = split.iter().cloned().chain(entries("- b\n~~~\nx\n~~~\n```\ny\n```")).collect();
+        assert_eq!(appended.len(), 3);
+        assert_eq!(entries(&join_entries(&appended)), appended, "the doc round-trips");
+        assert_eq!(entries("- ```sh\n  make\n- next"), ["- ```sh\n  make\n  ```", "- next"]);
     }
 
     // The 2026-12-15 stand-ins are refused; a sentence that merely mentions unchanged text is not.
@@ -497,11 +538,19 @@ mod tests {
             "Notes (earlier items preserved verbatim) below",
             "ALL PRIOR CONTENT PRESERVED VERBATIM",
             "...rest of the document unchanged...",
+            "[earlier entries omitted for brevity]",
+            "Prior content preserved verbatim, new entries below",
+            "All earlier entries through 2026-12-10 preserved verbatim.",
+            "Prior entries 1-9 preserved verbatim",
+            "Existing content above kept as-is",
+            "- new item (rest unchanged)",
         ] {
             assert!(placeholder(claim).is_some(), "{claim:?} stands in for text it does not contain");
         }
         for sentence in [
             "the rest is unchanged since Monday",
+            "- Moved the engine to v2; the rest is unchanged.",
+            "- Migrated the store to v3: all items kept.",
             "prior content moved to agent_notes/x.md",
             "Existing entries unchanged since the migration",
             "all sections kept in agent_notes/x.md",
