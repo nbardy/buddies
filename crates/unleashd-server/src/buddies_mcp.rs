@@ -18,8 +18,8 @@
 
 // Pattern: capability-grants (docs/patterns.md#capability-grants)
 
-use crate::error::{ApiError, ApiResult};
 use crate::buddies_policy as policy;
+use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::expedition::{self, unavailable};
 use crate::state::AppState;
