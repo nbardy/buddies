@@ -14,8 +14,17 @@ struct Cli {
     client_dist: Option<PathBuf>,
 }
 
+fn main() {
+    // A Gemini turn runs this binary as its ACP driver (agy_acp.rs), never as a server.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(unleashd_server::agy_acp::SUBCOMMAND) {
+        std::process::exit(unleashd_server::agy_acp::main(&args.next().unwrap_or_default()));
+    }
+    serve();
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     // The filter sits on the console layer only: ERROR events always reach the error journal.

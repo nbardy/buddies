@@ -164,9 +164,10 @@ pub struct Invocation {
     pub stdin: Option<String>,
 }
 
-const MCP_SERVER: &str = "buddies";
+/// One server name on every harness, the one the briefing's tool guide names (`unleashd_buddy`).
+const MCP_SERVER: &str = crate::buddies_mcp::MCP_SERVER_NAME;
 /// The bearer rides the env, never argv: argv is visible to every process (`ps`).
-const MCP_AUTH_ENV: &str = "UNLEASHD_MCP_AUTHORIZATION";
+pub(crate) const MCP_AUTH_ENV: &str = "UNLEASHD_MCP_AUTHORIZATION";
 
 fn strs(values: &[&str]) -> impl Iterator<Item = String> {
     values.iter().map(|v| (*v).to_string())
@@ -256,10 +257,23 @@ pub fn invocation(spec: &TurnSpec) -> Invocation {
             }
         }
         Harness::Agy => {
-            // Print mode: agent-cli streams agy only through its Node ACP driver, which this
-            // server does not ship. Stdout lines that are not JSON are the reply text.
-            args.push(format!("--print={}", spec.prompt));
-            stdin = None;
+            // Fix-guard (2026-12-15 memory audit B1): this arm passed only `--print=<prompt>`, so
+            // every Gemini Buddy turn ran without the Buddy MCP tools (no doc_write, post, inbox:
+            // 12 active Buddies wrote no memory) and announced no session, so its transcript never
+            // joined the run. agy takes per-session MCP servers only over ACP; the turn runs this
+            // binary's ACP driver (agy_acp.rs), which spawns `agy acp`. Guards:
+            // `agy_runs_the_acp_driver_with_the_buddy_server` and tests/agy_mcp.rs.
+            let launch = crate::agy_acp::Launch {
+                binary: crate::http_core::resolve_program(spec.harness.binary()).to_string_lossy().into_owned(),
+                model: spec.model.clone(),
+                effort: spec.effort.clone(),
+                resume: spec.resume_session_id.clone(),
+                mcp: spec.mcp.as_ref().map(|mcp| crate::agy_acp::LaunchMcp { name: MCP_SERVER.to_string(), url: mcp.url.clone() }),
+            };
+            args.push(crate::agy_acp::SUBCOMMAND.to_string());
+            args.push(serde_json::to_string(&launch).unwrap_or_default());
+            let program = std::env::current_exe().map_or_else(|_| "unleashd-server".to_string(), |exe| exe.to_string_lossy().into_owned());
+            return Invocation { program, args, env, stdin };
         }
     }
     Invocation { program: spec.harness.binary().to_string(), args, env, stdin }
@@ -328,7 +342,6 @@ impl Fold {
         }
         let events = match serde_json::from_str::<Value>(line) {
             Ok(v) if v.is_object() => self.parse(&v),
-            _ if self.harness == Harness::Agy => vec![CliEvent::Text(format!("{line}\n"))],
             _ => Vec::new(),
         };
         for event in &events {
@@ -351,6 +364,7 @@ impl Fold {
         let session = match self.harness {
             Harness::Codex => s(v, "thread_id"),
             Harness::Opencode => s(v, "sessionID").or_else(|| v.get("part").and_then(|p| s(p, "sessionID"))),
+            Harness::Agy => s(v, "conversation_id"),
             _ => s(v, "session_id").or_else(|| s(v, "sessionId")),
         };
         if let Some(id) = session.filter(|id| self.session_id.as_deref() != Some(*id)) {
@@ -578,10 +592,17 @@ fn agy(v: &Value, out: &mut Vec<CliEvent>) {
     match s(v, "event") {
         Some("acp_update") => {
             let update = &v["update"];
-            if s(update, "sessionUpdate") == Some("agent_message_chunk")
-                && let Some(t) = s(&update["content"], "text")
-            {
-                out.push(CliEvent::Text(t.to_string()));
+            match s(update, "sessionUpdate") {
+                Some("agent_message_chunk") => {
+                    if let Some(t) = s(&update["content"], "text") {
+                        out.push(CliEvent::Text(t.to_string()));
+                    }
+                }
+                Some("tool_call") => {
+                    let name = s(update, "name").or_else(|| s(update, "title")).unwrap_or("tool");
+                    out.push(CliEvent::Tool { name: name.to_string(), input: update.get("rawInput").cloned().unwrap_or(Value::Null) });
+                }
+                _ => {}
             }
         }
         Some("result") => {
@@ -886,8 +907,6 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
             Some(Ok(())) => (Termination::Success, None),
             Some(Err((message, true))) => (Termination::OutOfTokens, Some(message)),
             Some(Err((message, false))) => (Termination::Error, Some(message)),
-            // agy print mode has no completion event: a clean exit is the end of its reply.
-            None if spec.harness == Harness::Agy && status.is_some_and(|s| s.success()) => (Termination::Success, None),
             None => {
                 let code = status.and_then(|s| s.code()).map_or("signal".to_string(), |c| c.to_string());
                 (Termination::ProcessExit, Some(format!("{} exited ({code}) without completing: {stderr_tail}", call.program)))
@@ -1182,7 +1201,41 @@ mod tests {
         assert_eq!(&call.args[..3], ["exec", "resume", "s1"]);
         assert!(!call.args.contains(&"-C".to_string()));
         assert_eq!(call.args.last().map(String::as_str), Some("-"));
-        assert!(call.args.contains(&"mcp_servers.buddies.url=\"http://127.0.0.1:9/mcp\"".to_string()));
+        assert!(call.args.contains(&"mcp_servers.unleashd_buddy.url=\"http://127.0.0.1:9/mcp\"".to_string()));
+    }
+
+    #[test]
+    fn agy_runs_the_acp_driver_with_the_buddy_server() {
+        let call = invocation(&spec(Harness::Agy));
+        assert_eq!(call.program, std::env::current_exe().unwrap().to_string_lossy(), "the driver is this binary");
+        assert_eq!(call.args[0], crate::agy_acp::SUBCOMMAND);
+        let launch: crate::agy_acp::Launch = serde_json::from_str(&call.args[1]).unwrap();
+        let mcp = launch.mcp.expect("the Buddy MCP server reaches the agy session");
+        assert_eq!((mcp.name.as_str(), mcp.url.as_str()), ("unleashd_buddy", "http://127.0.0.1:9/mcp"));
+        assert_eq!((launch.model.as_deref(), launch.effort.as_deref(), launch.resume.as_deref()), (Some("m1"), Some("high"), Some("s1")));
+        assert!(!call.args.iter().any(|a| a.contains("Bearer") || a.contains("tok")), "no bearer in argv: {:?}", call.args);
+        assert!(!call.args.contains(&"hi".to_string()) && !call.args.iter().any(|a| a.starts_with("--print")), "no prompt in argv");
+        assert_eq!(call.env, vec![(MCP_AUTH_ENV.to_string(), "Bearer tok".to_string())]);
+        assert_eq!(call.stdin.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn agy_driver_stream_folds_session_text_tool_and_result() {
+        let mut fold = Fold::new(Harness::Agy);
+        let lines = [
+            r#"{"event":"init","conversation_id":"conv-1"}"#,
+            r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Saved."}}}"#,
+            r#"{"event":"acp_update","update":{"sessionUpdate":"tool_call","name":"mcp__unleashd_buddy__doc_write","rawInput":{"kind":"working"}}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS"}}"#,
+        ];
+        let events: Vec<CliEvent> = lines.iter().flat_map(|l| fold.line(l)).collect();
+        assert_eq!(events[0], CliEvent::Session("conv-1".into()));
+        assert_eq!(events[2], CliEvent::Tool { name: "mcp__unleashd_buddy__doc_write".into(), input: json!({ "kind": "working" }) });
+        assert_eq!((fold.text.as_str(), fold.session_id.as_deref(), fold.completion.clone()), ("Saved.", Some("conv-1"), Some(Ok(()))));
+        let mut failed = Fold::new(Harness::Agy);
+        failed.line("not json from an old print-mode turn");
+        failed.line(r#"{"event":"result","result":{"status":"ERROR","error":"agy acp exited"}}"#);
+        assert_eq!((failed.text.as_str(), failed.completion), ("", Some(Err(("agy acp exited".into(), false)))));
     }
 
     #[test]

@@ -101,6 +101,18 @@ fn read_db(path: &Path, ctx: &Ctx) -> rusqlite::Result<Option<Doc>> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_millis(50))?;
     let tx = db.unchecked_transaction()?;
+    // Fix-guard: agy creates the conversation file before its schema, and the watcher reads it in
+    // between: "ingest batch failed … no such table: steps" (26 warnings on 2026-12-15). A file
+    // without its tables yet is a conversation with nothing in it; its next write re-reads it.
+    // Guard: `a_new_antigravity_file_without_its_schema_is_empty_not_an_error`.
+    let schema: i64 = tx.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('steps', 'trajectory_metadata_blob')",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema < 2 {
+        return Ok(None);
+    }
     let mut stmt = tx.prepare(
         "SELECT step_type, metadata, step_payload FROM steps WHERE step_format = 0 AND status = 3 AND step_type IN (14,15) ORDER BY idx",
     )?;
@@ -165,6 +177,16 @@ mod tests {
         let mut bytes = vec![tag, child.len().try_into().unwrap()];
         bytes.extend_from_slice(child);
         bytes
+    }
+
+    #[test]
+    fn a_new_antigravity_file_without_its_schema_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        Connection::open(&path).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata(id);").unwrap();
+        let resolver = ProjectDirResolver::default();
+        let outcome = read_source(Format::Agy, &path, &resolver, None, None).expect("a schema-less file reads as empty");
+        assert!(outcome.row.is_none() && outcome.messages.is_empty());
     }
 
     #[test]

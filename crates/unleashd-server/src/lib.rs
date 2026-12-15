@@ -4,6 +4,7 @@
 //! protocol v4 WebSocket + loopback Buddy MCP HTTP endpoint + background Buddy runner + static
 //! client SPA.
 
+pub mod agy_acp;
 pub mod auth;
 pub mod buddies_channels;
 pub mod buddies_mcp;

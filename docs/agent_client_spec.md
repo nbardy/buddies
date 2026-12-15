@@ -121,6 +121,9 @@ OpenCode (`supportsDynamicModels`) also accepts ad-hoc path-style IDs
 - Install and sign into `agy` before using Gemini 4 Neon. The live probe uses Antigravity CLI 1.5.18.
 - Conversation turns use Antigravity's ACP stdio server. Each turn opens or resumes one native
   session by ID and passes the required Buddy MCP connection in that session's parameters.
+  The server runs its own binary as the ACP driver (`unleashd-server agy-acp <launch>`,
+  `crates/unleashd-server/src/agy_acp.rs`). `agy --print` cannot take a per-turn MCP server
+  (`--settings` rejects `mcpServers`), and the turn's grant is never written to `~/.gemini`.
 - Legacy Gemini CLI history remains readable. If the old session ID is rejected, retry the queued
   message to start a new Antigravity session linked to the same conversation.
 - Antigravity uses the standard soft handoff when forking a chat.
