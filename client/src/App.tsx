@@ -18,6 +18,7 @@ import { UpstreamUpdatePrompt } from './components/buddies/UpstreamUpdatePrompt'
 import { UpdateBanner } from './components/UpdateBanner';
 import { useWebSocket } from './hooks/useWebSocket';
 import { type DeviceKind, useDeviceKind } from './mobile/hooks/useDeviceKind';
+import { loadRouteChunk } from './pwa/chunk-reload';
 import { initSettings } from './stores/settingsStore';
 import './App.css';
 import './components/buddies/BuddyDetail.css';
@@ -66,7 +67,7 @@ type AnyComponent = ComponentType<any>;
 // Load routes on use; guard: tools/check-route-loading.mjs.
 /** A named export loaded on first render. */
 function lazyNamed<C extends AnyComponent>(load: () => Promise<C>): LazyExoticComponent<C> {
-  return lazy(async () => ({ default: await load() }));
+  return lazy(async () => ({ default: await loadRouteChunk(load) }));
 }
 
 // Desktop tree
@@ -243,11 +244,11 @@ export function AppRoutes({ device }: { device: DeviceKind }) {
 // Perf (entry chunk, 2026-12-14): the Setup dialog (checks, install guidance, Connect mobile and
 // their CSS) is open only until the owner dismisses it, so it loads as its own chunk and mounts
 // only while open (~10 kB gz out of the entry that every launch pays for).
-const DependenciesPrompt = lazy(() =>
-  import('./views/dependencies/DependenciesPrompt').then((m) => ({ default: m.DependenciesPrompt }))
+const DependenciesPrompt = lazyNamed(() =>
+  import('./views/dependencies/DependenciesPrompt').then((m) => m.DependenciesPrompt)
 );
-const ConnectMobile = lazy(() =>
-  import('./views/dependencies/ConnectMobile').then((m) => ({ default: m.ConnectMobile }))
+const ConnectMobile = lazyNamed(() =>
+  import('./views/dependencies/ConnectMobile').then((m) => m.ConnectMobile)
 );
 const SETUP_SECTIONS: Record<DeviceKind, ReactElement | null> = {
   desktop: <ConnectMobile />,
