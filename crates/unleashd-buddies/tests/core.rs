@@ -1283,6 +1283,20 @@ fn post_search_pages_older_hits_with_its_cursor() {
 }
 
 #[test]
+fn a_taken_channel_name_is_a_typed_conflict_on_create_and_rename() {
+    // Fix-guard: a duplicate name surfaced as a raw sqlite error (HTTP 500). Names compare NOCASE.
+    let mut f = fixture();
+    let s = &mut f.store;
+    let make = |s: &mut Store, name: &str, key: &str| {
+        s.create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: name.into(), purpose: "p".into(), key: key.into() })
+    };
+    make(s, "general", "g1").unwrap();
+    assert!(matches!(make(s, "General", "g2"), Err(CoreError::ChannelNameTaken(n)) if n == "General"));
+    let other = make(s, "other", "o1").unwrap();
+    assert!(matches!(s.rename_channel(&Actor::Owner, &other.id, "GENERAL", "r1"), Err(CoreError::ChannelNameTaken(_))));
+}
+
+#[test]
 fn posts_read_back_in_write_order_within_a_millisecond() {
     // Posts order by their ordered id (UUIDv7 from one monotonic generator), never by timestamp
     // ties. With random ids, 29 of 50 such threads came back shuffled (2026-09-25).
@@ -1296,30 +1310,35 @@ fn posts_read_back_in_write_order_within_a_millisecond() {
         .unwrap();
     let to = || ChannelRef::Id { id: general.id.clone() };
     let say = |body: &str, reply: Option<String>| PostInput { kind: PostKind::Inform, reply_to_id: reply, ..request(body, body) };
-    // Rounds run until two posts did share a millisecond (at least 20, at most 2,000): under a
-    // parallel `cargo test` a fixed 20 rounds sometimes never shared one and the guard below failed
-    // although every round read back in order (2026-10-07, base 82f8279).
-    let mut same_millisecond = 0;
-    let mut round = 0;
-    while round < 20 || (same_millisecond == 0 && round < 2000) {
-        round += 1;
+    // Fix-guard (2026-12-16): this test used to loop until two posts really shared a millisecond,
+    // which never happened under load (each write took longer than 1 ms), so it failed although
+    // ordering was fine. Ties are now made, not waited for: after writing, every post's
+    // `created_at` is rewritten to one value, so every thread is a total timestamp tie and the
+    // read order can only come from the ordered ids.
+    let mut roots = Vec::new();
+    let mut threads: Vec<Vec<String>> = Vec::new();
+    for round in 0..20 {
         let root = s.post(&Actor::Owner, to(), say(&format!("root {round}"), None)).unwrap();
-        // Written back to back: most land in the same millisecond.
         let written: Vec<Post> =
             (0..4).map(|i| s.post(&buddy("ic"), to(), say(&format!("r{round}-{i}"), Some(root.id.clone()))).unwrap()).collect();
-        same_millisecond += written.windows(2).filter(|w| w[0].created_at == w[1].created_at).count();
+        let ids: Vec<String> = written.iter().map(|p| p.id.clone()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "round {round}: ids are issued in increasing order");
+        roots.push(root.id);
+        threads.push(ids);
+    }
+    rusqlite::Connection::open(&f.path).unwrap().execute("UPDATE post SET created_at = '2026-01-01T00:00:00.000Z'", []).unwrap();
+    let s = &mut f.store;
+    for (round, (root, written)) in roots.iter().zip(&threads).enumerate() {
         let mut read: Vec<String> = s
-            .list_posts(&Actor::Owner, PostQuery::Thread { root_id: root.id.clone() }, None, 10)
+            .list_posts(&Actor::Owner, PostQuery::Thread { root_id: root.clone() }, None, 10)
             .unwrap()
             .posts
             .into_iter()
             .map(|p| p.id)
             .collect();
         read.reverse();
-        assert_eq!(read, written.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), "round {round}: a thread reads in write order");
+        assert_eq!(&read, written, "round {round}: a thread with tied timestamps reads in write order");
     }
-    // Non-vacuous, and no timestamp adjustment: posts really did share a millisecond.
-    assert!(same_millisecond > 0, "the workload never wrote two posts in one millisecond");
 }
 
 #[test]

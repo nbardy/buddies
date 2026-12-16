@@ -10,14 +10,14 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub const PROTOCOL_MISMATCH_CLOSE_CODE: u16 = 4426;
 
 /// Which thread roots a `channel_changed` invalidation touched.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ChannelThreads {
     All(AllTag),
     Ids(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AllTag {
     All,
@@ -75,14 +75,25 @@ pub enum ServerFrame {
     // rejected ALL its in-flight sends with another conversation's failure text. A turn's end is
     // `message_complete` plus its `attempt` patch and system message. Guard:
     // conversations::tests::a_failed_turn_is_a_scoped_attempt_not_a_broadcast_error.
+}
+
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+/// The Buddy frames every socket receives, beside `ServerFrame`. They are the wire type: the
+/// client's `buddy_archived`, `buddies_changed` and `channel_changed` schemas are generated from
+/// this enum (crates/unleashd-wire).
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum BuddyFrame {
     BuddyArchived {
-        #[serde(rename = "buddyId")]
         buddy_id: String,
     },
+    /// Debounced: some Buddy state was written; clients refresh their cached Buddy views.
     BuddiesChanged,
+    /// One channel's posts or responders changed. `threads` defaults to `all` for a frame from a
+    /// not-yet-reloaded backend that predates it: a wider, still correct invalidation.
     ChannelChanged {
-        #[serde(rename = "channelId")]
         channel_id: String,
+        #[serde(default = "ChannelThreads::all")]
         threads: ChannelThreads,
     },
 }
@@ -116,7 +127,7 @@ impl EventBus {
         self.buddy_tx.subscribe()
     }
 
-    pub fn broadcast_frame(&self, frame: &ServerFrame) {
+    pub fn broadcast_frame(&self, frame: &impl Serialize) {
         if let Ok(json) = serde_json::to_string(frame) {
             let _ = self.ws_tx.send(json);
         }
@@ -128,16 +139,16 @@ impl EventBus {
 
     pub fn emit_buddy(&self, event: BuddyEvent) {
         match &event {
-            BuddyEvent::Changed => self.broadcast_frame(&ServerFrame::BuddiesChanged),
+            BuddyEvent::Changed => self.broadcast_frame(&BuddyFrame::BuddiesChanged),
             BuddyEvent::BuddyArchived { buddy_id } => {
-                self.broadcast_frame(&ServerFrame::BuddyArchived { buddy_id: buddy_id.clone() });
+                self.broadcast_frame(&BuddyFrame::BuddyArchived { buddy_id: buddy_id.clone() });
             }
             BuddyEvent::ChannelChanged { channel_id, threads } => {
-                self.broadcast_frame(&ServerFrame::ChannelChanged { channel_id: channel_id.clone(), threads: threads.clone() });
+                self.broadcast_frame(&BuddyFrame::ChannelChanged { channel_id: channel_id.clone(), threads: threads.clone() });
             }
             BuddyEvent::Posted { post, channel } => {
                 let threads = post.root_id.as_deref().map(ChannelThreads::one).unwrap_or_else(|| ChannelThreads::one(&post.id));
-                self.broadcast_frame(&ServerFrame::ChannelChanged { channel_id: channel.id.clone(), threads });
+                self.broadcast_frame(&BuddyFrame::ChannelChanged { channel_id: channel.id.clone(), threads });
             }
         }
         let _ = self.buddy_tx.send(event);

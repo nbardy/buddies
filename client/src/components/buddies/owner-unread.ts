@@ -1,6 +1,7 @@
-import type { OwnerUnread } from '@unleashd/shared';
+import { type OwnerUnread, OwnerUnreadSchema } from '@unleashd/shared';
 import { useEffect, useRef } from 'react';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { z } from 'zod';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 
 // The owner's unread state: the tab title, the sidebar and rail badges. Its own module, not
 // channel-data, because App mounts the title hook on every launch and channel-data (posts,
@@ -11,8 +12,8 @@ import { usePolledFetch } from '../../hooks/usePolledFetch';
 export const CHANNEL_BACKSTOP_MS = 30_000;
 // Pattern: patches-not-snapshots (docs/patterns.md#patches-not-snapshots)
 // Navigation loads counts in one request; full inboxes load only in views that display them.
-export const useOwnerUnread = () =>
-  usePolledFetch<readonly OwnerUnread[]>('/api/buddies/unread', CHANNEL_BACKSTOP_MS);
+const OWNER_UNREAD = wire('/api/buddies/unread', z.array(OwnerUnreadSchema));
+export const useOwnerUnread = () => usePolledFetch(OWNER_UNREAD, CHANNEL_BACKSTOP_MS);
 
 /** The workspace badge, or the total across every workspace when `workspaceId` is null. */
 export type OwnerUnreadTotal = Omit<OwnerUnread, 'workspaceId'>;

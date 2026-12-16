@@ -41,16 +41,6 @@ import {
 // `ts`: a generated wire type (`T`, `T[]`, `T|null`; `TSchema` in shared/src/generated/wire.ts);
 // `zod`: a hand-written shared schema. A row with neither is only checked for routing and status.
 // `:params` resolve from the id pool.
-const SEATS = z.record(
-  z.discriminatedUnion('kind', [
-    z.object({
-      kind: z.literal('seats'),
-      seats: z.array(z.object({ buddyId: z.string(), config: S.ConversationConfigSchema })),
-    }),
-    z.object({ kind: z.literal('failed'), message: z.string() }),
-  ])
-); // Record<rootId, ThreadSeatsResult> (a TS type in shared, so mirrored here)
-
 const ROUTES = [
   // core
   { m: 'GET', p: '/api/settings', use: 'stores/settingsStore.ts' },
@@ -91,7 +81,7 @@ const ROUTES = [
     m: 'GET',
     p: '/api/upstream/status',
     use: 'buddies/UpstreamUpdatePrompt.tsx',
-    zod: S.UpstreamStatusSchema,
+    ts: 'UpstreamStatus',
   },
   // expeditions
   {
@@ -247,7 +237,7 @@ const ROUTES = [
     m: 'GET',
     p: '/api/buddies/threads/seats?roots=:rootId',
     use: 'buddies/channel-data.ts',
-    zod: SEATS,
+    zod: z.record(S.ThreadSeatsResultSchema),
   },
   {
     m: 'GET',

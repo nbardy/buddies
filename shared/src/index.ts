@@ -19,6 +19,7 @@ import {
   ConversationConfigSchema,
   ConversationIdSchema,
 } from './conversation-config.js';
+import { BuddyFrameSchema } from './generated/wire.js';
 import { legacyBody } from './legacy-content.js';
 import type { Provider } from './provider-catalog.js';
 
@@ -317,7 +318,7 @@ const ErrorMessageSchema = z.object({
   message: z.string(),
 });
 
-const ServerMessageSchema = z.discriminatedUnion('type', [
+const ConversationFrameSchema = z.discriminatedUnion('type', [
   HelloMessageSchema,
   RowsMessageSchema,
   RemovedMessageSchema,
@@ -328,36 +329,17 @@ const ServerMessageSchema = z.discriminatedUnion('type', [
   ChunkMessageSchema,
   MessageCompleteMessageSchema,
   ErrorMessageSchema,
-  z.object({ type: z.literal('buddy_archived'), buddyId: z.string() }),
-  // Debounced server change feed: some Buddy state was written; clients
-  // refresh their cached Buddy views (see server.ts, `buddies_changed`).
-  z.object({ type: z.literal('buddies_changed') }),
-  // One channel's posts or responders changed; clients refresh only that
-  // channel's views (client atoms/resources.ts invalidateChannelResources).
-  // `channelId` was `listId` until T14b (2026-09-26); it names a channel of any kind. No
-  // `.default()` on purpose: the frame only invalidates a cache, so an older backend's
-  // `listId` frame during a dev reload is classified `invalid` and dropped (one missed
-  // refresh), never applied to a made-up channel. Guard: client/test/protocol-skew.test.ts.
-  //
-  // `threads`: which thread roots' CONTENT changed. 'all' (also what an older backend's frame
-  // means) refreshes every mounted thread; a list refreshes only those; [] refreshes none (a read
-  // mark or a "replying" change moves no thread's posts). Fix-guard (2026-10-23 request storm):
-  // every read mark used to refetch every mounted thread. It has a default, unlike the rename
-  // above, because a frame without it is still a correct (just wider) invalidation.
-  // Guard: client/test/threads-request-storm.test.ts.
-  z.object({
-    type: z.literal('channel_changed'),
-    channelId: z.string(),
-    threads: z.union([z.literal('all'), z.array(z.string())]).default('all'),
-  }),
 ]);
 
-/** Which thread roots a `channel_changed` touched: D = All ⊕ these ⊕ none (empty list). */
-export type ChannelThreads = 'all' | readonly string[];
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// The Buddy frames (`buddy_archived`, `buddies_changed`, `channel_changed`) are generated from the
+// Rust `BuddyFrame` (crates/unleashd-wire), `threads` default included: a frame without it (an
+// older backend mid dev reload) still means a wider, correct invalidation. zod 3 cannot nest a
+// discriminated union in another, hence the plain union.
+// Guards: client/test/protocol-skew.test.ts, client/test/threads-request-storm.test.ts.
+const ServerMessageSchema = z.union([ConversationFrameSchema, BuddyFrameSchema]);
 
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;
-/** What a server builds: rows are encoded (`encodeRows`) before they go out. */
-export type ServerMessageInput = z.input<typeof ServerMessageSchema>;
 
 // =============================================================================
 // Validation Helpers
@@ -419,4 +401,3 @@ export * from './dependencies.js';
 export * from './expedition.js';
 export * from './harness-retry.js';
 export * from './mobile-access.js';
-export * from './upstream.js';

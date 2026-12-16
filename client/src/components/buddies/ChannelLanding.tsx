@@ -5,13 +5,13 @@ import { forgetRetiredHomePins, retiredHomePinsAtom } from '../../atoms/ui';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { buddyWrite } from './api';
 import { BuddySigil } from './BuddySigil';
-import { liveRunsUrl } from './BuddyWorkspaceActivity';
+import { liveRunsResource } from './BuddyWorkspaceActivity';
 import { ChannelComposer } from './ChannelComposer';
 import {
   type WorkspaceDirectory,
   authorName,
   inboxRequests,
-  workspaceTasksUrl,
+  workspaceTasksResource,
 } from './channel-data';
 import { channelLinkPath, postLink } from './channel-link';
 import { channelsHref } from './channels-view';
@@ -26,7 +26,7 @@ import {
   unpin,
 } from './home-view';
 import { TaskProgress } from './TaskProgress';
-import type { Inbox, Run, TaskSummary } from './types';
+import type { Inbox, Run } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
 // Self-hosted variable fonts (unicode-range subsets, fetched only when Home renders). The app
 // named "Inter" but never shipped it, so Home fell back to the system UI font.
@@ -118,7 +118,7 @@ function TaskSection({
   channelId: string | null;
   frame: 'desktop' | 'mobile';
 }) {
-  const tasks = usePolledFetch<TaskSummary[]>(workspaceTasksUrl(workspaceId), 15_000);
+  const tasks = usePolledFetch(workspaceTasksResource(workspaceId), 15_000);
   const action = useBuddyAction(async () => tasks.refetch());
   const [showAll, setShowAll] = useState(false);
   const [query, setQuery] = useState('');
@@ -388,7 +388,7 @@ function WorkingNow({
   workspaceId: string;
   directory: WorkspaceDirectory;
 }) {
-  const live = usePolledFetch<Run[]>(liveRunsUrl(workspaceId), 5_000);
+  const live = usePolledFetch(liveRunsResource(workspaceId), 5_000);
   // One chip per Buddy (it may hold several runs); "queued" only when none of its runs is running.
   const byBuddy = new Map<string, boolean>();
   for (const run of live.data ?? NO_RUNS) {

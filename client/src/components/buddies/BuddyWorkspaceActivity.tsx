@@ -1,9 +1,10 @@
-import type { ExpeditionRow } from '@unleashd/shared';
+import { type ExpeditionRow, RunSchema } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { Link, useParams } from 'react-router-dom';
+import { z } from 'zod';
 import { listField, rowFamily } from '../../atoms/conversations';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ExpeditionStarted } from './ExpeditionStarted';
@@ -23,6 +24,9 @@ const NO_EXPEDITIONS: readonly ExpeditionRow[] = [];
 export function liveRunsUrl(workspaceId: string): string {
   return `/api/buddies/runs?liveInWorkspace=${encodeURIComponent(workspaceId)}`;
 }
+
+export const liveRunsResource = (workspaceId: string) =>
+  wire(liveRunsUrl(workspaceId), z.array(RunSchema));
 
 /** Why a run exists, as a label: one entry per RunInput variant. */
 const RUN_KIND: Record<RunInput['kind'], string> = {
@@ -106,7 +110,7 @@ export function BuddyWorkspaceActivity() {
   const { workspaceId = '' } = useParams();
   const availableConversationIds = useAtomValue(listField('idSet'));
   const overview = useBuddyOverview();
-  const live = usePolledFetch<Run[]>(liveRunsUrl(workspaceId), 5_000);
+  const live = usePolledFetch(liveRunsResource(workspaceId), 5_000);
   const workspace = overview.data ? findWorkspace(overview.data, workspaceId) : undefined;
   const runs = live.data ?? NO_RUNS;
   const failed = overview.kind === 'failed' ? overview : live.kind === 'failed' ? live : null;

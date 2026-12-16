@@ -5,13 +5,15 @@ import {
   type BuddyMemberExecution,
   ChannelPageSchema,
   ChannelResponseSchema,
+  InboxSchema,
   type InstalledAgent,
   type MessageBody,
   PostPageSchema,
   ProviderSchema,
+  TaskSummarySchema,
   ThreadPageSchema,
   type ThreadSeat,
-  type ThreadSeatsResult,
+  ThreadSeatsResultSchema,
   buddyExecutionPreferences,
   configFromProviderPreferences,
   legacyBody,
@@ -88,8 +90,10 @@ export const CHANNEL_PAGE = 50;
 export const inboxUrl = (workspaceId: string) =>
   `/api/buddies/workspaces/${enc(workspaceId)}/inbox`;
 
+export const inboxResource = (workspaceId: string) => wire(inboxUrl(workspaceId), InboxSchema);
+
 export const useWorkspaceInbox = (workspaceId: string) =>
-  usePolledFetch<Inbox>(inboxUrl(workspaceId), CHANNEL_BACKSTOP_MS);
+  usePolledFetch(inboxResource(workspaceId), CHANNEL_BACKSTOP_MS);
 
 /** Route-addressable channels: public and direct. Task channels live on their task. */
 export function railChannels(inbox: Inbox | null) {
@@ -571,10 +575,13 @@ export function workspaceDirectory(
 export const workspaceTasksUrl = (workspaceId: string) =>
   `/api/buddies/workspaces/${enc(workspaceId)}/tasks`;
 
+export const workspaceTasksResource = (workspaceId: string) =>
+  wire(workspaceTasksUrl(workspaceId), z.array(TaskSummarySchema));
+
 /** Members, Tasks and the @ index for one workspace, polled and cached. */
 export function useWorkspaceDirectory(workspaceId: string): WorkspaceDirectory {
   const overview = useBuddyOverview(CHANNEL_BACKSTOP_MS);
-  const tasks = usePolledFetch<TaskSummary[]>(workspaceTasksUrl(workspaceId), 15_000);
+  const tasks = usePolledFetch(workspaceTasksResource(workspaceId), 15_000);
   // Polled so a first-boot install flips the picker from "Needs an agent" without a reload.
   const agent = usePolledFetch(DEPENDENCIES_STATUS, 15_000).data?.agent ?? null;
   return useMemo(
@@ -851,22 +858,23 @@ function flushSeats(): void {
   for (let at = 0; at < roots.length; at += SEATS_PER_REQUEST) {
     const chunk = roots.slice(at, at + SEATS_PER_REQUEST);
     const waiters = (root: string) => batch.get(root) ?? [];
-    buddyApi<Record<string, ThreadSeatsResult>>(
-      `/api/buddies/threads/seats?roots=${chunk.map(enc).join(',')}`
-    ).then(
-      (answers) => {
-        for (const root of chunk) {
-          const answer = answers[root];
-          for (const waiter of waiters(root))
-            if (answer?.kind === 'seats') waiter.resolve(answer.seats);
-            else waiter.reject(new Error(answer?.message ?? 'No seats were returned'));
+    const url = `/api/buddies/threads/seats?roots=${chunk.map(enc).join(',')}`;
+    buddyApi<unknown>(url)
+      .then((raw) => checkWire(url, z.record(ThreadSeatsResultSchema), raw))
+      .then(
+        (answers) => {
+          for (const root of chunk) {
+            const answer = answers[root];
+            for (const waiter of waiters(root))
+              if (answer?.kind === 'seats') waiter.resolve(answer.seats);
+              else waiter.reject(new Error(answer?.message ?? 'No seats were returned'));
+          }
+        },
+        (cause: unknown) => {
+          const error = cause instanceof Error ? cause : new Error(String(cause));
+          for (const root of chunk) for (const waiter of waiters(root)) waiter.reject(error);
         }
-      },
-      (cause: unknown) => {
-        const error = cause instanceof Error ? cause : new Error(String(cause));
-        for (const root of chunk) for (const waiter of waiters(root)) waiter.reject(error);
-      }
-    );
+      );
   }
 }
 

@@ -14,10 +14,11 @@
  *   - the unread tint is every reply that arrived as unread during the visit,
  *     so reading a card does not un-tint it under the reader.
  */
+import { FollowedThreadsSchema } from '@unleashd/shared';
 import { useMemo, useRef, useState } from 'react';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { CHANNEL_BACKSTOP_MS } from './owner-unread';
-import type { FollowedThread, FollowedThreads, Post } from './types';
+import type { FollowedThread, Post } from './types';
 
 /** Cards per page; "Show more" asks for another page's worth. */
 export const THREADS_PAGE = 30;
@@ -121,8 +122,8 @@ export function holdThreads(
 export function useThreadsView(workspaceId: string) {
   const [limit, setLimit] = useState(THREADS_PAGE);
   const [resorts, setResorts] = useState(0);
-  const followed = usePolledFetch<FollowedThreads>(
-    threadsUrl(workspaceId, limit),
+  const followed = usePolledFetch(
+    wire(threadsUrl(workspaceId, limit), FollowedThreadsSchema),
     CHANNEL_BACKSTOP_MS
   );
   const held = useRef<{ view: HeldThreads | null; resorts: number }>({ view: null, resorts: 0 });

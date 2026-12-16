@@ -21,6 +21,12 @@ jobs:
         with:
           workspaces: crates
 
+      # Unformatted Rust had piled up across sessions (found 2026-12-16); the check keeps it from
+      # coming back. It only checks: run `cargo fmt` in crates/ to fix.
+      - name: Check formatting
+        run: cargo fmt --check
+        working-directory: crates
+
       - name: Test the workspace
         run: cargo test --workspace
         working-directory: crates

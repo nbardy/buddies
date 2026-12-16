@@ -6,7 +6,7 @@ import { errorText, retryFailedReply } from './api';
 import { ChannelModelPicker } from './ChannelModelPicker';
 import { respondingResource, seatsResource } from './channel-data';
 import { ReplyStatus } from './ReplyStatus';
-import type { Post, ThreadSeat } from './types';
+import type { Post } from './types';
 import './ChannelComposer.css';
 
 // Retry and new-chat actions reuse the mention chip's model picker. A Buddy turn needs
@@ -123,10 +123,7 @@ export function ReplyRetry({ post }: { post: Post }) {
   // row. It reads the root's seats instead: one batched resource shared by every row and composer
   // of that thread, refreshed by `channel_changed` naming the root. Guard:
   // client/test/threads-request-storm.test.ts.
-  const { data } = usePolledFetch<ThreadSeat[]>(
-    retryable && post.rootId ? seatsResource(post.rootId) : null,
-    0
-  );
+  const { data } = usePolledFetch(retryable && post.rootId ? seatsResource(post.rootId) : null, 0);
   const responding = usePolledFetch(retryable ? respondingResource(post.channelId) : null, 0);
   const author = post.author;
   const seed =

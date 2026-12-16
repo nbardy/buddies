@@ -1097,7 +1097,8 @@ impl Store {
                 key: Some(key),
             };
             let id = idempotent(tx, &m, |tx| {
-                tx.execute("UPDATE channel SET name = ?2 WHERE id = ?1", params![channel_id, name])?;
+                tx.execute("UPDATE channel SET name = ?2 WHERE id = ?1", params![channel_id, name])
+                    .map_err(|e| channel_name_taken(e, name))?;
                 Ok(channel_id.to_string())
             })?;
             get_channel(tx, &id)
@@ -1121,11 +1122,26 @@ impl Store {
                 tx.execute(
                     "INSERT INTO channel (id, workspace_id, kind, name, purpose, created_by, created_at) VALUES (?1, ?2, 'public', ?3, ?4, ?5, ?6)",
                     params![id, input.workspace_id, input.name, input.purpose, actor.buddy_id(), now_iso()],
-                )?;
+                )
+                .map_err(|e| channel_name_taken(e, &input.name))?;
                 Ok(id)
             })?;
             get_channel(tx, &id)
         })
+    }
+}
+
+/// Fix-guard: a duplicate channel name surfaced as a raw sqlite 500. Mapping the constraint (not a
+/// pre-check) keeps it race-free and covers every route that makes or renames a channel: owner
+/// REST, the Buddy MCP tool and the upstream bootstrap all go through these two writes.
+fn channel_name_taken(e: rusqlite::Error, name: &str) -> CoreError {
+    match &e {
+        rusqlite::Error::SqliteFailure(f, Some(msg))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation && msg.contains("channel.workspace_id, channel.name") =>
+        {
+            CoreError::ChannelNameTaken(name.to_string())
+        }
+        _ => e.into(),
     }
 }
 

@@ -1,9 +1,10 @@
-import type { RunStatus, WorkerLaunch } from '@unleashd/shared';
+import { type RunStatus, WorkerLaunchSchema } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { z } from 'zod';
 import { listField } from '../../atoms/conversations';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { channelLinkPath } from './channel-link';
 import '../../ui/chat-activity.css';
 import { ModalDialog } from './ModalDialog';
@@ -18,8 +19,8 @@ export function WorkersStarted({
   statuses?: RunStatus[];
 }) {
   const [open, setOpen] = useState(false);
-  const workers = usePolledFetch<WorkerLaunch[]>(
-    `/api/buddies/runs/${encodeURIComponent(parentId)}/workers`,
+  const workers = usePolledFetch(
+    wire(`/api/buddies/runs/${encodeURIComponent(parentId)}/workers`, z.array(WorkerLaunchSchema)),
     open ? 2000 : 0,
     open || !statuses
   );

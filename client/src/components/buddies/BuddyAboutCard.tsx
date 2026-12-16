@@ -1,6 +1,7 @@
+import { DocSchema } from '@unleashd/shared';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { type UsePolledFetchResult, usePolledFetch } from '../../hooks/usePolledFetch';
+import { type UsePolledFetchResult, usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { formatTimeAgo } from '../../utils/time';
 import { readUrl } from './BuddyMemory';
 import { BuddySigil } from './BuddySigil';
@@ -120,7 +121,10 @@ function memoryLine(read: UsePolledFetchResult<Doc | null>): MemoryLine {
 
 function MemoryRow({ buddyId, doc, to }: { buddyId: string; doc: MemoryDoc; to: string }) {
   const line = memoryLine(
-    usePolledFetch<Doc | null>(readUrl(buddyId, doc.kind, { scope: 'buddy', name: '' }), 0)
+    usePolledFetch(
+      wire(readUrl(buddyId, doc.kind, { scope: 'buddy', name: '' }), DocSchema.nullable()),
+      0
+    )
   );
   return (
     <li>

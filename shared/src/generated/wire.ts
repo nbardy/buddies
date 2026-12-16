@@ -123,6 +123,9 @@ export const AddressedMessageSchema: z.ZodType<AddressedMessage> = z.object({
 export type Admission = 'owner' | 'capped';
 export const AdmissionSchema: z.ZodType<Admission> = z.enum(['owner', 'capped']);
 
+export type AllTag = 'all';
+export const AllTagSchema: z.ZodType<AllTag> = z.literal('all');
+
 export interface AnswerInput {
   requestId: string;
   body: string;
@@ -493,6 +496,54 @@ export const BuddyDetailSchema: z.ZodType<BuddyDetail> = z.object({
   tasks: z.array(TaskSummarySchema),
   schedules: z.array(ScheduleSchema),
   runs: z.array(RunSchema),
+});
+
+/** Which thread roots a `channel_changed` invalidation touched. */
+export type ChannelThreads = AllTag | string[];
+export const ChannelThreadsSchema: z.ZodType<ChannelThreads> = z.union([
+  AllTagSchema,
+  z.array(z.string()),
+]);
+
+/**
+ * The Buddy frames every socket receives, beside `ServerFrame`. They are the wire type: the
+ * client's `buddy_archived`, `buddies_changed` and `channel_changed` schemas are generated from
+ * this enum (crates/unleashd-wire).
+ */
+export type BuddyFrame =
+  | { type: 'buddy_archived'; buddyId: string }
+  | { type: 'buddies_changed' }
+  | { type: 'channel_changed'; channelId: string; threads: ChannelThreads };
+export const BuddyFrameSchema: z.ZodType<BuddyFrame, z.ZodTypeDef, unknown> = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('buddy_archived'), buddyId: z.string() }),
+  z.object({ type: z.literal('buddies_changed') }),
+  z.object({
+    type: z.literal('channel_changed'),
+    channelId: z.string(),
+    threads: ChannelThreadsSchema.default('all'),
+  }),
+]);
+
+/** One file saved by the media upload. */
+export interface MediaFile {
+  originalName: string;
+  absolutePath: string;
+  mimeType: string;
+  size: number;
+}
+export const MediaFileSchema: z.ZodType<MediaFile> = z.object({
+  originalName: z.string(),
+  absolutePath: z.string(),
+  mimeType: z.string(),
+  size: z.number().int().nonnegative(),
+});
+
+/** POST /api/buddies/channels/:channelId/media (201). */
+export interface BuddyMediaResult {
+  files: MediaFile[];
+}
+export const BuddyMediaResultSchema: z.ZodType<BuddyMediaResult> = z.object({
+  files: z.array(MediaFileSchema),
 });
 
 export interface BuddyUpdate {
@@ -1210,6 +1261,15 @@ export const ProviderTurnUsageSchema: z.ZodType<ProviderTurnUsage> = z.object({
   observedAt: z.string(),
 });
 
+/** POST /api/buddies/posts/:postId/retry (202): started, or refused with the owner's reason. */
+export type ReplyRetryResult =
+  | { status: 'started'; buddyId: string }
+  | { status: 'rejected'; buddyId: string; reason: string };
+export const ReplyRetryResultSchema: z.ZodType<ReplyRetryResult> = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('started'), buddyId: z.string() }),
+  z.object({ status: z.literal('rejected'), buddyId: z.string(), reason: z.string() }),
+]);
+
 export interface ResolvedExecutionConfig {
   provider: Provider;
   modelId: string;
@@ -1586,6 +1646,28 @@ export const ThreadPageSchema: z.ZodType<ThreadPage> = z.object({
   next: CursorSchema.optional(),
 });
 
+/** A Buddy's latest seat in a thread: what its next reply runs on. */
+export interface ThreadSeat {
+  buddyId: string;
+  config: ConversationConfig;
+}
+export const ThreadSeatSchema: z.ZodType<ThreadSeat> = z.object({
+  buddyId: z.string(),
+  config: ConversationConfigSchema,
+});
+
+/**
+ * GET /api/buddies/threads/seats?roots=a,b answers one of these per requested root. A root that
+ * cannot be read (deleted, not a thread root) fails alone instead of failing the batch.
+ */
+export type ThreadSeatsResult =
+  | { kind: 'seats'; seats: ThreadSeat[] }
+  | { kind: 'failed'; message: string };
+export const ThreadSeatsResultSchema: z.ZodType<ThreadSeatsResult> = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('seats'), seats: z.array(ThreadSeatSchema) }),
+  z.object({ kind: z.literal('failed'), message: z.string() }),
+]);
+
 /**
  * A thread's unread posts for one Buddy, oldest first: the newest `limit`, and how many older
  * unread ones were left out.
@@ -1597,6 +1679,101 @@ export interface ThreadUnread {
 export const ThreadUnreadSchema: z.ZodType<ThreadUnread> = z.object({
   posts: z.array(PostSchema),
   unshown: z.number().int(),
+});
+
+/** The install's own workspace, its #upstream channel and the two Buddies the bootstrap guarantees. */
+export type UnleashdHomeState =
+  | { kind: 'pending' }
+  | {
+    kind: 'ready';
+    repoRoot: string;
+    workspaceId: string;
+    channelId: string;
+    productDevId: string;
+    releaseManagerId: string;
+  }
+  | { kind: 'failed'; detail: string };
+export const UnleashdHomeStateSchema: z.ZodType<UnleashdHomeState> = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('pending') }),
+  z.object({
+    kind: z.literal('ready'),
+    repoRoot: z.string(),
+    workspaceId: z.string(),
+    channelId: z.string(),
+    productDevId: z.string(),
+    releaseManagerId: z.string(),
+  }),
+  z.object({ kind: z.literal('failed'), detail: z.string() }),
+]);
+
+/** Why a check could not compare: "no remote" and "fetch failed" never read as "up to date". */
+export type UpstreamUnavailableReason =
+  | 'not_git_checkout'
+  | 'no_remote'
+  | 'fetch_failed'
+  | 'compare_failed';
+export const UpstreamUnavailableReasonSchema: z.ZodType<UpstreamUnavailableReason> = z.enum([
+  'not_git_checkout',
+  'no_remote',
+  'fetch_failed',
+  'compare_failed',
+]);
+
+/** `Pending` until the first check finishes; then whether the checkout is behind upstream `main`. */
+export type UpstreamCheckState =
+  | { kind: 'pending' }
+  | { kind: 'current'; remote: string; sha: string; checkedAt: string }
+  | {
+    kind: 'behind';
+    remote: string;
+    sha: string;
+    behind: number;
+    ahead: number;
+    checkedAt: string;
+  }
+  | { kind: 'unavailable'; reason: UpstreamUnavailableReason; detail: string; checkedAt: string };
+export const UpstreamCheckStateSchema: z.ZodType<UpstreamCheckState> = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('pending') }),
+  z.object({
+    kind: z.literal('current'),
+    remote: z.string(),
+    sha: z.string(),
+    checkedAt: z.string(),
+  }),
+  z.object({
+    kind: z.literal('behind'),
+    remote: z.string(),
+    sha: z.string(),
+    behind: z.number().int().nonnegative(),
+    ahead: z.number().int().nonnegative(),
+    checkedAt: z.string(),
+  }),
+  z.object({
+    kind: z.literal('unavailable'),
+    reason: UpstreamUnavailableReasonSchema,
+    detail: z.string(),
+    checkedAt: z.string(),
+  }),
+]);
+
+export interface UpstreamStatus {
+  check: UpstreamCheckState;
+  home: UnleashdHomeState;
+}
+export const UpstreamStatusSchema: z.ZodType<UpstreamStatus> = z.object({
+  check: UpstreamCheckStateSchema,
+  home: UnleashdHomeStateSchema,
+});
+
+export interface UpstreamUpdateResult {
+  workspaceId: string;
+  channelId: string;
+  postId: string;
+}
+export const UpstreamUpdateResultSchema: z.ZodType<UpstreamUpdateResult> = z.object({
+  workspaceId: z.string(),
+  channelId: z.string(),
+  postId: z.string(),
 });
 
 /** Owner-facing projection of the latest attempt for one launched request. */

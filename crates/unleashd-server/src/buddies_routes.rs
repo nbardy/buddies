@@ -203,6 +203,48 @@ pub struct SearchResults {
     pub posts: Vec<Post>,
 }
 
+/// A Buddy's latest seat in a thread: what its next reply runs on.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSeat {
+    pub buddy_id: String,
+    pub config: ConversationConfig,
+}
+
+/// GET /api/buddies/threads/seats?roots=a,b answers one of these per requested root. A root that
+/// cannot be read (deleted, not a thread root) fails alone instead of failing the batch.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadSeatsResult {
+    Seats { seats: Vec<ThreadSeat> },
+    Failed { message: String },
+}
+
+/// POST /api/buddies/posts/:postId/retry (202): started, or refused with the owner's reason.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ReplyRetryResult {
+    Started { buddy_id: String },
+    Rejected { buddy_id: String, reason: String },
+}
+
+/// One file saved by the media upload.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFile {
+    pub original_name: String,
+    pub absolute_path: String,
+    pub mime_type: String,
+    pub size: u64,
+}
+
+/// POST /api/buddies/channels/:channelId/media (201).
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BuddyMediaResult {
+    pub files: Vec<MediaFile>,
+}
+
 // ---- plumbing --------------------------------------------------------------------------------
 
 fn reply<T: Serialize>(status: StatusCode, value: T) -> ApiResult<Response> {
@@ -1255,7 +1297,7 @@ const MEDIA_MAX_FILES: usize = 10;
 
 /// Streams each `files` part to disk under the cap. Every path written is pushed to `saved`
 /// first, so the caller can remove a failed upload's files.
-async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mut Vec<PathBuf>) -> ApiResult<Vec<Value>> {
+async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mut Vec<PathBuf>) -> ApiResult<Vec<MediaFile>> {
     let mut files = Vec::new();
     while let Some(mut field) = multipart.next_field().await.map_err(|e| bad(e.body_text()))? {
         if field.name() != Some("files") {
@@ -1280,7 +1322,7 @@ async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mu
         }
         out.flush().await?;
         let absolute = path.to_string_lossy().into_owned();
-        files.push(json!({ "originalName": original, "absolutePath": absolute, "mimeType": mime, "size": size }));
+        files.push(MediaFile { original_name: original, absolute_path: absolute, mime_type: mime, size });
     }
     Ok(files)
 }
@@ -1301,7 +1343,7 @@ async fn media_upload(State(s): State<AppState>, Path(channel_id): Id, mut multi
     if files.is_empty() {
         return Err(bad("No files provided (up to 50 MB each)"));
     }
-    reply(StatusCode::CREATED, json!({ "files": files }))
+    reply(StatusCode::CREATED, BuddyMediaResult { files })
 }
 
 #[cfg(test)]
@@ -1380,6 +1422,18 @@ mod tests {
         assert_eq!(call("POST", "/api/buddies".into(), buddy("k1")).await.0, StatusCode::CREATED);
         let (status, body) = call("POST", "/api/buddies".into(), buddy("k2")).await;
         assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("slug_taken")), "{body}");
+        let channel = |key: &str| json!({ "name": "Ops", "purpose": "p", "key": key });
+        let uri = format!("/api/buddies/workspaces/{id}/channels");
+        assert_eq!(call("POST", uri.clone(), channel("c1")).await.0, StatusCode::CREATED);
+        let (status, body) = call("POST", uri, channel("c2")).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("name_taken")), "{body}");
+        assert!(body["error"].as_str().is_some_and(|m| m.contains("already exists")), "{body}");
+        // Renaming onto #general, which every new workspace has, is the same conflict.
+        let (_, channels) = call("GET", format!("/api/buddies/workspaces/{id}/channels"), Value::Null).await;
+        let ops = channels.as_array().unwrap().iter().find(|c| c["kind"]["name"] == "Ops").unwrap()["id"].as_str().unwrap().to_string();
+        let rename = json!({ "name": "General", "key": "r1" });
+        let (status, body) = call("POST", format!("/api/buddies/channels/{ops}/rename"), rename).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("name_taken")), "{body}");
         let (status, _) = call("GET", format!("/api/buddies/workspaces/{id}/channels"), Value::Null).await;
         assert_eq!(status, StatusCode::OK);
     }

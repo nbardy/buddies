@@ -1,17 +1,18 @@
 import { z } from 'zod';
 import { OwnerPostMentionConfigSchema } from './buddy-channel-posts.js';
-import { type ConversationConfig, ConversationConfigSchema } from './conversation-config.js';
+import { ConversationConfigSchema } from './conversation-config.js';
 import type {
   Buddy,
   Channel,
   Doc,
   Post,
+  ReplyRetryResult,
   Run,
   Schedule,
   Task,
+  UpstreamUpdateResult,
   Workspace,
 } from './generated/wire.js';
-import type { UpstreamUpdateResult } from './upstream.js';
 
 // Pattern: one-type-source (docs/patterns.md#one-type-source)
 // Retry and New chat rejected UI-added keys because their HTTP bodies were not shared.
@@ -393,13 +394,6 @@ export type BuddyMutationParams<K extends BuddyMutation> = [
         : string;
     };
 
-export interface BuddyMediaResult {
-  files: { originalName: string; absolutePath: string; mimeType: string; size: number }[];
-}
-
-export type ReplyRetryResult =
-  | { buddyId: string; status: 'started' }
-  | { buddyId: string; status: 'rejected'; reason: string };
 type ConversationOpened = { conversationId: string };
 export type MemoryRefineStart =
   | { status: 'started'; buddyId: string; reviewId: string }
@@ -503,15 +497,3 @@ export function buddyMutationRoute<K extends BuddyMutation>(operation: K): Buddy
   const { method, status, path } = buddyMutations[operation];
   return `${method} ${status} ${path}` as BuddyMutationRoute<K>;
 }
-
-// Pattern: one-type-source (docs/patterns.md#one-type-source)
-/** A Buddy's latest seat in a thread: what its next reply runs on. */
-export type ThreadSeat = { buddyId: string; config: ConversationConfig };
-
-/**
- * GET /api/buddies/threads/seats?roots=a,b: one answer per requested root. A root that cannot be
- * read (deleted, not a thread root) fails alone instead of failing the other composers' batch.
- */
-export type ThreadSeatsResult =
-  | { kind: 'seats'; seats: ThreadSeat[] }
-  | { kind: 'failed'; message: string };

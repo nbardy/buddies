@@ -65,6 +65,7 @@ impl ApiError {
                 CoreError::NotFound { .. } => (StatusCode::NOT_FOUND, e.code()),
                 CoreError::RevisionConflict { .. }
                 | CoreError::IdempotencyConflict(_)
+                | CoreError::ChannelNameTaken(_)
                 | CoreError::LeaseLost(_)
                 | CoreError::ConversationBusy(_) => (StatusCode::CONFLICT, e.code()),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),

@@ -17,6 +17,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,10 +38,56 @@ const WORKSPACE_NAME: &str = "Buddies";
 const BOOTSTRAP_KEY: &str = "unleashd-bootstrap";
 const UPSTREAM_CHANNEL: &str = "upstream";
 
+// Pattern: one-type-source (docs/patterns.md#one-type-source)
+// These four types are the wire (GET /api/upstream/status, POST /api/upstream/update): the client's
+// schemas are generated from them (crates/unleashd-wire), not written beside them.
+/// Why a check could not compare: "no remote" and "fetch failed" never read as "up to date".
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamUnavailableReason {
+    NotGitCheckout,
+    NoRemote,
+    FetchFailed,
+    CompareFailed,
+}
+
+/// `Pending` until the first check finishes; then whether the checkout is behind upstream `main`.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum UpstreamCheckState {
+    Pending,
+    Current { remote: String, sha: String, checked_at: String },
+    Behind { remote: String, sha: String, behind: u64, ahead: u64, checked_at: String },
+    Unavailable { reason: UpstreamUnavailableReason, detail: String, checked_at: String },
+}
+
+/// The install's own workspace, its #upstream channel and the two Buddies the bootstrap guarantees.
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum UnleashdHomeState {
+    Pending,
+    Ready { repo_root: String, workspace_id: String, channel_id: String, product_dev_id: String, release_manager_id: String },
+    Failed { detail: String },
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct UpstreamStatus {
+    pub check: UpstreamCheckState,
+    pub home: UnleashdHomeState,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamUpdateResult {
+    pub workspace_id: String,
+    pub channel_id: String,
+    pub post_id: String,
+}
+
 /// What the status route reads; both start `pending` until the first check and bootstrap finish.
 pub struct Upstream {
-    check: Mutex<Value>,
-    home: Mutex<Value>,
+    check: Mutex<UpstreamCheckState>,
+    home: Mutex<UnleashdHomeState>,
     /// Updates run one at a time: a double click would otherwise post twice before either lands.
     update: tokio::sync::Mutex<()>,
 }
@@ -48,17 +95,17 @@ pub struct Upstream {
 impl Upstream {
     pub fn new() -> Self {
         Self {
-            check: Mutex::new(json!({ "kind": "pending" })),
-            home: Mutex::new(json!({ "kind": "pending" })),
+            check: Mutex::new(UpstreamCheckState::Pending),
+            home: Mutex::new(UnleashdHomeState::Pending),
             update: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn set(slot: &Mutex<Value>, value: Value) {
+    fn set<T>(slot: &Mutex<T>, value: T) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = value;
     }
 
-    fn get(slot: &Mutex<Value>) -> Value {
+    fn get<T: Clone>(slot: &Mutex<T>) -> T {
         slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
@@ -73,8 +120,8 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/api/upstream/status", get(status)).route("/api/upstream/update", post(request_update))
 }
 
-async fn status(State(s): State<AppState>) -> Json<Value> {
-    Json(json!({ "check": Upstream::get(&s.upstream.check), "home": Upstream::get(&s.upstream.home) }))
+async fn status(State(s): State<AppState>) -> Json<UpstreamStatus> {
+    Json(UpstreamStatus { check: Upstream::get(&s.upstream.check), home: Upstream::get(&s.upstream.home) })
 }
 
 // ── git ──────────────────────────────────────────────────────────────────────────────────────
@@ -120,8 +167,8 @@ pub async fn resolve_checkout(directory: &Path) -> Checkout {
     }
 }
 
-fn unavailable(reason: &str, detail: String) -> Value {
-    json!({ "kind": "unavailable", "reason": reason, "detail": detail, "checkedAt": now() })
+fn unavailable(reason: UpstreamUnavailableReason, detail: String) -> UpstreamCheckState {
+    UpstreamCheckState::Unavailable { reason, detail, checked_at: now() }
 }
 
 fn now() -> String {
@@ -129,40 +176,40 @@ fn now() -> String {
 }
 
 /// Fetch, then compare `HEAD` with `<remote>/main`: `UpstreamCheck`. Never merges, resets or pulls.
-pub async fn check_upstream(checkout: &Checkout) -> Value {
+pub async fn check_upstream(checkout: &Checkout) -> UpstreamCheckState {
     let root = match checkout {
-        Checkout::NotCheckout(detail) => return unavailable("not_git_checkout", detail.clone()),
+        Checkout::NotCheckout(detail) => return unavailable(UpstreamUnavailableReason::NotGitCheckout, detail.clone()),
         Checkout::Root(root) => root,
     };
     let remotes = match git(root, &["remote"]).await {
         Ok(remotes) => remotes,
-        Err(detail) => return unavailable("not_git_checkout", detail),
+        Err(detail) => return unavailable(UpstreamUnavailableReason::NotGitCheckout, detail),
     };
     let has = |name: &str| remotes.lines().any(|r| r == name);
     // `upstream` when the owner configured one (a fork's source), else `origin`.
     let Some(remote) = ["upstream", "origin"].into_iter().find(|r| has(r)) else {
-        return unavailable("no_remote", "no `upstream` or `origin` remote".into());
+        return unavailable(UpstreamUnavailableReason::NoRemote, "no `upstream` or `origin` remote".into());
     };
     if let Err(detail) = git(root, &["fetch", "--quiet", remote, UPSTREAM_BRANCH]).await {
-        return unavailable("fetch_failed", detail);
+        return unavailable(UpstreamUnavailableReason::FetchFailed, detail);
     }
     let tracking = format!("{remote}/{UPSTREAM_BRANCH}");
     // `rev-list --left-right --count HEAD...<remote>/main` prints "<ahead>\t<behind>".
     let counts = match git(root, &["rev-list", "--left-right", "--count", &format!("HEAD...{tracking}")]).await {
         Ok(counts) => counts,
-        Err(detail) => return unavailable("compare_failed", detail),
+        Err(detail) => return unavailable(UpstreamUnavailableReason::CompareFailed, detail),
     };
     let mut numbers = counts.split_whitespace().map(str::parse::<u64>);
     let (Some(Ok(ahead)), Some(Ok(behind)), None) = (numbers.next(), numbers.next(), numbers.next()) else {
-        return unavailable("compare_failed", format!("unexpected rev-list output: {counts:?}"));
+        return unavailable(UpstreamUnavailableReason::CompareFailed, format!("unexpected rev-list output: {counts:?}"));
     };
     let sha = match git(root, &["rev-parse", &tracking]).await {
         Ok(sha) => sha,
-        Err(detail) => return unavailable("compare_failed", detail),
+        Err(detail) => return unavailable(UpstreamUnavailableReason::CompareFailed, detail),
     };
     match behind {
-        0 => json!({ "kind": "current", "remote": remote, "sha": sha, "checkedAt": now() }),
-        _ => json!({ "kind": "behind", "remote": remote, "sha": sha, "behind": behind, "ahead": ahead, "checkedAt": now() }),
+        0 => UpstreamCheckState::Current { remote: remote.into(), sha, checked_at: now() },
+        _ => UpstreamCheckState::Behind { remote: remote.into(), sha, behind, ahead, checked_at: now() },
     }
 }
 
@@ -233,7 +280,7 @@ fn ensure_seat(st: &mut unleashd_buddies::Store, workspace_id: &str, seat: &Seat
 
 // Pattern: idempotency-keys (docs/patterns.md#idempotency-keys)
 /// Converges: a second run changes nothing. Returns the `ready` home state.
-pub async fn bootstrap_home(s: &AppState, repo_root: &Path) -> ApiResult<Value> {
+pub async fn bootstrap_home(s: &AppState, repo_root: &Path) -> ApiResult<UnleashdHomeState> {
     let root = std::fs::canonicalize(repo_root)?;
     let repository_identity = crate::buddies_routes::repository_identity(&root).await?;
     let input = WorkspaceInput { repository_identity, name: WORKSPACE_NAME.into(), root_path: root.to_string_lossy().into_owned() };
@@ -260,14 +307,13 @@ pub async fn bootstrap_home(s: &AppState, repo_root: &Path) -> ApiResult<Value> 
             };
             let product_dev = ensure_seat(st, &workspace.id, &PRODUCT_DEV)?;
             let release_manager = ensure_seat(st, &workspace.id, &RELEASE_MANAGER)?;
-            Ok(json!({
-                "kind": "ready",
-                "repoRoot": workspace.root_path,
-                "workspaceId": workspace.id,
-                "channelId": channel_id,
-                "productDevId": product_dev,
-                "releaseManagerId": release_manager,
-            }))
+            Ok(UnleashdHomeState::Ready {
+                repo_root: workspace.root_path,
+                workspace_id: workspace.id,
+                channel_id,
+                product_dev_id: product_dev,
+                release_manager_id: release_manager,
+            })
         })
         .await?;
     s.notify_buddies_changed();
@@ -285,9 +331,9 @@ fn checkout_directory() -> PathBuf {
 
 async fn refresh(s: &AppState, checkout: &Checkout) {
     let latest = check_upstream(checkout).await;
-    if latest["kind"] == "unavailable" {
+    if let UpstreamCheckState::Unavailable { reason, detail, .. } = &latest {
         // Offline or no remote is ordinary for a local install: the status route reports it.
-        tracing::info!(reason = %latest["reason"], detail = %latest["detail"], "[upstream] check unavailable");
+        tracing::info!(?reason, %detail, "[upstream] check unavailable");
     }
     Upstream::set(&s.upstream.check, latest);
 }
@@ -299,11 +345,11 @@ pub fn spawn(s: AppState) {
         let home = match &checkout {
             Checkout::NotCheckout(detail) => {
                 tracing::info!(%detail, "[upstream] not a git checkout; no home workspace");
-                json!({ "kind": "failed", "detail": detail })
+                UnleashdHomeState::Failed { detail: detail.clone() }
             }
             Checkout::Root(root) => bootstrap_home(&s, root).await.unwrap_or_else(|error| {
                 tracing::error!(%error, "[upstream] could not bootstrap the home workspace");
-                json!({ "kind": "failed", "detail": error.to_string() })
+                UnleashdHomeState::Failed { detail: error.to_string() }
             }),
         };
         Upstream::set(&s.upstream.home, home);
@@ -326,30 +372,31 @@ fn update_body(release_manager: &Buddy, repo_root: &str, remote: &str) -> String
 
 /// An owner post in #upstream @mentioning the Release Manager, which starts its merge turn.
 /// 409 when the home is not ready or upstream is not ahead; 201 `{workspaceId, channelId, postId}`.
-async fn request_update(State(s): State<AppState>) -> ApiResult<(StatusCode, Json<Value>)> {
+async fn request_update(State(s): State<AppState>) -> ApiResult<(StatusCode, Json<UpstreamUpdateResult>)> {
     let _one_at_a_time = s.upstream.update.lock().await;
     let (home, check) = (Upstream::get(&s.upstream.home), Upstream::get(&s.upstream.check));
-    if home["kind"] != "ready" {
-        return Err(ApiError::conflict(
-            "upstream_refused",
-            format!("The unleashd workspace is {}", home["kind"].as_str().unwrap_or("unknown")),
-        ));
-    }
-    if check["kind"] != "behind" {
-        let message = format!("Upstream is not ahead of this checkout ({})", check["kind"].as_str().unwrap_or("unknown"));
-        return Err(ApiError::conflict("upstream_refused", message));
-    }
-    let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
-    let (workspace_id, channel_id) = (text(&home, "workspaceId"), text(&home, "channelId"));
-    let (remote, sha) = (text(&check, "remote"), text(&check, "sha"));
+    let UnleashdHomeState::Ready { repo_root, workspace_id, channel_id, release_manager_id, .. } = &home else {
+        let state = if matches!(home, UnleashdHomeState::Failed { .. }) { "failed" } else { "pending" };
+        return Err(ApiError::conflict("upstream_refused", format!("The unleashd workspace is {state}")));
+    };
+    let UpstreamCheckState::Behind { remote, sha, .. } = &check else {
+        let state = match &check {
+            UpstreamCheckState::Current { .. } => "current",
+            UpstreamCheckState::Unavailable { .. } => "unavailable",
+            UpstreamCheckState::Pending | UpstreamCheckState::Behind { .. } => "pending",
+        };
+        return Err(ApiError::conflict("upstream_refused", format!("Upstream is not ahead of this checkout ({state})")));
+    };
     // A deleted Buddy is the crate's typed not_found (the route answers 404).
-    let manager_id = text(&home, "releaseManagerId");
-    let release_manager = s.buddies_read(move |st| st.get_buddy(&manager_id)).await?;
+    let release_manager = {
+        let id = release_manager_id.clone();
+        s.buddies_read(move |st| st.get_buddy(&id)).await?
+    };
     // A key deduplicates the write: a repeated click replays the same post and wakes nobody.
     let marker = format!("upstream {remote}/{UPSTREAM_BRANCH} {sha}");
     let body = json!({
         "kind": "inform",
-        "body": update_body(&release_manager, &text(&home, "repoRoot"), &remote),
+        "body": update_body(&release_manager, repo_root, remote),
         "purpose": "message",
         "evidence": [marker],
         "key": format!("upstream-update:{remote}:{sha}"),
@@ -358,7 +405,10 @@ async fn request_update(State(s): State<AppState>) -> ApiResult<(StatusCode, Jso
     let bytes = axum::body::to_bytes(posted.into_body(), usize::MAX).await.map_err(|e| ApiError::Internal(e.to_string()))?;
     let post: Value = serde_json::from_slice(&bytes)?;
     let post_id = post["post"]["id"].as_str().ok_or_else(|| ApiError::Internal("the owner post carried no id".into()))?;
-    Ok((StatusCode::CREATED, Json(json!({ "workspaceId": workspace_id, "channelId": channel_id, "postId": post_id }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(UpstreamUpdateResult { workspace_id: workspace_id.clone(), channel_id: channel_id.clone(), post_id: post_id.to_string() }),
+    ))
 }
 
 #[cfg(test)]
@@ -390,17 +440,16 @@ mod tests {
         sh(dir.path(), &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
         let checkout = resolve_checkout(&clone).await;
         assert!(matches!(&checkout, Checkout::Root(root) if root.ends_with("clone")));
-        assert_eq!(check_upstream(&checkout).await["kind"], "current");
+        assert!(matches!(check_upstream(&checkout).await, UpstreamCheckState::Current { .. }));
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        let behind = check_upstream(&checkout).await;
-        assert_eq!(
-            (behind["kind"].clone(), behind["behind"].clone(), behind["remote"].clone()),
-            (json!("behind"), json!(1), json!("origin"))
-        );
+        let UpstreamCheckState::Behind { behind, remote, .. } = check_upstream(&checkout).await else { panic!("expected behind") };
+        assert_eq!((behind, remote.as_str()), (1, "origin"));
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let unavailable = check_upstream(&resolve_checkout(&plain).await).await;
-        assert_eq!((unavailable["kind"].clone(), unavailable["reason"].clone()), (json!("unavailable"), json!("not_git_checkout")));
+        assert!(matches!(
+            check_upstream(&resolve_checkout(&plain).await).await,
+            UpstreamCheckState::Unavailable { reason: UpstreamUnavailableReason::NotGitCheckout, .. }
+        ));
     }
 
     #[test]
@@ -419,7 +468,7 @@ mod tests {
         let root = dir.path().join("checkout");
         std::fs::create_dir_all(&root).unwrap();
         let first = bootstrap_home(&state, &root).await.unwrap();
-        assert_eq!(first["kind"], "ready");
+        let UnleashdHomeState::Ready { channel_id, .. } = first.clone() else { panic!("expected ready") };
         assert_eq!(bootstrap_home(&state, &root).await.unwrap(), first, "a second run changes nothing");
         assert_eq!(call(&state, "GET", "/api/upstream/status").await.1["home"]["kind"], "pending");
 
@@ -427,11 +476,12 @@ mod tests {
         assert_eq!(call(&state, "POST", "/api/upstream/update").await.0, StatusCode::CONFLICT);
         Upstream::set(&state.upstream.home, first.clone());
         assert_eq!(call(&state, "POST", "/api/upstream/update").await.0, StatusCode::CONFLICT);
-        let behind = json!({ "kind": "behind", "remote": "origin", "sha": "abc123", "behind": 2, "ahead": 0, "checkedAt": "t" });
+        let behind =
+            UpstreamCheckState::Behind { remote: "origin".into(), sha: "abc123".into(), behind: 2, ahead: 0, checked_at: "t".into() };
         Upstream::set(&state.upstream.check, behind);
         let (status, posted) = call(&state, "POST", "/api/upstream/update").await;
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(posted["channelId"], first["channelId"]);
+        assert_eq!(posted["channelId"], channel_id.as_str());
         let (_, again) = call(&state, "POST", "/api/upstream/update").await;
         assert_eq!(again["postId"], posted["postId"], "a repeated click replays the same post");
         let status = call(&state, "GET", "/api/upstream/status").await.1;

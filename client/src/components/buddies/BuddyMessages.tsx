@@ -3,7 +3,7 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { buddyWrite, postToBuddyDm } from './api';
 import { actorName } from './BuddyTaskComments';
-import { inboxUrl } from './channel-data';
+import { inboxResource } from './channel-data';
 import type { Actor, ChannelUnread, Inbox, Post, ThreadStat } from './types';
 import { ActionError, useBuddyAction } from './useBuddyAction';
 
@@ -402,7 +402,7 @@ export function BuddyMessages({
   workspaceId: string;
   names: Readonly<Record<string, string>>;
 }) {
-  const inbox = usePolledFetch<Inbox>(inboxUrl(workspaceId), 30_000);
+  const inbox = usePolledFetch(inboxResource(workspaceId), 30_000);
   const direct = inbox.data ? ownerDirectChannel(inbox.data, buddyId) : undefined;
   return (
     <section className="buddy-panel" aria-label="Messages">

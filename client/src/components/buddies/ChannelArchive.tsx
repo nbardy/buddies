@@ -1,6 +1,8 @@
+import { ChannelSchema } from '@unleashd/shared';
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { usePolledFetch } from '../../hooks/usePolledFetch';
+import { z } from 'zod';
+import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { errorText } from './api';
 import { setChannelArchived } from './channel-data';
 import { channelLinkPath } from './channel-link';
@@ -12,7 +14,10 @@ export const archivedChannelsUrl = (workspaceId: string) =>
   `/api/buddies/workspaces/${encodeURIComponent(workspaceId)}/channels?archived=1`;
 
 export function useArchivedChannels(workspaceId: string) {
-  return usePolledFetch<Channel[]>(archivedChannelsUrl(workspaceId), CHANNEL_BACKSTOP_MS);
+  return usePolledFetch(
+    wire(archivedChannelsUrl(workspaceId), z.array(ChannelSchema)),
+    CHANNEL_BACKSTOP_MS
+  );
 }
 
 export function ChannelArchiveButton({ channel }: { channel: Channel }) {

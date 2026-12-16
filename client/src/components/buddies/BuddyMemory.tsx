@@ -1,6 +1,13 @@
+import { DocRevisionSchema, DocSchema } from '@unleashd/shared';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { type UsePolledFetchResult, usePolledFetch } from '../../hooks/usePolledFetch';
+import { z } from 'zod';
+import {
+  type UsePolledFetchResult,
+  checkWire,
+  usePolledFetch,
+  wire,
+} from '../../hooks/usePolledFetch';
 import { formatTimeAgo } from '../../utils/time';
 import { BuddyApiError, buddyApi, buddyWrite, errorText } from './api';
 import { BuddySoulConflict } from './BuddySoulConflict';
@@ -102,8 +109,8 @@ const Alert = ({ children }: { children: ReactNode }) => (
 
 /** A doc's saved revisions, newest first; read only while the disclosure is open. */
 function DocRevisions({ docId }: { docId: string }) {
-  const revisions = usePolledFetch<DocRevision[]>(
-    `/api/buddies/docs/${encodeURIComponent(docId)}/revisions`,
+  const revisions = usePolledFetch(
+    wire(`/api/buddies/docs/${encodeURIComponent(docId)}/revisions`, z.array(DocRevisionSchema)),
     0
   );
   switch (revisions.kind) {
@@ -242,7 +249,7 @@ function BuddyDocEditor({
       onSaved(`${label} saved as revision ${saved.revision}.`);
     } catch (cause) {
       if (cause instanceof BuddyApiError && cause.status === 409) {
-        const saved = baseOf(await buddyApi<Doc | null>(url));
+        const saved = baseOf(checkWire(url, DocSchema.nullable(), await buddyApi<unknown>(url)));
         setDraft(edited);
         setConflict({
           saved,
@@ -340,7 +347,10 @@ function useAnchorScroll(anchor: string | undefined, loaded: boolean) {
  */
 function BuddyDoc({ anchor, ...target }: DocTarget & { anchor?: string }) {
   const { label, hint } = target;
-  const doc = usePolledFetch<Doc | null>(readUrl(target.buddyId, target.kind, target.address), 0);
+  const doc = usePolledFetch(
+    wire(readUrl(target.buddyId, target.kind, target.address), DocSchema.nullable()),
+    0
+  );
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const loaded = doc.kind === 'ready' || doc.kind === 'stale';
@@ -412,7 +422,7 @@ function IndexRow({ anchor, label, meta }: { anchor: string; label: string; meta
 
 /** A portable doc's index row: its revision and age. */
 function IndexLink({ buddyId, kind }: { buddyId: string; kind: PortableKind }) {
-  const doc = usePolledFetch<Doc | null>(readUrl(buddyId, kind, PORTABLE), 0);
+  const doc = usePolledFetch(wire(readUrl(buddyId, kind, PORTABLE), DocSchema.nullable()), 0);
   const meta = doc.data ? `r${doc.data.revision} · ${updatedAgo(doc.data)}` : '—';
   return <IndexRow anchor={kind} label={PORTABLE_DOC[kind].label} meta={meta} />;
 }
@@ -663,7 +673,7 @@ const PortableDoc = ({ buddyId, kind }: { buddyId: string; kind: PortableKind })
  * Detailed notes are agent_notes/*.md files in the workspace.
  */
 export function BuddyMemory({ buddyId, workspaceId }: { buddyId: string; workspaceId: string }) {
-  const shared = usePolledFetch<Doc[]>(`${docUrl(buddyId, 'shared')}?all=1`, 0);
+  const shared = usePolledFetch(wire(`${docUrl(buddyId, 'shared')}?all=1`, z.array(DocSchema)), 0);
   return (
     <section className="buddy-memory" aria-label="Memory">
       <MemoryIndex buddyId={buddyId} shared={shared.data} />

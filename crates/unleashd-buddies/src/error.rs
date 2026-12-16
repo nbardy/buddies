@@ -25,6 +25,10 @@ pub enum CoreError {
          Write out what should stay, or point to the agent_notes file or commit that holds it"
     )]
     DocPlaceholder(String),
+    /// UNIQUE(workspace_id, name) on a public channel: the owner's or a Buddy's mistake, not a fault.
+    /// The text names archived channels because they hold their name while no channel list shows them.
+    #[error("a channel named {0:?} already exists in this workspace (archived channels keep their names)")]
+    ChannelNameTaken(String),
     #[error("lease lost for run {0}")]
     LeaseLost(String),
     #[error("conversation {0} already has a live run")]
@@ -51,6 +55,7 @@ impl CoreError {
             Self::Invalid(_) => "invalid",
             Self::DocTooLarge { .. } => "doc_too_large",
             Self::DocPlaceholder(_) => "doc_placeholder",
+            Self::ChannelNameTaken(_) => "name_taken",
             Self::LeaseLost(_) => "lease_lost",
             Self::ConversationBusy(_) => "conversation_busy",
             Self::Corrupt(_) => "corrupt",

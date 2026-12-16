@@ -10,11 +10,12 @@
 
 use crate::buddies_mentions::mentioned_ids;
 use crate::buddies_policy::{TurnPlace, stable_conversation_id};
+use crate::buddies_routes::{ReplyRetryResult, ThreadSeat, ThreadSeatsResult};
 use crate::conversations::{CommandError, ConfigPatch, CreateConversation, CreateKind, runnable_fallback};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::sync::{LazyLock, PoisonError};
 use unleashd_buddies::types::{Actor, Buddy, BuddyStatus, ChannelRef, Post, PostQuery, Run, RunConfig, Workspace};
 use unleashd_buddies::{CoreError, Store};
@@ -351,7 +352,7 @@ fn thread_choice(slots: &mut Slots, thread: &[Post], buddy_id: &str) -> ApiResul
 }
 
 /// Every Buddy in the thread (authors and @mentions, first seen first) with its next reply's config.
-fn seats_of(slots: &mut Slots, thread: &[Post]) -> ApiResult<Vec<Value>> {
+fn seats_of(slots: &mut Slots, thread: &[Post]) -> ApiResult<Vec<ThreadSeat>> {
     let mut buddies: Vec<String> = Vec::new();
     for post in thread {
         let author = match &post.author {
@@ -367,7 +368,7 @@ fn seats_of(slots: &mut Slots, thread: &[Post]) -> ApiResult<Vec<Value>> {
     let mut seats = Vec::new();
     for buddy_id in buddies {
         if let Some(config) = thread_choice(slots, thread, &buddy_id)? {
-            seats.push(json!({ "buddyId": buddy_id, "config": config }));
+            seats.push(ThreadSeat { buddy_id, config });
         }
     }
     Ok(seats)
@@ -380,22 +381,22 @@ pub async fn thread_seats(state: &AppState, roots: Vec<String>) -> ApiResult<Val
         state.buddies_read(move |st| Ok(ids.iter().map(|id| whole_thread(st, id).map_err(|e| e.to_string())).collect())).await?;
     let seats = with_records(state, move |records| {
         let mut slots = Slots::new(records);
-        let mut out = Map::new();
+        let mut out = std::collections::BTreeMap::new();
         for (root, thread) in roots.into_iter().zip(threads) {
             let seats = thread.and_then(|t| match t {
                 None => Ok(Vec::new()),
                 Some(t) => seats_of(&mut slots, &t).map_err(|e| e.to_string()),
             });
             let result = match seats {
-                Ok(seats) => json!({ "kind": "seats", "seats": seats }),
-                Err(message) => json!({ "kind": "failed", "message": message }),
+                Ok(seats) => ThreadSeatsResult::Seats { seats },
+                Err(message) => ThreadSeatsResult::Failed { message },
             };
             out.insert(root, result);
         }
         Ok(out)
     })
     .await?;
-    Ok(Value::Object(seats))
+    Ok(serde_json::to_value(seats)?)
 }
 
 // ---- reply retry ------------------------------------------------------------------------------
@@ -434,13 +435,13 @@ pub async fn retry_reply(state: &AppState, post_id: String, config: &Conversatio
             Ok((buddy_id.clone(), None))
         })
         .await?;
-    Ok(match refused {
-        Some(reason) => json!({ "buddyId": buddy_id, "status": "rejected", "reason": reason }),
+    Ok(serde_json::to_value(match refused {
+        Some(reason) => ReplyRetryResult::Rejected { buddy_id, reason: reason.into() },
         None => {
             state.notify_buddies_changed();
-            json!({ "buddyId": buddy_id, "status": "started" })
+            ReplyRetryResult::Started { buddy_id }
         }
-    })
+    })?)
 }
 
 // ---- a run's own conversation -----------------------------------------------------------------

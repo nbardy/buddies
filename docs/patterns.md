@@ -141,8 +141,19 @@ declares null as its contract with `#[schemars(extend("nullable" = true))]`; the
 Incident: plain serde wrote `None` as `null`, `post.purpose.replaceAll` threw and every channel with a purpose-less
 post crashed (2026-12-14). Guards: `wire_ts_is_current` (stale file, prints the command; CI runs it),
 `nullable_option_fields_are_refused`. Until 2026-12-14 the source was napi-generated `crates/*/index.d.ts`, built
-by addons nothing loaded at run time; the addons are gone. Not yet generated: the WS frames and conversation
-read models (`shared/src/conversation.ts`, `index.ts`), which the Rust server still writes with `json!`.
+by addons nothing loaded at run time; the addons are gone. Also generated: the Buddy WS frames (`BuddyFrame`,
+`events.rs`), the upstream status route (`upstream.rs`), thread seats, reply retry and media results
+(`buddies_routes.rs`). A `#[serde(default = ...)]` field the server always writes becomes a required TS field
+with `.default(...)` in zod: the rule that a new server -> client field must tolerate an older backend
+mid reload (`channel_changed.threads`). Every Buddy read the client uses is parsed with `wire()`/`checkWire`.
+Not generated, on purpose: the conversation frames and read models (`shared/src/conversation.ts`, the
+`hello`/`rows`/`patch`/`ack`/`message` frames in `index.ts`), which `conversations.rs`, `turns.rs` and `ws.rs`
+still write with `json!`/`Value` (typing them means rewriting those writers); `ExpeditionRow` (the
+expedition host is JavaScript, `bin/expedition.mjs`, so TS is its source); `MemoryReview` (buddies_memory.rs
+receipts, in flight); the Builder tool-result and transcript parsers in `buddy.ts` (they read old
+transcripts, not a route); `clippedFrom` on a Threads card's post (`ClippedPost` in the client's `types.ts`),
+which `buddies_mentions.rs` adds to the serialized `Post`; the small mutation envelopes in
+`BuddyMutationResults` (`conversationId`, `post`, `ok`, `refines`), written with `json!`; `dependencies.ts` and `mobile-access.ts` (not Buddy routes).
 
 ## one-definition
 **Smell:** the same helper, regex or constant pasted inline in many files.
