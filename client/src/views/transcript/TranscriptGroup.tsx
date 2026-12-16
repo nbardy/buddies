@@ -12,6 +12,7 @@ import type { AssistantResponse, MessageGroup } from '../../utils/chat-message-g
 import {
   isLegacyDeliveryInput,
   messageTranscriptContent,
+  unknownPartText,
 } from '../../utils/conversation-transcript';
 import { useMarkdownPipeline } from '../../utils/lazyMarkdownPlugins';
 import {
@@ -136,6 +137,12 @@ const MessageContent = memo(
               // Legacy stored part (parts_json of old oompa launches); no longer produced and
               // shown as the plain command.
               return renderText(`🔧 ${part.command}`, index);
+            case 'unknown':
+              return (
+                <p key={index} className="ui-muted">
+                  {unknownPartText(part.kind)}
+                </p>
+              );
             default:
               return unreachable(part);
           }

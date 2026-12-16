@@ -19,6 +19,7 @@ import remarkMath from 'remark-math';
 import { COPY_LABEL, useCopyAction } from '../../hooks/useCopyAction';
 import { resource, usePolledFetch } from '../../hooks/usePolledFetch';
 import { ChatActivity } from '../../ui/ChatActivity';
+import { unknownPartText } from '../../utils/conversation-transcript';
 import { useMarkdownPipeline } from '../../utils/lazyMarkdownPlugins';
 import { defineMarkdownFlavor, renderMarkdownCached } from '../../utils/markdown-pipeline';
 import { remarkBreaks } from '../../utils/remark-breaks';
@@ -588,6 +589,12 @@ export const ChannelMarkdown = memo(function ChannelMarkdown({
               return null;
             case 'swarm_launch':
               return markdown(part.command, index);
+            case 'unknown':
+              return (
+                <p key={index} className="ui-muted">
+                  {unknownPartText(part.kind)}
+                </p>
+              );
             default:
               return unreachable(part);
           }

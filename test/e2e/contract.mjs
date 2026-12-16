@@ -41,6 +41,14 @@ import {
 // `ts`: a generated wire type (`T`, `T[]`, `T|null`; `TSchema` in shared/src/generated/wire.ts);
 // `zod`: a hand-written shared schema. A row with neither is only checked for routing and status.
 // `:params` resolve from the id pool.
+// The client reads a status or transcript part it has no name for as `unknown` (a tab older than the
+// server). The server built from the same commit must send neither.
+const KNOWN_EXPEDITION = S.ExpeditionRow.extend({ status: S.ExpeditionStatus });
+const unknownParts = (parsed) =>
+  [...new Set(JSON.stringify(parsed).match(/\{"t":"unknown","kind":"[^"]*"\}/g))].map(
+    (part) => `transcript part the client has no variant for: ${part}`
+  );
+
 const ROUTES = [
   // core
   { m: 'GET', p: '/api/settings', use: 'stores/settingsStore.ts' },
@@ -88,13 +96,13 @@ const ROUTES = [
     m: 'GET',
     p: '/api/expeditions',
     use: 'components/buddies/expedition-data.ts',
-    zod: z.array(S.ExpeditionRow),
+    zod: z.array(KNOWN_EXPEDITION),
   },
   {
     m: 'GET',
     p: '/api/expeditions/:expeditionId',
     use: 'components/buddies/expedition-data.ts',
-    zod: S.ExpeditionRow,
+    zod: KNOWN_EXPEDITION,
   },
   {
     m: 'POST',
@@ -637,7 +645,7 @@ describe('contract', () => {
           assert.ok(route.zod.safeParse, `${route.p}: zod is not a schema (renamed in shared?)`);
           const parsed = route.zod.safeParse(res.json);
           const issues = parsed.success
-            ? []
+            ? unknownParts(parsed.data)
             : summarize(parsed.error.issues.map((i) => `$.${i.path.join('.')}: ${i.message}`));
           assert.deepEqual(
             issues,
@@ -743,6 +751,7 @@ describe('contract', () => {
         .filter(({ verdict }) => verdict.t !== 'message')
         .map(({ frame, verdict }) => `${frame.type}: ${verdict.t} ${verdict.issues ?? ''}`);
       assert.deepEqual(invalid, []);
+      assert.deepEqual(unknownParts(frames.map((frame) => S.classifyServerFrame(frame))), []);
     });
   });
 });

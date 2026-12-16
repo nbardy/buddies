@@ -16,6 +16,9 @@ export interface OpenConversation {
   messages: readonly Message[];
 }
 
+/** A part only a newer client can draw (shared `ContentPartSchema`). */
+export const unknownPartText = (kind: string): string => `Reload the page to see this (${kind}).`;
+
 export function messageTranscriptContent(message: Message): string {
   if (message.body.t === 'text') return message.body.text;
   return message.body.parts
@@ -39,6 +42,8 @@ export function messageTranscriptContent(message: Message): string {
           return `[Expedition] ${part.id}`;
         case 'swarm_launch':
           return `[tool call] ${part.command}`;
+        case 'unknown':
+          return unknownPartText(part.kind);
         default:
           return unreachable(part);
       }

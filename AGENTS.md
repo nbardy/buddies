@@ -675,6 +675,10 @@ magenta). Run 1 and 3 back-to-back: live data drifts (sidebar badges,
   `hello` and update from the not-yet-reloaded backend and the list goes empty.
   `Conversation.done` shipped required on 2026-09-24 and did exactly that
   (fixed in e54fe26). The parsed type stays required, so servers still set it.
+  A new VARIANT (a status, a transcript part) needs a client that already names the unknown one:
+  an enum or closed union rejects the whole list or page it sits in. `ContentPartSchema` and
+  `expeditionState` read it as `unknown` ("Reload the page…"); do the same for the next open set.
+  Guard: `client/test/unknown-variants.test.tsx`.
   A protocol VERSION change is different: the client reads a v2 `init` as a
   typed skew (keeps its rows, shows "backend reloading", reconnects) — guard
   `client/test/protocol-skew.test.ts`. The other direction: the socket URL is

@@ -60,6 +60,16 @@ export type ExpeditionView = {
   reason?: string;
 };
 
+/** `proposed` and `declined` are a Buddy's proposal before the owner decided; the id becomes the run's on approval. */
+export const ExpeditionStatus = z.enum([
+  'proposed',
+  'declined',
+  'running',
+  'held',
+  'met',
+  'stopped',
+]);
+
 /** One row of `GET /api/expeditions`: the host's view plus what the server knows around it. */
 export const ExpeditionRow = z.object({
   id: z.string(),
@@ -68,8 +78,12 @@ export const ExpeditionRow = z.object({
   /** The git checkout the plan runs in; a run with no recorded workspace belongs to the one holding it. */
   repo: z.string().optional(),
   managerId: z.string(),
-  /** `proposed` and `declined` are a Buddy's proposal before the owner decided; the id becomes the run's on approval. */
-  status: z.enum(['proposed', 'declined', 'running', 'held', 'met', 'stopped']),
+  /**
+   * An `ExpeditionStatus`, or a status a newer server added: read it through `expeditionState`,
+   * which names that one `unknown`. An enum here rejected the whole list when `proposed` was added
+   * (2026-12-16). Guard: client/test/unknown-variants.test.tsx.
+   */
+  status: z.string(),
   goal: z.string(),
   budget: z.object({ usd: z.number(), hours: z.number() }),
   spend: z.number(),
@@ -109,12 +123,13 @@ export type ExpeditionState =
   | 'waiting'
   | 'held'
   | 'done'
-  | 'stopped';
+  | 'stopped'
+  | 'unknown';
 export const expeditionState = (
   row: Pick<ExpeditionRow, 'status' | 'questions'>
-): ExpeditionState =>
-  row.status === 'met'
-    ? 'done'
-    : row.status === 'running' && row.questions.length > 0
-      ? 'waiting'
-      : row.status;
+): ExpeditionState => {
+  const status = ExpeditionStatus.safeParse(row.status);
+  if (!status.success) return 'unknown';
+  if (status.data === 'met') return 'done';
+  return status.data === 'running' && row.questions.length > 0 ? 'waiting' : status.data;
+};

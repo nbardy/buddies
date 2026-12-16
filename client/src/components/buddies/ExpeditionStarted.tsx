@@ -142,6 +142,7 @@ function Proposal({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { preview } = proposal;
+  const state = expeditionState(row);
   const models = [...new Set(preview.firstWave.map((step) => step.who))];
   const decide = async (act: () => Promise<void>) => {
     setSending(true);
@@ -189,7 +190,7 @@ function Proposal({
           <p className="ui-muted expedition-note">Its steps appear once it runs.</p>
         )}
       </section>
-      {row.status === 'proposed' ? (
+      {state === 'proposed' ? (
         <div className="ui-row expedition-actions">
           <button
             type="button"
@@ -209,7 +210,9 @@ function Proposal({
           </button>
         </div>
       ) : (
-        <p className="ui-muted">You declined this proposal.</p>
+        <p className="ui-muted">
+          {state === 'declined' ? 'You declined this proposal.' : EXPEDITION_STATE[state]}
+        </p>
       )}
       {error && (
         <p className="ui-muted" role="alert">

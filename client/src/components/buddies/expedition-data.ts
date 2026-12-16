@@ -20,6 +20,7 @@ export const EXPEDITION_STATE: Record<ExpeditionState, string> = {
   held: 'Held',
   done: 'Done',
   stopped: 'Stopped',
+  unknown: 'Reload the page to see its state',
 };
 
 /** Nothing more will happen to it: done, stopped, or a declined proposal. */
