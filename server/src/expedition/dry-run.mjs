@@ -1,9 +1,26 @@
 // Child of `checkPlan` (propose.ts), run as `node --permission` with reads limited to this install
 // and the proposal's own folder: it loads a plan the owner has NOT approved, so it can write no
-// file, start no process and read no secret. Plain JS on purpose: tsx needs a child process
+// file, start no process, reach no network and read no secret. Plain JS on purpose: tsx needs a child process
 // (esbuild), which this process may not have; node strips the types of the plan and author.ts.
 // Its last stdout line is the answer; whatever the plan prints comes before it.
+import dgram from 'node:dgram';
+import net from 'node:net';
 import { pathToFileURL } from 'node:url';
+
+// Fix-guard (2026-12-16 audit): node's permission model does not cover the network, so a plan nobody
+// had approved could `fetch` at load. fetch, http, tls and WebSocket all connect through net.Socket.
+// Guard: `check runs nothing the plan does itself`.
+const refuse = () => {
+  throw new Error('a plan may not use the network before the owner approves it');
+};
+for (const [proto, method] of [
+  [net.Socket.prototype, 'connect'],
+  [net.Server.prototype, 'listen'],
+  [dgram.Socket.prototype, 'bind'],
+  [dgram.Socket.prototype, 'connect'],
+  [dgram.Socket.prototype, 'send'],
+])
+  Object.defineProperty(proto, method, { value: refuse });
 
 const [author, plan, repo] = process.argv.slice(2);
 // author.ts is CommonJS under tsx and names itself by `__filename`; here it loads as a module.

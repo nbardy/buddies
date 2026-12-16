@@ -70,7 +70,8 @@ exists the same id is the run's row, so the chip shows live progress.
 `check` loads the plan and dry-runs `run()` before the owner decides, so it does that in a child
 (`dry-run.mjs`) under node's permission model: reads only this install and the snapshot's folder, no file
 writes, no processes, no inherited environment, killed after 20 s. A plan that throws before its first
-wait is an issue for the Buddy, not a proposal. Node's model does not cover the network. Approval also
+wait is an issue for the Buddy, not a proposal. Node's model does not cover the network, so the
+child refuses every socket itself before it loads the plan. Approval also
 re-reads the file the Buddy proposed: edited since (or the snapshot edited) is `plan_changed`; a deleted
 file runs the snapshot. The tool's `continue`, `rewrite`, `stop` and `abort` refuse a proposal.
 

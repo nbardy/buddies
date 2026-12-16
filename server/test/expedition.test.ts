@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -604,6 +605,27 @@ export default workflow({ goal: 'g', run: async () => { ${acts} await cmd('one',
     assert.deepEqual(checked.preview.firstWave, [{ key: 'one', who: 'command', usd: 0 }]);
     assert.equal(fs.existsSync(wrote), false, 'a plan wrote a file before approval');
     assert.equal(fs.existsSync(spawned), false, 'a plan started a process before approval');
+    // Node's permission model leaves the network open; the dry run closes it.
+    let hits = 0;
+    const server = net.createServer((socket) => {
+      hits++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as net.AddressInfo;
+    try {
+      const offline = await check(
+        'calls-out',
+        `import net from 'node:net';
+const fetched = await fetch('http://127.0.0.1:${port}/').then(() => 'reached', () => 'refused');
+attempt(() => { net.connect(${port}, '127.0.0.1'); });
+export default workflow({ goal: fetched, run: async () => {} });`
+      );
+      assert.equal(offline.preview.goal, 'refused');
+      assert.equal(hits, 0, 'a plan reached the network before approval');
+    } finally {
+      server.close();
+    }
     // Owner approval must not be asked for a plan that cannot get to its first step.
     await assert.rejects(
       check(
