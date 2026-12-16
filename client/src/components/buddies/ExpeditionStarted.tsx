@@ -174,7 +174,11 @@ function Proposal({
           </>
         )}
         <dt>Leader</dt>
-        <dd>{preview.leader}</dd>
+        <dd>
+          {row.managerName && preview.leader === `buddy:${row.managerId}`
+            ? row.managerName
+            : preview.leader}
+        </dd>
       </dl>
       <section aria-label="First steps">
         {preview.firstWave.length ? (

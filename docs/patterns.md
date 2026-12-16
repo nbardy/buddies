@@ -153,7 +153,10 @@ expedition host is JavaScript, `bin/expedition.mjs`, so TS is its source); `Memo
 receipts, in flight); the Builder tool-result and transcript parsers in `buddy.ts` (they read old
 transcripts, not a route); `clippedFrom` on a Threads card's post (`ClippedPost` in the client's `types.ts`),
 which `buddies_mentions.rs` adds to the serialized `Post`; the small mutation envelopes in
-`BuddyMutationResults` (`conversationId`, `post`, `ok`, `refines`), written with `json!`; `dependencies.ts` and `mobile-access.ts` (not Buddy routes).
+`BuddyMutationResults` (`conversationId`, `post`, `ok`, `refines`), written with `json!`; `dependencies.ts` and `mobile-access.ts` (not Buddy routes);
+the turn attempt a `patch` carries (`turn-attempt.ts`), the provider catalog (`provider-catalog.ts`), a
+conversation's config state (`conversation-config.ts`) and the transcript parts (`content-schema.ts`), all written
+with `json!`/`Value`; and every request body (`buddy-api.ts`, the client's own writes).
 
 ## one-definition
 **Smell:** the same helper, regex or constant pasted inline in many files.

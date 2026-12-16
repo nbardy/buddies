@@ -167,7 +167,8 @@ and compressed". There is one model-curated half.
 content as the newest entries; no `baseRevision` (an append cannot conflict) and the idempotency
 key makes a replay append once. An entry is a top-level bullet with its nested lines, or a
 paragraph; a heading travels with the entry below it, and a fenced code block stays whole inside the
-entry that opened it; a fence left open is closed at the end of its own entry (`docs.rs` `entries`). In the same transaction
+entry that opened it; a fence left open is closed at the end of its own entry (`docs.rs` `entries`).
+A block over 2,000 characters is therefore refused whole (`doc_too_large`): it belongs in agent_notes. In the same transaction
 the crate evicts whole entries from the oldest end until the doc fits 2,000 characters, so the
 newest entries win when two disagree (the tool description and the briefing each say both facts in
 one sentence). One entry longer than the cap is refused as `doc_too_large`. The owner's Memory tab
