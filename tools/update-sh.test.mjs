@@ -31,7 +31,15 @@ function fixture(t) {
     GIT_COMMITTER_NAME: 't',
     GIT_COMMITTER_EMAIL: 't@t',
     BUDDIES_UPDATE_NO_NOTIFY: '1',
+    PATH: `${path.join(root, 'bin')}:${process.env.PATH}`,
   };
+  // Never the real ones: the updater would restart this machine's live service.
+  const fake = (name, body) => {
+    mkdirSync(path.join(root, 'bin'), { recursive: true });
+    writeFileSync(path.join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  };
+  fake('launchctl', 'exit 1');
+  fake('pnpm', 'exit 1');
   const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' });
   const origin = path.join(root, 'origin.git');
   const work = path.join(root, 'work');
@@ -63,7 +71,7 @@ function fixture(t) {
     return readFileSync(path.join(env.HOME, 'Library/Logs/buddies/update.log'), 'utf8');
   };
   const blockedFile = path.join(env.HOME, 'Library/Logs/buddies/update-blocked.txt');
-  return { origin, live, put, release, run, git, blockedFile, home: env.HOME };
+  return { fake, origin, live, put, release, run, git, blockedFile, home: env.HOME };
 }
 
 test('an edited generated file does not block the update; the edit is kept aside', (t) => {
@@ -146,4 +154,17 @@ test('a failed fetch is quiet for a day, then reports the updater as blocked', (
   utimesSync(path.join(f.home, 'Library/Logs/buddies/update-fetched'), longAgo, longAgo);
   f.run();
   assert.match(readFileSync(f.blockedFile, 'utf8'), /fetch origin main has failed/);
+});
+
+// Dependencies half applied: the code moved, the install failed, and the next run (nothing to merge)
+// used to clear the report.
+test('a failed install is reported and retried until it succeeds', (t) => {
+  const f = fixture(t);
+  f.release('package.json', '{}\n');
+  assert.match(f.run(), /updated [\s\S]*BLOCKED: .*pnpm install failed/);
+  f.run();
+  assert.match(readFileSync(f.blockedFile, 'utf8'), /pnpm install failed/);
+  f.fake('pnpm', 'exit 0');
+  assert.match(f.run(), /dependencies installed/);
+  assert.equal(existsSync(f.blockedFile), false);
 });

@@ -23,7 +23,8 @@ Two user LaunchAgents (user, not root: turns need the login keychain), pointing 
   turns survive that through execution adoption.
 
 When an update cannot proceed (off `main`, unpushed commits on `main`, uncommitted or untracked files
-the update changes, a day of failed fetches) the updater writes
+the update changes, a day of failed fetches), or cannot finish (a failed `pnpm install`, uncommitted edits in the
+submodule; both are tried again every run), the updater writes
 `~/Library/Logs/buddies/update-blocked.txt`, posts a macOS notification once per distinct reason, and
 `install.sh status` prints it first; the file is removed when updates resume. Generated files
 (`shared/src/generated/*`, `crates/Cargo.lock`) never block on their own: the updater keeps the edited

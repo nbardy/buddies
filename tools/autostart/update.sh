@@ -14,6 +14,7 @@ say() { echo "$(date -u +%FT%TZ) $*"; }
 SERVICE="gui/$(id -u)/sh.buddies.service"
 BLOCKED="$LOGS/update-blocked.txt" # present exactly while updates are stuck; install.sh status shows it
 FETCHED="$LOGS/update-fetched"     # touched by every successful fetch
+PENDING="$LOGS/update-pending"     # updated paths whose follow-up step (install, submodule) has not succeeded
 # A TRACKED file a build or generator rewrites is the updater's to refresh, never a blocker:
 # crates/unleashd-buddies/index.d.ts (since deleted) blocked 31 runs to 2026-12-15. Cargo.lock is
 # here because the dev server's `cargo build` is not --locked. Anything else is somebody's work and
@@ -49,13 +50,13 @@ fi
 touch "$FETCHED"
 old="$(git rev-parse HEAD)"
 new="$(git rev-parse origin/main)"
-[ "$old" = "$new" ] && { unblocked; exit 0; }
+[ "$old" = "$new" ] && [ ! -f "$PENDING" ] && { unblocked; exit 0; }
 if ! git merge-base --is-ancestor "$old" "$new"; then
   ahead="$(git rev-list --count "$new..$old")"
   blocked "local main has $ahead commit(s) not on origin/main; rebase, verify and push them"
   exit 0
 fi
-if ! refusal="$(git merge --ff-only --quiet "$new" 2>&1)"; then
+if [ "$old" != "$new" ] && ! refusal="$(git merge --ff-only --quiet "$new" 2>&1)"; then
   # Which uncommitted files (edited, staged or untracked) does the update touch?
   clash="$(comm -12 <(git diff --name-only --no-renames "$old" "$new" | sort) \
     <({ git diff --name-only --no-renames HEAD; git ls-files --others --exclude-standard; } | sort -u))"
@@ -79,25 +80,46 @@ if ! refusal="$(git merge --ff-only --quiet "$new" 2>&1)"; then
     exit 0
   fi
 fi
-unblocked
-changed="$(git diff --name-only "$old" "$new")"
-say "updated ${old:0:7} -> ${new:0:7} ($(git rev-list --count "$old..$new") commits)"
+# Fix-guard (2026-12-16 audit): a failed `pnpm install` or a submodule left behind was one log line, and
+# the next run (nothing new to merge) cleared the report: new code ran on old dependencies, unseen.
+# What failed is kept in PENDING, tried again every run and reported until it succeeds.
+# Guard: tools/update-sh.test.mjs "a failed install is reported and retried until it succeeds".
+changed="$({ git diff --name-only "$old" "$new"; cat "$PENDING" 2>/dev/null; } | sort -u)"
+pending="" why=""
+# Written before the steps, so a run killed inside one is also picked up again.
+grep -E '^vendor/agent-cli-tool$|(^|/)(pnpm-lock\.yaml|package\.json)$' <<<"$changed" >"$PENDING"
+[ "$old" = "$new" ] || say "updated ${old:0:7} -> ${new:0:7} ($(git rev-list --count "$old..$new") commits)"
 
 # TypeScript and client changes need nothing: the dev runtime's watchers reload them.
 restart=0
 if grep -qx 'vendor/agent-cli-tool' <<<"$changed"; then
   if [ -z "$(git -C vendor/agent-cli-tool status --porcelain)" ]; then
-    git submodule update --init vendor/agent-cli-tool && say "submodule vendor/agent-cli-tool updated"
-    restart=1
+    if git submodule update --init vendor/agent-cli-tool; then
+      say "submodule vendor/agent-cli-tool updated"
+      restart=1
+    else
+      pending="vendor/agent-cli-tool" why="git submodule update failed for vendor/agent-cli-tool; see update.log"
+    fi
   else
-    say "submodule pointer moved, but vendor/agent-cli-tool has uncommitted edits; left as is"
+    pending="vendor/agent-cli-tool" why="vendor/agent-cli-tool has uncommitted edits, so its update was not checked out; commit or revert them"
   fi
 fi
 if grep -qE '(^|/)(pnpm-lock\.yaml|package\.json)$' <<<"$changed"; then
   . "$ROOT/tools/autostart/login-path.sh"
   buddies_login_path >/dev/null
-  if pnpm install --frozen-lockfile; then say "dependencies installed"; else say "pnpm install failed"; fi
-  restart=1
+  if pnpm install --frozen-lockfile; then
+    say "dependencies installed"
+    restart=1
+  else
+    pending="$pending${pending:+$'\n'}pnpm-lock.yaml" why="$why${why:+; }the code was updated but pnpm install failed; see update.log"
+  fi
+fi
+if [ -n "$pending" ]; then
+  printf '%s\n' "$pending" >"$PENDING"
+  blocked "$why"
+else
+  rm -f "$PENDING"
+  unblocked
 fi
 # The Rust server is rebuilt by `pnpm dev` at start, and the dev tools are this process's own code.
 grep -qE '^(crates/|tools/dev-|tools/lib/|tools/watch-|tools/client-build|client/vite\.config)' <<<"$changed" && restart=1
