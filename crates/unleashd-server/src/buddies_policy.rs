@@ -205,7 +205,7 @@ pub fn request_ask(post: &Post) -> String {
     )
 }
 
-fn worker_return_address(post: &Post) -> String {
+pub(crate) fn worker_return_address(post: &Post) -> String {
     let states = post.worker_statuses.as_deref().unwrap_or(&[]);
     let pending = states.iter().filter(|s| matches!(s, RunStatus::Running | RunStatus::Queued | RunStatus::CancelRequested)).count();
     match (&post.return_channel_id, &post.return_thread_id) {
@@ -257,22 +257,7 @@ pub fn chat_content(body: &str) -> Result<String, String> {
 
 // ---- endings -----------------------------------------------------------------------------------
 
-/// The Buddies a body @mentions, by id, in order (shared/src/body-references.ts `mentionedIds`):
-/// `[@Name](buddy:<id>)` outside code spans and fences.
-pub fn mentioned_ids(body: &str) -> Vec<String> {
-    static SPAN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)|\[([^\]]*)\]\(([^)]*)\)").expect("span regex"));
-    static BUDDY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^buddy:([A-Za-z0-9_-]+)$").expect("scheme regex"));
-    let mut ids: Vec<String> = Vec::new();
-    for span in SPAN.captures_iter(body) {
-        let (Some(label), Some(dest)) = (span.get(2), span.get(3)) else { continue };
-        let Some(id) = BUDDY.captures(dest.as_str()).map(|c| c[1].to_string()) else { continue };
-        if label.as_str().len() > 1 && label.as_str().starts_with('@') && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
+pub use crate::buddies_mentions::mentioned_ids;
 
 /// Design D10: a delivery triggered by the owner's @mention, or the owner's DM post, must end with
 /// a post, else it fails visibly (`reply_failed`). Any other delivery may end silently.

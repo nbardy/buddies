@@ -10,33 +10,21 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
-use unleashd_buddies::types::{Actor, BuddyStatus, Channel, ChannelKind, FollowedThread, FollowedThreads, Post, PostKind, ThreadTail};
+use unleashd_buddies::types::{Actor, BuddyStatus, Channel, ChannelKind, FollowedThreads, Post, PostKind};
 use unleashd_buddies::{CoreError, Store};
+pub use unleashd_ingest::text::utf16_len;
+use unleashd_ingest::text::utf16_prefix;
 
 pub const REQUEST_PREVIEW_CHARS: usize = 600;
 pub const CHANNEL_MEDIA_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 // ---- previews --------------------------------------------------------------------------------
 
-pub fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
 /// The first `REQUEST_PREVIEW_CHARS` UTF-16 units plus `…`; a surrogate pair at the cut is dropped
 /// whole (the TS route stripped a lone trailing high surrogate).
 pub fn preview_body(body: &str) -> String {
-    if utf16_len(body) <= REQUEST_PREVIEW_CHARS {
-        return body.to_string();
-    }
-    let (mut units, mut end) = (0, 0);
-    for (at, ch) in body.char_indices() {
-        units += ch.len_utf16();
-        if units > REQUEST_PREVIEW_CHARS {
-            break;
-        }
-        end = at + ch.len_utf8();
-    }
-    format!("{}…", &body[..end])
+    let prefix = utf16_prefix(body, REQUEST_PREVIEW_CHARS);
+    if prefix.len() == body.len() { body.to_string() } else { format!("{prefix}…") }
 }
 
 pub fn post_preview(mut post: Post) -> Post {
@@ -44,18 +32,9 @@ pub fn post_preview(mut post: Post) -> Post {
     post
 }
 
-/// Every post body of the Threads cards clipped (fix-guard: they sent whole bodies, 144 KB a page).
-pub fn clip_followed_threads(followed: FollowedThreads) -> FollowedThreads {
-    let clip = |tail: ThreadTail| match tail {
-        ThreadTail::Unread { hidden, posts } => ThreadTail::Unread { hidden, posts: posts.into_iter().map(post_preview).collect() },
-        ThreadTail::CaughtUp { hidden, posts } => ThreadTail::CaughtUp { hidden, posts: posts.into_iter().map(post_preview).collect() },
-    };
-    let threads = followed.threads.into_iter().map(|t| FollowedThread { root: post_preview(t.root), tail: clip(t.tail), ..t }).collect();
-    FollowedThreads { threads, ..followed }
-}
-
-/// `clip_followed_threads` as the wire sends it: a clipped post also carries `clippedFrom` (its
-/// full length), which the client's "Show full message" reads. `Post` has no such field.
+/// Followed threads with every post body clipped for the wire: a clipped post also carries
+/// `clippedFrom` (its full UTF-16 length), which the client's "Show full message" reads.
+/// `Post` has no such field.
 pub fn followed_threads_json(followed: &FollowedThreads) -> serde_json::Result<Value> {
     let mut value = serde_json::to_value(followed)?;
     for thread in value["threads"].as_array_mut().into_iter().flatten() {

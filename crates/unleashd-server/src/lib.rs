@@ -79,7 +79,7 @@ pub async fn init_state(config: ServerConfig) -> ApiResult<AppState> {
 
     // Boot phase `error_journal_fold`: the journal's files are folded off the boot path, and server
     // errors (`tracing::error!`) feed it from here on.
-    let error_journal = Arc::new(Mutex::new(ErrorJournal::open_lazy(&config.data_dir.join("observability"), http_core::server_boot_id())));
+    let error_journal = Arc::new(Mutex::new(ErrorJournal::open_lazy(&config.data_dir.join("observability"), crate::turns::boot_id())));
     {
         let config = config.clone();
         error_journal::fold_in_background(error_journal.clone(), move |elapsed, groups| {
@@ -160,7 +160,7 @@ fn boot_phase(config: &ServerConfig, phase: &str, elapsed: std::time::Duration, 
         "source": "backend",
         "phase": phase,
         "ms": (elapsed.as_secs_f64() * 10_000.0).round() / 10.0,
-        "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "at": turns::now_iso(),
     });
     if let (Some(line), serde_json::Value::Object(extra)) = (line.as_object_mut(), extra) {
         line.extend(extra);
@@ -244,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn boot_imports_the_node_era_records() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
+        let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         {
             let mut legacy = Records::open(&data.join("conversation-records.sqlite")).unwrap();
@@ -268,24 +268,9 @@ mod tests {
                 .unwrap();
             legacy.set_done("legacy-done", true, 1_790_000_000_001).unwrap();
         }
-        let config = ServerConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            buddies_db: buddies.join("buddies-v3.sqlite"),
-            records_db: data.join("records-v1.sqlite"),
-            ingest_db: data.join("ingest-v1.sqlite"),
-            attempts_db: data.join("attempts-v1.sqlite"),
-            uploads_dir: data.join("uploads"),
-            executions_dir: data.join("executions"),
-            client_dist: None,
-            default_cwd: dir.path().to_path_buf(),
-            checkout_root: None,
-            execution_enabled: false,
-            execution_disabled_reason: Some("test".into()),
-            data_dir: data.clone(),
-            buddies_home: buddies,
-        };
-        let state = init_state(config).await.expect("state");
+        let state = crate::test_support::state_in(&dir).await;
+        // Fix-guard: error journal and turns must share one process boot id (was split-brain).
+        assert_eq!(state.error_journal.lock().unwrap().boot_id(), turns::boot_id());
         let summaries = state.records.lock().unwrap().list_summaries().unwrap();
         let record = summaries.iter().find(|s| s.conversation_id == "legacy-done").expect("imported");
         assert!(record.done && record.kind == ConversationKind::Builder);

@@ -16,9 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tower::Service;
 use tower_http::services::{ServeDir, ServeFile};
 use unleashd_ingest::model::{Cwd, Provider, UsageGroup, UsageGroupBy, UsageKey, UsageQuery};
@@ -28,10 +27,8 @@ use unleashd_ingest::store::Reader as IngestReader;
 const UPLOAD_MAX_BYTES: usize = 50 * 1024 * 1024;
 const UPLOAD_MAX_FILES: usize = 20;
 const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, immutable";
+const ICON_CACHE: &str = "public, max-age=86400";
 const REVALIDATE_CACHE: &str = "no-cache";
-/// Only these types preview inline; every other uploaded file downloads, so HTML/SVG never runs
-/// with the app's origin (channel-media.ts).
-const MEDIA_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mov"];
 /// Harness name → binary, as agent-cli's registry names them (gemini is Antigravity's `agy`).
 const HARNESSES: [(&str, &str); 7] = [
     ("claude", "claude"),
@@ -391,9 +388,9 @@ async fn serve_file(state: &AppState, raw: &str, preview: bool, req: Request) ->
     if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
         return error_json(StatusCode::NOT_FOUND, "File not found");
     }
-    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let pdf_preview = preview && extension == "pdf";
-    let download = path.starts_with(&state.config.uploads_dir) && !MEDIA_EXTENSIONS.contains(&extension.as_str()) && !pdf_preview;
+    let pdf_preview = preview && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    // Only preview types render inline; other uploads download so HTML/SVG never runs with the app's origin.
+    let download = path.starts_with(&state.config.uploads_dir) && !crate::buddies_mentions::is_preview_file(path) && !pdf_preview;
     // ServeFile streams, answers Range requests (<video> seeks) and guesses the MIME type.
     let mut response = match ServeFile::new(path).call(req).await {
         Ok(response) => response.map(Body::new),
@@ -436,51 +433,45 @@ fn upload_dir(root: &Path, conversation_id: &str) -> ApiResult<PathBuf> {
 
 /// `{ files: [{ originalName, absolutePath, mimeType, size }] }` (usePendingAttachments.ts). The
 /// client appends `conversationId` before the files, so each file streams straight to disk.
-async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> ApiResult<Json<Value>> {
+async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> ApiResult<Json<crate::buddies_routes::BuddyMediaResult>> {
     let bad = |e: axum::extract::multipart::MultipartError| ApiError::bad_request(e.to_string());
     let mut dir: Option<PathBuf> = None;
     let mut saved = Vec::new();
-    while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "conversationId" {
-            let id = field.text().await.map_err(bad)?;
-            dir = Some(upload_dir(&state.config.uploads_dir, id.trim())?);
-            continue;
+    let mut files = Vec::new();
+    let result: ApiResult<()> = async {
+        while let Some(mut field) = multipart.next_field().await.map_err(bad)? {
+            let name = field.name().unwrap_or_default().to_string();
+            if name == "conversationId" {
+                let id = field.text().await.map_err(bad)?;
+                dir = Some(upload_dir(&state.config.uploads_dir, id.trim())?);
+                continue;
+            }
+            if name != "files" {
+                continue;
+            }
+            let Some(dir) = dir.as_ref() else {
+                return Err(ApiError::bad_request("conversationId is required"));
+            };
+            if files.len() >= UPLOAD_MAX_FILES {
+                return Err(ApiError::bad_request(format!("At most {UPLOAD_MAX_FILES} files per upload")));
+            }
+            tokio::fs::create_dir_all(dir).await?;
+            files.push(crate::buddies_routes::save_multipart_file(&mut field, dir, None, &mut saved).await?);
         }
-        if name != "files" {
-            continue;
-        }
-        let Some(dir) = dir.as_ref() else {
-            return Err(ApiError::bad_request("conversationId is required"));
-        };
-        if saved.len() >= UPLOAD_MAX_FILES {
-            return Err(ApiError::bad_request(format!("At most {UPLOAD_MAX_FILES} files per upload")));
-        }
-        let original = field.file_name().unwrap_or("file").to_string();
-        let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
-        let sanitized: String =
-            original.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-        tokio::fs::create_dir_all(dir).await?;
-        let target = dir.join(format!("{}_{sanitized}", chrono::Utc::now().timestamp_millis()));
-        let mut file = tokio::fs::File::create(&target).await?;
-        let mut size: u64 = 0;
-        while let Some(chunk) = field.chunk().await.map_err(bad)? {
-            size += chunk.len() as u64;
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        saved.push(json!({
-            "originalName": original,
-            "absolutePath": target.display().to_string(),
-            "mimeType": mime,
-            "size": size,
-        }));
+        Ok(())
     }
-    if saved.is_empty() {
+    .await;
+    if result.is_err() {
+        for path in &saved {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        result?;
+    }
+    if files.is_empty() {
         return Err(ApiError::bad_request("No files provided"));
     }
-    tracing::info!(count = saved.len(), "[upload] files saved");
-    Ok(Json(json!({ "files": saved })))
+    tracing::info!(count = files.len(), "[upload] files saved");
+    Ok(Json(crate::buddies_routes::BuddyMediaResult { files }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -774,11 +765,6 @@ async fn usage(State(state): State<AppState>, Query(params): Query<UsageParams>)
 // Error diagnostics
 // ---------------------------------------------------------------------------------------------
 
-pub(crate) fn server_boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
-}
-
 #[derive(Deserialize)]
 struct ErrorsQuery {
     status: Option<String>,
@@ -886,6 +872,12 @@ const BUILDING_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><meta name="
 <body style="font:16px system-ui;margin:3rem 1rem;color:#333"><h1 style="font-size:1.2rem">Client building</h1>
 <p>The app is still being built. Reload in a few seconds; this page retries on its own.</p>"#;
 
+fn ensure_vary_encoding(headers: &mut axum::http::HeaderMap) {
+    if headers.contains_key(header::CONTENT_ENCODING) && !headers.contains_key(header::VARY) {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
 /// Missing API routes answer JSON 404, never the SPA's index.html. Hashed `assets/*` are
 /// immutable; everything else revalidates, or a deploy leaves phones on chunks that no longer
 /// exist. A missing hashed chunk is a clean 404 (index.html there fails with a MIME error).
@@ -897,6 +889,9 @@ async fn static_client(dist: Option<PathBuf>, req: Request) -> Response {
     let Some(dist) = dist else { return StatusCode::NOT_FOUND.into_response() };
     let method = req.method().clone();
     let is_asset = path.starts_with("/assets/");
+    let is_icon = path == "/vite.svg" || path.strip_prefix("/icon-").and_then(|s| s.strip_suffix(".png")).is_some_and(|s| !s.contains('/'));
+    let fallback_headers =
+        [header::ACCEPT_ENCODING, header::IF_MODIFIED_SINCE].map(|name| (name.clone(), req.headers().get(&name).cloned()));
     // Perf (2026-12-14): `client/dist` ships `.br`/`.gz` beside each text asset (tools/precompress-dist.mjs),
     // so a launch costs no per-request compression and brotli is ~15% smaller than gzip. Without
     // them (a dev build) ServeDir serves the plain file and CompressionLayer gzips it as before.
@@ -905,8 +900,17 @@ async fn static_client(dist: Option<PathBuf>, req: Request) -> Response {
         Err(never) => match never {},
     };
     if response.status() != StatusCode::NOT_FOUND {
-        let cache = if is_asset { HASHED_ASSET_CACHE } else { REVALIDATE_CACHE };
-        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+            let cache = if is_asset {
+                HASHED_ASSET_CACHE
+            } else if is_icon {
+                ICON_CACHE
+            } else {
+                REVALIDATE_CACHE
+            };
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        }
+        ensure_vary_encoding(response.headers_mut());
         return response;
     }
     if is_asset {
@@ -919,11 +923,19 @@ async fn static_client(dist: Option<PathBuf>, req: Request) -> Response {
     }
     let mut index_request = Request::new(Body::empty());
     *index_request.method_mut() = method;
-    let mut response = match ServeFile::new(&index).call(index_request).await {
+    for (name, value) in fallback_headers {
+        if let Some(value) = value {
+            index_request.headers_mut().insert(name, value);
+        }
+    }
+    let mut response = match ServeFile::new(&index).precompressed_br().precompressed_gzip().call(index_request).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
     };
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(REVALIDATE_CACHE));
+    if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(REVALIDATE_CACHE));
+    }
+    ensure_vary_encoding(response.headers_mut());
     response
 }
 
@@ -963,6 +975,38 @@ mod tests {
         assert_eq!(get("gzip, br").await, (Some("br".into()), b"brotli-bytes".to_vec()));
         assert_eq!(get("gzip").await, (Some("gzip".into()), b"gzip-bytes".to_vec()));
         assert_eq!(get("identity").await, (None, b"plain".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_preserves_encoding_and_revalidation_and_icons_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"<html>plain</html>").unwrap();
+        std::fs::write(dir.path().join("index.html.br"), b"index-br").unwrap();
+        std::fs::write(dir.path().join("index.html.gz"), b"index-gz").unwrap();
+        std::fs::write(dir.path().join("icon-192.png"), b"png").unwrap();
+        std::fs::write(dir.path().join("vite.svg"), b"svg").unwrap();
+        std::fs::write(dir.path().join("manifest.webmanifest"), b"{}").unwrap();
+        let dist = dir.path().to_path_buf();
+
+        let req = Request::builder().uri("/chats").header(header::ACCEPT_ENCODING, "gzip, br").body(Body::empty()).unwrap();
+        let res = static_client(Some(dist.clone()), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("br"));
+        assert_eq!(res.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(REVALIDATE_CACHE));
+        let last_modified = res.headers().get(header::LAST_MODIFIED).cloned().expect("Last-Modified header");
+        assert_eq!(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().as_ref(), b"index-br");
+
+        let reval =
+            Request::builder().uri("/chats").header(header::ACCEPT_ENCODING, "gzip, br").header(header::IF_MODIFIED_SINCE, last_modified);
+        let res = static_client(Some(dist.clone()), reval.body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+
+        for (uri, expected) in [("/icon-192.png", ICON_CACHE), ("/vite.svg", ICON_CACHE), ("/manifest.webmanifest", REVALIDATE_CACHE)] {
+            let res = static_client(Some(dist.clone()), Request::builder().uri(uri).body(Body::empty()).unwrap()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert_eq!(res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(expected), "{uri}");
+        }
     }
 
     #[test]

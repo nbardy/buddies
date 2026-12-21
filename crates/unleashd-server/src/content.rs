@@ -12,9 +12,11 @@
 use regex::Regex;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::ops::ControlFlow;
 use std::sync::LazyLock;
 use unleashd_ingest::model::{Message, Provider, Role};
+use unleashd_ingest::text::truthy;
 
 /// A string zod's `.min(1)` accepts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -182,121 +184,93 @@ fn parse<T: for<'de> Deserialize<'de>>(value: &Value) -> Option<T> {
     T::deserialize(value).ok()
 }
 
-/// JavaScript truthiness of an object field (`record.isError || …`).
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
-    }
+const RECEIPT_KEYS: &[&str] = &["structuredContent", "content", "text", "result", "data"];
+
+fn failed_result(record: &Map<String, Value>) -> bool {
+    ["isError", "is_error", "error"].iter().any(|key| truthy(record.get(*key)))
 }
 
-fn failed_result(record: &serde_json::Map<String, Value>) -> bool {
-    ["isError", "is_error", "error"].iter().any(|key| truthy(record.get(*key)))
+fn walk_envelopes(
+    value: &Value,
+    depth: u32,
+    max_depth: u32,
+    skip_preview: bool,
+    keys: &[&str],
+    on_object: &mut impl FnMut(&Map<String, Value>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if depth > max_depth {
+        return ControlFlow::Continue(());
+    }
+    match value {
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                return walk_envelopes(&parsed, depth + 1, max_depth, skip_preview, keys, on_object);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_envelopes(item, depth + 1, max_depth, skip_preview, keys, on_object)?;
+            }
+        }
+        Value::Object(record) => {
+            if failed_result(record) || (skip_preview && truthy(record.get("preview"))) {
+                return ControlFlow::Continue(());
+            }
+            on_object(record)?;
+            for key in keys {
+                if let Some(nested) = record.get(*key) {
+                    walk_envelopes(nested, depth + 1, max_depth, skip_preview, keys, on_object)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    ControlFlow::Continue(())
 }
 
 /// `parseBuddyWorkerToolResult`: every launch receipt in a tool result, by request id.
 fn worker_threads(output: &Value) -> Vec<BuddyWorkerThread> {
-    fn visit(value: &Value, depth: u32, threads: &mut Vec<BuddyWorkerThread>) {
-        if depth > 10 {
-            return;
-        }
-        match value {
-            Value::String(text) => {
-                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                    visit(&parsed, depth + 1, threads);
-                }
+    let mut threads: Vec<BuddyWorkerThread> = Vec::new();
+    let _ = walk_envelopes(output, 0, 10, true, RECEIPT_KEYS, &mut |record| {
+        if let Some(thread) = record.get("buddyWorkerThread").and_then(parse::<BuddyWorkerThread>) {
+            // A Map keyed by request id: a repeat replaces the value in place.
+            match threads.iter_mut().find(|t| t.request_id == thread.request_id) {
+                Some(slot) => *slot = thread,
+                None => threads.push(thread),
             }
-            Value::Array(items) => items.iter().for_each(|item| visit(item, depth + 1, threads)),
-            Value::Object(record) => {
-                if failed_result(record) || truthy(record.get("preview")) {
-                    return;
-                }
-                if let Some(thread) = record.get("buddyWorkerThread").and_then(parse::<BuddyWorkerThread>) {
-                    // A Map keyed by request id: a repeat replaces the value in place.
-                    match threads.iter_mut().find(|t| t.request_id == thread.request_id) {
-                        Some(slot) => *slot = thread,
-                        None => threads.push(thread),
-                    }
-                }
-                for key in ["structuredContent", "content", "text", "result", "data"] {
-                    if let Some(nested) = record.get(key) {
-                        visit(nested, depth + 1, threads);
-                    }
-                }
-            }
-            _ => {}
         }
-    }
-    let mut threads = Vec::new();
-    visit(output, 0, &mut threads);
+        ControlFlow::Continue(())
+    });
     threads
 }
 
 /// The ids of the expeditions a tool result proposed (`{buddyExpedition: {id}}`, the `expedition`
 /// tool's receipt): the owner's chip in the Buddy's transcript, the way a launch is a worker card.
 fn expedition_ids(output: &Value) -> Vec<String> {
-    fn visit(value: &Value, depth: u32, ids: &mut Vec<String>) {
-        if depth > 10 {
-            return;
+    let mut ids: Vec<String> = Vec::new();
+    let _ = walk_envelopes(output, 0, 10, true, RECEIPT_KEYS, &mut |record| {
+        if let Some(id) = record.get("buddyExpedition").and_then(|e| e["id"].as_str()).filter(|id| !id.is_empty())
+            && !ids.iter().any(|seen| seen == id)
+        {
+            ids.push(id.to_string());
         }
-        match value {
-            Value::String(text) => {
-                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                    visit(&parsed, depth + 1, ids);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|item| visit(item, depth + 1, ids)),
-            Value::Object(record) => {
-                if failed_result(record) || truthy(record.get("preview")) {
-                    return;
-                }
-                if let Some(id) = record.get("buddyExpedition").and_then(|e| e["id"].as_str()).filter(|id| !id.is_empty()) {
-                    if !ids.iter().any(|seen| seen == id) {
-                        ids.push(id.to_string());
-                    }
-                }
-                for key in ["structuredContent", "content", "text", "result", "data"] {
-                    if let Some(nested) = record.get(key) {
-                        visit(nested, depth + 1, ids);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut ids = Vec::new();
-    visit(output, 0, &mut ids);
+        ControlFlow::Continue(())
+    });
     ids
 }
 
 /// `parseBuddyBuilderToolResult`: unwrap provider/MCP envelopes; a failed tool is never a card.
-fn builder_event(value: &Value, depth: u32) -> Option<BuddyBuilderEvent> {
-    if depth > 6 {
-        return None;
-    }
-    match value {
-        Value::String(text) => builder_event(&serde_json::from_str(text).ok()?, depth + 1),
-        Value::Array(items) => items.iter().find_map(|item| builder_event(item, depth + 1)),
-        Value::Object(record) => {
-            if failed_result(record) {
-                return None;
-            }
-            if let Some(event) = record.get("buddyBuilderEvent") {
-                return parse(event);
-            }
+fn builder_event(value: &Value) -> Option<BuddyBuilderEvent> {
+    let mut found = None;
+    let _ = walk_envelopes(value, 0, 6, false, &["structuredContent", "content", "text", "result"], &mut |record| {
+        found = match record.get("buddyBuilderEvent") {
+            Some(event) => parse(event),
             // Creation results from older Builder transcripts already contain this projection.
-            if let Some(result) = parse::<BuddyBuilderResult>(value) {
-                return Some(BuddyBuilderEvent::Created { result });
-            }
-            ["structuredContent", "content", "text", "result"]
-                .iter()
-                .find_map(|key| record.get(*key).and_then(|nested| builder_event(nested, depth + 1)))
-        }
-        _ => None,
-    }
+            None => parse::<BuddyBuilderResult>(&Value::Object(record.clone())).map(|result| BuddyBuilderEvent::Created { result }),
+        };
+        if found.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    found
 }
 
 /// `receiptParts`: the cards a Buddy tool result carries (a stored `raw_result` part).
@@ -309,7 +283,7 @@ fn receipt_parts(output: &Value) -> Vec<Value> {
     if !expeditions.is_empty() {
         return expeditions.into_iter().map(|id| json!({ "t": "expedition", "id": id })).collect();
     }
-    builder_event(output, 0).map(|event| json!({ "t": "buddy_builder_result", "event": event })).into_iter().collect()
+    builder_event(output).map(|event| json!({ "t": "buddy_builder_result", "event": event })).into_iter().collect()
 }
 
 /// `toolContentPart` with the AskUserQuestion classification of the live runner and of

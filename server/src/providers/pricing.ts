@@ -1,17 +1,13 @@
 import type { UnifiedAgentEvent } from '@nbardy/agent-cli';
 import type { Provider as ProviderName } from '@unleashd/shared';
 
-// What provider-counted tokens cost, in one place: the usage panel (http/usage-routes.ts) and an
-// expedition call's charge (expedition/call.ts) both read it.
+// What provider-counted tokens cost, in one place: an expedition call's charge
+// (expedition/call.ts).
 //
-// Two different questions, two functions:
-// - `estimateUsd`: the usage panel's ESTIMATE, one approximate row per provider. Unchanged from
-//   what /api/usage always showed (every Claude model at the Sonnet-class rate, so Opus and Fable
-//   are under-counted there). It answers "roughly how much", never a budget.
-// - `priceUsd`: a PRICE an expedition budget may trust. A provider-recorded cost (OpenCode), or a
-//   model whose list rates are known. Anything else is `unpriced`, said as such, and the caller
-//   reports the call `unreported` (the kernel then charges its whole reservation, D5). Never a
-//   provider-wide guess: an Opus call charged at a Sonnet rate would let a budget overrun.
+// `priceUsd` returns a price an expedition budget may trust: a provider-recorded cost (OpenCode),
+// or a model whose list rates are known. Anything else is `unpriced`, said as such, and the caller
+// reports the call `unreported` (the kernel then charges its whole reservation, D5). Never a
+// provider-wide guess: an Opus call charged at a Sonnet rate would let a budget overrun.
 //
 // The provider catalog (vendor/agent-cli-tool/catalog.jsonc) carries no prices, so the per-model
 // table is here. Claude rates: Anthropic's first-party list prices (claude-api skill, models table
@@ -59,45 +55,6 @@ const usdOf = (t: Tokens, r: Rates): number =>
     (t.cacheWrite - t.cacheWrite1H) * r.cacheWrite5m +
     t.cacheWrite1H * r.cacheWrite1h) /
   1_000_000;
-
-// ---- the panel's estimate ----
-
-// Approximate list prices per 1M tokens (early 2026), one cache-write rate whatever the tier: an
-// estimate, unchanged since /api/usage first showed it. OpenAI bills cached input at a tenth of the
-// input rate. Gemini/Cursor/Muse record no usage; they carry the OpenAI-like row.
-type EstimateRates = {
-  readonly input: number;
-  readonly output: number;
-  readonly cacheRead: number;
-  readonly cacheWrite: number;
-};
-const OPENAI_LIKE: EstimateRates = { input: 2.5, output: 10, cacheRead: 0.25, cacheWrite: 0 };
-const PROVIDER_ESTIMATE: Record<ProviderName, EstimateRates> = {
-  claude: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-  codex: OPENAI_LIKE,
-  opencode: OPENAI_LIKE,
-  gemini: OPENAI_LIKE,
-  cursor: OPENAI_LIKE,
-  muse: OPENAI_LIKE,
-  pi: OPENAI_LIKE,
-};
-
-/** The usage panel's number: a provider-recorded cost wins over the estimate (`reportedCostUsd`
- * is 0 when none was recorded). */
-export function estimateUsd(
-  provider: ProviderName,
-  g: Omit<Tokens, 'cacheWrite1H'> & { reportedCostUsd: number }
-): number {
-  if (g.reportedCostUsd > 0) return g.reportedCostUsd;
-  const r = PROVIDER_ESTIMATE[provider];
-  return (
-    (g.input * r.input +
-      g.output * r.output +
-      g.cacheRead * r.cacheRead +
-      g.cacheWrite * r.cacheWrite) /
-    1_000_000
-  );
-}
 
 // ---- a price a budget may trust ----
 

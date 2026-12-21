@@ -35,37 +35,17 @@ export type AuthPolicy =
     }
   | { readonly kind: 'open'; readonly reason: 'explicitly-disabled' };
 
-/** Where the key came from this start, so startup can say when it made one. */
-export type KeyOrigin =
-  | { readonly kind: 'unchanged' }
-  | { readonly kind: 'created'; readonly path: string };
-
 export type PolicyResolution =
-  | { readonly ok: true; readonly policy: AuthPolicy; readonly key: KeyOrigin }
+  | { readonly ok: true; readonly policy: AuthPolicy }
   | { readonly ok: false; readonly error: string };
 
 export interface PolicyInput {
   readonly env: NodeJS.ProcessEnv;
   readonly dataDirectory: string;
-  /** Injected so tests exercise resolution without touching the real disk. */
-  readonly readFile?: (filePath: string) => string;
-  /** Creates a file that must not exist yet; throws EEXIST when it does. */
-  readonly createFile?: (filePath: string, content: string) => void;
 }
 
 export function digestToken(token: string): Buffer {
   return createHash('sha256').update(token, 'utf8').digest();
-}
-
-function defaultReadFile(filePath: string): string {
-  return readFileSync(filePath, 'utf8');
-}
-
-function defaultCreateFile(filePath: string, content: string): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  // wx: `pnpm dev` starts the backend and Vite at once and both resolve the
-  // policy. Exclusive create makes the first writer win; the other reads it.
-  writeFileSync(filePath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
 }
 
 type ConfiguredKey =
@@ -78,7 +58,7 @@ type ConfiguredKey =
  * server spawns agent CLIs as children, and children inherit the environment —
  * a secret in `UNLEASHD_AUTH_TOKEN` is readable by every agent it launches.
  */
-function readConfiguredKey(input: PolicyInput, read: (filePath: string) => string): ConfiguredKey {
+function readConfiguredKey(input: PolicyInput): ConfiguredKey {
   const inline = input.env.UNLEASHD_AUTH_TOKEN?.trim();
   if (inline) return { kind: 'found', token: inline };
 
@@ -86,13 +66,13 @@ function readConfiguredKey(input: PolicyInput, read: (filePath: string) => strin
   if (explicitPath) {
     // An explicitly named file that cannot be read, or is empty, is a
     // configuration error, never an invitation to make up a different key.
-    const token = read(explicitPath).trim();
+    const token = readFileSync(explicitPath, 'utf8').trim();
     if (!token) throw new Error(`${explicitPath} is empty`);
     return { kind: 'found', token };
   }
 
   try {
-    const token = read(conventionalKeyPath(input.dataDirectory)).trim();
+    const token = readFileSync(conventionalKeyPath(input.dataDirectory), 'utf8').trim();
     return token ? { kind: 'found', token } : { kind: 'absent' };
   } catch {
     return { kind: 'absent' };
@@ -103,25 +83,14 @@ function conventionalKeyPath(dataDirectory: string): string {
   return path.join(dataDirectory, 'auth-token');
 }
 
-/** Where the owner's key lives, so Setup can say where to find it. Same precedence as above. */
-export type KeyLocation =
-  | { readonly kind: 'env' }
-  | { readonly kind: 'file'; readonly path: string };
-
-export function keyLocation(env: NodeJS.ProcessEnv, dataDirectory: string): KeyLocation {
-  if (env.UNLEASHD_AUTH_TOKEN?.trim()) return { kind: 'env' };
-  const explicitPath = env.UNLEASHD_AUTH_TOKEN_FILE?.trim();
-  return { kind: 'file', path: explicitPath || conventionalKeyPath(dataDirectory) };
-}
-
-function requiredPolicy(token: string, key: KeyOrigin): PolicyResolution {
+function requiredPolicy(token: string): PolicyResolution {
   if (token.length < MINIMUM_TOKEN_LENGTH) {
     return {
       ok: false,
       error: `Auth token is ${token.length} characters; at least ${MINIMUM_TOKEN_LENGTH} are required. Generate one with: openssl rand -hex 32`,
     };
   }
-  return { ok: true, policy: { kind: 'required', digest: digestToken(token), token }, key };
+  return { ok: true, policy: { kind: 'required', digest: digestToken(token), token } };
 }
 
 /**
@@ -130,12 +99,15 @@ function requiredPolicy(token: string, key: KeyOrigin): PolicyResolution {
  * to open ws://localhost/ws and run agents (browsers allow cross-site
  * WebSockets), and made Setup's first mobile step an `openssl` command.
  */
-function createKey(input: PolicyInput, read: (filePath: string) => string): PolicyResolution {
+function createKey(input: PolicyInput): PolicyResolution {
   const keyPath = conventionalKeyPath(input.dataDirectory);
   const token = randomBytes(32).toString('hex');
   try {
-    (input.createFile ?? defaultCreateFile)(keyPath, `${token}\n`);
-    return requiredPolicy(token, { kind: 'created', path: keyPath });
+    mkdirSync(path.dirname(keyPath), { recursive: true });
+    // wx: `pnpm dev` starts the backend and Vite at once and both resolve the
+    // policy. Exclusive create makes the first writer win; the other reads it.
+    writeFileSync(keyPath, `${token}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    return requiredPolicy(token);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
       return {
@@ -144,15 +116,14 @@ function createKey(input: PolicyInput, read: (filePath: string) => string): Poli
       };
     }
     // The other dev process created it first; use theirs.
-    return requiredPolicy(read(keyPath).trim(), { kind: 'unchanged' });
+    return requiredPolicy(readFileSync(keyPath, 'utf8').trim());
   }
 }
 
 export function resolveAuthPolicy(input: PolicyInput): PolicyResolution {
-  const read = input.readFile ?? defaultReadFile;
   let configured: ConfiguredKey;
   try {
-    configured = readConfiguredKey(input, read);
+    configured = readConfiguredKey(input);
   } catch (error) {
     return {
       ok: false,
@@ -160,15 +131,11 @@ export function resolveAuthPolicy(input: PolicyInput): PolicyResolution {
     };
   }
 
-  if (configured.kind === 'found') return requiredPolicy(configured.token, { kind: 'unchanged' });
+  if (configured.kind === 'found') return requiredPolicy(configured.token);
   if (input.env.UNLEASHD_AUTH_DISABLED === '1') {
-    return {
-      ok: true,
-      policy: { kind: 'open', reason: 'explicitly-disabled' },
-      key: { kind: 'unchanged' },
-    };
+    return { ok: true, policy: { kind: 'open', reason: 'explicitly-disabled' } };
   }
-  return createKey(input, read);
+  return createKey(input);
 }
 
 export function describePolicy(policy: AuthPolicy): string {

@@ -171,7 +171,7 @@ function devAuthPlugin(policy: AuthPolicy, owner: TailnetOwnerWatch) {
           return;
         }
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
-        response.end(loginPageHtml({ notice: { kind: 'none' }, redirectTo: gateRequest.url }));
+        response.end(loginPageHtml(gateRequest.url));
       });
     },
   };

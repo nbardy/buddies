@@ -335,7 +335,7 @@ async fn one(State(s): State<AppState>, Route(id): Route<String>) -> ApiResult<J
 }
 
 /// The copied-store guard: a copy of the live stores never drives agent turns.
-fn execution_allowed(s: &AppState) -> ApiResult<()> {
+pub(crate) fn execution_allowed(s: &AppState) -> ApiResult<()> {
     if s.config.execution_enabled {
         return Ok(());
     }

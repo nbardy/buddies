@@ -13,15 +13,12 @@ import type { TailnetOwner } from './tailnet-owner';
  * See docs/auth.md and policy.ts header.
  */
 
-export const SESSION_COOKIE = 'unleashd_auth';
+const SESSION_COOKIE = 'unleashd_auth';
 /** Login/logout must answer without a credential, or the form cannot be reached. */
-export const AUTH_PATH_PREFIX = '/__auth';
+const AUTH_PATH_PREFIX = '/__auth';
 export const LOGIN_PATH = '/__auth/login';
-export const LOGOUT_PATH = '/__auth/logout';
-/** The Connect-mobile QR target: ?code=<one-time pairing code>. */
-export const PAIR_PATH = '/__auth/pair';
 /** Query parameter for bookmarkable links: /?token=… sets the cookie once. */
-export const TOKEN_QUERY_PARAM = 'token';
+const TOKEN_QUERY_PARAM = 'token';
 
 /**
  * A year, and deliberately not a session cookie: on a phone this is the
@@ -55,7 +52,7 @@ export interface GateRequest {
 }
 
 /** Where a credential came from. Absence is a named case, not `undefined`. */
-export type Credential =
+type Credential =
   | { readonly source: 'header'; readonly token: string }
   | { readonly source: 'cookie'; readonly token: string }
   | { readonly source: 'query'; readonly token: string }
@@ -73,7 +70,7 @@ function headerValue(request: GateRequest, name: string): string | undefined {
   return raw;
 }
 
-export function parseCookies(header: string | undefined): Record<string, string> {
+function parseCookies(header: string | undefined): Record<string, string> {
   if (!header) return {};
   const jar: Record<string, string> = {};
   for (const part of header.split(';')) {
@@ -91,7 +88,7 @@ function requestUrl(request: GateRequest): URL {
   return new URL(request.url, 'http://unleashd.invalid');
 }
 
-export function readCredential(request: GateRequest): Credential {
+function readCredential(request: GateRequest): Credential {
   const authorization = headerValue(request, 'authorization');
   const bearer = authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   if (bearer) return { source: 'header', token: bearer };
@@ -109,7 +106,7 @@ export function readCredential(request: GateRequest): Credential {
  * Constant-time comparison. Both sides are SHA-256 digests so the lengths
  * always match — `timingSafeEqual` neither throws nor leaks the token length.
  */
-export function tokenMatches(presented: string, expected: Buffer): boolean {
+function tokenMatches(presented: string, expected: Buffer): boolean {
   return timingSafeEqual(digestToken(presented), expected);
 }
 
@@ -141,14 +138,14 @@ function locationWithoutToken(request: GateRequest): string {
  * - remote: everything else — LAN, Funnel, a forged header from a non-loopback
  *   peer, a cross-site Origin. Needs the key.
  */
-export type RequestSource =
+type RequestSource =
   | { readonly kind: 'local' }
   | { readonly kind: 'tailnet'; readonly login: string }
   | { readonly kind: 'remote' };
 
 const REMOTE: RequestSource = { kind: 'remote' };
 
-export function isLoopbackAddress(address: string): boolean {
+function isLoopbackAddress(address: string): boolean {
   const bare = address
     .trim()
     .toLowerCase()
@@ -193,7 +190,7 @@ function forwardedOnlyLocally(request: GateRequest): boolean {
 }
 
 /** κ: request → source. Classification only; the policy decides what each may do. */
-export function classifyRequest(request: GateRequest): RequestSource {
+function classifyRequest(request: GateRequest): RequestSource {
   // Serve connects from loopback, so a non-loopback peer carrying a Tailscale
   // header forged it (Vite binds every interface once a key exists).
   if (!isLoopbackAddress(request.peer) || !originIsOwn(request)) return REMOTE;
@@ -248,20 +245,6 @@ export function decideAuth(
   return decideForRequiredPolicy(request, policy.digest, owner);
 }
 
-/**
- * A WebSocket upgrade has no way to render a login page and browsers cannot
- * set an Authorization header on `new WebSocket()` — the cookie established by
- * the page load, or the page being local/tailnet, is what authorizes the socket.
- */
-export function authorizeUpgrade(
-  policy: AuthPolicy,
-  request: GateRequest,
-  owner: TailnetOwner
-): boolean {
-  const decision = decideAuth(policy, request, owner);
-  return decision.kind === 'allow' || decision.kind === 'establish';
-}
-
 export function isAuthEndpoint(url: string): boolean {
   return requestUrl({ method: 'GET', url, headers: {}, peer: '' }).pathname.startsWith(
     AUTH_PATH_PREFIX
@@ -283,18 +266,4 @@ export function buildSessionCookie(token: string, options: { secure: boolean }):
   ];
   if (options.secure) attributes.push('Secure');
   return attributes.join('; ');
-}
-
-export function buildClearedSessionCookie(): string {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=${COOKIE_SAME_SITE}; Max-Age=0`;
-}
-
-/**
- * Only same-origin paths are honoured after login, so a crafted `redirectTo`
- * cannot turn the login form into an open redirect.
- */
-export function safeRedirectTarget(value: unknown): string {
-  if (typeof value !== 'string') return '/';
-  if (!value.startsWith('/') || value.startsWith('//')) return '/';
-  return value;
 }

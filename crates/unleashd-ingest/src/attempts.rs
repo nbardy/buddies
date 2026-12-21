@@ -143,49 +143,6 @@ pub fn check_and_replace(db: &std::sync::Mutex<Connection>, path: &PathBuf) -> R
     Ok(Some(moved))
 }
 
-/// Import a complete v1 history in one transaction. A failed import leaves no marker or rows.
-pub fn import_legacy(db: &mut Connection, rows_json: &str) -> rusqlite::Result<bool> {
-    if db.query_row("SELECT 1 FROM turn_attempt_import WHERE name='jsonl-v1'", [], |_| Ok(())).optional()?.is_some() {
-        return Ok(false);
-    }
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(rows_json).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-    let tx = db.transaction()?;
-    for row in rows {
-        let event = &row["event"];
-        let snapshot = &row["snapshot"];
-        let event_text = serde_json::to_string(event).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO turn_attempt_event(event_id,attempt_id,conversation_id,timestamp,event) VALUES (?1,?2,?3,?4,?5)",
-            params![
-                event["eventId"].as_str(),
-                event["attemptId"].as_str(),
-                event["conversationId"].as_str(),
-                event["timestamp"].as_str(),
-                event_text
-            ],
-        )?;
-        if !snapshot.is_null() {
-            tx.execute("INSERT INTO turn_attempt(attempt_id,conversation_id,queue_message_id,provider_session_id,state,terminal_cause,updated_at,snapshot)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(attempt_id) DO UPDATE SET
-                provider_session_id=excluded.provider_session_id, state=excluded.state,
-                terminal_cause=excluded.terminal_cause, updated_at=excluded.updated_at, snapshot=excluded.snapshot",
-                params![snapshot["attemptId"].as_str(), snapshot["conversationId"].as_str(), snapshot["queueMessageId"].as_str(),
-                    snapshot["providerSessionId"].as_str(), snapshot["state"].as_str(), snapshot["terminalCause"].as_str(),
-                    snapshot["updatedAt"].as_str(), snapshot.to_string()])?;
-        }
-    }
-    prune_terminal(&tx)?;
-    prune_events(&tx)?;
-    tx.execute("INSERT INTO turn_attempt_import(name) VALUES ('jsonl-v1')", [])?;
-    tx.commit()?;
-    Ok(true)
-}
-
-pub fn legacy_imported(db: &Connection) -> rusqlite::Result<bool> {
-    Ok(db.query_row("SELECT 1 FROM turn_attempt_import WHERE name='jsonl-v1'", [], |_| Ok(())).optional()?.is_some())
-}
-
 // Pattern: one-write-path (docs/patterns.md#one-write-path)
 // Snapshot and event commit together; an interrupted write cannot split the two read models.
 pub fn append(db: &mut Connection, snapshot: Option<&str>, event: &str) -> rusqlite::Result<bool> {
@@ -222,7 +179,7 @@ pub fn append(db: &mut Connection, snapshot: Option<&str>, event: &str) -> rusql
     Ok(true)
 }
 
-// Indexed cutoff runs on terminal writes and legacy import, never a heartbeat.
+// Indexed cutoff runs on terminal writes, never a heartbeat.
 fn prune_terminal(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let cutoff: Option<(String, String)> = tx
         .query_row(
@@ -361,16 +318,6 @@ mod tests {
         assert_eq!(count, KEEP_TERMINAL);
         assert!(get(&db, "a00000").unwrap().is_none());
         assert!(get(&db, "z99999").unwrap().is_some());
-    }
-
-    #[test]
-    fn bad_import_does_not_leave_completion_marker() {
-        let dir = tempdir().unwrap();
-        let mut db = open(&dir.path().join("attempts.sqlite")).unwrap().db;
-        assert!(import_legacy(&mut db, "[{\"event\":null,\"snapshot\":{\"attemptId\":\"a\"}}]").is_err());
-        assert!(!legacy_imported(&db).unwrap());
-        let count: i64 = db.query_row("SELECT count(*) FROM turn_attempt", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0);
     }
 
     /// 2026-09-30: a torn checkpoint left event-table pages unreadable and the server refused to

@@ -10,33 +10,6 @@ import { LOGIN_PATH } from './gate';
  * token values literally. Keep them in sync with `--theme-*` in index.css.
  */
 
-/** Why the page is being shown. Absence of a problem is a named case. */
-export type LoginNotice =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'invalid-key' }
-  | { readonly kind: 'signed-out' }
-  | { readonly kind: 'pairing-expired' };
-
-export function loginNoticeFromQuery(value: string | undefined): LoginNotice {
-  if (value === 'invalid-key') return { kind: 'invalid-key' };
-  if (value === 'signed-out') return { kind: 'signed-out' };
-  if (value === 'pairing-expired') return { kind: 'pairing-expired' };
-  return { kind: 'none' };
-}
-
-function noticeMarkup(notice: LoginNotice): string {
-  if (notice.kind === 'invalid-key') {
-    return '<p class="notice notice-error" role="alert">Invalid access key, try again.</p>';
-  }
-  if (notice.kind === 'signed-out') {
-    return '<p class="notice notice-info" role="status">You have been signed out.</p>';
-  }
-  if (notice.kind === 'pairing-expired') {
-    return '<p class="notice notice-error" role="alert">That QR code was already used or has expired. Show a new one in Setup → Connect from mobile.</p>';
-  }
-  return '<p class="notice" role="alert" hidden></p>';
-}
-
 function escapeAttribute(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
@@ -119,7 +92,7 @@ const ENHANCEMENT_SCRIPT = [
   '})();',
 ].join('\n');
 
-export function loginPageHtml(options: { notice: LoginNotice; redirectTo: string }): string {
+export function loginPageHtml(redirectTo: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -193,9 +166,9 @@ export function loginPageHtml(options: { notice: LoginNotice; redirectTo: string
 <main>
   <h1>Buddies</h1>
   <p class="lede">This server is private. Enter your access key to continue.</p>
-  ${noticeMarkup(options.notice)}
+  <p class="notice" role="alert" hidden></p>
   <form id="login-form" method="post" action="${LOGIN_PATH}">
-    <input type="hidden" name="redirectTo" value="${escapeAttribute(options.redirectTo)}">
+    <input type="hidden" name="redirectTo" value="${escapeAttribute(redirectTo)}">
     <div class="field">
       <input id="token" type="password" name="token" placeholder="Access key"
              autocomplete="current-password" enterkeyhint="go" autocapitalize="off"

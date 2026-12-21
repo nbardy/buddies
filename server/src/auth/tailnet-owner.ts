@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const TAILSCALE_CANDIDATES: readonly string[] = [
+const TAILSCALE_CANDIDATES: readonly string[] = [
   'tailscale',
   '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
   '/opt/homebrew/bin/tailscale',
@@ -38,7 +38,7 @@ async function readTailscaleStatus(
   return null;
 }
 
-export async function readTailnetOwner(candidates: readonly string[]): Promise<TailnetOwner> {
+async function readTailnetOwner(candidates: readonly string[]): Promise<TailnetOwner> {
   const status = await readTailscaleStatus(candidates, 5_000);
   if (!status) return UNKNOWN;
   const userId = status.Self?.UserID;
@@ -51,18 +51,13 @@ export interface TailnetOwnerWatch {
 }
 
 export function watchTailnetOwner(
-  candidates: readonly string[] = TAILSCALE_CANDIDATES,
-  onChange: (owner: TailnetOwner) => void = () => {}
+  candidates: readonly string[] = TAILSCALE_CANDIDATES
 ): TailnetOwnerWatch {
   let owner: TailnetOwner = UNKNOWN;
   const refresh = () => {
     readTailnetOwner(candidates).then(
       (next) => {
-        const changed =
-          next.kind !== owner.kind ||
-          (next.kind === 'known' && owner.kind === 'known' && next.login !== owner.login);
         owner = next;
-        if (changed) onChange(next);
       },
       () => {}
     );

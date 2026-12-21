@@ -299,16 +299,23 @@ fn limit(q: &HashMap<String, String>, default: i64, max: i64) -> ApiResult<i64> 
 }
 
 /// Absent = unchanged, `null` = cleared, a value = set (a nullable optional field).
-fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+pub(crate) fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)
 }
 
-fn setting(value: Option<Option<String>>) -> Option<Setting> {
+pub(crate) fn setting(value: Option<Option<String>>) -> Option<Setting> {
     value.map(|v| v.map_or(Setting::Default, |value| Setting::Set { value }))
 }
 
-fn manager_ref(id: Option<String>) -> ManagerRef {
+pub(crate) fn manager_ref(id: Option<String>) -> ManagerRef {
     id.map_or(ManagerRef::Nobody, |id| ManagerRef::Buddy { id })
+}
+
+pub(crate) fn checked_slug(slug: &str) -> ApiResult<()> {
+    if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(bad("slug must match [a-z0-9-]+"));
+    }
+    Ok(())
 }
 
 /// An owner write: clients refresh and the runner wakes.
@@ -364,12 +371,6 @@ bodies! {
         key: String,
     }
     TaskCreateBody { owner_id: String, parent_id: Option<String>, title: String, done_criteria: String, key: String }
-    TaskChangesBody {
-        title: Option<String>, done_criteria: Option<String>, status: Option<TaskStatus>,
-        next_action: Option<String>, blocked_reason: Option<String>, evidence: Option<Vec<String>>,
-        paused: Option<bool>, position: Option<i64>, pin: Option<i64>, owner_id: Option<String>,
-        #[serde(default, deserialize_with = "nullable")] parent_id: Option<Option<String>>,
-    }
     TaskUpdateBody { base_revision: i64, changes: TaskChangesBody, key: String }
     ChannelBody { name: String, purpose: String, key: String }
     ArchiveBody { archived: bool, key: String }
@@ -392,6 +393,50 @@ bodies! {
     ChannelMark { channel_id: String, post_id: String }
     ThreadMark { root_id: String, post_id: String }
     ThreadMarks { reads: Vec<ThreadMark> }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TaskChangesBody {
+    title: Option<String>,
+    done_criteria: Option<String>,
+    status: Option<TaskStatus>,
+    next_action: Option<String>,
+    blocked_reason: Option<String>,
+    evidence: Option<Vec<String>>,
+    paused: Option<bool>,
+    position: Option<i64>,
+    pin: Option<i64>,
+    owner_id: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    parent_id: Option<Option<String>>,
+}
+
+impl TaskChangesBody {
+    pub(crate) fn into_changes(self) -> ApiResult<TaskChanges> {
+        if self.pin.is_some_and(|p| p < 0) {
+            return Err(bad("pin must be >= 0"));
+        }
+        checked_evidence(self.evidence.as_deref().unwrap_or_default())?;
+        let parent = match self.parent_id {
+            None => None,
+            Some(None) => Some(ParentRef::Top),
+            Some(Some(id)) => Some(ParentRef::Task { id: filled("parentId", &id)? }),
+        };
+        Ok(TaskChanges {
+            title: self.title,
+            done_criteria: self.done_criteria,
+            status: self.status,
+            next_action: self.next_action,
+            blocked_reason: self.blocked_reason,
+            evidence: self.evidence,
+            paused: self.paused,
+            position: self.position,
+            pin: self.pin,
+            owner_id: self.owner_id,
+            parent,
+        })
+    }
 }
 
 /// `OwnerPostMentionConfigSchema` (not strict).
@@ -564,9 +609,7 @@ async fn builder_open(State(s): State<AppState>, body: Bytes) -> ApiResult<Respo
 
 async fn buddy_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Response> {
     let b: BuddyCreateBody = parse(&body)?;
-    if b.slug.is_empty() || !b.slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        return Err(bad("slug must match [a-z0-9-]+"));
-    }
+    checked_slug(&b.slug)?;
     let input = BuddyCreate {
         workspace_id: filled("workspaceId", &b.workspace_id)?,
         slug: b.slug,
@@ -840,10 +883,10 @@ async fn task_create(State(s): State<AppState>, body: Bytes) -> ApiResult<Respon
 }
 
 const EVIDENCE_MAX_ENTRIES: usize = 32;
-const EVIDENCE_MAX_CHARS: usize = 500;
+pub(crate) const EVIDENCE_MAX_CHARS: usize = 500;
 
 /// The task evidence cap holds on every write path (2026-10-06, `tool-views.ts checkedEvidence`).
-fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
+pub(crate) fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
     if evidence.len() > EVIDENCE_MAX_ENTRIES {
         return Err(bad(format!(
             "task evidence takes at most {EVIDENCE_MAX_ENTRIES} entries, got {}. Keep the newest pointers; long content goes in a file",
@@ -859,33 +902,11 @@ fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
 }
 
 async fn task_update(State(s): State<AppState>, Path(task_id): Id, body: Bytes) -> ApiResult<Response> {
-    let TaskUpdateBody { base_revision, changes: c, key: k } = parse(&body)?;
+    let TaskUpdateBody { base_revision, changes, key: k } = parse(&body)?;
     if base_revision <= 0 {
         return Err(bad("baseRevision must be positive"));
     }
-    if c.pin.is_some_and(|p| p < 0) {
-        return Err(bad("pin must be >= 0"));
-    }
-    checked_evidence(c.evidence.as_deref().unwrap_or_default())?;
-    let parent = match c.parent_id {
-        None => None,
-        Some(None) => Some(ParentRef::Top),
-        Some(Some(id)) => Some(ParentRef::Task { id: filled("parentId", &id)? }),
-    };
-    let changes = TaskChanges {
-        title: c.title,
-        done_criteria: c.done_criteria,
-        status: c.status,
-        next_action: c.next_action,
-        blocked_reason: c.blocked_reason,
-        evidence: c.evidence,
-        paused: c.paused,
-        position: c.position,
-        pin: c.pin,
-        owner_id: c.owner_id,
-        parent,
-    };
-    let task = TaskWrite::Update { task_id, base_revision, changes, key: key(&k)? };
+    let task = TaskWrite::Update { task_id, base_revision, changes: changes.into_changes()?, key: key(&k)? };
     ok(write(&s, move |st| st.upsert_task(&OWNER, task)).await?)
 }
 
@@ -1295,6 +1316,34 @@ async fn read_mark(State(s): State<AppState>, body: Bytes) -> ApiResult<Response
 
 const MEDIA_MAX_FILES: usize = 10;
 
+/// Streams one multipart file field to disk, pushing its path to `saved` before writing so the
+/// caller can delete partial files on error.
+pub(crate) async fn save_multipart_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    dir: &FsPath,
+    max_bytes: Option<u64>,
+    saved: &mut Vec<PathBuf>,
+) -> ApiResult<MediaFile> {
+    let original = field.file_name().unwrap_or("file").to_string();
+    let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
+    let stamp = chrono::Utc::now().timestamp_millis();
+    let path = dir.join(format!("{stamp}_{}", sanitize_file_name(&original)));
+    saved.push(path.clone());
+    let mut out = tokio::fs::File::create(&path).await?;
+    let mut size: u64 = 0;
+    while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.body_text()))? {
+        size += chunk.len() as u64;
+        if let Some(limit) = max_bytes.filter(|&limit| size > limit) {
+            let mb = limit / (1024 * 1024);
+            return Err(bad(format!("{original} is larger than {mb} MB")));
+        }
+        out.write_all(&chunk).await?;
+    }
+    out.flush().await?;
+    let absolute = path.to_string_lossy().into_owned();
+    Ok(MediaFile { original_name: original, absolute_path: absolute, mime_type: mime, size })
+}
+
 /// Streams each `files` part to disk under the cap. Every path written is pushed to `saved`
 /// first, so the caller can remove a failed upload's files.
 async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mut Vec<PathBuf>) -> ApiResult<Vec<MediaFile>> {
@@ -1306,23 +1355,7 @@ async fn receive_files(multipart: &mut Multipart, directory: &FsPath, saved: &mu
         if files.len() == MEDIA_MAX_FILES {
             return Err(bad(format!("at most {MEDIA_MAX_FILES} files per upload")));
         }
-        let original = field.file_name().unwrap_or("file").to_string();
-        let mime = field.content_type().unwrap_or("application/octet-stream").to_string();
-        let stamp = chrono::Utc::now().timestamp_millis();
-        let path = directory.join(format!("{stamp}_{}", sanitize_file_name(&original)));
-        saved.push(path.clone());
-        let mut out = tokio::fs::File::create(&path).await?;
-        let mut size: u64 = 0;
-        while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.body_text()))? {
-            size += chunk.len() as u64;
-            if size > CHANNEL_MEDIA_MAX_BYTES {
-                return Err(bad(format!("{original} is larger than 50 MB")));
-            }
-            out.write_all(&chunk).await?;
-        }
-        out.flush().await?;
-        let absolute = path.to_string_lossy().into_owned();
-        files.push(MediaFile { original_name: original, absolute_path: absolute, mime_type: mime, size });
+        files.push(save_multipart_file(&mut field, directory, Some(CHANNEL_MEDIA_MAX_BYTES), saved).await?);
     }
     Ok(files)
 }

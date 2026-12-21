@@ -28,9 +28,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::de::{DeserializeOwned, Deserializer};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -40,9 +40,8 @@ use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::docs::{entries, join_entries};
 use unleashd_buddies::types::{
     Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelRef, Cursor, DocKind,
-    DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput, PostKind, PostQuery, RequestEndpoint, Run,
-    RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, Setting, SteerBoundary, Steering, TaskChanges, TaskQuery, TaskStatus,
-    TaskWrite, ThreadUnread, Workspace,
+    DocRef, DocScope, DocWrite, ListScope, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint, Run, RunConfig, RunInput,
+    RunStatus, ScheduleInput, SearchQuery, SteerBoundary, Steering, TaskQuery, TaskStatus, TaskWrite, ThreadUnread, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -648,11 +647,6 @@ fn idem_key(raw: String) -> ApiResult<String> {
     Ok(key)
 }
 
-/// Absent = `None` (unchanged), `null` = `Some(None)` (cleared), a value = `Some(Some(v))`.
-fn patch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
-}
-
 /// `{action}`: the argument shape of every multi-action tool.
 #[derive(Deserialize)]
 struct Act<T> {
@@ -702,8 +696,6 @@ fn worker_config(worker: Option<RunConfig>) -> ApiResult<Option<RunConfig>> {
 // Fix-guard: slim tool views (`tasks get` was 60-95k chars). Guard: buddies-v2 "slim read surface".
 const PREVIEW_CHARS: usize = 300;
 pub(crate) const ERROR_CHARS: usize = 500;
-const EVIDENCE_MAX_ENTRIES: usize = 32;
-const EVIDENCE_MAX_CHARS: usize = 500;
 const TAIL_MAX: usize = 20;
 const TAIL_TEXT_CHARS: usize = 600;
 const TAIL_ARGS_CHARS: usize = 200;
@@ -736,23 +728,6 @@ fn post_preview(post: &Post, keys: &str) -> ApiResult<Value> {
     view["bodyChars"] = json!(post.body.chars().count());
     view["body"] = json!(clip(&post.body, PREVIEW_CHARS));
     Ok(view)
-}
-
-/// Evidence is capped where WRITTEN; the error names the entry, so the writer cites a file.
-fn checked_evidence(evidence: &[String]) -> ApiResult<()> {
-    if evidence.len() > EVIDENCE_MAX_ENTRIES {
-        return Err(bad(format!(
-            "task evidence takes at most {EVIDENCE_MAX_ENTRIES} entries, got {}. Keep the newest pointers; long content goes in a file",
-            evidence.len()
-        )));
-    }
-    if let Some((i, entry)) = evidence.iter().enumerate().find(|(_, e)| e.chars().count() > EVIDENCE_MAX_CHARS) {
-        return Err(bad(format!(
-            "task evidence entry {i} is {} chars (max {EVIDENCE_MAX_CHARS}). Put the content in a file and cite its path",
-            entry.chars().count()
-        )));
-    }
-    Ok(())
 }
 
 // ---- post / inbox / channel / channel_read ----------------------------------------------------
@@ -1146,7 +1121,7 @@ async fn tasks(state: &AppState, actor: Actor, home: Option<String>, a: Act<Task
         TasksAction::Get { task_id } => {
             let detail = state.buddies_write(move |s| s.task_detail(&actor, &task_id, 20)).await?;
             let mut task = detail.task;
-            task.evidence = task.evidence.iter().map(|e| clip(e, EVIDENCE_MAX_CHARS)).collect();
+            task.evidence = task.evidence.iter().map(|e| clip(e, crate::buddies_routes::EVIDENCE_MAX_CHARS)).collect();
             let children = pick_all(&detail.children, "id ownerId title status paused updatedAt")?;
             let comments = detail
                 .comments
@@ -1182,7 +1157,7 @@ struct TaskWriteArgs {
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum TaskWriteArg {
     Create { owner_id: Option<String>, parent_id: Option<String>, title: String, done_criteria: String },
-    Update { task_id: String, base_revision: i64, changes: Map<String, Value> },
+    Update { task_id: String, base_revision: i64, changes: crate::buddies_routes::TaskChangesBody },
 }
 
 /// `me`: the default owner of a created task (a Buddy creates its own); the Builder has none.
@@ -1199,30 +1174,10 @@ async fn task_write(state: &AppState, actor: Actor, me: Option<String>, a: TaskW
             if base_revision < 1 {
                 return Err(bad("baseRevision must be positive"));
             }
-            TaskWrite::Update { task_id, base_revision, changes: task_changes(changes)?, key }
+            TaskWrite::Update { task_id, base_revision, changes: changes.into_changes()?, key }
         }
     };
     to_json(&state.buddies_write(move |s| s.upsert_task(&actor, write)).await?)
-}
-
-/// κ for a task change: wire `parentId` (absent = no move, null = top level) becomes a `ParentRef`.
-fn task_changes(mut wire: Map<String, Value>) -> ApiResult<TaskChanges> {
-    wire.remove("parent");
-    let parent = match wire.remove("parentId") {
-        None => None,
-        Some(Value::Null) => Some(ParentRef::Top),
-        Some(Value::String(id)) if !id.is_empty() => Some(ParentRef::Task { id }),
-        Some(_) => return Err(bad("changes.parentId must be a task id or null")),
-    };
-    let mut changes: TaskChanges = parse(Value::Object(wire))?;
-    if let Some(evidence) = &changes.evidence {
-        checked_evidence(evidence)?;
-    }
-    if changes.pin.is_some_and(|pin| pin < 0) {
-        return Err(bad("changes.pin must be 0 (unpin) or positive"));
-    }
-    changes.parent = parent;
-    Ok(changes)
 }
 
 // ---- docs -------------------------------------------------------------------------------------
@@ -1647,26 +1602,17 @@ enum Change {
         buddy_id: String,
         name: Option<String>,
         role: Option<String>,
-        #[serde(default, deserialize_with = "patch")]
+        #[serde(default, deserialize_with = "crate::buddies_routes::nullable")]
         manager_id: Option<Option<String>>,
-        #[serde(default, deserialize_with = "patch")]
+        #[serde(default, deserialize_with = "crate::buddies_routes::nullable")]
         provider: Option<Option<String>>,
-        #[serde(default, deserialize_with = "patch")]
+        #[serde(default, deserialize_with = "crate::buddies_routes::nullable")]
         model: Option<Option<String>>,
-        #[serde(default, deserialize_with = "patch")]
+        #[serde(default, deserialize_with = "crate::buddies_routes::nullable")]
         reasoning_effort: Option<Option<String>>,
         max_active_runs: Option<i64>,
         status: Option<BuddyStatus>,
     },
-}
-
-fn manager(id: Option<String>) -> ManagerRef {
-    id.map_or(ManagerRef::Nobody, |id| ManagerRef::Buddy { id })
-}
-
-/// A profile field: `null` goes back to the server default.
-fn setting(value: Option<String>) -> Setting {
-    value.map_or(Setting::Default, |value| Setting::Set { value })
 }
 
 async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResult<Value> {
@@ -1679,10 +1625,10 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
             let changes = BuddyChanges {
                 name,
                 role,
-                manager: manager_id.map(manager),
-                provider: provider.map(setting),
-                model: model.map(setting),
-                reasoning_effort: reasoning_effort.map(setting),
+                manager: manager_id.map(crate::buddies_routes::manager_ref),
+                provider: crate::buddies_routes::setting(provider),
+                model: crate::buddies_routes::setting(model),
+                reasoning_effort: crate::buddies_routes::setting(reasoning_effort),
                 model_exact: None,
                 max_active_runs,
                 status,
@@ -1691,15 +1637,22 @@ async fn team_admin(state: &AppState, actor: Actor, a: TeamAdminArgs) -> ApiResu
             to_json(&state.buddies_write(move |s| s.update_buddy(&actor, update)).await?)
         }
         Change::Create { workspace_id, slug, name, role, manager_id, provider, model, reasoning_effort, soul } => {
-            if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-                return Err(bad("slug must match ^[a-z0-9-]+$"));
-            }
+            crate::buddies_routes::checked_slug(&slug)?;
             if let Some(soul) = &soul {
                 len_in("soul", soul, 0, 10_000)?;
             }
             let soul_key = format!("{key}:soul");
-            let input =
-                BuddyCreate { workspace_id, slug, name, role, manager: manager(manager_id), provider, model, reasoning_effort, key };
+            let input = BuddyCreate {
+                workspace_id,
+                slug,
+                name,
+                role,
+                manager: crate::buddies_routes::manager_ref(manager_id),
+                provider,
+                model,
+                reasoning_effort,
+                key,
+            };
             let buddy = state
                 .buddies_write(move |s| {
                     let buddy = s.create_buddy(&actor, input)?;
@@ -1749,65 +1702,73 @@ enum ExpeditionAction {
     },
 }
 
-async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> ApiResult<Value> {
-    let issues = |message: String| Ok(json!({ "issues": [message] }));
-    // A Buddy only proposes: the plan is checked and the owner is asked; `run` is the owner's
-    // route (`expedition::approve`), never a tool action.
-    if let ExpeditionAction::Propose { file, at } = a.action {
-        let who = expedition::Proposer {
-            actor: seat.actor.clone(),
-            buddy_id: seat.buddy_id.clone(),
-            workspace_id: seat.workspace_id.clone(),
-            run_id: seat.run_id.clone(),
-            conversation_id: seat.subscriber(state).await?,
-        };
-        return expedition::propose(state, who, file, at).await;
-    }
-    let here: Vec<Value> = expedition::views().await?.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect();
-    let id = match &a.action {
-        ExpeditionAction::List => return Ok(Value::Array(here)),
-        ExpeditionAction::Propose { .. } => unreachable!("proposed above"),
-        ExpeditionAction::Status { id }
-        | ExpeditionAction::Abort { id, .. }
-        | ExpeditionAction::Continue { id, .. }
-        | ExpeditionAction::Stop { id, .. }
-        | ExpeditionAction::Rewrite { id, .. } => id.clone(),
-    };
-    let Some(view) = here.into_iter().find(|r| r["id"] == id.as_str()) else {
-        return Err(ApiError::NotFound("No expedition in this workspace".into()));
-    };
-    if let ExpeditionAction::Status { .. } = a.action {
-        return Ok(view);
-    }
+async fn find_workspace_expedition(workspace_id: &str, id: &str) -> ApiResult<Value> {
+    expedition::views()
+        .await?
+        .into_iter()
+        .find(|r| r["workspaceId"] == workspace_id && r["id"] == id)
+        .ok_or_else(|| ApiError::NotFound("No expedition in this workspace".into()))
+}
+
+async fn authorize_expedition(state: &AppState, seat: &Seat, id: &str) -> ApiResult<Option<String>> {
+    let view = find_workspace_expedition(&seat.workspace_id, id).await?;
     if !view["proposal"].is_null() {
-        return issues("Not started: only the owner decides on a proposal. To change the plan, propose it again.".into());
+        return Ok(Some("Not started: only the owner decides on a proposal. To change the plan, propose it again.".into()));
     }
     // The CLI acts with the owner's authority, so the manager check is made here.
     if view["managerId"] != seat.buddy_id.as_str() {
-        return issues("Only the manager may act".into());
+        return Ok(Some("Only the manager may act".into()));
     }
-    // The copied-store guard: a copy of the live stores never drives agent turns.
-    if !state.config.execution_enabled {
-        let why = state.config.execution_disabled_reason.clone().unwrap_or_default();
-        return Err(ApiError::Forbidden(format!("expeditions are disabled on this backend: {why}")));
-    }
-    let answered = match a.action {
-        ExpeditionAction::Abort { key, why, .. } => expedition::call(&["abort", &id, &key, "--why", &why]).await?,
-        ExpeditionAction::Stop { why, .. } => expedition::call(&["stop", &id, "--why", &why]).await?,
-        // `run --id` with no plan boots the run and continues it when held.
-        ExpeditionAction::Continue { .. } => return expedition::host(&id, &["run", "--id", &id]).await,
-        ExpeditionAction::Rewrite { why, .. } => {
-            // The CLI copies its argument over plan.expedition.ts: hand it a snapshot, never the
-            // file itself (a copy onto itself can truncate it).
-            let plan = expedition::folder(&id)?.join("plan.expedition.ts");
-            let snapshot = std::env::temp_dir().join(format!("expedition-{id}-{}.ts", uuid::Uuid::new_v4().simple()));
-            std::fs::copy(&plan, &snapshot).map_err(|e| bad(format!("cannot read {}: {e}", plan.display())))?;
-            let snapshot = snapshot.to_string_lossy().into_owned();
-            return expedition::host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await;
+    expedition::execution_allowed(state)?;
+    Ok(None)
+}
+
+async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> ApiResult<Value> {
+    let issues = |message: String| Ok(json!({ "issues": [message] }));
+    match a.action {
+        // A Buddy only proposes: the plan is checked and the owner is asked; `run` is the owner's
+        // route (`expedition::approve`), never a tool action.
+        ExpeditionAction::Propose { file, at } => {
+            let who = expedition::Proposer {
+                actor: seat.actor.clone(),
+                buddy_id: seat.buddy_id.clone(),
+                workspace_id: seat.workspace_id.clone(),
+                run_id: seat.run_id.clone(),
+                conversation_id: seat.subscriber(state).await?,
+            };
+            expedition::propose(state, who, file, at).await
         }
-        ExpeditionAction::List | ExpeditionAction::Status { .. } | ExpeditionAction::Propose { .. } => unreachable!("answered above"),
-    };
-    answered.or_else(issues)
+        ExpeditionAction::List => {
+            let here = expedition::views().await?.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect();
+            Ok(Value::Array(here))
+        }
+        ExpeditionAction::Status { id } => find_workspace_expedition(&seat.workspace_id, &id).await,
+        ExpeditionAction::Abort { id, key, why } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => expedition::call(&["abort", &id, &key, "--why", &why]).await?.or_else(issues),
+        },
+        ExpeditionAction::Stop { id, why } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => expedition::call(&["stop", &id, "--why", &why]).await?.or_else(issues),
+        },
+        // `run --id` with no plan boots the run and continues it when held.
+        ExpeditionAction::Continue { id, .. } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => expedition::host(&id, &["run", "--id", &id]).await,
+        },
+        ExpeditionAction::Rewrite { id, why } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => {
+                // The CLI copies its argument over plan.expedition.ts: hand it a snapshot, never
+                // the file itself (a copy onto itself can truncate it).
+                let plan = expedition::folder(&id)?.join("plan.expedition.ts");
+                let snapshot = std::env::temp_dir().join(format!("expedition-{id}-{}.ts", uuid::Uuid::new_v4().simple()));
+                std::fs::copy(&plan, &snapshot).map_err(|e| bad(format!("cannot read {}: {e}", plan.display())))?;
+                let snapshot = snapshot.to_string_lossy().into_owned();
+                expedition::host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await
+            }
+        },
+    }
 }
 
 // ---- live delivery at the tool boundary -------------------------------------------------------
@@ -1835,18 +1796,6 @@ fn steered_thread(s: &Store, seat: &Seat) -> unleashd_buddies::Result<Option<Ste
     Ok(Some(Steered { run_id: run.id, root: post.root().to_string(), channel_id: post.channel_id }))
 }
 
-fn worker_return_address(post: &Post) -> String {
-    let (Some(channel), Some(thread)) = (&post.return_channel_id, &post.return_thread_id) else {
-        return String::new();
-    };
-    let states = post.worker_statuses.as_deref().unwrap_or_default();
-    let active = states.iter().filter(|s| matches!(s, RunStatus::Running | RunStatus::Queued | RunStatus::CancelRequested)).count();
-    format!(
-        " {active} of {} workers still active. For a public update, post({{ channel: {{ id: \"{channel}\" }}, replyToId: \"{thread}\", body, key }}). Keep private answer content in this thread.",
-        states.len()
-    )
-}
-
 fn steering_text(root: &str, posts: &[Post], unshown: i64) -> String {
     let mut lines = vec![STEER_PARENT.to_string()];
     if unshown > 0 {
@@ -1858,7 +1807,7 @@ fn steering_text(root: &str, posts: &[Post], unshown: i64) -> String {
             Actor::Buddy { id } => id.as_str(),
         };
         let (at, body, id, channel) = (&post.created_at, &post.body, &post.id, &post.channel_id);
-        lines.push(format!("[{at}] {who}: {body} ({id}, thread {root}, channel {channel}){}", worker_return_address(post)));
+        lines.push(format!("[{at}] {who}: {body} ({id}, thread {root}, channel {channel}){}", policy::worker_return_address(post)));
     }
     lines.join("\n")
 }
@@ -2212,7 +2161,7 @@ pub(crate) mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    use unleashd_buddies::types::WorkspaceInput;
+    use unleashd_buddies::types::{ManagerRef, ParentRef, WorkspaceInput};
 
     pub(crate) async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2581,14 +2530,15 @@ pub(crate) mod tests {
 
     #[test]
     fn task_changes_classify_parent_id() {
-        let top = task_changes(json!({ "parentId": null }).as_object().unwrap().clone()).unwrap();
+        let parse_changes = |v: Value| serde_json::from_value::<crate::buddies_routes::TaskChangesBody>(v).unwrap().into_changes();
+        let top = parse_changes(json!({ "parentId": null })).unwrap();
         assert_eq!(top.parent, Some(ParentRef::Top));
-        let under = task_changes(json!({ "parentId": "task_1", "title": "x" }).as_object().unwrap().clone()).unwrap();
+        let under = parse_changes(json!({ "parentId": "task_1", "title": "x" })).unwrap();
         assert_eq!(under.parent, Some(ParentRef::Task { id: "task_1".into() }));
         assert_eq!(under.title.as_deref(), Some("x"));
-        let unchanged = task_changes(Map::new()).unwrap();
+        let unchanged = parse_changes(json!({})).unwrap();
         assert_eq!(unchanged.parent, None);
-        let too_long = json!({ "evidence": ["x".repeat(EVIDENCE_MAX_CHARS + 1)] });
-        assert!(task_changes(too_long.as_object().unwrap().clone()).is_err());
+        let too_long = json!({ "evidence": ["x".repeat(crate::buddies_routes::EVIDENCE_MAX_CHARS + 1)] });
+        assert!(parse_changes(too_long).is_err());
     }
 }
