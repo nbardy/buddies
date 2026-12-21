@@ -3,8 +3,8 @@
 //! One socket = a writer task (bus frames + this socket's replies, in order) and a reader loop
 //! that parses `ClientMessage` and answers correlated commands with one `ack`.
 
-use crate::conversations::{CommandError, CommandReply, ConfigPatch, CreateConversation};
-use crate::events::{PROTOCOL_MISMATCH_CLOSE_CODE, PROTOCOL_VERSION};
+use crate::conversations::{CommandError, CommandReply, ConfigPatch, CreateConversation, WireEncodedRows};
+use crate::events::{PROTOCOL_MISMATCH_CLOSE_CODE, PROTOCOL_VERSION, RowCursor};
 use crate::state::AppState;
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -12,8 +12,9 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +39,7 @@ pub enum ClientMessage {
 #[derive(Debug, Deserialize)]
 struct WsQuery {
     protocol: Option<String>,
+    limit: Option<String>,
 }
 
 /// The protocol a socket's upgrade URL names; anything but v4 (or none: pre-v3 code) is closed.
@@ -47,9 +49,10 @@ fn protocol_matches(query: &WsQuery) -> bool {
 
 async fn upgrade(ws: WebSocketUpgrade, Query(query): Query<WsQuery>, State(state): State<AppState>) -> Response {
     let matches = protocol_matches(&query);
+    let limit = query.limit.as_deref().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
     ws.on_upgrade(move |socket| async move {
         if matches {
-            session(socket, state).await;
+            session(socket, state, limit).await;
         } else {
             close_mismatch(socket).await;
         }
@@ -62,41 +65,76 @@ async fn close_mismatch(mut socket: WebSocket) {
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
-async fn hello(state: &AppState) -> String {
-    let (rows, loading) = state.conversations.hello_rows().await;
+#[derive(Serialize)]
+struct HelloProtocol {
+    version: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloFrame<'a> {
+    r#type: &'static str,
+    protocol: HelloProtocol,
+    default_cwd: std::borrow::Cow<'a, str>,
+    loading: bool,
+    archived_buddy_ids: &'a [String],
+    total_rows: usize,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a RowCursor>,
+    #[serde(flatten)]
+    encoded: WireEncodedRows<'a>,
+}
+
+async fn hello(state: &AppState, limit: Option<usize>) -> String {
     let archived = state.archived_buddy_ids().await.unwrap_or_else(|error| {
         tracing::warn!(%error, "archived Buddy ids unavailable for hello");
         Vec::new()
     });
-    let mut frame = rows;
-    frame["type"] = json!("hello");
-    frame["protocol"] = json!({ "version": PROTOCOL_VERSION });
-    frame["defaultCwd"] = json!(state.config.default_cwd.to_string_lossy());
-    frame["loading"] = json!(loading);
-    frame["archivedBuddyIds"] = json!(archived);
-    frame.to_string()
+    let archived_set: HashSet<String> = archived.iter().cloned().collect();
+    let slice = state.conversations.hello_rows(limit, &archived_set).await;
+    let frame = HelloFrame {
+        r#type: "hello",
+        protocol: HelloProtocol { version: PROTOCOL_VERSION },
+        default_cwd: state.config.default_cwd.to_string_lossy(),
+        loading: slice.loading,
+        archived_buddy_ids: &archived,
+        total_rows: slice.total_rows,
+        has_more: slice.has_more,
+        next_cursor: slice.next_cursor.as_ref(),
+        encoded: slice.encoded_rows(),
+    };
+    serde_json::to_string(&frame).expect("HelloFrame serializes")
 }
 
-/// A hello at or above this size goes out gzipped as ONE binary frame (the client inflates it with
+/// A frame at or above this size goes out gzipped as ONE binary frame (the client inflates it with
 /// `DecompressionStream`). Fix-guard: axum's tungstenite has no permessage-deflate, so the 729 KB
 /// hello was sent raw on every connect (the Node server deflated it to ~180 KB); gzip is 4.8x
 /// smaller on it. Guard: `ws::tests::big_hello_is_gzipped`.
 const GZIP_FRAME_MIN_BYTES: usize = 16 * 1024;
 
-fn gzip_if_big(text: String) -> Message {
+fn gzip_text(text: String) -> Message {
     use std::io::Write;
-    if text.len() < GZIP_FRAME_MIN_BYTES {
-        return Message::Text(text.into());
-    }
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     match encoder.write_all(text.as_bytes()).and_then(|()| encoder.finish()) {
         Ok(bytes) => Message::Binary(bytes.into()),
         Err(_) => Message::Text(text.into()),
     }
 }
 
-async fn hello_message(text: String) -> Message {
-    tokio::task::spawn_blocking(move || gzip_if_big(text)).await.unwrap_or_else(|_| Message::Text(String::new().into()))
+#[cfg(test)]
+fn gzip_if_big(text: String) -> Message {
+    if text.len() < GZIP_FRAME_MIN_BYTES {
+        return Message::Text(text.into());
+    }
+    gzip_text(text)
+}
+
+async fn ws_frame(text: String) -> Option<Message> {
+    if text.len() < GZIP_FRAME_MIN_BYTES {
+        return Some(Message::Text(text.into()));
+    }
+    tokio::task::spawn_blocking(move || gzip_text(text)).await.ok()
 }
 
 /// Ping every interval; a peer that has not answered since the last ping is dropped, so a
@@ -112,13 +150,16 @@ fn liveness_interval() -> Duration {
     Duration::from_millis(ms.unwrap_or(LIVENESS_INTERVAL_MS))
 }
 
-async fn session(socket: WebSocket, state: AppState) {
+async fn session(socket: WebSocket, state: AppState, limit: Option<usize>) {
     let (mut sink, mut stream) = socket.split();
     // Subscribe before `hello` is built, so no change between the two is lost.
     let mut bus = state.events.subscribe_ws();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     // The hello goes first, straight to the sink, so a bus frame can never overtake it.
-    if sink.send(hello_message(hello(&state).await).await).await.is_err() {
+    let Some(first) = ws_frame(hello(&state, limit).await).await else {
+        return;
+    };
+    if sink.send(first).await.is_err() {
         return;
     }
     // Any frame from the peer proves it is alive; the reader sets this, the writer's tick reads it.
@@ -157,7 +198,8 @@ async fn session(socket: WebSocket, state: AppState) {
                     Err(broadcast::error::RecvError::Lagged(_)) | Err(broadcast::error::RecvError::Closed) => break,
                 },
             };
-            if sink.send(Message::Text(text.into())).await.is_err() {
+            let Some(frame) = ws_frame(text).await else { break };
+            if sink.send(frame).await.is_err() {
                 break;
             }
         }
@@ -280,7 +322,7 @@ mod tests {
 
     #[test]
     fn protocol_must_name_v4() {
-        let query = |p: Option<&str>| WsQuery { protocol: p.map(str::to_owned) };
+        let query = |p: Option<&str>| WsQuery { protocol: p.map(str::to_owned), limit: None };
         assert!(protocol_matches(&query(Some("4"))));
         assert!(!protocol_matches(&query(Some("3"))));
         assert!(!protocol_matches(&query(Some("four"))));

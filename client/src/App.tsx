@@ -7,6 +7,7 @@ import {
   Suspense,
   lazy,
   useEffect,
+  useRef,
 } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { handleMessage } from './atoms/actions';
@@ -28,13 +29,14 @@ import './components/buddies/BuddyDetail.css';
 // Verification: http: → ws://, https: → wss://, else throw typed Error.
 // Required before any https:// test; otherwise mixed-content blocks (PLANNING §5 #2).
 // =============================================================================
-function wsUrlForLocation(loc: Location): string {
+function wsUrlForLocation(loc: Location, device: DeviceKind): string {
+  const path = device === 'mobile' ? `${WS_PATH}&limit=200` : WS_PATH;
   const protocol = loc.protocol;
   if (protocol === 'http:') {
-    return `ws://${loc.host}${WS_PATH}`;
+    return `ws://${loc.host}${path}`;
   }
   if (protocol === 'https:') {
-    return `wss://${loc.host}${WS_PATH}`;
+    return `wss://${loc.host}${path}`;
   }
   throw new Error(`Unsupported protocol for WebSocket: ${protocol}`);
 }
@@ -43,9 +45,13 @@ function wsUrlForLocation(loc: Location): string {
  * Connects the useWebSocket hook to the Jotai atom store.
  * Hoisted to App above AppRoutes so there is exactly one socket (§3).
  */
-function useWebSocketBridge() {
-  const wsUrl = wsUrlForLocation(window.location);
-  useWebSocket(wsUrl, handleMessage);
+function useWebSocketBridge(device: DeviceKind) {
+  // Freeze the initial URL at mount so resizing/rotating across 768px never tears down the socket.
+  const wsUrlRef = useRef<string | null>(null);
+  if (wsUrlRef.current === null) {
+    wsUrlRef.current = wsUrlForLocation(window.location, device);
+  }
+  useWebSocket(wsUrlRef.current, handleMessage);
 }
 
 // `/` is the workspace home (port of 6d04860). It used to restore the last
@@ -257,7 +263,7 @@ const SETUP_SECTIONS: Record<DeviceKind, ReactElement | null> = {
 
 function AppInner() {
   const device = useDeviceKind();
-  useWebSocketBridge();
+  useWebSocketBridge(device);
   useOwnerUnreadTitle();
   const setupDismissed = useAtomValue(setupDismissedAtom);
 

@@ -11,6 +11,7 @@ import {
   CreateKindSchema,
   EncodedRowsSchema,
   MessageBodySchema,
+  RowCursorSchema,
   RowPatchSchema,
 } from './conversation.js';
 import {
@@ -21,7 +22,6 @@ import {
 } from './conversation-config.js';
 import { BuddyFrameSchema } from './generated/wire.js';
 import { legacyBody } from './legacy-content.js';
-import type { Provider } from './provider-catalog.js';
 
 export * from './buddy.js';
 export * from './config-mapping.js';
@@ -39,33 +39,6 @@ export { type Provider, ProviderSchema } from './provider-catalog.js';
 export * from './tool-content.js';
 export * from './turn-attempt.js';
 export { unreachable } from './unreachable.js';
-
-// =============================================================================
-// Core Data Structures
-// =============================================================================
-
-// =============================================================================
-// Provider-SESSION fork capability
-// =============================================================================
-//
-// Chat "Fork" creates a new conversation with resumedFromConversationId and
-// draft/first-message context (a soft handoff; cross-provider is fine). On the
-// first send, when source and target share a provider in this set, the turn
-// upgrades to native session inheritance: the child inherits the source's CLI
-// transcript under a NEW provider session id (source untouched). Needs harness
-// sessionForkFlags (claude/opencode) or emulateFork (codex). Antigravity and
-// Cursor use the soft handoff. See Conversation.sendMessage in server runtime.ts.
-//
-export const FORK_CAPABLE_PROVIDERS: ReadonlySet<Provider> = new Set<Provider>([
-  'claude',
-  'opencode',
-  'codex',
-]);
-
-/** True if this provider's harness can fork a provider session natively. */
-export function providerSupportsFork(p: Provider): boolean {
-  return FORK_CAPABLE_PROVIDERS.has(p);
-}
 
 // =============================================================================
 // Client → Server Messages
@@ -210,12 +183,6 @@ export const PROTOCOL_VERSION = 4;
 export const PROTOCOL_MISMATCH_CLOSE_CODE = 4426;
 export const WS_PATH = `/ws?protocol=${PROTOCOL_VERSION}`;
 
-/** The protocol a socket's upgrade URL names; null when it names none. */
-export function requestedProtocol(requestUrl: string): number | null {
-  const named = new URL(requestUrl, 'http://upgrade').searchParams.get('protocol');
-  return named === null ? null : Number(named);
-}
-
 /**
  * Why a socket closed, as this client must act on it. `outdated`: the server
  * is newer, so only loading its client helps. `skew`: the server is older (a
@@ -241,6 +208,9 @@ const HelloMessageSchema = EncodedRowsSchema.extend({
   /** True while the server still hydrates history; `ready` ends it. */
   loading: z.boolean(),
   archivedBuddyIds: z.array(z.string()),
+  totalRows: z.number().int().nonnegative().optional(),
+  hasMore: z.boolean().default(false),
+  nextCursor: RowCursorSchema.nullable().default(null),
 });
 
 /** Upsert rows (discovery batches, external refresh, a creation seen by other sockets). */
@@ -255,6 +225,9 @@ const RemovedMessageSchema = z.object({
 const ReadyMessageSchema = z.object({
   type: z.literal('ready'),
   conversationIds: z.array(ConversationIdSchema),
+  totalRows: z.number().int().nonnegative().optional(),
+  hasMore: z.boolean().default(false),
+  nextCursor: RowCursorSchema.nullable().default(null),
 });
 
 const PatchMessageSchema = z.object({
@@ -344,16 +317,9 @@ export type ServerMessage = z.infer<typeof ServerMessageSchema>;
 // =============================================================================
 // Validation Helpers
 // =============================================================================
-// Only the two parsers the transports call stay exported (T14b removed ~20 unused
+// Only the server-frame classifier stays exported (T14b removed ~20 unused
 // per-message type aliases, the throwing parsers and the is*Message guards).
 // Pattern: one-type-source (docs/patterns.md#one-type-source)
-
-/**
- * Safely parse a client message. Returns success/error result.
- */
-export function safeParseClientMessage(data: unknown) {
-  return ClientMessageSchema.safeParse(data);
-}
 
 /**
  * What one server frame means to this client (protocol v4). A v2 backend —

@@ -1,7 +1,13 @@
 import { useAtomValue } from 'jotai';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { type ConversationListEntry, connectionAtom, listField } from '../atoms/conversations';
+import { loadMoreConversations } from '../atoms/actions';
+import {
+  type ConversationListEntry,
+  connectionAtom,
+  conversationListMetaAtom,
+  listField,
+} from '../atoms/conversations';
 import {
   prefsAtom,
   setShowDoneConversations,
@@ -60,6 +66,57 @@ function compareConversationsByCreatedAtDesc(
   return b.createdAtMs - a.createdAtMs;
 }
 
+function pushToMap<T>(map: Map<string, T[]>, key: string, item: T): void {
+  const bucket = map.get(key);
+  if (bucket) bucket.push(item);
+  else map.set(key, [item]);
+}
+
+function countMap<T>(map: Map<string, T[]>): number {
+  let total = 0;
+  for (const items of map.values()) total += items.length;
+  return total;
+}
+
+function CollapsibleGroupSection({
+  sectionClass,
+  toggleClass,
+  hintClass,
+  hint,
+  label,
+  count,
+  open,
+  showToggle = true,
+  onToggle,
+  children,
+}: {
+  sectionClass: string;
+  toggleClass: string;
+  hintClass?: string;
+  hint?: string;
+  label: string;
+  count: number;
+  open: boolean;
+  showToggle?: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  if (count === 0) return null;
+  return (
+    <div className={sectionClass}>
+      {showToggle && (
+        <button type="button" className={toggleClass} onClick={onToggle}>
+          <span className={`project-chevron ${!open ? 'collapsed' : ''}`}>&#9660;</span>
+          {open ? 'Hide' : 'Show'} {count} {label}
+          {count !== 1 ? 's' : ''}
+          {hint && <span className={hintClass}>{hint}</span>}
+        </button>
+      )}
+      {open && children}
+    </div>
+  );
+}
+
 interface GalleryProps {
   filter?: 'done';
 }
@@ -68,6 +125,7 @@ export function Gallery({ filter }: GalleryProps = {}) {
   // Top-level conversations, newest-created first (atoms/conversations.ts).
   const sortedConversations = useAtomValue(listField('gallery'));
   const hasConversations = useAtomValue(listField('order')).length > 0;
+  const listMeta = useAtomValue(conversationListMetaAtom);
   const navigate = useNavigate();
 
   // Persisted Gallery UI state via atoms/ui
@@ -162,76 +220,42 @@ export function Gallery({ filter }: GalleryProps = {}) {
     const doneTempGroupsMap = new Map<string, ConversationListEntry[]>();
     const doneWorkerGroupsMap = new Map<string, ConversationListEntry[]>();
 
-    // Group by working directory, separating done → worker → temp → real
     for (const conv of filtered) {
       const dir = conv.workingDirectory;
       if (conv.done) {
-        if (!doneGroupsMap.has(dir)) doneGroupsMap.set(dir, []);
-        doneGroupsMap.get(dir)!.push(conv);
-        if (conv.isWorker) {
-          if (!doneWorkerGroupsMap.has(dir)) doneWorkerGroupsMap.set(dir, []);
-          doneWorkerGroupsMap.get(dir)!.push(conv);
-        } else if (isTempDirectory(dir)) {
-          if (!doneTempGroupsMap.has(dir)) doneTempGroupsMap.set(dir, []);
-          doneTempGroupsMap.get(dir)!.push(conv);
-        } else {
-          if (!doneRealGroupsMap.has(dir)) doneRealGroupsMap.set(dir, []);
-          doneRealGroupsMap.get(dir)!.push(conv);
-        }
+        pushToMap(doneGroupsMap, dir, conv);
+        const doneBucket = conv.isWorker
+          ? doneWorkerGroupsMap
+          : isTempDirectory(dir)
+            ? doneTempGroupsMap
+            : doneRealGroupsMap;
+        pushToMap(doneBucket, dir, conv);
       } else if (conv.isWorker) {
         // An old oompa transcript: collected under its own collapsed section
-        if (!workerGroupsMap.has(dir)) workerGroupsMap.set(dir, []);
-        workerGroupsMap.get(dir)!.push(conv);
+        pushToMap(workerGroupsMap, dir, conv);
       } else if (isTempDirectory(dir)) {
-        if (!tempGroupsMap.has(dir)) tempGroupsMap.set(dir, []);
-        tempGroupsMap.get(dir)!.push(conv);
+        pushToMap(tempGroupsMap, dir, conv);
       } else {
-        if (!realGroups.has(dir)) realGroups.set(dir, []);
-        realGroups.get(dir)!.push(conv);
+        pushToMap(realGroups, dir, conv);
       }
     }
 
-    // Convert to array of ProjectGroup objects
-    const toGroupArray = (groups: Map<string, ConversationListEntry[]>): ProjectGroup[] => {
-      const groupArray: ProjectGroup[] = Array.from(groups.entries()).map(([directory, convs]) => ({
+    const toGroupArray = (groups: Map<string, ConversationListEntry[]>): ProjectGroup[] =>
+      Array.from(groups.entries(), ([directory, conversations]) => ({
         directory,
-        conversations: convs,
-      }));
-
-      // Sort groups by most recent conversation in each group (newest first)
-      groupArray.sort((a, b) => {
-        return compareConversationsByCreatedAtDesc(a.conversations[0], b.conversations[0]);
-      });
-
-      return groupArray;
-    };
-
-    // Count total temp sessions
-    let tempCount = 0;
-    for (const convs of tempGroupsMap.values()) {
-      tempCount += convs.length;
-    }
-
-    // Count total done sessions
-    let doneCount = 0;
-    for (const convs of doneGroupsMap.values()) {
-      doneCount += convs.length;
-    }
-
-    // Count total worker sessions
-    let workerCount = 0;
-    for (const convs of workerGroupsMap.values()) {
-      workerCount += convs.length;
-    }
+        conversations,
+      })).sort((a, b) =>
+        compareConversationsByCreatedAtDesc(a.conversations[0], b.conversations[0])
+      );
 
     return {
       projectGroups: toGroupArray(realGroups),
       tempGroups: toGroupArray(tempGroupsMap),
-      tempSessionCount: tempCount,
+      tempSessionCount: countMap(tempGroupsMap),
       doneGroups: toGroupArray(doneGroupsMap),
-      doneSessionCount: doneCount,
+      doneSessionCount: countMap(doneGroupsMap),
       workerGroups: toGroupArray(workerGroupsMap),
-      workerSessionCount: workerCount,
+      workerSessionCount: countMap(workerGroupsMap),
       doneRealGroups: doneRealGroupsMap,
       doneTempGroups: doneTempGroupsMap,
       doneWorkerGroups: doneWorkerGroupsMap,
@@ -498,92 +522,81 @@ export function Gallery({ filter }: GalleryProps = {}) {
           )}
 
         {/* Temp sessions toggle and groups — hidden in done view */}
-        {!isDoneView && tempSessionCount > 0 && (
-          <div className="temp-sessions-section">
-            <button
-              type="button"
-              className="temp-sessions-toggle ui-control ui-row"
-              onClick={() => setShowTempSessions(!showTempSessions)}
-            >
-              <span className={`project-chevron ${!showTempSessions ? 'collapsed' : ''}`}>
-                &#9660;
-              </span>
-              {showTempSessions ? 'Hide' : 'Show'} {tempSessionCount} temporary session
-              {tempSessionCount !== 1 ? 's' : ''}
-              <span className="temp-sessions-hint ui-muted">
-                (sessions from /tmp, /var/folders, etc.)
-              </span>
-            </button>
-
-            {showTempSessions &&
-              windowed(tempGroups, (group) =>
-                renderProjectSection({
-                  group,
-                  projection: 'temp',
-                  sectionClassName: 'temp-project',
-                  pathLabel: group.directory.includes('/T/tmp')
-                    ? `[Temp] ${group.directory.match(/tmp[A-Za-z0-9_-]*/)?.[0] || 'session'}`
-                    : formatFolder(group.directory),
-                })
-              )}
-          </div>
+        {!isDoneView && (
+          <CollapsibleGroupSection
+            sectionClass="temp-sessions-section"
+            toggleClass="temp-sessions-toggle ui-control ui-row"
+            hintClass="temp-sessions-hint ui-muted"
+            hint="(sessions from /tmp, /var/folders, etc.)"
+            label="temporary session"
+            count={tempSessionCount}
+            open={showTempSessions}
+            onToggle={() => setShowTempSessions(!showTempSessions)}
+          >
+            {windowed(tempGroups, (group) =>
+              renderProjectSection({
+                group,
+                projection: 'temp',
+                sectionClassName: 'temp-project',
+                pathLabel: group.directory.includes('/T/tmp')
+                  ? `[Temp] ${group.directory.match(/tmp[A-Za-z0-9_-]*/)?.[0] || 'session'}`
+                  : formatFolder(group.directory),
+              })
+            )}
+          </CollapsibleGroupSection>
         )}
 
         {/* Old oompa transcripts (kind worker): a collapsed section of the main view */}
-        {workerSessionCount > 0 && !isDoneView && (
-          <div className="worker-sessions-section">
-            <button
-              type="button"
-              className="worker-sessions-toggle ui-control ui-row"
-              onClick={() => setShowWorkerConversations(!showWorkerConversations)}
-            >
-              <span className={`project-chevron ${!showWorkerConversations ? 'collapsed' : ''}`}>
-                &#9660;
-              </span>
-              {showWorkerConversations ? 'Hide' : 'Show'} {workerSessionCount} worker session
-              {workerSessionCount !== 1 ? 's' : ''}
-              <span className="worker-sessions-hint ui-muted">(old oompa runs)</span>
-            </button>
-
-            {showWorkerConversations &&
-              windowed(workerGroups, (group) =>
-                renderProjectSection({
-                  group,
-                  projection: 'worker',
-                  sectionClassName: 'worker-project',
-                  countLabel: 'worker',
-                  showWorkerBadge: true,
-                })
-              )}
-          </div>
+        {!isDoneView && (
+          <CollapsibleGroupSection
+            sectionClass="worker-sessions-section"
+            toggleClass="worker-sessions-toggle ui-control ui-row"
+            hintClass="worker-sessions-hint ui-muted"
+            hint="(old oompa runs)"
+            label="worker session"
+            count={workerSessionCount}
+            open={showWorkerConversations}
+            onToggle={() => setShowWorkerConversations(!showWorkerConversations)}
+          >
+            {windowed(workerGroups, (group) =>
+              renderProjectSection({
+                group,
+                projection: 'worker',
+                sectionClassName: 'worker-project',
+                countLabel: 'worker',
+                showWorkerBadge: true,
+              })
+            )}
+          </CollapsibleGroupSection>
         )}
 
         {/* Done conversations toggle and groups — always expanded in done view */}
-        {doneSessionCount > 0 && (
-          <div className="done-sessions-section">
-            {!isDoneView && (
-              <button
-                type="button"
-                className="done-sessions-toggle ui-control ui-row"
-                onClick={() => setShowDoneConversations(!showDoneConversations)}
-              >
-                <span className={`project-chevron ${!showDoneConversations ? 'collapsed' : ''}`}>
-                  &#9660;
-                </span>
-                {showDoneConversations ? 'Hide' : 'Show'} {doneSessionCount} done conversation
-                {doneSessionCount !== 1 ? 's' : ''}
-              </button>
-            )}
-
-            {(isDoneView || showDoneConversations) &&
-              windowed(doneGroups, (group) =>
-                renderProjectSection({
-                  group,
-                  projection: 'done',
-                  sectionClassName: 'done-project',
-                })
-              )}
-          </div>
+        <CollapsibleGroupSection
+          sectionClass="done-sessions-section"
+          toggleClass="done-sessions-toggle ui-control ui-row"
+          label="done conversation"
+          count={doneSessionCount}
+          open={isDoneView || showDoneConversations}
+          showToggle={!isDoneView}
+          onToggle={() => setShowDoneConversations(!showDoneConversations)}
+        >
+          {windowed(doneGroups, (group) =>
+            renderProjectSection({
+              group,
+              projection: 'done',
+              sectionClassName: 'done-project',
+            })
+          )}
+        </CollapsibleGroupSection>
+        {listMeta.hasMore && (
+          <button
+            type="button"
+            className="gallery-show-more-btn ui-control"
+            disabled={listMeta.loadingMore}
+            onClick={() => void loadMoreConversations()}
+          >
+            {listMeta.loadingMore ? 'Loading older…' : 'Load older'}
+          </button>
         )}
       </div>
     </div>

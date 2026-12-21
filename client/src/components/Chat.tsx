@@ -11,19 +11,17 @@ import {
   endConversation,
   interruptAndSend,
   loadEarlierMessages,
-  loadFullHistory,
   queueMessage,
+  retryConversationDetails,
 } from '../atoms/actions';
 import { createConversation, setConversationConfig } from '../atoms/commands';
 import {
   baseOf,
   childRowsFamily,
   commandFor,
-  connectionAtom,
   detailOf,
   groupsFamily,
   listField,
-  loadCompleteOf,
   messagesOf,
   queueOf,
   rowFamily,
@@ -32,26 +30,22 @@ import {
   totalOf,
   transcriptFamily,
 } from '../atoms/conversations';
-import { forkConversation } from '../atoms/fork-actions';
+import { forkFullConversation, loadThreadTranscript } from '../atoms/fork-actions';
 import { markMessagesSeen } from '../atoms/ui';
 import { useComposerSubmission } from '../hooks/useComposerSubmission';
 import { useConversationBodies } from '../hooks/useConversationBodies';
 import { useConversationDraft } from '../hooks/useConversationDraft';
+import { useCopyAction } from '../hooks/useCopyAction';
 import { usePendingAttachments } from '../hooks/usePendingAttachments';
 import { useProviderCatalog } from '../hooks/useProviderCatalog';
 import { useRestartRecovery } from '../hooks/useRestartRecovery';
 import { useSavedPrompts } from '../hooks/useSavedPrompts';
 import { useTurnDiagnostics } from '../hooks/useTurnDiagnostics';
 import { RestartRecoveryPrompt } from '../restart/RestartRecoveryPrompt';
-import { copyText } from '../utils/clipboard';
-import { buildThreadTranscript } from '../utils/conversation-transcript';
+import { TypingDots } from '../ui/TypingDots';
 import { buildUnifiedSubAgents } from '../utils/subAgents';
 import { formatTimeAgo } from '../utils/time';
-import {
-  shouldPresentTurnAttempt,
-  shouldShowTypingIndicator,
-  turnDiagnosticsFromAttempt,
-} from '../utils/turn-diagnostics';
+import { shouldShowTypingIndicator } from '../utils/turn-diagnostics';
 import { ComposerAttachments, UploadErrorNotice } from '../views/composer/ComposerAttachments';
 import { PromptPalette } from '../views/composer/PromptPalette';
 import { SendControls } from '../views/composer/SendControls';
@@ -117,10 +111,11 @@ export function Chat({ id }: { id: string }) {
   const detail = detailOf(transcript);
   const messages = messagesOf(transcript);
   const subAgents = subAgentsOf(transcript);
-  const { loaded: conversationDetailsLoaded, error: detailLoadError } = useConversationBodies(
-    id || null
-  );
-  const conversationLoadComplete = loadCompleteOf(useAtomValue(connectionAtom).server);
+  const {
+    loaded: conversationDetailsLoaded,
+    error: detailLoadError,
+    missingStatus,
+  } = useConversationBodies(id || null);
   const { create: pendingCreation, config: pendingConfigCommand } = useAtomValue(
     commandFor(id ?? '')
   );
@@ -148,7 +143,6 @@ export function Chat({ id }: { id: string }) {
     deletePrompt,
   } = useSavedPrompts();
   const [hasInput, setHasInput] = useState(false);
-  const [threadCopied, setThreadCopied] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -201,7 +195,10 @@ export function Chat({ id }: { id: string }) {
   const isRunning = conversation?.run === 'running' || conversation?.run === 'streaming';
   const isStreaming = conversation?.run === 'streaming';
   const runtimeTurnActive = isRunning || isStreaming;
-  const { attempt: latestTurnAttempt } = useTurnDiagnostics(id);
+  const { attempt: latestTurnAttempt, diagnostics: turnDiagnostics } = useTurnDiagnostics(
+    id,
+    runtimeTurnActive
+  );
   const restartRecovery = useRestartRecovery(id ?? '', latestTurnAttempt, runtimeTurnActive);
   // A plain chat that ran out of tokens can rerun its last message on another harness. Buddy
   // conversations retry inside Channels (the DM's new chat, the thread's new seat).
@@ -210,10 +207,6 @@ export function Chat({ id }: { id: string }) {
     !runtimeTurnActive &&
     latestTurnAttempt?.terminalCause === 'out_of_tokens'
       ? lastOwnerText(messages)
-      : null;
-  const turnDiagnostics =
-    latestTurnAttempt && shouldPresentTurnAttempt(latestTurnAttempt, runtimeTurnActive)
-      ? turnDiagnosticsFromAttempt(latestTurnAttempt)
       : null;
   const canChangeHarness =
     confirmed &&
@@ -242,11 +235,16 @@ export function Chat({ id }: { id: string }) {
   });
 
   useEffect(() => {
-    if (id && !conversation && !pendingCreation && hasConversations) {
-      if (!conversationLoadComplete) return;
+    if (
+      id &&
+      !conversation &&
+      !pendingCreation &&
+      hasConversations &&
+      missingStatus === 'not-found'
+    ) {
       void navigate('/chats');
     }
-  }, [id, conversation, pendingCreation, hasConversations, conversationLoadComplete, navigate]);
+  }, [id, conversation, pendingCreation, hasConversations, missingStatus, navigate]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -294,30 +292,18 @@ export function Chat({ id }: { id: string }) {
 
   const conversationConfig = detail?.config.config ?? null;
 
-  // Transcript and fork draft live in utils/conversation-transcript.ts so the
-  // mobile conversation header produces byte-identical output.
-  // Was an unguarded navigator.clipboard.writeText: secure-context gated, so
-  // over a LAN IP it threw and the button silently never flipped to copied.
-  // The view holds only the newest page of a long chat, so the copy loads the rest first.
-  const handleCopyThread = useCallback(async () => {
-    let copied = false;
-    if (conversation && detail) {
-      try {
-        const all = await loadFullHistory(conversation.id);
-        copied = await copyText(
-          buildThreadTranscript({ row: conversation, detail, messages: all })
-        );
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) {
+  // Transcript and fork draft live in atoms/fork-actions.ts so the mobile
+  // conversation header produces byte-identical output and shares one loader.
+  const copyThreadSource = useCallback(async () => {
+    if (!conversation || !detail) throw new Error('Conversation is not loaded');
+    return loadThreadTranscript({ row: conversation, detail });
+  }, [conversation, detail]);
+  const { state: threadCopyState, copy: handleCopyThread } = useCopyAction(copyThreadSource);
+  useEffect(() => {
+    if (threadCopyState === 'failed') {
       setSubmissionError('Could not copy the thread to the clipboard.');
-      return;
     }
-    setThreadCopied(true);
-    setTimeout(() => setThreadCopied(false), 2000);
-  }, [conversation, detail, setSubmissionError]);
+  }, [threadCopyState, setSubmissionError]);
 
   // Chat "Fork": new conversation + resumedFromConversationId + draft context.
   // The server upgrades the first send to a native CLI session fork only when
@@ -328,28 +314,49 @@ export function Chat({ id }: { id: string }) {
   const handleForkThread = useCallback(() => {
     if (!conversation || !detail || !id) return;
     // The fork draft carries the whole thread, so older pages load first.
-    loadFullHistory(id)
-      .then((all) => {
-        void navigate(`/chat/${forkConversation({ row: conversation, detail, messages: all })}`);
+    forkFullConversation({ row: conversation, detail })
+      .then((forkedId) => {
+        void navigate(`/chat/${forkedId}`);
       })
       .catch(() => setSubmissionError('Could not load the whole thread to fork it.'));
   }, [conversation, detail, id, navigate, setSubmissionError]);
 
   if (!conversation) {
+    const showRetry = !pendingCreation && missingStatus === 'retry';
+    const showLoading = !pendingCreation && missingStatus === 'loading';
     return (
       <div className="chat-view ui-stack">
         <div className="chat-header ui-row">
           <div className="chat-title ui-row">
-            {pendingCreation ? 'Creating conversation…' : 'Select a conversation'}
+            {pendingCreation
+              ? 'Creating conversation…'
+              : showLoading
+                ? 'Loading conversation…'
+                : 'Select a conversation'}
           </div>
         </div>
         <div className="messages-container">
           <div className="empty-state ui-muted">
-            {pendingCreation?.state.tag === 'rejected'
-              ? `Creation failed: ${pendingCreation.state.message}`
-              : pendingCreation
-                ? `Starting ${pendingCreation.args.config.provider} in ${pendingCreation.args.workingDirectory}`
-                : 'Select a conversation from the sidebar or create a new one.'}
+            {pendingCreation?.state.tag === 'rejected' ? (
+              `Creation failed: ${pendingCreation.state.message}`
+            ) : pendingCreation ? (
+              `Starting ${pendingCreation.args.config.provider} in ${pendingCreation.args.workingDirectory}`
+            ) : showRetry ? (
+              <>
+                <p>{detailLoadError}</p>
+                <button
+                  type="button"
+                  className="ui-control"
+                  onClick={() => void retryConversationDetails(id)}
+                >
+                  Retry
+                </button>
+              </>
+            ) : showLoading ? (
+              'Loading conversation…'
+            ) : (
+              'Select a conversation from the sidebar or create a new one.'
+            )}
           </div>
         </div>
       </div>
@@ -575,11 +582,11 @@ export function Chat({ id }: { id: string }) {
           </button>
           <button
             type="button"
-            className={`copy-thread-btn ui-row ui-control ui-muted${threadCopied ? ' copied' : ''}`}
+            className={`copy-thread-btn ui-row ui-control ui-muted${threadCopyState === 'copied' ? ' copied' : ''}`}
             onClick={handleCopyThread}
             title="Copy full thread"
           >
-            {COPY_GLYPH[threadCopied ? 'copied' : 'idle']}
+            {COPY_GLYPH[threadCopyState]}
           </button>
           {!confirmed && <div className="ready-badge ui-inline-row waiting">Starting...</div>}
           {pendingQueue.length > 0 && (
@@ -662,9 +669,7 @@ export function Chat({ id }: { id: string }) {
           />
           {shouldShowTypingIndicator(isStreaming, streamingText) && (
             <div className="typing-indicator-overlay">
-              <span className="typing-dot" />
-              <span className="typing-dot" />
-              <span className="typing-dot" />
+              <TypingDots size="lg" />
             </div>
           )}
           {showScrollToBottom && (

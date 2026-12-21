@@ -2,11 +2,13 @@ import type {
   ConversationDetail,
   ConversationRow,
   Message,
+  RowCursor,
   RowPatch,
   ServerMessage,
 } from '@unleashd/shared';
 import {
   ConversationDetailSchema,
+  ConversationListPageSchema,
   MessagePageSchema,
   applyDetailPatch,
   applyRowPatch,
@@ -29,6 +31,7 @@ import {
   type Socket,
   type Transcript,
   connectionAtom,
+  conversationListMetaAtom,
   defaultCwdOf,
   forgetConversationAtoms,
   loadedOf,
@@ -135,11 +138,15 @@ function putTranscript(id: string, transcript: Transcript): void {
   evictStaleTranscripts(id);
 }
 
-/** Ids a mounted view is showing (useConversationBodies); an idle open chat is the oldest write. */
-const viewedTranscripts = new Set<string>();
+/** Ids a mounted view is showing (useConversationBodies) and how many views hold each. */
+const viewedTranscripts = new Map<string, number>();
 export function setTranscriptViewed(id: string, viewed: boolean): void {
-  if (viewed) viewedTranscripts.add(id);
-  else viewedTranscripts.delete(id);
+  if (viewed) viewedTranscripts.set(id, (viewedTranscripts.get(id) ?? 0) + 1);
+  else {
+    const next = (viewedTranscripts.get(id) ?? 0) - 1;
+    if (next > 0) viewedTranscripts.set(id, next);
+    else viewedTranscripts.delete(id);
+  }
 }
 
 /** A viewed chat, a streaming reply or an in-flight load is never evicted from under its reader. */
@@ -167,6 +174,14 @@ const MESSAGE_PAGE_LIMIT = 500;
 const TAIL_PAGE = 200;
 const EARLIER_PAGE = 300;
 
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, url: string) {
+    super(`Request ${url} failed with HTTP ${status}`);
+    this.status = status;
+  }
+}
+
 async function fetchJson<T>(
   url: string,
   schema: {
@@ -174,7 +189,7 @@ async function fetchJson<T>(
   }
 ): Promise<T> {
   const response = await fetch(url);
-  if (!response.ok) throw new Error(`Request ${url} failed with HTTP ${response.status}`);
+  if (!response.ok) throw new HttpError(response.status, url);
   const parsed = schema.safeParse(await response.json());
   if (!parsed.success) throw new Error(`Invalid response from ${url}: ${parsed.error.message}`);
   return parsed.data;
@@ -266,6 +281,7 @@ function dedupe(id: string, start: () => Promise<void>): Promise<void> {
 export function loadConversationDetails(conversationId: string): Promise<void> {
   return dedupe(conversationId, async () => {
     const requestEpoch = connectionEpoch;
+    const hadRow = readConversation(conversationId) !== null;
     if (!readLoaded(conversationId)) putTranscript(conversationId, { tag: 'loading' });
     try {
       const [detail, first] = await Promise.all([
@@ -279,7 +295,22 @@ export function loadConversationDetails(conversationId: string): Promise<void> {
       while (body.generation !== (historyGeneration.get(conversationId) ?? 0)) {
         body = await readCurrentHistory(conversationId);
       }
-      if (requestEpoch !== connectionEpoch || !readConversation(conversationId)) return;
+      if (requestEpoch !== connectionEpoch) return;
+      // Only hydrate a row we did not already hold; if a row existed and vanished mid-flight,
+      // it was deleted and must never be resurrected.
+      if (!hadRow && detail.row && !readConversation(conversationId)) {
+        putRows([detail.row]);
+      }
+      if (!readConversation(conversationId)) {
+        if (!hadRow) {
+          putTranscript(conversationId, {
+            tag: 'failed',
+            error: 'Conversation not found',
+            notFound: true,
+          });
+        }
+        return;
+      }
       // Fix guard: a terminal attempt patch can arrive after detail GET but before
       // history resolves; retaining it in `loading` prevents stale recovery/status.
       const loading = readTranscript(conversationId);
@@ -296,13 +327,51 @@ export function loadConversationDetails(conversationId: string): Promise<void> {
         detail: currentDetail,
       });
     } catch (cause) {
-      if (requestEpoch !== connectionEpoch) return;
+      if (requestEpoch !== connectionEpoch || (hadRow && !readConversation(conversationId))) return;
       putTranscript(conversationId, {
         tag: 'failed',
         error: cause instanceof Error ? cause.message : String(cause),
+        notFound: cause instanceof HttpError && cause.status === 404,
       });
     }
   });
+}
+
+/** Clear a failed transcript state and reload its detail + history. */
+export function retryConversationDetails(conversationId: string): Promise<void> {
+  if (readTranscript(conversationId).tag === 'failed') {
+    putTranscript(conversationId, { tag: 'absent' });
+  }
+  return loadConversationDetails(conversationId);
+}
+
+/** Fetch the next older page of conversation rows into `rowsAtom`. */
+export async function loadMoreConversations(limit = 500): Promise<void> {
+  const meta = jotaiStore.get(conversationListMetaAtom);
+  if (!meta.hasMore || !meta.nextCursor || meta.loadingMore) return;
+  const requestEpoch = connectionEpoch;
+  jotaiStore.set(conversationListMetaAtom, { ...meta, loadingMore: true });
+  try {
+    const page = await fetchJson(
+      `/api/conversations?limit=${limit}&beforeActivityAt=${encodeURIComponent(String(meta.nextCursor.activityAt))}&beforeId=${encodeURIComponent(meta.nextCursor.id)}`,
+      ConversationListPageSchema
+    );
+    if (requestEpoch !== connectionEpoch) return;
+    putRows(decodeRows(page));
+    jotaiStore.set(conversationListMetaAtom, {
+      totalRows: page.totalRows,
+      hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
+      loadingMore: false,
+    });
+  } catch (error) {
+    if (requestEpoch !== connectionEpoch) return;
+    console.warn('[WS] Could not load older conversations:', error);
+    jotaiStore.set(conversationListMetaAtom, {
+      ...jotaiStore.get(conversationListMetaAtom),
+      loadingMore: false,
+    });
+  }
 }
 
 const earlierRequests = new Map<string, Promise<void>>();
@@ -542,6 +611,12 @@ function handleHello(data: Extract<ServerMessage, { type: 'hello' }>): void {
     ...jotaiStore.get(connectionAtom),
     server: { tag: 'v3', defaultCwd: data.defaultCwd, loadComplete: !data.loading },
   });
+  jotaiStore.set(conversationListMetaAtom, {
+    totalRows: data.totalRows ?? null,
+    hasMore: data.hasMore ?? false,
+    nextCursor: data.nextCursor ?? null,
+    loadingMore: false,
+  });
   jotaiStore.set(rowsAtom, next);
   // Bodies belong to the previous epoch; the open view reloads them.
   jotaiStore.set(transcriptStore.all, new Map());
@@ -578,11 +653,29 @@ function forgetConversation(id: string): void {
   forgetConversationAtoms(id);
 }
 
+function isOlderCursor(a: RowCursor, b: RowCursor): boolean {
+  return a.activityAt < b.activityAt || (a.activityAt === b.activityAt && a.id < b.id);
+}
+
 function handleReady(data: Extract<ServerMessage, { type: 'ready' }>): void {
   const authoritative = new Set(data.conversationIds);
   removeConversations(
     Array.from(jotaiStore.get(rowsAtom).keys()).filter((id) => !authoritative.has(id))
   );
+  const prevMeta = jotaiStore.get(conversationListMetaAtom);
+  const incomingCursor = data.nextCursor ?? null;
+  const nextCursor =
+    prevMeta.nextCursor !== null &&
+    incomingCursor !== null &&
+    isOlderCursor(prevMeta.nextCursor, incomingCursor)
+      ? prevMeta.nextCursor
+      : incomingCursor;
+  jotaiStore.set(conversationListMetaAtom, {
+    totalRows: data.totalRows ?? prevMeta.totalRows,
+    hasMore: data.hasMore ?? prevMeta.hasMore,
+    nextCursor,
+    loadingMore: prevMeta.loadingMore,
+  });
   const connection = jotaiStore.get(connectionAtom);
   jotaiStore.set(connectionAtom, {
     ...connection,
@@ -685,7 +778,7 @@ function handleMessageEvent(data: Extract<ServerMessage, { type: 'message' }>): 
     // A typed part follows any pending text chunks in the same provider stream.
     // Guard: a tool frame must not hide the prose until message_complete.
     flushChunkBuffer();
-    commitStreamSegment(data.conversationId);
+    commitStream(data.conversationId);
   }
   // Bodies are kept only for loaded transcripts; the row's activity patch
   // (sent with every message) carries the count for everyone else.
@@ -730,18 +823,28 @@ function reconcileStream(id: string, after: Message | undefined): void {
   );
 }
 
-function commitStreamSegment(id: string): void {
+/**
+ * Fold buffered stream text into the last assistant message.
+ * Without `reason` (segment commit): only folds non-empty text into a text tail.
+ * With `reason` (completion): also stamps completion metadata even when `streamed` is empty.
+ */
+function commitStream(id: string, reason?: NonNullable<Message['completionReason']>): void {
   const loaded = readLoaded(id);
   const last = loaded?.messages.at(-1);
   const streamed = jotaiStore.get(streamStore.byKey(id));
-  if (!loaded || last?.body.t !== 'text' || !streamed) return;
-  putTranscript(id, {
-    ...loaded,
-    messages: [
-      ...loaded.messages.slice(0, -1),
-      { ...last, body: { t: 'text', text: last.body.text + streamed } },
-    ],
-  });
+  if (!loaded || !last) return;
+  if (reason === undefined ? last.body.t !== 'text' || !streamed : last.role !== 'assistant') {
+    return;
+  }
+  const updated: Message = {
+    ...last,
+    body: last.body.t === 'text' ? { t: 'text', text: last.body.text + streamed } : last.body,
+    ...(reason !== undefined && {
+      completedAt: last.completedAt ?? new Date(),
+      completionReason: last.completionReason ?? reason,
+    }),
+  };
+  putTranscript(id, { ...loaded, messages: [...loaded.messages.slice(0, -1), updated] });
   jotaiStore.set(streamStore.patch, { set: [], remove: [id] });
 }
 
@@ -761,33 +864,12 @@ function handleError(data: Extract<ServerMessage, { type: 'error' }>): void {
 function handleMessageComplete(data: Extract<ServerMessage, { type: 'message_complete' }>): void {
   // message_complete can arrive in the same tick as the last chunk, before rAF.
   flushChunkBuffer();
-  commitStreamedReply(data.conversationId, data.reason ?? 'success');
+  commitStream(data.conversationId, data.reason ?? 'success');
   const remaining = readConversationDetail(data.conversationId)?.queue.filter(
     (message) => message.status === 'pending'
   );
   if (remaining?.length) captureRestartRecoveryQueue(data.conversationId, remaining);
   else clearRestartRecovery(data.conversationId);
-}
-
-/** Fold the streamed text into the last assistant message, as the server did. */
-function commitStreamedReply(id: string, reason: NonNullable<Message['completionReason']>): void {
-  const loaded = readLoaded(id);
-  const last = loaded?.messages.at(-1);
-  if (!loaded || last?.role !== 'assistant') return;
-  const streamed = jotaiStore.get(streamStore.byKey(id));
-  putTranscript(id, {
-    ...loaded,
-    messages: [
-      ...loaded.messages.slice(0, -1),
-      {
-        ...last,
-        body: last.body.t === 'text' ? { t: 'text', text: last.body.text + streamed } : last.body,
-        completedAt: last.completedAt ?? new Date(),
-        completionReason: last.completionReason ?? reason,
-      },
-    ],
-  });
-  jotaiStore.set(streamStore.patch, { set: [], remove: [id] });
 }
 
 function handleBuddyArchived(buddyId: string): void {

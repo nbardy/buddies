@@ -122,6 +122,12 @@ const ROUTES = [
   // conversations
   {
     m: 'GET',
+    p: '/api/conversations?limit=20',
+    use: 'atoms/actions.ts',
+    zod: S.ConversationListPageSchema,
+  },
+  {
+    m: 'GET',
     p: '/api/conversations/:conversationId',
     use: 'atoms/actions.ts',
     zod: S.ConversationDetailSchema,

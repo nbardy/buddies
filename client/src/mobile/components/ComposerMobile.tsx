@@ -11,11 +11,8 @@ import { useRestartRecovery } from '../../hooks/useRestartRecovery';
 import { useSavedPrompts } from '../../hooks/useSavedPrompts';
 import { useTurnDiagnostics } from '../../hooks/useTurnDiagnostics';
 import { RestartRecoveryPrompt } from '../../restart/RestartRecoveryPrompt';
-import {
-  shouldPresentTurnAttempt,
-  shouldShowTypingIndicator,
-  turnDiagnosticsFromAttempt,
-} from '../../utils/turn-diagnostics';
+import { TypingDots } from '../../ui/TypingDots';
+import { shouldShowTypingIndicator } from '../../utils/turn-diagnostics';
 import { ComposerAttachments, UploadErrorNotice } from '../../views/composer/ComposerAttachments';
 import { PromptPalette } from '../../views/composer/PromptPalette';
 import { SendControls } from '../../views/composer/SendControls';
@@ -124,16 +121,15 @@ export function ComposerMobile({
   useConversationBodies(conversationId || null);
   const streamingText = useAtomValue(streamFamily(conversationId));
   const runtimeTurnActive = isRunning || isStreaming;
-  const { attempt: composerTurnAttempt } = useTurnDiagnostics(conversationId || undefined);
+  const { attempt: composerTurnAttempt, diagnostics: composerTurnDiagnostics } = useTurnDiagnostics(
+    conversationId || undefined,
+    runtimeTurnActive
+  );
   const restartRecovery = useRestartRecovery(
     conversationId,
     composerTurnAttempt,
     runtimeTurnActive
   );
-  const composerTurnDiagnostics =
-    composerTurnAttempt && shouldPresentTurnAttempt(composerTurnAttempt, runtimeTurnActive)
-      ? turnDiagnosticsFromAttempt(composerTurnAttempt)
-      : null;
   const composerShowTyping = shouldShowTypingIndicator(isStreaming, streamingText ?? '');
 
   const handleSelectPrompt = useCallback(
@@ -245,9 +241,7 @@ export function ComposerMobile({
         ) : null}
         {composerShowTyping && !composerTurnDiagnostics ? (
           <div className="mobile-composer__typing ui-inline-row" aria-live="polite">
-            <span className="mobile-composer__typing-dot" />
-            <span className="mobile-composer__typing-dot" />
-            <span className="mobile-composer__typing-dot" />
+            <TypingDots size="md" />
           </div>
         ) : null}
         {uploadError && <UploadErrorNotice error={uploadError} onDismiss={dismissUploadError} />}

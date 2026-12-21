@@ -34,10 +34,10 @@ changes transcript messages from a `content` string to a typed `body`. The serve
 
 | Server → client | Contract |
 |---|---|
-| `hello` | `protocol.version: 4`, `defaultCwd`, `loading`, `archivedBuddyIds`, and every conversation as a `ConversationRow` (id, kind, parent, resumedFrom, provider, cwd, label, createdAt, activityAt, messageCount, run, done). Rows travel encoded (`encodeRows`: each cwd and Buddy once per message); `decodeRows` rebuilds them. |
+| `hello` | `protocol.version: 4`, `defaultCwd`, `loading`, `archivedBuddyIds`, optional `totalRows`, defaulted `hasMore` (`false`) / `nextCursor` (`null`), and the newest window of `ConversationRow`s (id, kind, parent, resumedFrom, provider, cwd, label, createdAt, activityAt, messageCount, run, done). Rows travel encoded (`encodeRows`: each cwd and Buddy once per message); `decodeRows` rebuilds them. |
 | `rows` | Upserts rows: startup batches, the disk poller, a creation seen by other sockets. |
 | `removed` | Deleted ids. |
-| `ready` | Startup hydration finished; `conversationIds` is the authoritative membership. |
+| `ready` | Startup hydration finished; `conversationIds` is the authoritative membership. Optional `totalRows` and defaulted `hasMore`/`nextCursor` keep pagination metadata current (preserving a strictly older cursor already loaded). |
 | `patch` | `{id, patch: RowPatch}` — one field group: `run`, `done`, `label`, `activity`, `config` (with the setter's `commandId`), `queue`, `session`, `subagent`, `turn`, `attempt`, `rewritten`. Row-level ones move the row; detail-level ones apply only where that detail is loaded. |
 | `ack` | The one acknowledgement: `created` (with the new row, to the creating socket), `accepted` (queue/interrupt admitted), `rejected` (typed error; never a snapshot — the authoritative state goes out as a patch first). |
 | `message` | `{conversationId, role, body}`. `body` is text or ordered typed parts (text, tool use, question, Buddy result/thread; a legacy `swarm_launch` part still decodes from old stored rows); renderers consume those parts without parsing marker text. |
@@ -49,8 +49,10 @@ Deleted: `init`, `conversations_updated`, `conversation_created`, `conversation_
 `subagent_start/update/complete`, `command_accepted`, `command_rejected`, and the client command
 `send_message` (no caller).
 
-Bodies and details load on demand: `GET /api/conversations/:id` (detail: config state, queue,
-sub-agents, latest turn's observed model and usage) and
+Bodies and details load on demand: `GET /api/conversations/:id` (detail: optional `row` to hydrate
+a deep-linked older conversation in the same RTT, config state, queue, sub-agents, latest turn's
+observed model and usage), `GET /api/conversations?limit=&beforeActivityAt=&beforeId=` (a
+`ConversationListPage` of older encoded rows), and
 `GET /api/conversations/:id/messages?afterSeq=&limit=` (a `MessagePage`: `epoch`, `total`, messages
 with seq > afterSeq, each with the same typed `body`). The epoch changes only when the server
 REPLACED history (not an append), so a client refreshes a grown transcript by paging from its last

@@ -385,49 +385,10 @@
   padding: var(--sp-3) var(--sp-6);
 }
 
-.mobile-chat__typing-dot,
-.mobile-composer__typing-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  opacity: 0.4;
-  animation: mobile-typing-bounce 1.2s ease-in-out infinite;
-}
-
-.mobile-chat__typing-dot:nth-child(2),
-.mobile-composer__typing-dot:nth-child(2) {
-  animation-delay: 0.2s;
-}
-
-.mobile-chat__typing-dot:nth-child(3),
-.mobile-composer__typing-dot:nth-child(3) {
-  animation-delay: 0.4s;
-}
-
-@keyframes mobile-typing-bounce {
-  0%,
-  80%,
-  100% {
-    opacity: 0.3;
-    transform: translateY(0);
-  }
-  40% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .mobile-ui-header-action,
   .mobile-composer__btn {
     transition: none;
-  }
-
-  .mobile-chat__typing-dot,
-  .mobile-composer__typing-dot {
-    animation: none;
-    opacity: 0.7;
   }
 }
 

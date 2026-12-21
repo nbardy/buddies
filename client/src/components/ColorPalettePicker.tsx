@@ -8,128 +8,20 @@ interface Props {
   onClose: () => void;
 }
 
-// ─── Color math helpers ──────────────────────────────────────────────────────
-// These replicate the CSS color-mix(in oklch, ...) derivations in JS so we can
-// render computed swatches in the picker. The formulas match index.css exactly.
+// ─── Color mix helpers ───────────────────────────────────────────────────────
+// Native CSS color-mix() derivations matching index.css.
 
-function hexToRgb(hex: string): [number, number, number] {
-  const n = Number.parseInt(hex.slice(1), 16);
-  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
-}
+const mixWhiteOklch = (color: string, pct: number): string =>
+  `color-mix(in oklch, ${color} ${pct}%, white)`;
 
-function rgbToHex(r: number, g: number, b: number): string {
-  return `#${[r, g, b]
-    .map((v) =>
-      Math.round(Math.max(0, Math.min(255, v)))
-        .toString(16)
-        .padStart(2, '0')
-    )
-    .join('')}`;
-}
+const mixBlackOklch = (color: string, pct: number): string =>
+  `color-mix(in oklch, ${color} ${pct}%, black)`;
 
-// sRGB → linear
-function linearize(c: number): number {
-  const s = c / 255;
-  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-}
+const mixTwoOklch = (colorA: string, colorB: string, pctA: number): string =>
+  `color-mix(in oklch, ${colorA} ${pctA}%, ${colorB})`;
 
-// linear → sRGB
-function delinearize(c: number): number {
-  const s = c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055;
-  return s * 255;
-}
-
-function rgbToOklch(r: number, g: number, b: number): [number, number, number] {
-  const lr = linearize(r);
-  const lg = linearize(g);
-  const lb = linearize(b);
-
-  const l_ = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-  const m_ = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-  const s_ = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-
-  const l1 = Math.cbrt(l_);
-  const m1 = Math.cbrt(m_);
-  const s1 = Math.cbrt(s_);
-
-  const L = 0.2104542553 * l1 + 0.793617785 * m1 - 0.0040720468 * s1;
-  const a = 1.9779984951 * l1 - 2.428592205 * m1 + 0.4505937099 * s1;
-  const bVal = 0.0259040371 * l1 + 0.7827717662 * m1 - 0.808675766 * s1;
-
-  const C = Math.sqrt(a * a + bVal * bVal);
-  let H = Math.atan2(bVal, a) * (180 / Math.PI);
-  if (H < 0) H += 360;
-
-  return [L, C, H];
-}
-
-function oklchToRgb(L: number, C: number, H: number): [number, number, number] {
-  const hRad = H * (Math.PI / 180);
-  const a = C * Math.cos(hRad);
-  const b = C * Math.sin(hRad);
-
-  const l1 = L + 0.3963377774 * a + 0.2158037573 * b;
-  const m1 = L - 0.1055613458 * a - 0.0638541728 * b;
-  const s1 = L - 0.0894841775 * a - 1.291485548 * b;
-
-  const l_ = l1 * l1 * l1;
-  const m_ = m1 * m1 * m1;
-  const s_ = s1 * s1 * s1;
-
-  const r = +4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_;
-  const g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_;
-  const bVal = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.707614701 * s_;
-
-  return [delinearize(r), delinearize(g), delinearize(bVal)];
-}
-
-/** Simulate color-mix(in oklch, color P%, white) */
-function mixWhiteOklch(hex: string, pct: number): string {
-  const [r, g, b] = hexToRgb(hex);
-  const [L, C, H] = rgbToOklch(r, g, b);
-  const wt = 1 - pct / 100;
-  const [rr, gg, bb] = oklchToRgb(L + (1 - L) * wt, C * (pct / 100), H);
-  return rgbToHex(rr, gg, bb);
-}
-
-/** Simulate color-mix(in srgb, color P%, transparent) → rgba string */
-function mixTransparentSrgb(hex: string, pct: number): string {
-  const [r, g, b] = hexToRgb(hex);
-  return `rgba(${r}, ${g}, ${b}, ${(pct / 100).toFixed(2)})`;
-}
-
-/** Simulate color-mix(in oklch, colorA P%, colorB) */
-function mixTwoOklch(hexA: string, hexB: string, pctA: number): string {
-  const [rA, gA, bA] = hexToRgb(hexA);
-  const [rB, gB, bB] = hexToRgb(hexB);
-  const [lA, cA, hA] = rgbToOklch(rA, gA, bA);
-  const [lB, cB, hB] = rgbToOklch(rB, gB, bB);
-  const t = pctA / 100;
-  // Hue interpolation (shortest arc)
-  let dh = hB - hA;
-  if (dh > 180) dh -= 360;
-  if (dh < -180) dh += 360;
-  const h = hA + (1 - t) * dh;
-  const [r, g, b] = oklchToRgb(lA * t + lB * (1 - t), cA * t + cB * (1 - t), h);
-  return rgbToHex(r, g, b);
-}
-
-/**
- * Simulate color-mix(in oklch, accent P%, canvas) — dim variant.
- * Mixes toward the canvas background instead of black, so dim variants
- * are context-aware across light/dark themes.
- */
-function mixCanvasOklch(hex: string, canvas: string, pct: number): string {
-  return mixTwoOklch(hex, canvas, pct);
-}
-
-/** Simulate color-mix(in oklch, color P%, black) — used for bg elevation */
-function mixBlackOklch(hex: string, pct: number): string {
-  const [r, g, b] = hexToRgb(hex);
-  const [L, C, H] = rgbToOklch(r, g, b);
-  const [rr, gg, bb] = oklchToRgb(L * (pct / 100), C * (pct / 100), H);
-  return rgbToHex(rr, gg, bb);
-}
+const mixTransparentSrgb = (color: string, pct: number): string =>
+  `color-mix(in srgb, ${color} ${pct}%, transparent)`;
 
 // ─── Derived token computation from a Palette16 ─────────────────────────────
 // Mirrors index.css :root derivations exactly.
@@ -175,7 +67,7 @@ function derivePalette(p: Palette16): DerivedTokens {
   const accents: DerivedTokens['accents'] = {};
   for (const key of ACCENT_KEYS) {
     accents[key] = {
-      dim: mixCanvasOklch(p[key], p.bgCanvas, 35),
+      dim: mixTwoOklch(p[key], p.bgCanvas, 35),
       base: p[key],
       bright: mixWhiteOklch(p[key], 75),
       glow: mixTransparentSrgb(p[key], 22),

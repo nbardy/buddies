@@ -3,14 +3,25 @@ import { createDefaultConversationConfig } from '@unleashd/shared';
 import { useAtom, useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useMatch, useNavigate } from 'react-router-dom';
-import { readConversation, readConversationDetail, setConversationDone } from '../atoms/actions';
+import {
+  loadMoreConversations,
+  readConversation,
+  readConversationDetail,
+  setConversationDone,
+} from '../atoms/actions';
 import {
   type BuddySidebarItemData,
   buddySidebarAtom,
   buddySidebarOverviewAtom,
 } from '../atoms/buddy-sidebar';
 import { createConversation } from '../atoms/commands';
-import { commandsAtom, connectionAtom, listField, pendingCreatesOf } from '../atoms/conversations';
+import {
+  commandsAtom,
+  connectionAtom,
+  conversationListMetaAtom,
+  listField,
+  pendingCreatesOf,
+} from '../atoms/conversations';
 import { openSetupAt, prefsAtom, toggleGalleryCollapsed } from '../atoms/ui';
 import { useBuddyOverview } from '../hooks/useBuddyData';
 import { useProviderCatalog } from '../hooks/useProviderCatalog';
@@ -68,6 +79,129 @@ function SidebarBuddyIcon() {
   );
 }
 
+function SearchIcon({ size, className }: { size: number; className?: string }) {
+  return (
+    <svg
+      role="img"
+      aria-hidden="true"
+      className={className}
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+    >
+      <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
+      <line
+        x1="11"
+        y1="11"
+        x2="14.5"
+        y2="14.5"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+type PendingCreation = ReturnType<typeof pendingCreatesOf>[number];
+
+function PendingCreationRow({
+  creation,
+  active = false,
+  onClick,
+}: {
+  creation: PendingCreation;
+  active?: boolean;
+  onClick?: () => void;
+}) {
+  const line = (
+    <div className="conversation-row__line ui-row">
+      {onClick && (
+        <span className="conversation-row__folder ui-truncate">
+          {creation.args.workingDirectory.split('/').filter(Boolean).pop() ?? '/'}
+        </span>
+      )}
+      <span className="conversation-row__title ui-truncate">
+        {creation.state.tag === 'rejected'
+          ? `Failed: ${creation.state.message}`
+          : `Starting ${creation.args.config.provider}…`}
+      </span>
+      <span className="conversation-row__dot" data-status="queued" />
+    </div>
+  );
+  const className = `conversation-row conversation-row--sidebar ui-row pending-creation${
+    active ? ' conversation-row--active' : ''
+  }`;
+  if (onClick) {
+    return (
+      <button type="button" className={className} onClick={onClick}>
+        {line}
+      </button>
+    );
+  }
+  return <div className={className}>{line}</div>;
+}
+
+function SidebarSectionHeader({
+  label,
+  title,
+  count,
+  accentBorder,
+  onToggle,
+  onLabelClick,
+  addAction,
+}: {
+  label: string;
+  title?: string;
+  count: number;
+  accentBorder?: boolean;
+  onToggle: () => void;
+  onLabelClick?: () => void;
+  addAction?: { label: string; disabled: boolean; onClick: () => void };
+}) {
+  return (
+    <div
+      className="folder-group-header ui-control ui-row"
+      style={accentBorder ? { borderLeftColor: 'var(--ai)' } : undefined}
+      onClick={onToggle}
+    >
+      {onLabelClick ? (
+        <button
+          type="button"
+          className="folder-group-name ui-truncate folder-group-name-button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onLabelClick();
+          }}
+        >
+          {label}
+        </button>
+      ) : (
+        <span className="folder-group-name ui-truncate" title={title}>
+          {label}
+        </span>
+      )}
+      {addAction && (
+        <button
+          type="button"
+          className="folder-group-add-btn ui-control ui-row folder-group-add-btn--section"
+          aria-label={addAction.label}
+          title={addAction.label}
+          disabled={addAction.disabled}
+          onClick={(event) => {
+            event.stopPropagation();
+            addAction.onClick();
+          }}
+        >
+          +
+        </button>
+      )}
+      <span className="folder-group-count ui-muted">{count || ''}</span>
+    </div>
+  );
+}
+
 const DEFAULT_START: DirectoryStart = { t: 'default' };
 
 // Fix-guard (perf audit 2026-12-14): every folder group with a conversation in the last 7 days was
@@ -77,6 +211,7 @@ export const VISIBLE_FOLDER_GROUPS = 30;
 
 export function Sidebar() {
   const { recent: recentGroups, olderIds } = useAtomValue(listField('folders'));
+  const listMeta = useAtomValue(conversationListMetaAtom);
   const pendingCreations = pendingCreatesOf(useAtomValue(commandsAtom));
   // The route owns the active id (06-target-client §1.4).
   const activeConversationId = useMatch('/chat/:id')?.params.id ?? null;
@@ -179,34 +314,24 @@ export function Sidebar() {
     [catalog, navigate]
   );
 
-  // Shift+Space global shortcut to open "New Conversation" dialog.
-  // Skipped when focus is in an input/textarea so it doesn't hijack typing.
+  // Global shortcuts: Shift+Space opens New Conversation; Cmd/Ctrl+P (or K) opens search.
+  // Skipped when focus is in an input/textarea so typing isn't hijacked.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!e.shiftKey || e.code !== 'Space') return;
       const tag = (e.target as HTMLElement).tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      e.preventDefault();
-      handleNewConversation();
+      if (e.shiftKey && e.code === 'Space') {
+        e.preventDefault();
+        handleNewConversation();
+      } else if ((e.metaKey || e.ctrlKey) && ['k', 'p'].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        setSearchFilterDir(undefined);
+        setShowSearch(true);
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleNewConversation]);
-
-  // Cmd/Ctrl+P (and the legacy Cmd/Ctrl+K alias) opens the global search palette.
-  // Skipped when focus is in an input/textarea so it doesn't hijack typing.
-  useEffect(() => {
-    const handleSearchShortcut = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || !['k', 'p'].includes(e.key.toLowerCase())) return;
-      const tag = (e.target as HTMLElement).tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      e.preventDefault();
-      setSearchFilterDir(undefined);
-      setShowSearch(true);
-    };
-    window.addEventListener('keydown', handleSearchShortcut);
-    return () => window.removeEventListener('keydown', handleSearchShortcut);
-  }, []);
 
   const handleCancel = () => {
     if (!creating) setPicker(null);
@@ -241,26 +366,7 @@ export function Sidebar() {
             }}
             title="Search Buddies and conversations (Cmd/Ctrl+P)"
           >
-            <svg
-              role="img"
-              aria-hidden="true"
-              className="sidebar-search-field-icon"
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-            >
-              <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
-              <line
-                x1="11"
-                y1="11"
-                x2="14.5"
-                y2="14.5"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
+            <SearchIcon size={12} className="sidebar-search-field-icon" />
             <span className="sidebar-search-field-label ui-truncate">search</span>
             <span className="sidebar-search-field-shortcut ui-card ui-muted">⌘P</span>
           </button>
@@ -307,50 +413,26 @@ export function Sidebar() {
         {pendingCreations
           .filter((creation) => creation.args.kind.t !== 'buddy')
           .map((creation) => (
-            <button
-              type="button"
+            <PendingCreationRow
               key={creation.conversationId}
-              className={`conversation-row conversation-row--sidebar ui-row pending-creation${
-                creation.conversationId === activeConversationId ? ' conversation-row--active' : ''
-              }`}
+              creation={creation}
+              active={creation.conversationId === activeConversationId}
               onClick={() => navigate(`/chat/${creation.conversationId}`)}
-            >
-              <div className="conversation-row__line ui-row">
-                <span className="conversation-row__folder ui-truncate">
-                  {creation.args.workingDirectory.split('/').filter(Boolean).pop() ?? '/'}
-                </span>
-                <span className="conversation-row__title ui-truncate">
-                  {creation.state.tag === 'rejected'
-                    ? `Failed: ${creation.state.message}`
-                    : `Starting ${creation.args.config.provider}…`}
-                </span>
-                <span className="conversation-row__dot" data-status="queued" />
-              </div>
-            </button>
+            />
           ))}
         {channelsWorkspaces.length > 0 && (
           <div className="sidebar-section">
             <div className="folder-group">
-              <div
-                className="folder-group-header ui-control ui-row"
-                onClick={() => toggleGalleryCollapsed('__channels__')}
-              >
-                <button
-                  type="button"
-                  className="folder-group-name ui-truncate folder-group-name-button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void navigate(
-                      `/buddies/workspaces/${encodeURIComponent(channelsWorkspaces[0].workspaceId)}/channels`
-                    );
-                  }}
-                >
-                  Channels
-                </button>
-                <span className="folder-group-count ui-muted">
-                  {channelsWorkspaces.length || ''}
-                </span>
-              </div>
+              <SidebarSectionHeader
+                label="Channels"
+                count={channelsWorkspaces.length}
+                onToggle={() => toggleGalleryCollapsed('__channels__')}
+                onLabelClick={() => {
+                  void navigate(
+                    `/buddies/workspaces/${encodeURIComponent(channelsWorkspaces[0].workspaceId)}/channels`
+                  );
+                }}
+              />
               {!collapsedSet.has('__channels__') &&
                 channelsWorkspaces.map((project) => {
                   const path = `/buddies/workspaces/${encodeURIComponent(project.workspaceId)}/channels`;
@@ -387,36 +469,18 @@ export function Sidebar() {
         )}
         <div className="sidebar-section">
           <div className="folder-group folder-group--buddies">
-            <div
-              className="folder-group-header ui-control ui-row"
-              style={{ borderLeftColor: 'var(--ai)' }}
-              onClick={() => toggleGalleryCollapsed('__buddies__')}
-            >
-              <button
-                type="button"
-                className="folder-group-name ui-truncate folder-group-name-button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void navigate('/buddies');
-                }}
-              >
-                Buddies
-              </button>
-              <button
-                type="button"
-                className="folder-group-add-btn ui-control ui-row folder-group-add-btn--section"
-                aria-label="Create a new Buddy"
-                title="Create a new Buddy"
-                disabled={isOpeningBuddyBuilder}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleNewBuddyBuilder();
-                }}
-              >
-                +
-              </button>
-              <span className="folder-group-count ui-muted">{buddyCount || ''}</span>
-            </div>
+            <SidebarSectionHeader
+              label="Buddies"
+              count={buddyCount}
+              accentBorder
+              onToggle={() => toggleGalleryCollapsed('__buddies__')}
+              onLabelClick={() => void navigate('/buddies')}
+              addAction={{
+                label: 'Create a new Buddy',
+                disabled: isOpeningBuddyBuilder,
+                onClick: () => void handleNewBuddyBuilder(),
+              }}
+            />
             {buddyBuilderError && (
               <div className="sidebar-buddy-error" role="alert">
                 {buddyBuilderError}
@@ -430,34 +494,18 @@ export function Sidebar() {
                 if (group.kind === 'builder')
                   return (
                     <div key={group.key} className="folder-group folder-group--builder">
-                      <div
-                        className="folder-group-header ui-control ui-row"
-                        style={{ borderLeftColor: 'var(--ai)' }}
-                        onClick={() => toggleGalleryCollapsed('__builder__')}
-                      >
-                        <span
-                          className="folder-group-name ui-truncate"
-                          title="Buddy Builder conversations"
-                        >
-                          Buddy Builder
-                        </span>
-                        <button
-                          type="button"
-                          className="folder-group-add-btn ui-control ui-row folder-group-add-btn--section"
-                          aria-label="Start a new Buddy Builder conversation"
-                          title="Start a new Buddy Builder conversation"
-                          disabled={isOpeningBuddyBuilder}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void handleNewBuddyBuilder();
-                          }}
-                        >
-                          +
-                        </button>
-                        <span className="folder-group-count ui-muted">
-                          {builderIds.length || ''}
-                        </span>
-                      </div>
+                      <SidebarSectionHeader
+                        label="Buddy Builder"
+                        title="Buddy Builder conversations"
+                        count={builderIds.length}
+                        accentBorder
+                        onToggle={() => toggleGalleryCollapsed('__builder__')}
+                        addAction={{
+                          label: 'Start a new Buddy Builder conversation',
+                          disabled: isOpeningBuddyBuilder,
+                          onClick: () => void handleNewBuddyBuilder(),
+                        }}
+                      />
                       {!collapsedSet.has('__builder__') && (
                         <SidebarRows
                           ids={builderIds}
@@ -551,16 +599,7 @@ export function Sidebar() {
                                 onDone={onDone}
                               />
                             ) : item.pendingCreation ? (
-                              <div className="conversation-row conversation-row--sidebar ui-row pending-creation">
-                                <div className="conversation-row__line ui-row">
-                                  <span className="conversation-row__title ui-truncate">
-                                    {item.pendingCreation.state.tag === 'rejected'
-                                      ? `Failed: ${item.pendingCreation.state.message}`
-                                      : `Starting ${item.pendingCreation.args.config.provider}…`}
-                                  </span>
-                                  <span className="conversation-row__dot" data-status="queued" />
-                                </div>
-                              </div>
+                              <PendingCreationRow creation={item.pendingCreation} />
                             ) : item.backgroundConversationCount === 0 ? (
                               <div className="folder-group-all-done ui-muted">
                                 No conversations yet
@@ -607,25 +646,7 @@ export function Sidebar() {
                         setShowSearch(true);
                       }}
                     >
-                      <svg
-                        role="img"
-                        aria-hidden="true"
-                        width="10"
-                        height="10"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                      >
-                        <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="2" />
-                        <line
-                          x1="11"
-                          y1="11"
-                          x2="14.5"
-                          y2="14.5"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                        />
-                      </svg>
+                      <SearchIcon size={10} />
                     </button>
                     <button
                       type="button"
@@ -685,6 +706,16 @@ export function Sidebar() {
               onDone={onDone}
             />
           </div>
+        )}
+        {listMeta.hasMore && (
+          <button
+            type="button"
+            className="show-more-btn ui-muted"
+            disabled={listMeta.loadingMore}
+            onClick={() => void loadMoreConversations()}
+          >
+            {listMeta.loadingMore ? 'Loading older…' : 'Load older'}
+          </button>
         )}
       </div>
       <button

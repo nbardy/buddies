@@ -21,11 +21,11 @@ fi
 echo
 
 echo "==> Gate G2: raw .buddyContext / .purpose reads in client/src/mobile/ — use the row kind"
-# All mobile code must read identity from the row's `kind` via matchConversationKind
+# All mobile code must read identity from the row's `kind`
 # (shared/src/conversation-config.ts), never raw field access. Zero hits expected in mobile/.
 # Exclude parsed.*.purpose from buddy-review-message parser (pure helper, not Conversation.purpose).
 if grep -R --include="*.ts" --include="*.tsx" -n "\.buddyContext\|\.purpose" client/src/mobile 2>/dev/null | grep -v "parsed\.purpose" | grep -v "parsed\.subjectBuddyId" | grep -v "No raw \.buddyContext" ; then
-  echo "G2 FAIL: raw .buddyContext or .purpose read in client/src/mobile/. Read row.kind / matchConversationKind()."
+  echo "G2 FAIL: raw .buddyContext or .purpose read in client/src/mobile/. Read row.kind."
   FAIL=1
 else
   echo "G2 PASS"
@@ -193,7 +193,7 @@ echo "==> Gate G8: total client CSS lines must not grow"
 # Ratchet: the lean rewrite takes CSS from 18.4k lines to a ~3.75k budget
 # (lean-scope 06 §3). When a change cuts CSS, lower CSS_LINE_CEILING to the new
 # total in the same commit so the cut cannot silently grow back.
-CSS_LINE_CEILING=12928 # 2026-12-16: +18 the proposal panel of the expedition modal (Approve/Decline, goal, models, budget). Was 12910; 2026-12-15: +60 the owner expedition view (ExpeditionStarted.css; no expedition UI existed since 15d4041). Was 12850; 2026-12-14: +11 client-polish fixes (gear clearance, mobile popover, summary gap). Was 12839; 2026-12-10: -387 net (Wave 2 paired TSX+CSS collapse across channels, buddy pages, chat/sidebar/mobile-ui).
+CSS_LINE_CEILING=12867 # 2026-12-21: -58 net shared .ui-typing-dots primitive (ChannelContent/Transcript/mobile-ui -> ui/primitives.css; total also reflects other concurrent CSS edits). Was 12928; 2026-12-16: +18 the proposal panel of the expedition modal (Approve/Decline, goal, models, budget). Was 12910; 2026-12-15: +60 the owner expedition view (ExpeditionStarted.css; no expedition UI existed since 15d4041). Was 12850; 2026-12-14: +11 client-polish fixes (gear clearance, mobile popover, summary gap). Was 12839; 2026-12-10: -387 net (Wave 2 paired TSX+CSS collapse across channels, buddy pages, chat/sidebar/mobile-ui).
 CSS_LINES="$(find client/src -name '*.css' -print0 | xargs -0 cat | wc -l | tr -d ' ')"
 if [ "$CSS_LINES" -gt "$CSS_LINE_CEILING" ]; then
   echo "G8 FAIL: client CSS is $CSS_LINES lines, ceiling $CSS_LINE_CEILING. Reuse a primitive (ui/primitives.css) or cut elsewhere."

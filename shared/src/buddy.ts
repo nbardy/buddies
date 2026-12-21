@@ -1,6 +1,31 @@
 import { z } from 'zod';
-import { BuddyTeamStateSchema } from './buddy-team.js';
 import { ProviderSchema } from './provider-catalog.js';
+
+const BuddyEmploymentSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('top_level') }),
+  z.object({ kind: z.literal('direct_report'), managerId: z.string() }),
+]);
+
+const BuddyTeamMemberSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  role: z.string(),
+  status: z.string(),
+});
+
+const BuddyTeamStateSchema = z.object({
+  employment: BuddyEmploymentSchema,
+  manager: BuddyTeamMemberSchema.nullable(),
+  team: z.array(BuddyTeamMemberSchema),
+  /** Deprecated historical projection. New teams use relationships without hiring quotas. */
+  hiring: z
+    .object({
+      quota: z.number().int().nonnegative(),
+      held: z.number().int().nonnegative(),
+      available: z.number().int().nonnegative(),
+    })
+    .optional(),
+});
 
 // Identity outlives Tasks and provider attempts; Worker mode reuses this Buddy model.
 // Core rationale: ../../product/buddies/CORE_DESIGN.md#data-model-and-authority

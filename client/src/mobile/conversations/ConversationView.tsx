@@ -9,16 +9,14 @@ import {
   useState,
 } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { loadEarlierMessages, loadFullHistory } from '../../atoms/actions';
+import { loadEarlierMessages, retryConversationDetails } from '../../atoms/actions';
 import { setConversationConfig } from '../../atoms/commands';
 import {
   baseOf,
   childRowsFamily,
   commandFor,
-  connectionAtom,
   detailOf,
   groupsFamily,
-  loadCompleteOf,
   messagesOf,
   queueOf,
   rowFamily,
@@ -27,7 +25,7 @@ import {
   totalOf,
   transcriptFamily,
 } from '../../atoms/conversations';
-import { forkConversation } from '../../atoms/fork-actions';
+import { forkFullConversation, loadThreadTranscript } from '../../atoms/fork-actions';
 import { markMessagesSeen } from '../../atoms/ui';
 import { BuilderChatRoute } from '../../components/buddies/BuilderChatRoute';
 import { DmChannelsNotice } from '../../components/buddies/DmChannelsNotice';
@@ -35,19 +33,16 @@ import { useConversationBodies } from '../../hooks/useConversationBodies';
 import { useCopyAction } from '../../hooks/useCopyAction';
 import { useProviderCatalog } from '../../hooks/useProviderCatalog';
 import { useTurnDiagnostics } from '../../hooks/useTurnDiagnostics';
+import { TypingDots } from '../../ui/TypingDots';
 import {
   mobileConversationRouteState,
   resolveMobileConversationDestination,
 } from '../../utils/conversation-route-state';
 import { rowBuddy } from '../../utils/conversation-row';
-import { type OpenConversation, buildThreadTranscript } from '../../utils/conversation-transcript';
+import type { OpenConversation } from '../../utils/conversation-transcript';
 import { shortenHomePath } from '../../utils/directories';
 import { buildUnifiedSubAgents } from '../../utils/subAgents';
-import {
-  shouldPresentTurnAttempt,
-  shouldShowTypingIndicator,
-  turnDiagnosticsFromAttempt,
-} from '../../utils/turn-diagnostics';
+import { shouldShowTypingIndicator } from '../../utils/turn-diagnostics';
 import { ConfigOverlay } from '../../views/config/ConfigOverlay';
 import { modelSummary } from '../../views/config/config-options';
 import { QueuedMessages } from '../../views/conversation/QueuedMessages';
@@ -75,12 +70,7 @@ const UNPINNED_GROUP_WINDOW: GroupWindow = { conversationId: '', firstSeq: 0 };
 
 function CopyThreadButton({ conversation }: { conversation: OpenConversation }) {
   // The whole thread, not just the newest page the view holds.
-  const { state, copy } = useCopyAction(async () =>
-    buildThreadTranscript({
-      ...conversation,
-      messages: await loadFullHistory(conversation.row.id),
-    })
-  );
+  const { state, copy } = useCopyAction(() => loadThreadTranscript(conversation));
   const label = state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy thread';
   return (
     <button
@@ -106,9 +96,8 @@ function ForkButton({ conversation }: { conversation: OpenConversation }) {
       title="Fork into a new thread (soft handoff — carries the transcript as a draft)"
       onClick={() => {
         // The fork draft carries the whole thread, so the older pages load first.
-        loadFullHistory(conversation.row.id)
-          .then((messages) => {
-            const forkedId = forkConversation({ ...conversation, messages });
+        forkFullConversation(conversation)
+          .then((forkedId) => {
             void navigate(`/chat/${forkedId}`, { state: mobileConversationRouteState(location) });
           })
           .catch((error) => console.warn('[fork] could not load the whole thread:', error));
@@ -145,14 +134,17 @@ export function ConversationView({
   const detail = detailOf(transcript);
   const base = baseOf(transcript);
   const subAgents = subAgentsOf(transcript);
-  const { loaded: detailsLoaded, error: detailError } = useConversationBodies(conversationId);
+  const {
+    loaded: detailsLoaded,
+    error: detailError,
+    missingStatus,
+  } = useConversationBodies(conversationId);
   const streamingText = useAtomValue(streamFamily(conversationId));
   const messageGroups = useAtomValue(groupsFamily(conversationId));
   const totalMessageCount = totalOf(transcript);
   const { create: pendingCreation, config: pendingConfigCommand } = useAtomValue(
     commandFor(conversationId)
   );
-  const conversationLoadComplete = loadCompleteOf(useAtomValue(connectionAtom).server);
   const childConversations = useAtomValue(childRowsFamily(conversationId));
   const queue = queueOf(transcript);
   const { catalog } = useProviderCatalog();
@@ -269,11 +261,10 @@ export function ConversationView({
   const runtimeIsRunning = conversation?.run === 'running' || conversation?.run === 'streaming';
   const runtimeIsStreaming = conversation?.run === 'streaming';
   const runtimeTurnActive = runtimeIsRunning || runtimeIsStreaming;
-  const { attempt: latestTurnAttempt } = useTurnDiagnostics(conversationId || undefined);
-  const turnDiagnostics =
-    latestTurnAttempt && shouldPresentTurnAttempt(latestTurnAttempt, runtimeTurnActive)
-      ? turnDiagnosticsFromAttempt(latestTurnAttempt)
-      : null;
+  const { diagnostics: turnDiagnostics } = useTurnDiagnostics(
+    conversationId || undefined,
+    runtimeTurnActive
+  );
   const showTyping = shouldShowTypingIndicator(runtimeIsStreaming, streamingText ?? '');
 
   // All hooks above early returns (React hook ordering)
@@ -334,9 +325,29 @@ export function ConversationView({
   }
 
   if (!conversation) {
-    // Genuinely absent — but only once the list has actually finished loading.
-    if (!conversationLoadComplete) {
+    if (missingStatus === 'loading') {
       return <div className="mobile-chat__notice">Loading conversations…</div>;
+    }
+    if (missingStatus === 'retry') {
+      return (
+        <div className="mobile-chat__notice" role="alert">
+          <p>{detailError}</p>
+          <button
+            type="button"
+            className="mobile-chat__action ui-card"
+            onClick={() => void retryConversationDetails(conversationId)}
+          >
+            Retry
+          </button>
+          {backTo ? (
+            <div style={{ marginTop: 12 }}>
+              <Link to={backTo} replace className="mobile-chat__back-link" onClick={onBack}>
+                ← Back
+              </Link>
+            </div>
+          ) : null}
+        </div>
+      );
     }
     return (
       <div className="mobile-chat__notice">
@@ -494,9 +505,7 @@ export function ConversationView({
         )}
         {showTyping && (
           <div className="mobile-chat__typing ui-inline-row" aria-live="polite">
-            <span className="mobile-chat__typing-dot" />
-            <span className="mobile-chat__typing-dot" />
-            <span className="mobile-chat__typing-dot" />
+            <TypingDots size="md" />
           </div>
         )}
       </div>

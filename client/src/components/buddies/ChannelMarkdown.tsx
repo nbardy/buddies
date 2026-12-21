@@ -603,14 +603,3 @@ export const ChannelMarkdown = memo(function ChannelMarkdown({
     </ChannelMarkdownDataContext.Provider>
   );
 });
-
-/** Three pulsing dots: "is replying" / "is checking". Respects reduced motion. */
-export function TypingDots() {
-  return (
-    <span className="channel-typing-dots" aria-hidden="true">
-      <span />
-      <span />
-      <span />
-    </span>
-  );
-}

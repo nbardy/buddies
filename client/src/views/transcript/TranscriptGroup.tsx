@@ -8,6 +8,7 @@ import { BuddyBuilderResultCard } from '../../components/buddies/BuddyBuilderRes
 import { ExpeditionStarted } from '../../components/buddies/ExpeditionStarted';
 import { WorkersStarted } from '../../components/buddies/WorkersStarted';
 import { ChatActivity } from '../../ui/ChatActivity';
+import { TypingDots } from '../../ui/TypingDots';
 import type { AssistantResponse, MessageGroup } from '../../utils/chat-message-groups';
 import {
   isLegacyDeliveryInput,
@@ -228,9 +229,7 @@ function AssistantResponseBlock({
         {showWorking && (
           <div className="chat-response-working ui-row" aria-live="polite">
             <span>Thinking…</span>
-            <span className="typing-dot" aria-hidden="true" />
-            <span className="typing-dot" aria-hidden="true" />
-            <span className="typing-dot" aria-hidden="true" />
+            <TypingDots size="lg" />
           </div>
         )}
         {response.workerParents?.map((id) => (

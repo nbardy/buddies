@@ -5,10 +5,8 @@ import {
   type ConversationConfigState,
   ConversationConfigStateSchema,
   ConversationIdSchema,
-  type ConversationKind,
   ProviderTurnUsageSchema,
   WorkerRoleSchema,
-  matchConversationKind,
 } from './conversation-config.js';
 import { ProviderSchema } from './provider-catalog.js';
 import { TurnAttemptSnapshotSchema } from './turn-attempt.js';
@@ -120,20 +118,6 @@ export const RowKindSchema = z.discriminatedUnion('t', [
 ]);
 export type RowKind = z.infer<typeof RowKindSchema>;
 
-export function rowKind(kind: ConversationKind): RowKind {
-  return matchConversationKind<RowKind>(kind, {
-    chat: () => ({ t: 'chat' }),
-    buddy: ({ context, visibility }) => ({
-      t: 'buddy',
-      buddyId: context.buddyId,
-      workspaceId: context.workspaceId,
-      visibility,
-    }),
-    builder: () => ({ t: 'builder' }),
-    worker: ({ swarmId, workerId, role }) => ({ t: 'worker', swarmId, workerId, role }),
-  });
-}
-
 /**
  * What a create command asks for. A fork inherits its source's kind on the
  * server (the client holds only the source's row); the other kinds are new.
@@ -182,9 +166,18 @@ export const TurnObservationSchema = z.object({
   usage: ProviderTurnUsageSchema.nullable(),
 });
 
+export const RowCursorSchema = z.object({
+  activityAt: z.number(),
+  id: ConversationIdSchema,
+});
+export type RowCursor = z.infer<typeof RowCursorSchema>;
+
 export const ConversationDetailSchema = z.object({
   id: ConversationIdSchema,
   sessionId: z.string(),
+  // Optional so older servers omit it; newer servers include it so GET /api/conversations/:id
+  // hydrates a deep-linked older row in the same round trip.
+  row: ConversationRowSchema.optional(),
   // The only model/effort authority: intent + revision + server resolution.
   config: ConversationConfigStateSchema,
   queue: z.array(QueuedMessageSchema),
@@ -280,6 +273,13 @@ export const EncodedRowsSchema = z.object({
 });
 export type EncodedRows = z.input<typeof EncodedRowsSchema>;
 type ParsedEncodedRows = z.infer<typeof EncodedRowsSchema>;
+
+export const ConversationListPageSchema = EncodedRowsSchema.extend({
+  totalRows: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  nextCursor: RowCursorSchema.nullable().default(null),
+});
+export type ConversationListPage = z.infer<typeof ConversationListPageSchema>;
 
 class Interner<T> {
   readonly values: T[] = [];

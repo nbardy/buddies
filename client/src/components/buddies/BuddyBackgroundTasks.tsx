@@ -9,8 +9,7 @@ import { isRowRunning } from '../../utils/conversation-row';
 import { formatTimeAgo } from '../../utils/time';
 import {
   buildTurnDiagnosticsViewModel,
-  shouldPresentTurnAttempt,
-  turnDiagnosticsFromAttempt,
+  presentTurnDiagnostics,
 } from '../../utils/turn-diagnostics';
 import { BuddyRunList } from './BuddyRunList';
 import { conversationPath } from './buddy-tabs';
@@ -109,10 +108,8 @@ function WorkerRow({
   const running = isRowRunning(row);
   useTimeTick();
   const attempt = worker.latestAttempt;
-  const activity =
-    running && attempt && shouldPresentTurnAttempt(attempt, true)
-      ? buildTurnDiagnosticsViewModel(turnDiagnosticsFromAttempt(attempt))
-      : null;
+  const presented = running ? presentTurnDiagnostics(attempt, true) : null;
+  const activity = presented ? buildTurnDiagnosticsViewModel(presented) : null;
   const status =
     !agent && worker.status === 'idle' && run
       ? (

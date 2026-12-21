@@ -1,11 +1,19 @@
 import { useAtomValue } from 'jotai';
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { type Connection, connectionAtom } from '../atoms/conversations';
 import { openSetupAt, setSetupDismissed } from '../atoms/ui';
+import { loadRouteChunk } from '../pwa/chunk-reload';
 import { useSettingsStore } from '../stores/settingsStore';
-import { ColorPalettePicker } from './ColorPalettePicker';
-import { UsagePanel } from './UsagePanel';
 import './ConfigDropdown.css';
+
+const ColorPalettePicker = lazy(async () => ({
+  default: await loadRouteChunk(() =>
+    import('./ColorPalettePicker').then((m) => m.ColorPalettePicker)
+  ),
+}));
+const UsagePanel = lazy(async () => ({
+  default: await loadRouteChunk(() => import('./UsagePanel').then((m) => m.UsagePanel)),
+}));
 
 /** The status dot's class and label (`.status-dot.connected` etc. in CSS). */
 function connectionLabel({ socket, server }: Connection): string {
@@ -153,8 +161,12 @@ export function ConfigDropdown() {
         </div>
       )}
 
-      {showPalettePicker && <ColorPalettePicker onClose={() => setShowPalettePicker(false)} />}
-      {showUsagePanel && <UsagePanel onClose={() => setShowUsagePanel(false)} />}
+      {(showPalettePicker || showUsagePanel) && (
+        <Suspense fallback={null}>
+          {showPalettePicker && <ColorPalettePicker onClose={() => setShowPalettePicker(false)} />}
+          {showUsagePanel && <UsagePanel onClose={() => setShowUsagePanel(false)} />}
+        </Suspense>
+      )}
     </div>
   );
 }

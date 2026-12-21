@@ -291,6 +291,15 @@ export function shouldPresentTurnAttempt(
   return !runtimeActive || isNonterminalAttemptState(attempt.state);
 }
 
+export function presentTurnDiagnostics(
+  attempt: TurnAttemptSnapshotLike | null | undefined,
+  isTurnActive: boolean
+): TurnDiagnosticsInput | null {
+  return attempt && shouldPresentTurnAttempt(attempt, isTurnActive)
+    ? turnDiagnosticsFromAttempt(attempt)
+    : null;
+}
+
 function viewModel(
   tone: TurnDiagnosticsViewModel['tone'],
   label: string,

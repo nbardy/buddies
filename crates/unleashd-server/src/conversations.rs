@@ -12,18 +12,19 @@ use crate::catalog;
 use crate::config::{ServerConfig, TURN_MAX_RUNTIME_MS};
 use crate::context_meter;
 use crate::error::{ApiError, ApiResult};
-use crate::events::{EventBus, ServerFrame};
+use crate::events::{EventBus, RowCursor, ServerFrame};
 use crate::state::AppState;
 use crate::turns::{
     self, ADOPT_POLL, Access, Adopted, Found, Harness, Journal, McpAccess, RunSeat, Seal, Termination, TurnContext, TurnOutcome, TurnSpec,
     now_iso,
 };
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +36,8 @@ use unleashd_ingest::records::store::Records;
 use unleashd_ingest::records::validate::parse_ms;
 use unleashd_ingest::records::{
     BuddyContext, BuddyVisibility, ConversationConfig, ConversationCreation, ConversationKind, ConversationNote, ConversationRecord,
-    CreateOutcome, ModelSelection, NewRecord, Provenance, ReasoningSelection, RecordStatus, RecordSummary, ResolvedExecutionConfig,
-    SessionBinding, SessionKey, SetConfig, SetConfigOutcome,
+    CreateOutcome, ModelSelection, NewRecord, Provenance, ProviderTurnUsage, ReasoningSelection, RecordStatus, RecordSummary,
+    ResolvedExecutionConfig, SessionBinding, SessionKey, SetConfig, SetConfigOutcome,
 };
 use unleashd_ingest::store::{Committed, MergePrefix, Reader as IngestReader};
 use unleashd_ingest::watch::{self, IngestEvent};
@@ -44,6 +45,9 @@ use unleashd_ingest::watch::{self, IngestEvent};
 const NEW_CONVERSATION: &str = "New conversation";
 const PAGE_DEFAULT_LIMIT: i64 = 500;
 const PAGE_MAX_LIMIT: i64 = 2000;
+pub const HELLO_ROW_LIMIT: usize = 500;
+pub const HELLO_ROW_LIMIT_MAX: usize = 50_000;
+const HELLO_CHAT_RESERVE: usize = 50;
 const SUBAGENT_LIMIT: usize = 10;
 /// A `Default` model the catalog cannot name (an unknown provider, an unloaded catalog) resolves
 /// to this id, and a turn with it passes no model flag, so the CLI picks its own default.
@@ -60,6 +64,12 @@ pub enum RunState {
     Queued,
     Running,
     Streaming,
+}
+
+impl RunState {
+    fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
 }
 
 /// `RowKindSchema`: the list projection of `ConversationKind`.
@@ -105,53 +115,273 @@ pub struct Row {
     pub done: bool,
 }
 
-/// `encodeRows` (shared/src/conversation.ts): each distinct cwd and Buddy once, rows by index,
-/// default values omitted.
-pub fn encode_rows(rows: &[Row]) -> Value {
-    let mut cwds: Vec<&str> = Vec::new();
-    let mut cwd_index: HashMap<&str, usize> = HashMap::new();
-    let mut buddies: Vec<[&str; 2]> = Vec::new();
-    let mut buddy_index: HashMap<(&str, &str), usize> = HashMap::new();
-    let mut wire = Vec::with_capacity(rows.len());
-    for row in rows {
+#[derive(Serialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+enum WireRowKind<'a> {
+    Chat,
+    Buddy {
+        b: usize,
+        bg: bool,
+    },
+    Builder,
+    #[serde(rename_all = "camelCase")]
+    Worker {
+        swarm_id: Option<&'a str>,
+        worker_id: Option<&'a str>,
+        role: Option<&'static str>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireRow<'a> {
+    id: &'a str,
+    kind: WireRowKind<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumed_from: Option<&'a str>,
+    provider: &'static str,
+    cwd: usize,
+    label: &'a str,
+    created_at: f64,
+    activity_at: f64,
+    message_count: u32,
+    #[serde(skip_serializing_if = "RunState::is_idle")]
+    run: RunState,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    done: bool,
+}
+
+/// Borrowed wire encoding matching `EncodedRowsSchema` (shared/src/conversation.ts).
+#[derive(Serialize)]
+pub struct WireEncodedRows<'a> {
+    cwds: Vec<&'a str>,
+    buddies: Vec<[&'a str; 2]>,
+    rows: Vec<WireRow<'a>>,
+}
+
+#[derive(Serialize)]
+struct RowsFrame<'a> {
+    r#type: &'static str,
+    #[serde(flatten)]
+    encoded: WireEncodedRows<'a>,
+}
+
+#[derive(Serialize)]
+struct PatchFrame<'a, P> {
+    r#type: &'static str,
+    id: &'a str,
+    patch: P,
+}
+
+/// Borrowed response matching `ConversationListPageSchema` (shared/src/conversation.ts).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationListPage<'a> {
+    total_rows: usize,
+    has_more: bool,
+    // No skip_serializing_if: ConversationListPageSchema expects `nextCursor: RowCursor | null`.
+    next_cursor: Option<RowCursor>,
+    #[serde(flatten)]
+    encoded: WireEncodedRows<'a>,
+}
+
+/// Borrowed full row matching `ConversationRowSchema` (shared/src/conversation.ts).
+#[derive(Serialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+enum FullWireRowKind<'a> {
+    Chat,
+    #[serde(rename_all = "camelCase")]
+    Buddy {
+        buddy_id: &'a str,
+        workspace_id: &'a str,
+        visibility: &'static str,
+    },
+    Builder,
+    #[serde(rename_all = "camelCase")]
+    Worker {
+        swarm_id: Option<&'a str>,
+        worker_id: Option<&'a str>,
+        role: Option<&'static str>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FullWireRow<'a> {
+    id: &'a str,
+    kind: FullWireRowKind<'a>,
+    parent: Option<&'a str>,
+    resumed_from: Option<&'a str>,
+    provider: &'static str,
+    cwd: &'a str,
+    label: &'a str,
+    created_at: f64,
+    activity_at: f64,
+    message_count: u32,
+    run: RunState,
+    done: bool,
+}
+
+fn full_wire_row(row: &Row, run: RunState) -> FullWireRow<'_> {
+    let kind = match &row.kind {
+        RowKind::Chat => FullWireRowKind::Chat,
+        RowKind::Builder => FullWireRowKind::Builder,
+        RowKind::Buddy { buddy_id, workspace_id, background } => {
+            FullWireRowKind::Buddy { buddy_id, workspace_id, visibility: if *background { "background" } else { "foreground" } }
+        }
+        RowKind::Worker { swarm_id, worker_id, role } => FullWireRowKind::Worker {
+            swarm_id: swarm_id.as_deref(),
+            worker_id: worker_id.as_deref(),
+            role: role.as_ref().map(WorkerRole::as_str),
+        },
+    };
+    FullWireRow {
+        id: &row.id,
+        kind,
+        parent: row.parent.as_deref(),
+        resumed_from: row.resumed_from.as_deref(),
+        provider: row.provider.as_str(),
+        cwd: &row.cwd,
+        label: &row.label,
+        created_at: row.created_at,
+        activity_at: row.activity_at,
+        message_count: row.message_count,
+        run,
+        done: row.done,
+    }
+}
+
+fn build_encoded_rows<'a>(rows: impl IntoIterator<Item = (&'a Row, RunState)>) -> WireEncodedRows<'a> {
+    let mut cwds = Vec::new();
+    let mut cwd_index: HashMap<&'a str, usize> = HashMap::new();
+    let mut buddies = Vec::new();
+    let mut buddy_index: HashMap<(&'a str, &'a str), usize> = HashMap::new();
+    let mut wire = Vec::new();
+    for (row, run) in rows {
         let kind = match &row.kind {
-            RowKind::Chat => json!({ "t": "chat" }),
-            RowKind::Builder => json!({ "t": "builder" }),
-            RowKind::Worker { swarm_id, worker_id, role } => json!({
-                "t": "worker", "swarmId": swarm_id, "workerId": worker_id, "role": role.map(|r| r.as_str()),
-            }),
+            RowKind::Chat => WireRowKind::Chat,
+            RowKind::Builder => WireRowKind::Builder,
+            RowKind::Worker { swarm_id, worker_id, role } => WireRowKind::Worker {
+                swarm_id: swarm_id.as_deref(),
+                worker_id: worker_id.as_deref(),
+                role: role.as_ref().map(WorkerRole::as_str),
+            },
             RowKind::Buddy { buddy_id, workspace_id, background } => {
                 let key = (buddy_id.as_str(), workspace_id.as_str());
                 let b = *buddy_index.entry(key).or_insert_with(|| {
                     buddies.push([key.0, key.1]);
                     buddies.len() - 1
                 });
-                json!({ "t": "buddy", "b": b, "bg": background })
+                WireRowKind::Buddy { b, bg: *background }
             }
         };
         let cwd = *cwd_index.entry(row.cwd.as_str()).or_insert_with(|| {
             cwds.push(row.cwd.as_str());
             cwds.len() - 1
         });
-        let mut encoded = json!({
-            "id": row.id, "kind": kind, "provider": row.provider.as_str(), "cwd": cwd, "label": row.label,
-            "createdAt": row.created_at, "activityAt": row.activity_at, "messageCount": row.message_count,
+        wire.push(WireRow {
+            id: &row.id,
+            kind,
+            parent: row.parent.as_deref(),
+            resumed_from: row.resumed_from.as_deref(),
+            provider: row.provider.as_str(),
+            cwd,
+            label: &row.label,
+            created_at: row.created_at,
+            activity_at: row.activity_at,
+            message_count: row.message_count,
+            run,
+            done: row.done,
         });
-        if let Some(parent) = &row.parent {
-            encoded["parent"] = json!(parent);
-        }
-        if let Some(from) = &row.resumed_from {
-            encoded["resumedFrom"] = json!(from);
-        }
-        if row.run != RunState::Idle {
-            encoded["run"] = json!(row.run);
-        }
-        if row.done {
-            encoded["done"] = json!(true);
-        }
-        wire.push(encoded);
     }
-    json!({ "cwds": cwds, "buddies": buddies, "rows": wire })
+    WireEncodedRows { cwds, buddies, rows: wire }
+}
+
+/// `encodeRows` (shared/src/conversation.ts): each distinct cwd and Buddy once, rows by index,
+/// default values omitted.
+pub fn encode_rows(rows: &[Row]) -> Value {
+    serde_json::to_value(build_encoded_rows(rows.iter().map(|r| (r, r.run)))).expect("WireEncodedRows serializes")
+}
+
+/// Bounded `hello` row limit (`UNLEASHD_HELLO_ROW_LIMIT` overrides).
+pub fn hello_row_limit() -> usize {
+    std::env::var("UNLEASHD_HELLO_ROW_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(HELLO_ROW_LIMIT, |n| n.min(HELLO_ROW_LIMIT_MAX))
+}
+
+fn cmp_row_newest(a: &Row, b: &Row) -> std::cmp::Ordering {
+    b.activity_at.total_cmp(&a.activity_at).then_with(|| b.id.cmp(&a.id))
+}
+
+fn is_archived_row(row: &Row, archived: &HashSet<String>) -> bool {
+    matches!(&row.kind, RowKind::Buddy { buddy_id, .. } if archived.contains(buddy_id))
+}
+
+fn is_open_chat_or_builder(row: &Row) -> bool {
+    row.parent.is_none() && !row.done && matches!(row.kind, RowKind::Chat | RowKind::Builder)
+}
+
+fn foreground_buddy_key(row: &Row) -> Option<(&str, &str)> {
+    match &row.kind {
+        RowKind::Buddy { buddy_id, workspace_id, background: false } if row.parent.is_none() => {
+            Some((workspace_id.as_str(), buddy_id.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Gap-free `hello` slice over non-archived rows already sorted by `cmp_row_newest`.
+/// Takes the contiguous prefix `sorted[..limit]` (`next_cursor = sorted[limit - 1]`), then unions
+/// in older active rows (+ direct children), up to 50 open top-level chats/builders total, and the
+/// newest unseen top-level foreground thread per Buddy.
+fn select_hello_slice(sorted: &[Row], limit: usize, active_runs: &HashSet<&str>) -> (Vec<Row>, bool, Option<RowCursor>) {
+    let limit = limit.max(1);
+    if sorted.len() <= limit {
+        return (sorted.to_vec(), false, None);
+    }
+    let prefix = &sorted[..limit];
+    let mut selected: Vec<Row> = prefix.to_vec();
+    let mut open_chats = prefix.iter().filter(|r| is_open_chat_or_builder(r)).count();
+    let mut seen_buddies: HashSet<(&str, &str)> = prefix.iter().filter_map(foreground_buddy_key).collect();
+    for row in &sorted[limit..] {
+        let is_active = active_runs.contains(row.id.as_str());
+        let child_of_active = row.parent.as_deref().is_some_and(|p| active_runs.contains(p));
+        let keep_chat = open_chats < HELLO_CHAT_RESERVE && is_open_chat_or_builder(row);
+        let buddy_key = foreground_buddy_key(row).filter(|k| !seen_buddies.contains(k));
+        if is_active || child_of_active || keep_chat || buddy_key.is_some() {
+            if is_open_chat_or_builder(row) {
+                open_chats += 1;
+            }
+            if let Some(key) = buddy_key {
+                seen_buddies.insert(key);
+            }
+            selected.push(row.clone());
+        }
+    }
+    // Fix-guard: if reserves already pulled in every row past `limit`, `hasMore` must be false.
+    let has_more = selected.len() < sorted.len();
+    let next_cursor = has_more.then(|| RowCursor { activity_at: sorted[limit - 1].activity_at, id: sorted[limit - 1].id.clone() });
+    (selected, has_more, next_cursor)
+}
+
+pub struct HelloSlice {
+    pub rows: Vec<Row>,
+    pub loading: bool,
+    pub total_rows: usize,
+    pub has_more: bool,
+    pub next_cursor: Option<RowCursor>,
+}
+
+impl HelloSlice {
+    /// Borrowed wire encoding (zero `serde_json::Value` DOM allocation).
+    pub fn encoded_rows(&self) -> WireEncodedRows<'_> {
+        build_encoded_rows(self.rows.iter().map(|r| (r, r.run)))
+    }
 }
 
 fn iso(ms: f64) -> String {
@@ -162,22 +392,34 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Set `key` only when present: the schemas' `.optional()` rejects an explicit null.
-fn put(obj: &mut Value, key: &str, value: Option<Value>) {
-    if let Some(value) = value {
-        obj[key] = value;
-    }
+/// `MessageSchema` on the wire.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireMessage {
+    role: String,
+    body: Value,
+    timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_at: Option<String>,
 }
 
-/// `MessageSchema` on the wire.
-fn wire_message(message: &Message) -> Value {
-    let mut out = json!({
-        "role": message.role.as_str(),
-        "body": crate::content::body_of(message),
-        "timestamp": iso(message.at.unwrap_or(0.0)),
-    });
-    put(&mut out, "completedAt", message.completed_at.map(|c| json!(iso(c))));
-    out
+/// `MessagePageSchema` on the wire.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessagesPage {
+    epoch: u32,
+    total: u32,
+    after_seq: i64,
+    messages: Vec<WireMessage>,
+}
+
+fn wire_message(message: &Message) -> WireMessage {
+    WireMessage {
+        role: message.role.as_str().to_string(),
+        body: crate::content::body_of(message),
+        timestamp: iso(message.at.unwrap_or(0.0)),
+        completed_at: message.completed_at.map(iso),
+    }
 }
 
 /// Characters a message body adds to the provider's context (typed tool payloads included).
@@ -196,34 +438,54 @@ fn body_chars(body: &Value) -> usize {
     }
 }
 
+/// `SubAgentSchema` on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSubAgent {
+    id: String,
+    description: String,
+    status: &'static str,
+    tool_uses: u32,
+    tokens: u32,
+    started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_at: Option<String>,
+}
+
 /// `SubAgentSchema` for the newest `SUBAGENT_LIMIT` sub-agents of a session.
-fn sub_agents_of(row: &SessionRow) -> Vec<Value> {
+fn sub_agents_of(row: &SessionRow) -> Vec<WireSubAgent> {
     let skip = row.sub_agents.len().saturating_sub(SUBAGENT_LIMIT);
     row.sub_agents
         .iter()
         .skip(skip)
-        .map(|agent| {
-            let mut out = json!({
-                "id": agent.id,
-                "description": agent.description,
-                "status": if agent.completed_at.is_some() { "completed" } else { "running" },
-                "toolUses": agent.tool_uses,
-                "tokens": 0,
-                "startedAt": iso(agent.started_at.unwrap_or(row.created_at)),
-            });
-            put(&mut out, "currentAction", agent.current_action.clone().map(Value::String));
-            put(&mut out, "completedAt", agent.completed_at.map(|c| json!(iso(c))));
-            out
+        .map(|agent| WireSubAgent {
+            id: agent.id.clone(),
+            description: agent.description.clone(),
+            status: if agent.completed_at.is_some() { "completed" } else { "running" },
+            tool_uses: agent.tool_uses,
+            tokens: 0,
+            started_at: iso(agent.started_at.unwrap_or(row.created_at)),
+            current_action: agent.current_action.clone(),
+            completed_at: agent.completed_at.map(iso),
         })
         .collect()
 }
 
 /// `TurnObservationSchema`: the current session's model and the usage recorded on its binding.
-fn latest_turn(record: &ConversationRecord, current: Option<&SessionRow>) -> Value {
-    json!({
-        "observedModel": current.and_then(|row| row.observed_model.clone()),
-        "usage": record.current_session.as_ref().and_then(|s| s.latest_usage.clone()),
-    })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnObservation<'a> {
+    observed_model: Option<&'a str>,
+    usage: Option<&'a ProviderTurnUsage>,
+}
+
+fn latest_turn<'a>(record: &'a ConversationRecord, current: Option<&'a SessionRow>) -> TurnObservation<'a> {
+    TurnObservation {
+        observed_model: current.and_then(|row| row.observed_model.as_deref()),
+        usage: record.current_session.as_ref().and_then(|s| s.latest_usage.as_ref()),
+    }
 }
 
 /// The ingest row of a record's current session, among its bound sessions.
@@ -238,8 +500,17 @@ fn first_text<'a>(options: impl IntoIterator<Item = Option<&'a str>>) -> Option<
     options.into_iter().flatten().map(str::trim).find(|t| !t.is_empty())
 }
 
-fn prefixes(sessions: &[&SessionRow]) -> Vec<MergePrefix> {
-    sessions.iter().map(|s| MergePrefix { session_id: s.session_id.clone(), created_at: s.created_at, count: s.message_count }).collect()
+fn prefixes<'a>(sessions: impl IntoIterator<Item = &'a SessionRow>) -> Vec<MergePrefix> {
+    sessions
+        .into_iter()
+        .map(|s| MergePrefix { session_id: s.session_id.clone(), created_at: s.created_at, count: s.message_count })
+        .collect()
+}
+
+fn record_prefixes(record: &ConversationRecord, reader: &IngestReader) -> ApiResult<(Vec<SessionRow>, Vec<MergePrefix>)> {
+    let sessions = bound_sessions(&summary_of(record), reader)?;
+    let merge_prefixes = prefixes(&sessions);
+    Ok((sessions, merge_prefixes))
 }
 
 /// `listingFor` / `bareRowOf`: one record and its bound sessions (oldest first). `None` = not
@@ -270,7 +541,7 @@ fn listing(
     row.activity_at = sessions.iter().map(|s| s.activity_at).fold(row.created_at, f64::max);
     row.message_count = match sessions {
         [only] => only.message_count,
-        _ => reader.merged_count(&prefixes(sessions)).unwrap_or_else(|_| sessions.iter().map(|s| s.message_count).sum()),
+        _ => reader.merged_count(&prefixes(sessions.iter().copied())).unwrap_or_else(|_| sessions.iter().map(|s| s.message_count).sum()),
     };
     row.parent = sessions.iter().find_map(|s| s.parent_session_id.as_deref()).map(|p| conversation_of(p).unwrap_or_else(|| p.to_string()));
     // The record's own lineage wins; a bound transcript's (Muse) is the fallback.
@@ -569,25 +840,56 @@ pub fn runnable_fallback(config: &ConversationConfig) -> Option<(ConversationCon
     [keep_model, defaults].into_iter().find(|c| catalog_error(c).is_none()).map(|c| (c, error.message))
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum ConfigResolution<'a> {
+    #[serde(rename_all = "camelCase")]
+    Resolved { catalog_revision: &'static str, value: ResolvedExecutionConfig },
+    #[serde(rename_all = "camelCase")]
+    Unavailable {
+        catalog_revision: &'static str,
+        error: ConfigError,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_resolved: Option<&'a ResolvedExecutionConfig>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigState<'a> {
+    config: &'a ConversationConfig,
+    revision: i64,
+    resolution: ConfigResolution<'a>,
+}
+
+/// `ConversationDetailSchema` (plus `row` so deep links hydrate in one round trip).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationDetail<'a> {
+    id: &'a str,
+    session_id: &'a str,
+    config: ConfigState<'a>,
+    queue: &'a [Queued],
+    sub_agents: Vec<WireSubAgent>,
+    latest_turn: TurnObservation<'a>,
+    latest_attempt: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<FullWireRow<'a>>,
+}
+
 /// `ConversationConfigStateSchema`. A selection the catalog cannot run is `unavailable` with its
 /// last resolution; a runnable one shows what a turn will execute.
-fn config_state(record: &ConversationRecord) -> Value {
+fn config_state(record: &ConversationRecord) -> ConfigState<'_> {
     // Fix-guard: the port always answered `resolved`, so a retired model never showed as
     // unavailable. Guard: tests::config_state_reports_an_unavailable_model.
     // A Buddy's retired family member is runnable: it runs the family's newest model.
     let resolution = match catalog_error(&effective_config(&record.kind, &record.config).0) {
-        None => json!({
-            "status": "resolved",
-            "catalogRevision": CATALOG_REVISION,
-            "value": resolve_record(record),
-        }),
+        None => ConfigResolution::Resolved { catalog_revision: CATALOG_REVISION, value: resolve_record(record) },
         Some(error) => {
-            let mut unavailable = json!({ "status": "unavailable", "catalogRevision": CATALOG_REVISION, "error": error });
-            put(&mut unavailable, "lastResolved", record.last_resolved_config.as_ref().map(|l| json!(l)));
-            unavailable
+            ConfigResolution::Unavailable { catalog_revision: CATALOG_REVISION, error, last_resolved: record.last_resolved_config.as_ref() }
         }
     };
-    json!({ "config": record.config, "revision": record.config_revision, "resolution": resolution })
+    ConfigState { config: &record.config, revision: record.config_revision, resolution }
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -705,8 +1007,8 @@ fn merged_window(
     transcript_total: u32,
     at: PageAt,
     limit: u32,
-    fetch: impl Fn(i64, u32) -> ApiResult<Vec<Value>>,
-) -> ApiResult<(i64, u32, Vec<Value>)> {
+    fetch: impl Fn(i64, u32) -> ApiResult<Vec<WireMessage>>,
+) -> ApiResult<(i64, u32, Vec<WireMessage>)> {
     // An anchor past the transcript (it was truncated or rewritten) clamps to its end; anchors never
     // decrease, so the merged order is total.
     let mut anchors = Vec::with_capacity(notes.len());
@@ -731,7 +1033,7 @@ fn merged_window(
     // Transcript messages at or before `after`: every merged position up to it is a note or one of them.
     let notes_before = (0..notes.len()).filter(|&j| note_seq(j) <= after).count() as i64;
     let skipped = (after + 1 - notes_before).max(0);
-    let mut window: Vec<(i64, Value)> = fetch(skipped - 1, limit)?
+    let mut window: Vec<(i64, WireMessage)> = fetch(skipped - 1, limit)?
         .into_iter()
         .enumerate()
         .map(|(i, message)| {
@@ -740,7 +1042,12 @@ fn merged_window(
         })
         .collect();
     for (j, note) in notes.iter().enumerate().filter(|(j, _)| note_seq(*j) > after) {
-        let message = json!({ "role": note.role, "body": { "t": "text", "text": note.text }, "timestamp": iso(note.at_ms as f64) });
+        let message = WireMessage {
+            role: note.role.clone(),
+            body: json!({ "t": "text", "text": note.text }),
+            timestamp: iso(note.at_ms as f64),
+            completed_at: None,
+        };
         window.push((note_seq(j), message));
     }
     window.sort_by_key(|(seq, _)| *seq);
@@ -780,7 +1087,7 @@ pub struct Core {
     live: tokio::sync::Mutex<HashMap<String, Live>>,
     rows: Mutex<HashMap<String, Row>>,
     /// The sub-agents last sent per conversation, so ingest commits patch only what changed.
-    sub_agents: Mutex<HashMap<String, Vec<Value>>>,
+    sub_agents: Mutex<HashMap<String, Vec<WireSubAgent>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
     loaded: AtomicBool,
     /// Set by `adopt_executions` at boot: grants and the MCP address. A process-lifetime cycle
@@ -861,11 +1168,15 @@ impl Core {
     /// The harness (provider name) of a conversation, if it exists.
     pub async fn harness_of(&self, id: &str) -> Option<String> {
         let record = self.record(id).await.ok().flatten()?;
-        serde_json::to_value(record.config.provider).ok()?.as_str().map(String::from)
+        Some(record.config.provider.as_str().to_string())
     }
 
     fn patch(&self, id: &str, patch: Value) {
         self.events.broadcast_frame(&ServerFrame::Patch { id: id.to_string(), patch });
+    }
+
+    fn patch_typed(&self, id: &str, patch: impl Serialize) {
+        self.events.broadcast_frame(&PatchFrame { r#type: "patch", id, patch });
     }
 
     fn patch_queue(&self, id: &str, live: &Live) {
@@ -879,7 +1190,7 @@ impl Core {
     /// `{ t: 'subagent' }` for each sub-agent that is new or changed since the last commit.
     /// Fix-guard: the port never sent this patch, so an open chat's sub-agent list froze until a
     /// reload. Guard: tests::sub_agent_patches_carry_only_changes.
-    fn patch_sub_agents(&self, observed: Vec<(String, Vec<Value>)>) {
+    fn patch_sub_agents(&self, observed: Vec<(String, Vec<WireSubAgent>)>) {
         let mut patches = Vec::new();
         {
             let mut sent = locked(&self.sub_agents);
@@ -893,53 +1204,91 @@ impl Core {
                 };
             }
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SubAgentPatch<'a> {
+            t: &'static str,
+            sub_agent: &'a WireSubAgent,
+        }
         for (id, agent) in patches {
-            self.patch(&id, json!({ "t": "subagent", "subAgent": agent }));
+            self.patch_typed(&id, SubAgentPatch { t: "subagent", sub_agent: &agent });
         }
     }
 
-    /// Encode rows with their live run state.
-    async fn encode_live(&self, mut rows: Vec<Row>) -> Value {
-        let live = self.live.lock().await;
-        for row in &mut rows {
-            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+    /// Store rows in the cache and broadcast them with their live run state (zero `Value` DOM).
+    async fn publish_rows(&self, rows: Vec<Row>) {
+        if rows.is_empty() {
+            return;
         }
-        encode_rows(&rows)
-    }
-
-    /// Store rows in the cache and broadcast them with their live run state.
-    async fn publish_rows(&self, rows: Vec<Row>) -> Value {
         {
             let mut cache = locked(&self.rows);
             for row in &rows {
                 cache.insert(row.id.clone(), row.clone());
             }
         }
-        let empty = rows.is_empty();
-        let encoded = self.encode_live(rows).await;
-        if !empty {
-            self.events.broadcast_frame(&ServerFrame::Rows(encoded.clone()));
-        }
-        encoded
+        let live = self.live.lock().await;
+        let encoded = build_encoded_rows(rows.iter().map(|r| (r, live.get(&r.id).map_or(RunState::Idle, |l| l.run))));
+        self.events.broadcast_frame(&RowsFrame { r#type: "rows", encoded });
     }
 
-    /// Every listed row (for `hello`) and whether startup hydration is still running.
-    pub async fn hello_rows(&self) -> (Value, bool) {
-        let rows: Vec<Row> = locked(&self.rows).values().cloned().collect();
-        (self.encode_live(rows).await, !self.loaded.load(Ordering::Acquire))
+    /// Non-archived cached rows sorted newest-first with live `run` states stamped.
+    async fn visible_sorted_rows(&self, archived: &HashSet<String>) -> Vec<Row> {
+        let mut sorted: Vec<Row> = locked(&self.rows).values().filter(|r| !is_archived_row(r, archived)).cloned().collect();
+        sorted.sort_by(cmp_row_newest);
+        let live = self.live.lock().await;
+        for row in &mut sorted {
+            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+        }
+        sorted
+    }
+
+    /// Bounded recent-first rows for `hello`, excluding archived Buddies, plus hydration status.
+    pub async fn hello_rows(&self, limit: Option<usize>, archived: &HashSet<String>) -> HelloSlice {
+        let limit = limit.filter(|&n| n > 0).map_or_else(hello_row_limit, |n| n.min(HELLO_ROW_LIMIT_MAX));
+        // Read `loaded` BEFORE locking `self.rows` (first statement of `visible_sorted_rows`) so a
+        // concurrent `load_all` that populates rows then sets `loaded = true` (Release) never yields
+        // an empty slice with `loading = false`.
+        let loading = !self.loaded.load(Ordering::Acquire);
+        let sorted = self.visible_sorted_rows(archived).await;
+        let total_rows = sorted.len();
+        let active_ids: HashSet<&str> = sorted.iter().filter(|r| r.run != RunState::Idle).map(|r| r.id.as_str()).collect();
+        let (rows, has_more, next_cursor) = select_hello_slice(&sorted, limit, &active_ids);
+        HelloSlice { rows, loading, total_rows, has_more, next_cursor }
+    }
+
+    /// Cursor-paginated newest-first rows (`GET /api/conversations`), serialized directly from the
+    /// borrowed page without building an intermediate `Value` DOM.
+    async fn list_page(&self, limit: usize, before: Option<&RowCursor>, archived: &HashSet<String>) -> String {
+        let limit = limit.max(1);
+        let sorted = self.visible_sorted_rows(archived).await;
+        let total_rows = sorted.len();
+        let start = match before {
+            Some(c) => sorted
+                .iter()
+                .position(|r| r.activity_at.total_cmp(&c.activity_at).then_with(|| r.id.cmp(&c.id)).is_lt())
+                .unwrap_or(sorted.len()),
+            None => 0,
+        };
+        let tail = &sorted[start..];
+        let has_more = tail.len() > limit;
+        let page = &tail[..tail.len().min(limit)];
+        let next_cursor = has_more.then(|| page.last().map(|r| RowCursor { activity_at: r.activity_at, id: r.id.clone() })).flatten();
+        let response =
+            ConversationListPage { total_rows, has_more, next_cursor, encoded: build_encoded_rows(page.iter().map(|r| (r, r.run))) };
+        serde_json::to_string(&response).expect("ConversationListPage serializes")
     }
 
     // ── ingest bridge ──
 
-    /// Startup hydration: discover unclaimed transcripts, list everything, restore queues.
-    async fn load_all(self: &Arc<Self>) -> ApiResult<()> {
+    /// Startup hydration: discover unclaimed transcripts, cache everything (so live unarchive
+    /// works), broadcast only non-archived rows, and restore queues.
+    async fn load_all(self: &Arc<Self>, archived: &HashSet<String>) -> ApiResult<()> {
         let index = self.by_session.clone();
         let rows = self
             .db(move |records, reader| {
                 let (_, sessions, _) = reader.list_sessions(0)?;
                 let mut summaries = records.list_summaries()?;
-                let claimed: std::collections::HashSet<&str> =
-                    summaries.iter().flat_map(|s| s.sessions.iter().map(|k| k.session_id.as_str())).collect();
+                let claimed: HashSet<&str> = summaries.iter().flat_map(|s| s.sessions.iter().map(|k| k.session_id.as_str())).collect();
                 let unclaimed: Vec<&SessionRow> = sessions.iter().filter(|s| !claimed.contains(s.session_id.as_str())).collect();
                 let discovered: Vec<RecordSummary> =
                     unclaimed.into_iter().filter_map(|s| discover(records, s)).map(|r| summary_of(&r)).collect();
@@ -963,11 +1312,22 @@ impl Core {
                     .collect::<Vec<Row>>())
             })
             .await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        *locked(&self.rows) = HashMap::new();
+        {
+            let mut cache = locked(&self.rows);
+            cache.clear();
+            for row in rows {
+                cache.insert(row.id.clone(), row);
+            }
+        }
         self.loaded.store(true, Ordering::Release);
-        self.publish_rows(rows).await;
-        self.events.broadcast_frame(&ServerFrame::Ready { conversation_ids: ids });
+        let visible = self.visible_sorted_rows(archived).await;
+        let ids: Vec<String> = visible.iter().map(|r| r.id.clone()).collect();
+        let active_ids: HashSet<&str> = visible.iter().filter(|r| r.run != RunState::Idle).map(|r| r.id.as_str()).collect();
+        let (slice, has_more, next_cursor) = select_hello_slice(&visible, hello_row_limit(), &active_ids);
+        if !slice.is_empty() {
+            self.events.broadcast_frame(&RowsFrame { r#type: "rows", encoded: build_encoded_rows(slice.iter().map(|r| (r, r.run))) });
+        }
+        self.events.broadcast_frame(&ServerFrame::Ready { conversation_ids: ids, total_rows: Some(visible.len()), has_more, next_cursor });
         self.restore_queues().await
     }
 
@@ -1093,15 +1453,13 @@ impl Core {
 
     // ── reads ──
 
-    async fn page(&self, id: &str, at: PageAt, limit: u32) -> ApiResult<Option<Value>> {
+    async fn page(&self, id: &str, at: PageAt, limit: u32) -> ApiResult<Option<MessagesPage>> {
         let epoch = self.live.lock().await.get(id).map_or(0, |l| l.epoch);
         let id = id.to_string();
         self.db(move |records, reader| {
             let Some(record) = records.get(&id)? else { return Ok(None) };
-            let sessions = bound_sessions(&summary_of(&record), reader)?;
-            let refs: Vec<&SessionRow> = sessions.iter().collect();
-            let prefixes = prefixes(&refs);
-            let transcript = |after: i64, limit: u32| -> ApiResult<(u32, Vec<Value>)> {
+            let (_, prefixes) = record_prefixes(&record, reader)?;
+            let transcript = |after: i64, limit: u32| -> ApiResult<(u32, Vec<WireMessage>)> {
                 match prefixes.is_empty() {
                     true => Ok((0, Vec::new())),
                     false => {
@@ -1119,23 +1477,37 @@ impl Core {
                 })?;
             }
             let (after_seq, total, messages) = merged_window(&notes, total, at, limit, |after, n| Ok(transcript(after, n)?.1))?;
-            Ok(Some(json!({ "epoch": epoch, "total": total, "afterSeq": after_seq, "messages": messages })))
+            Ok(Some(MessagesPage { epoch, total, after_seq, messages }))
         })
         .await
     }
 
-    /// `ConversationDetailSchema`.
-    async fn detail(&self, id: &str) -> ApiResult<Option<Value>> {
-        let queue: Vec<Queued> = self.live.lock().await.get(id).map(|l| l.queue.iter().cloned().collect()).unwrap_or_default();
+    /// `ConversationDetailSchema` (plus `row` so deep links hydrate in one round trip), serialized
+    /// directly from borrowed fields without an intermediate `Value` DOM.
+    async fn detail(&self, id: &str) -> ApiResult<Option<String>> {
+        let (queue, run) =
+            self.live.lock().await.get(id).map(|l| (l.queue.iter().cloned().collect::<Vec<Queued>>(), l.run)).unwrap_or_default();
+        let cached_row = locked(&self.rows).get(id).cloned();
         let owned = id.to_string();
-        let Some((record, current)) = self
+        let index = self.by_session.clone();
+        let Some((record, current, row)) = self
             .db(move |records, reader| {
                 let Some(record) = records.get(&owned)? else { return Ok(None) };
                 let current = match &record.current_session {
                     Some(binding) => reader.session(&binding.session_id)?,
                     None => None,
                 };
-                Ok(Some((record, current)))
+                let row = match cached_row {
+                    Some(row) => Some(row),
+                    None => {
+                        let summary = summary_of(&record);
+                        let sessions = bound_sessions(&summary, reader)?;
+                        let refs: Vec<&SessionRow> = sessions.iter().collect();
+                        let map = locked(&index);
+                        listing(&summary, &refs, reader, &|sid| map.get(sid).cloned())
+                    }
+                };
+                Ok(Some((record, current, row)))
             })
             .await?
         else {
@@ -1148,16 +1520,17 @@ impl Core {
             rows.ok().and_then(|rows| rows.into_iter().next()).and_then(|row| serde_json::from_str::<Value>(&row).ok())
         })
         .await?;
-        let sub_agents = current.as_ref().map(sub_agents_of).unwrap_or_default();
-        Ok(Some(json!({
-            "id": record.conversation_id,
-            "sessionId": record.current_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default(),
-            "config": config_state(&record),
-            "queue": queue,
-            "subAgents": sub_agents,
-            "latestTurn": latest_turn(&record, current.as_ref()),
-            "latestAttempt": latest_attempt,
-        })))
+        let detail = ConversationDetail {
+            id: &record.conversation_id,
+            session_id: record.current_session.as_ref().map_or("", |s| s.session_id.as_str()),
+            config: config_state(&record),
+            queue: &queue,
+            sub_agents: current.as_ref().map(sub_agents_of).unwrap_or_default(),
+            latest_turn: latest_turn(&record, current.as_ref()),
+            latest_attempt,
+            row: row.as_ref().map(|r| full_wire_row(r, run)),
+        };
+        Ok(Some(serde_json::to_string(&detail).expect("ConversationDetail serializes")))
     }
 
     /// What the context meter reads about one conversation (`None`: no such record).
@@ -1165,9 +1538,7 @@ impl Core {
         let owned = id.to_string();
         self.db(move |records, reader| {
             let Some(record) = records.get(&owned)? else { return Ok(None) };
-            let sessions = bound_sessions(&summary_of(&record), reader)?;
-            let refs: Vec<&SessionRow> = sessions.iter().collect();
-            let prefixes = prefixes(&refs);
+            let (sessions, prefixes) = record_prefixes(&record, reader)?;
             let history_chars = match prefixes.is_empty() {
                 true => 0,
                 false => {
@@ -1216,7 +1587,7 @@ impl Core {
         let limit = u32::try_from(limit).unwrap_or(u32::MAX);
         let page = self.page(conversation_id, PageAt::Tail, limit).await?;
         let page = page.ok_or_else(|| ApiError::not_found(format!("conversation {conversation_id} not found")))?;
-        Ok(page["messages"].as_array().cloned().unwrap_or_default())
+        Ok(page.messages.into_iter().map(|m| serde_json::to_value(m).expect("WireMessage serializes")).collect())
     }
 
     // ── turns ──
@@ -1369,9 +1740,7 @@ impl Core {
         let written = self
             .db(move |records, reader| {
                 let Some(record) = records.get(&owned)? else { return Ok(()) };
-                let sessions = bound_sessions(&summary_of(&record), reader)?;
-                let refs: Vec<&SessionRow> = sessions.iter().collect();
-                let prefixes = prefixes(&refs);
+                let (_, prefixes) = record_prefixes(&record, reader)?;
                 let anchor = if prefixes.is_empty() { 0 } else { reader.merged_page(&prefixes, -1, 0)?.total };
                 let mut notes: Vec<(&str, &str)> = echoed.iter().map(|text| ("user", text.as_str())).collect();
                 notes.push(("system", &system));
@@ -1439,15 +1808,24 @@ impl Core {
                     Some(binding) => reader.session(&binding.session_id)?,
                     None => None,
                 };
-                Ok(Some(latest_turn(&record, current.as_ref())))
+                let usage = record.current_session.and_then(|s| s.latest_usage);
+                let model = current.and_then(|row| row.observed_model);
+                Ok(Some((model, usage)))
             })
             .await;
         match observed {
-            Ok(Some(mut turn)) => {
-                if let Some(model) = &outcome.observed_model {
-                    turn["observedModel"] = json!(model);
+            Ok(Some((observed_model, usage))) => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct TurnPatch<'a> {
+                    t: &'static str,
+                    latest_turn: TurnObservation<'a>,
                 }
-                self.patch(id, json!({ "t": "turn", "latestTurn": turn }));
+                let latest_turn = TurnObservation {
+                    observed_model: outcome.observed_model.as_deref().or(observed_model.as_deref()),
+                    usage: usage.as_ref(),
+                };
+                self.patch_typed(id, TurnPatch { t: "turn", latest_turn });
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, conversation = %id, "turn usage could not be recorded"),
@@ -1847,11 +2225,18 @@ impl Core {
 
     /// A just-created record has no transcript: its row is the bare row.
     async fn publish_record(&self, record: &ConversationRecord) -> Value {
-        let row = match (record.status, &record.working_directory) {
-            (RecordStatus::Active, Some(cwd)) => Some(bare_row(&summary_of(record), cwd.clone())),
-            _ => None,
+        let mut rows: Vec<Row> = match (record.status, &record.working_directory) {
+            (RecordStatus::Active, Some(cwd)) => vec![bare_row(&summary_of(record), cwd.clone())],
+            _ => Vec::new(),
         };
-        self.publish_rows(row.into_iter().collect()).await
+        let live = self.live.lock().await;
+        for row in &mut rows {
+            row.run = live.get(&row.id).map_or(RunState::Idle, |l| l.run);
+        }
+        drop(live);
+        let encoded = encode_rows(&rows);
+        self.publish_rows(rows).await;
+        encoded
     }
 
     pub async fn create_conversation(self: &Arc<Self>, cmd: CreateConversation) -> CommandResult {
@@ -1920,18 +2305,25 @@ impl Core {
             provenance: None,
         };
         let outcome = self.db(move |records, _| Ok(records.set_config(input, now_ms())?)).await?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConfigPatchPayload<'a> {
+            t: &'static str,
+            state: ConfigState<'a>,
+            command_id: Option<&'a str>,
+        }
         match outcome {
             SetConfigOutcome::Committed { record } => {
                 if let Some(row) = locked(&self.rows).get_mut(id) {
                     row.provider = record.config.provider;
                 }
                 // The patch carrying this commandId is the requester's acknowledgement.
-                self.patch(id, json!({ "t": "config", "state": config_state(&record), "commandId": command_id }));
+                self.patch_typed(id, ConfigPatchPayload { t: "config", state: config_state(&record), command_id: Some(command_id) });
                 Ok(CommandReply::Silent)
             }
             SetConfigOutcome::RevisionConflict { current } => {
                 // The authoritative state first, then the rejection.
-                self.patch(id, json!({ "t": "config", "state": config_state(&current), "commandId": null }));
+                self.patch_typed(id, ConfigPatchPayload { t: "config", state: config_state(&current), command_id: None });
                 Err(CommandError::new("revision_conflict", "The configuration changed; review it and retry"))
             }
             SetConfigOutcome::Tombstoned { .. } | SetConfigOutcome::Missing => Err(CommandError::not_found(id)),
@@ -2110,7 +2502,16 @@ pub fn spawn_ingest_watcher(state: AppState) {
         // Initial-scan commits are covered by the full load below, which reads the store after them.
         while rx.try_recv().is_ok() {}
         // Load even without a watcher: records alone list the app's own conversations.
-        if let Err(error) = core.load_all().await {
+        let archived: HashSet<String> = state
+            .archived_buddy_ids()
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "archived Buddy ids unavailable for initial load");
+                Vec::new()
+            })
+            .into_iter()
+            .collect();
+        if let Err(error) = core.load_all(&archived).await {
             tracing::error!(%error, "conversation list hydration failed");
         }
         while let Some(event) = rx.recv().await {
@@ -2133,16 +2534,40 @@ fn int_param(query: &HashMap<String, String>, key: &str, default: i64) -> Option
     query.get(key).map_or(Some(default), |v| v.parse().ok())
 }
 
-async fn detail(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+fn json_body(body: String) -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+async fn list(State(state): State<AppState>, Query(query): Query<HashMap<String, String>>) -> ApiResult<Response> {
+    const BAD: &str = "limit must be an integer >= 1; beforeActivityAt and beforeId must both be provided and valid";
+    let Some(limit) = int_param(&query, "limit", PAGE_DEFAULT_LIMIT).filter(|&n| n >= 1) else {
+        return Err(ApiError::bad_request(BAD));
+    };
+    let before = match (query.get("beforeActivityAt"), query.get("beforeId")) {
+        (None, None) => None,
+        (Some(at), Some(id)) => {
+            let Ok(activity_at) = at.parse::<f64>() else { return Err(ApiError::bad_request(BAD)) };
+            if !activity_at.is_finite() || id.is_empty() {
+                return Err(ApiError::bad_request(BAD));
+            }
+            Some(RowCursor { activity_at, id: id.clone() })
+        }
+        _ => return Err(ApiError::bad_request(BAD)),
+    };
+    let archived: HashSet<String> = state.archived_buddy_ids().await?.into_iter().collect();
+    Ok(json_body(state.conversations.list_page(limit.min(PAGE_MAX_LIMIT) as usize, before.as_ref(), &archived).await))
+}
+
+async fn detail(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let detail = state.conversations.detail(&id).await?;
-    detail.map(Json).ok_or_else(|| ApiError::not_found("Conversation not found"))
+    detail.map(json_body).ok_or_else(|| ApiError::not_found("Conversation not found"))
 }
 
 async fn messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<MessagesPage>> {
     const BAD: &str = "afterSeq must be an integer >= -1, beforeSeq >= 0, tail and limit >= 1";
     let (Some(after), Some(limit)) = (int_param(&query, "afterSeq", -1), int_param(&query, "limit", PAGE_DEFAULT_LIMIT)) else {
         return Err(ApiError::bad_request(BAD));
@@ -2213,9 +2638,8 @@ async fn context_breakdown(State(state): State<AppState>, Path(id): Path<String>
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        // The client reads `/api/conversations/{id}`; `/detail` is the same projection.
+        .route("/api/conversations", get(list))
         .route("/api/conversations/{conversationId}", get(detail))
-        .route("/api/conversations/{conversationId}/detail", get(detail))
         .route("/api/conversations/{conversationId}/messages", get(messages))
         .route("/api/conversations/{conversationId}/diagnostics", get(diagnostics))
         .route("/api/conversations/{conversationId}/context-breakdown", get(context_breakdown))
@@ -2225,27 +2649,8 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    async fn test_state() -> (tempfile::TempDir, AppState) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (data, buddies) = (dir.path().join("data"), dir.path().join("buddies"));
-        let config = ServerConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            buddies_db: buddies.join("buddies-v3.sqlite"),
-            records_db: data.join("records-v1.sqlite"),
-            ingest_db: data.join("ingest-v1.sqlite"),
-            attempts_db: data.join("attempts-v1.sqlite"),
-            uploads_dir: data.join("uploads"),
-            executions_dir: data.join("executions"),
-            client_dist: None,
-            default_cwd: dir.path().to_path_buf(),
-            checkout_root: None,
-            execution_enabled: false,
-            execution_disabled_reason: Some("test".into()),
-            data_dir: data,
-            buddies_home: buddies,
-        };
-        (dir, crate::init_state(config).await.expect("state"))
+    fn parse_json(text: String) -> Value {
+        serde_json::from_str(&text).expect("valid JSON")
     }
 
     fn config(provider: Provider, model: ModelSelection) -> ConversationConfig {
@@ -2264,7 +2669,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_turn_is_a_scoped_attempt_not_a_broadcast_error() {
-        let (dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let mut bus = state.events.subscribe_ws();
         // Cursor has no harness here: the turn fails before any process starts (no CLI is run).
         let cmd = CreateConversation {
@@ -2296,18 +2702,19 @@ mod tests {
         let system_at = frames.iter().position(|f| f["role"] == "system").unwrap();
         assert!(complete < system_at, "message_complete commits the streamed reply before the system line");
         // The detail a reload reads agrees with the patch.
-        let detail = state.conversations.detail("c1").await.unwrap().unwrap();
+        let detail = parse_json(state.conversations.detail("c1").await.unwrap().unwrap());
         assert_eq!(detail["latestAttempt"], attempt["patch"]["latestAttempt"]);
     }
 
     #[tokio::test]
     async fn config_state_reports_an_unavailable_model() {
-        let (dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let cwd = Some(dir.path().to_string_lossy().into_owned());
         let retired = config(Provider::Claude, ModelSelection::Explicit { model_id: "claude-retired-1".into(), exact: false });
         let input = new_record("c1".into(), ConversationKind::Chat, cwd.clone(), retired.clone());
         state.conversations.create_record(input).await.unwrap();
-        let detail = state.conversations.detail("c1").await.unwrap().unwrap();
+        let detail = parse_json(state.conversations.detail("c1").await.unwrap().unwrap());
         let resolution = &detail["config"]["resolution"];
         assert_eq!(resolution["status"], "unavailable");
         assert_eq!(resolution["error"]["code"], "model_unavailable");
@@ -2326,7 +2733,8 @@ mod tests {
     // carried over or moved to the nearest offered level; an exact pin and a chat stay put.
     #[tokio::test]
     async fn a_buddy_runs_the_newest_family_member() {
-        let (dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let cwd = Some(dir.path().to_string_lossy().into_owned());
         let buddy = || ConversationKind::Buddy {
             context: serde_json::from_value(json!({ "buddyId": "b1", "workspaceId": "w1" })).unwrap(),
@@ -2345,7 +2753,7 @@ mod tests {
         ];
         for (id, kind, config, model, effort) in cases {
             state.conversations.create_record(new_record(id.into(), kind, cwd.clone(), config.clone())).await.unwrap();
-            let detail = state.conversations.detail(id).await.unwrap().unwrap();
+            let detail = parse_json(state.conversations.detail(id).await.unwrap().unwrap());
             let value = &detail["config"]["resolution"]["value"];
             assert_eq!((value["modelId"].as_str(), value["reasoningEffort"].as_str()), (Some(model), Some(effort)), "{id}: {detail}");
             assert_eq!(detail["config"]["config"], json!(config), "{id}: the stored selection is never rewritten");
@@ -2354,7 +2762,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_settled_turn_files_usage_and_patches_latest_turn() {
-        let (dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let cwd = Some(dir.path().to_string_lossy().into_owned());
         let input = new_record("c1".into(), ConversationKind::Chat, cwd, config(Provider::Claude, ModelSelection::Default));
         state.conversations.create_record(input).await.unwrap();
@@ -2389,23 +2798,39 @@ mod tests {
         assert_eq!((current.session_id.as_str(), current.latest_usage), ("s1", Some(usage)));
     }
 
+    fn test_sub_agent(id: &str, status: &'static str) -> WireSubAgent {
+        WireSubAgent {
+            id: id.into(),
+            description: String::new(),
+            status,
+            tool_uses: 0,
+            tokens: 0,
+            started_at: "1970-01-01T00:00:00.000Z".into(),
+            current_action: None,
+            completed_at: None,
+        }
+    }
+
     #[tokio::test]
     async fn sub_agent_patches_carry_only_changes() {
-        let (_dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let mut bus = state.events.subscribe_ws();
-        let agent = |id: &str, status: &str| json!({ "id": id, "status": status });
         let core = &state.conversations;
-        core.patch_sub_agents(vec![("c1".into(), vec![agent("a", "running"), agent("b", "running")])]);
-        core.patch_sub_agents(vec![("c1".into(), vec![agent("a", "running"), agent("b", "completed")])]);
+        let (a_run, b_run, b_done) = (test_sub_agent("a", "running"), test_sub_agent("b", "running"), test_sub_agent("b", "completed"));
+        core.patch_sub_agents(vec![("c1".into(), vec![a_run.clone(), b_run.clone()])]);
+        core.patch_sub_agents(vec![("c1".into(), vec![a_run.clone(), b_done.clone()])]);
         let frames = frames_until(&mut bus, |seen| seen.len() == 3).await;
         let sent: Vec<Value> = frames.iter().map(|f| f["patch"]["subAgent"].clone()).collect();
-        assert_eq!(sent, vec![agent("a", "running"), agent("b", "running"), agent("b", "completed")]);
+        let expected: Vec<Value> = [&a_run, &b_run, &b_done].into_iter().map(|a| serde_json::to_value(a).unwrap()).collect();
+        assert_eq!(sent, expected);
         assert!(bus.try_recv().is_err(), "an unchanged sub-agent is not re-sent");
     }
 
     #[tokio::test]
     async fn a_failed_spawn_is_history_after_a_reload() {
-        let (dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let mut bus = state.events.subscribe_ws();
         let cmd = CreateConversation {
             command_id: "k1".into(),
@@ -2419,15 +2844,14 @@ mod tests {
         state.conversations.queue_message("c1", "hello there".into(), false).await.expect("accepted");
         frames_until(&mut bus, |seen| seen.iter().any(|f| f["patch"] == json!({ "t": "run", "run": "idle" }))).await;
         let page = state.conversations.page("c1", PageAt::Tail, 50).await.unwrap().unwrap();
-        let shown: Vec<(Value, Value)> =
-            page["messages"].as_array().unwrap().iter().map(|m| (m["role"].clone(), m["body"]["text"].clone())).collect();
-        assert_eq!(page["total"], 2);
-        assert_eq!(shown[0], (json!("user"), json!("hello there")), "the owner's message is echoed when the spawn failed");
-        assert_eq!(shown[1].0, json!("system"));
+        let shown: Vec<(&str, &Value)> = page.messages.iter().map(|m| (m.role.as_str(), &m.body["text"])).collect();
+        assert_eq!(page.total, 2);
+        assert_eq!(shown[0], ("user", &json!("hello there")), "the owner's message is echoed when the spawn failed");
+        assert_eq!(shown[1].0, "system");
         assert!(shown[1].1.as_str().is_some_and(|t| t.contains("cursor")), "{shown:?}");
         // Paging past the first note returns only the second.
         let rest = state.conversations.page("c1", PageAt::After(0), 50).await.unwrap().unwrap();
-        assert_eq!(rest["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(rest.messages.len(), 1);
     }
 
     fn note(anchor: u32, text: &str) -> ConversationNote {
@@ -2437,11 +2861,20 @@ mod tests {
     #[test]
     fn notes_splice_into_pages_at_stable_seqs() {
         // Transcript t0 t1 t2 t3; a note after t1 and one after t3 (the end when written).
-        let transcript = |after: i64, n: u32| -> ApiResult<Vec<Value>> {
-            Ok((0..4i64).filter(|k| *k > after).take(n as usize).map(|k| json!(format!("t{k}"))).collect())
+        let transcript = |after: i64, n: u32| -> ApiResult<Vec<WireMessage>> {
+            Ok((0..4i64)
+                .filter(|k| *k > after)
+                .take(n as usize)
+                .map(|k| WireMessage {
+                    role: "user".into(),
+                    body: json!({ "t": "text", "text": format!("t{k}") }),
+                    timestamp: String::new(),
+                    completed_at: None,
+                })
+                .collect())
         };
         let notes = [note(2, "n-a"), note(4, "n-b")];
-        let text = |m: &Value| m.as_str().map_or_else(|| m["body"]["text"].as_str().unwrap().to_string(), str::to_string);
+        let text = |m: &WireMessage| m.body["text"].as_str().unwrap().to_string();
         let all = |at, limit| {
             let (after, total, messages) = merged_window(&notes, 4, at, limit, transcript).unwrap();
             (after, total, messages.iter().map(text).collect::<Vec<_>>())
@@ -2457,7 +2890,7 @@ mod tests {
         assert_eq!(all(PageAt::Before(4), 2), (1, 6, ["n-a", "t2"].map(String::from).to_vec()));
         assert_eq!(all(PageAt::Before(1), 5), (-1, 6, ["t0"].map(String::from).to_vec()));
         // No transcript at all: the notes are the history.
-        let none = |_: i64, _: u32| -> ApiResult<Vec<Value>> { Ok(Vec::new()) };
+        let none = |_: i64, _: u32| -> ApiResult<Vec<WireMessage>> { Ok(Vec::new()) };
         let (_, total, messages) = merged_window(&[note(0, "only")], 0, PageAt::After(-1), 50, none).unwrap();
         assert_eq!((total, messages.len()), (1, 1));
     }
@@ -2480,9 +2913,10 @@ mod tests {
 
     #[tokio::test]
     async fn sub_agent_cache_forgets_deleted_conversations() {
-        let (_dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
         let core = &state.conversations;
-        core.patch_sub_agents(vec![("c1".into(), vec![json!({ "id": "a", "status": "running" })])]);
+        core.patch_sub_agents(vec![("c1".into(), vec![test_sub_agent("a", "running")])]);
         assert!(locked(&core.sub_agents).contains_key("c1"));
         core.delete_conversation("c1").await.unwrap();
         assert!(!locked(&core.sub_agents).contains_key("c1"), "a deleted conversation leaves no cache entry");
@@ -2562,5 +2996,75 @@ mod tests {
         assert!(out["contextWindow"]["tokens"].as_f64().unwrap() > 0.0);
         let missing = crate::test_support::call(router(), &state, "GET", "/api/conversations/nope/context-breakdown", "").await;
         assert_eq!(missing.0, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn select_hello_slice_is_gap_free_with_reserves() {
+        let at = |id: &str, activity_at: f64, kind: RowKind, parent: Option<&str>, done: bool| Row {
+            activity_at,
+            parent: parent.map(str::to_owned),
+            done,
+            ..row(id, kind, "/a")
+        };
+        let buddy = |id: &str, bg: bool| RowKind::Buddy { buddy_id: id.into(), workspace_id: "w".into(), background: bg };
+        let mut rows = vec![
+            at("r1", 10.0, RowKind::Chat, None, true),
+            at("r2", 9.0, buddy("b-seen", false), None, false),
+            at("r3", 8.0, RowKind::Chat, None, true),
+            at("old-active", 7.0, RowKind::Chat, None, true),
+            at("old-active-child", 6.0, RowKind::Chat, Some("old-active"), true),
+            at("old-chat", 5.0, RowKind::Chat, None, false),
+            at("old-b-seen", 4.0, buddy("b-seen", false), None, false),
+            at("old-b-new-fg", 3.0, buddy("b-new", false), None, false),
+            at("old-b-new-fg-2", 2.0, buddy("b-new", false), None, false),
+            at("old-b-bg", 1.0, buddy("b-bg", true), None, false),
+        ];
+        rows.sort_by(cmp_row_newest);
+        let active: HashSet<&str> = ["old-active"].into_iter().collect();
+        let (slice, has_more, cursor) = select_hello_slice(&rows, 2, &active);
+        let ids: Vec<&str> = slice.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "old-active", "old-active-child", "old-chat", "old-b-new-fg"]);
+        assert!(has_more);
+        assert_eq!(cursor, Some(RowCursor { activity_at: 9.0, id: "r2".into() }));
+        let (all, all_more, all_cursor) = select_hello_slice(&rows, 20, &active);
+        assert_eq!((all.len(), all_more, all_cursor), (rows.len(), false, None));
+        // When reserves pull in every remaining row past `limit`, `has_more` is false.
+        let open_rows = vec![at("o1", 3.0, RowKind::Chat, None, false), at("o2", 2.0, RowKind::Chat, None, false)];
+        let (reserved, reserved_more, reserved_cursor) = select_hello_slice(&open_rows, 1, &HashSet::new());
+        assert_eq!((reserved.len(), reserved_more, reserved_cursor), (2, false, None));
+    }
+
+    #[tokio::test]
+    async fn list_endpoint_pages_excludes_archived_and_detail_includes_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let buddy = |id: &str| RowKind::Buddy { buddy_id: id.into(), workspace_id: "w".into(), background: false };
+        {
+            let mut cache = locked(&state.conversations.rows);
+            cache.insert("c1".into(), Row { activity_at: 30.0, ..row("c1", RowKind::Chat, &cwd) });
+            cache.insert("c2".into(), Row { activity_at: 20.0, ..row("c2", RowKind::Chat, &cwd) });
+            cache.insert("c3".into(), Row { activity_at: 10.0, done: true, ..row("c3", RowKind::Chat, &cwd) });
+            cache.insert("b-arch".into(), Row { activity_at: 40.0, ..row("b-arch", buddy("arch"), &cwd) });
+        }
+        let archived: HashSet<String> = ["arch".into()].into_iter().collect();
+        let slice = state.conversations.hello_rows(Some(2), &archived).await;
+        assert_eq!((slice.total_rows, slice.has_more, slice.next_cursor.as_ref().map(|c| c.id.as_str())), (3, true, Some("c2")));
+        let p1 = parse_json(state.conversations.list_page(2, None, &archived).await);
+        assert_eq!((p1["totalRows"].clone(), p1["hasMore"].clone()), (json!(3), json!(true)));
+        let cursor: RowCursor = serde_json::from_value(p1["nextCursor"].clone()).unwrap();
+        let p2 = parse_json(state.conversations.list_page(2, Some(&cursor), &archived).await);
+        assert_eq!((p2["hasMore"].clone(), p2["rows"][0]["id"].clone()), (json!(false), json!("c3")));
+        assert_eq!(p2.get("nextCursor"), Some(&Value::Null), "final page must emit explicit null nextCursor");
+        let (bad, _) = crate::test_support::call(router(), &state, "GET", "/api/conversations?beforeActivityAt=1", "").await;
+        assert_eq!(bad, axum::http::StatusCode::BAD_REQUEST);
+        let id = state.conversations.create_builder_conversation(Some(cwd.clone())).await.unwrap();
+        let (status, body) = crate::test_support::call(router(), &state, "GET", &format!("/api/conversations/{id}"), "").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(
+            (body["row"]["id"].clone(), body["row"]["kind"].clone(), body["row"]["cwd"].clone()),
+            (json!(id), json!({ "t": "builder" }), json!(cwd))
+        );
+        assert!(body["row"]["parent"].is_null() && body["row"]["done"] == false && body["row"]["run"] == "idle");
     }
 }

@@ -125,3 +125,69 @@ async fn a_half_open_peer_is_dropped_and_a_responsive_one_kept() {
     assert!(dropped.unwrap(), "a silent half-open socket was never terminated");
     assert!(kept, "a peer that pongs must stay connected");
 }
+
+#[tokio::test]
+async fn a_bounded_hello_pages_and_detail_hydrates_older_row() {
+    let stores = Stores::new();
+    let backend = Backend::start(&stores, &Options::default().env("UNLEASHD_HELLO_ROW_LIMIT", "5"));
+    let mut creator = Ws::open(&backend).await;
+    creator.hello().await;
+    for n in 0..12 {
+        let (command, id) = (format!("c{n}"), format!("chat-{n:02}"));
+        creator.send(create_chat(&command, &id, &stores.workspace(), None)).await;
+        creator.until("created", |f| f["type"] == "ack" && f["commandId"] == command.as_str()).await;
+        // Mark done so the open-chat reserve does not pull all 12 back into hello.
+        creator.send(json!({ "type": "set_conversation_done", "conversationId": id, "done": true })).await;
+        creator.until("done patch", |f| f["type"] == "patch" && f["id"] == id.as_str() && f["patch"]["done"] == true).await;
+    }
+
+    let mut ws = Ws::open(&backend).await;
+    let hello = ws.hello().await;
+    assert_eq!((hello["totalRows"].as_u64(), hello["hasMore"].as_bool()), (Some(12), Some(true)), "{hello}");
+    let hello_rows = hello["rows"].as_array().unwrap();
+    assert_eq!(hello_rows.len(), 5, "{hello}");
+    let mut seen: Vec<String> = hello_rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+
+    let mut cursor = hello["nextCursor"].clone();
+    assert_eq!(cursor["id"], hello_rows[4]["id"]);
+    loop {
+        let url = format!(
+            "/api/conversations?limit=5&beforeActivityAt={}&beforeId={}",
+            cursor["activityAt"].as_f64().unwrap(),
+            cursor["id"].as_str().unwrap()
+        );
+        let reply = backend.get(&url);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let page = reply.json();
+        assert_eq!(page["totalRows"], 12);
+        for row in page["rows"].as_array().unwrap() {
+            seen.push(row["id"].as_str().unwrap().to_string());
+        }
+        if !page["hasMore"].as_bool().unwrap() {
+            assert_eq!(page.get("nextCursor"), Some(&serde_json::Value::Null), "final page must emit explicit null nextCursor");
+            break;
+        }
+        cursor = page["nextCursor"].clone();
+    }
+    let unique: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
+    assert_eq!((seen.len(), unique.len()), (12, 12), "zero gaps or duplicates: {seen:?}");
+
+    let older = seen.last().unwrap();
+    assert!(!hello_rows.iter().any(|r| r["id"] == older.as_str()));
+    let reply = backend.get(&format!("/api/conversations/{older}"));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let detail = reply.json();
+    assert_eq!(detail["row"]["id"], older.as_str());
+    assert_eq!(detail["row"]["kind"], json!({ "t": "chat" }));
+    assert_eq!(detail["row"]["done"], true);
+    assert_eq!(detail["row"]["run"], "idle");
+    assert!(detail["row"]["parent"].is_null());
+    assert_eq!(detail["row"]["cwd"], stores.workspace().to_string_lossy().as_ref());
+
+    for bad in ["/api/conversations?limit=0", "/api/conversations?beforeActivityAt=1", "/api/conversations?beforeActivityAt=nan&beforeId=x"]
+    {
+        assert_eq!(backend.get(bad).status, 400, "{bad}");
+    }
+    ws.close().await;
+    creator.close().await;
+}

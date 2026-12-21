@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fuzzyMatch, highlightMatches } from '../utils/fuzzyMatch';
 import './PathAutocomplete.css';
 
@@ -45,6 +45,66 @@ function isCreatablePath(path: string): boolean {
   const leaf = normalized.split('/').pop() ?? '';
   if (!leaf || leaf === '.' || leaf === '..' || leaf === '~') return false;
   return true;
+}
+
+const SUGGESTION_ICONS = {
+  recent: (
+    <>
+      <title>Recent</title>
+      <circle cx="12" cy="12" r="10" />
+      <polyline points="12 6 12 12 16 14" />
+    </>
+  ),
+  folder: <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />,
+  create: (
+    <>
+      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+      <line x1="12" y1="11" x2="12" y2="17" />
+      <line x1="9" y1="14" x2="15" y2="14" />
+    </>
+  ),
+} as const;
+
+function SuggestionRow({
+  kind,
+  name,
+  pathContent,
+  selected,
+  onClick,
+  onMouseEnter,
+}: {
+  kind: keyof typeof SUGGESTION_ICONS;
+  name: string;
+  pathContent: ReactNode;
+  selected: boolean;
+  onClick: () => void;
+  onMouseEnter?: () => void;
+}) {
+  return (
+    <div
+      className={`path-suggestion-item${kind === 'create' ? ' path-create-item' : ''} ${selected ? 'selected' : ''}`}
+      onClick={onClick}
+      onMouseEnter={onMouseEnter}
+    >
+      <span className={`path-${kind}-icon ui-row`}>
+        <svg
+          aria-hidden="true"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          {SUGGESTION_ICONS[kind]}
+        </svg>
+      </span>
+      <span className="path-suggestion-name">{name}</span>
+      <span className="path-suggestion-path ui-truncate ui-muted">{pathContent}</span>
+    </div>
+  );
 }
 
 /**
@@ -371,10 +431,13 @@ export function PathAutocomplete({
         e.preventDefault();
         setSelectedIndex((i) => Math.max(i - 1, 0));
         break;
-      case 'Enter': {
-        e.preventDefault();
+      case 'Enter':
+      case 'Tab': {
+        // Enter always suppresses form submit; Tab only steals focus when a suggestion is active.
+        if (e.key === 'Enter') e.preventDefault();
         const action = getSelectedAction(selectedIndex);
         if (!action) return;
+        e.preventDefault();
         if (action.type === 'path') {
           handleSelectPath(action.path);
         } else {
@@ -386,18 +449,6 @@ export function PathAutocomplete({
         e.preventDefault();
         setShowSuggestions(false);
         break;
-      case 'Tab': {
-        const action = getSelectedAction(selectedIndex);
-        if (!action) return;
-        if (action.type === 'path') {
-          e.preventDefault();
-          handleSelectPath(action.path);
-        } else {
-          e.preventDefault();
-          void handleCreateFolder();
-        }
-        break;
-      }
     }
   };
 
@@ -418,7 +469,7 @@ export function PathAutocomplete({
   // biome-ignore lint/correctness/useExhaustiveDependencies: selectedIndex selects a new DOM node via the class applied during render.
   useEffect(() => {
     if (showSuggestions && totalCount > 0) {
-      const selectedElement = document.querySelector('.path-suggestion-item.selected');
+      const selectedElement = containerRef.current?.querySelector('.path-suggestion-item.selected');
       selectedElement?.scrollIntoView({ block: 'nearest' });
     }
   }, [selectedIndex, showSuggestions, totalCount]);
@@ -443,41 +494,19 @@ export function PathAutocomplete({
       {showSuggestions && (totalCount > 0 || shouldShowNoMatchMessage) && (
         <div className="path-suggestions ui-card">
           {/* Recent directory fuzzy matches */}
-          {fuzzyMatches.map((match, index) => {
-            const parts = highlightMatches(match.path, match.matches);
-            return (
-              <div
-                key={`recent:${match.path}`}
-                className={`path-suggestion-item ${index === selectedIndex ? 'selected' : ''}`}
-                onClick={() => handleSelectPath(match.path)}
-                onMouseEnter={() => setSelectedIndex(index)}
-              >
-                <span className="path-recent-icon ui-row">
-                  <svg
-                    aria-hidden="true"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <title>Recent</title>
-                    <circle cx="12" cy="12" r="10" />
-                    <polyline points="12 6 12 12 16 14" />
-                  </svg>
-                </span>
-                <span className="path-suggestion-name">{match.name}</span>
-                <span className="path-suggestion-path ui-truncate ui-muted">
-                  {parts.map((part) =>
-                    typeof part === 'string' ? part : <mark key={part.key}>{part.highlighted}</mark>
-                  )}
-                </span>
-              </div>
-            );
-          })}
+          {fuzzyMatches.map((match, index) => (
+            <SuggestionRow
+              key={`recent:${match.path}`}
+              kind="recent"
+              name={match.name}
+              pathContent={highlightMatches(match.path, match.matches).map((part) =>
+                typeof part === 'string' ? part : <mark key={part.key}>{part.highlighted}</mark>
+              )}
+              selected={index === selectedIndex}
+              onClick={() => handleSelectPath(match.path)}
+              onMouseEnter={() => setSelectedIndex(index)}
+            />
+          ))}
 
           {/* Divider between sections when both have results */}
           {fuzzyMatches.length > 0 && orderedFsSuggestions.length > 0 && (
@@ -488,30 +517,15 @@ export function PathAutocomplete({
           {orderedFsSuggestions.map((suggestion, fsIndex) => {
             const combinedIndex = fuzzyMatches.length + fsIndex;
             return (
-              <div
+              <SuggestionRow
                 key={suggestion.path}
-                className={`path-suggestion-item ${combinedIndex === selectedIndex ? 'selected' : ''}`}
+                kind="folder"
+                name={suggestion.name}
+                pathContent={suggestion.path}
+                selected={combinedIndex === selectedIndex}
                 onClick={() => handleSelectPath(suggestion.path)}
                 onMouseEnter={() => setSelectedIndex(combinedIndex)}
-              >
-                <span className="path-folder-icon ui-row">
-                  <svg
-                    aria-hidden="true"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
-                </span>
-                <span className="path-suggestion-name">{suggestion.name}</span>
-                <span className="path-suggestion-path ui-truncate ui-muted">{suggestion.path}</span>
-              </div>
+              />
             );
           })}
 
@@ -520,32 +534,13 @@ export function PathAutocomplete({
           )}
 
           {shouldShowCreateOption ? (
-            <div
-              className={`path-suggestion-item path-create-item ${
-                createSuggestionIndex === selectedIndex ? 'selected' : ''
-              }`}
+            <SuggestionRow
+              kind="create"
+              name="Create folder"
+              pathContent={value.trim()}
+              selected={createSuggestionIndex === selectedIndex}
               onClick={handleCreateFolder}
-            >
-              <span className="path-create-icon ui-row">
-                <svg
-                  aria-hidden="true"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  <line x1="12" y1="11" x2="12" y2="17" />
-                  <line x1="9" y1="14" x2="15" y2="14" />
-                </svg>
-              </span>
-              <span className="path-suggestion-name">Create folder</span>
-              <span className="path-suggestion-path ui-truncate ui-muted">{value.trim()}</span>
-            </div>
+            />
           ) : null}
         </div>
       )}

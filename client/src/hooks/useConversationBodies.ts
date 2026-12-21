@@ -1,9 +1,18 @@
 import { useAtomValue } from 'jotai';
 import { useEffect } from 'react';
 import { loadConversationDetails, refreshTranscript, setTranscriptViewed } from '../atoms/actions';
-import { type Transcript, rowFamily, transcriptFamily } from '../atoms/conversations';
+import {
+  type Transcript,
+  commandFor,
+  connectionAtom,
+  conversationListMetaAtom,
+  loadCompleteOf,
+  rowFamily,
+  transcriptFamily,
+} from '../atoms/conversations';
 
 export type BodiesStep = 'load' | 'refresh' | 'none';
+export type MissingRowStatus = 'loading' | 'retry' | 'not-found';
 
 /**
  * What the open view does next. Absent → load. Loaded but holding a different
@@ -32,11 +41,23 @@ export function bodiesStep(transcript: Transcript, messageCount: number): Bodies
 export function useConversationBodies(conversationId: string | null): {
   loaded: boolean;
   error: string | null;
+  notFound: boolean;
+  missingStatus: MissingRowStatus;
 } {
   const id = conversationId ?? '';
   const messageCount = useAtomValue(rowFamily(id))?.messageCount ?? null;
   const transcript = useAtomValue(transcriptFamily(id));
-  const step = messageCount === null ? 'none' : bodiesStep(transcript, messageCount);
+  const hasMore = useAtomValue(conversationListMetaAtom).hasMore;
+  const loadComplete = loadCompleteOf(useAtomValue(connectionAtom).server);
+  const pendingCreation = useAtomValue(commandFor(id)).create;
+  const step =
+    messageCount === null
+      ? conversationId && !pendingCreation && loadComplete && hasMore
+        ? transcript.tag === 'absent'
+          ? 'load'
+          : 'none'
+        : 'none'
+      : bodiesStep(transcript, messageCount);
   useEffect(() => {
     if (!conversationId) return;
     setTranscriptViewed(conversationId, true);
@@ -58,8 +79,19 @@ export function useConversationBodies(conversationId: string | null): {
         return;
     }
   }, [conversationId, step, messageCount]);
+  const notFound = transcript.tag === 'failed' && Boolean(transcript.notFound);
+  const error = transcript.tag === 'failed' ? transcript.error : null;
+  const missingStatus: MissingRowStatus = !loadComplete
+    ? 'loading'
+    : !hasMore || notFound
+      ? 'not-found'
+      : error !== null
+        ? 'retry'
+        : 'loading';
   return {
     loaded: transcript.tag === 'loaded',
-    error: transcript.tag === 'failed' ? transcript.error : null,
+    error,
+    notFound,
+    missingStatus,
   };
 }

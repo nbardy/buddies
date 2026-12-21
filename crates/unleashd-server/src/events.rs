@@ -37,6 +37,14 @@ impl ChannelThreads {
     }
 }
 
+/// Pagination cursor for newest-first conversation rows (`activity_at DESC, id DESC`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowCursor {
+    pub activity_at: f64,
+    pub id: String,
+}
+
 /// Outbound server → client WS protocol v4 frames that every socket receives.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -48,6 +56,12 @@ pub enum ServerFrame {
     Ready {
         #[serde(rename = "conversationIds")]
         conversation_ids: Vec<String>,
+        #[serde(rename = "totalRows", skip_serializing_if = "Option::is_none")]
+        total_rows: Option<usize>,
+        #[serde(rename = "hasMore", default)]
+        has_more: bool,
+        #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<RowCursor>,
     },
     Patch {
         id: String,

@@ -205,15 +205,6 @@ export const ReadSchema = z.union([
  */
 export const scheduleTurnPrefix = (scheduleId: string): string => `schedule:${scheduleId}:`;
 
-// Wake is silent (owner, 2026-10-07): this text is queued into the ongoing owner chat, no post.
-export const WAKE_MESSAGE = [
-  'Wake-up check: catch up on the workspace channels and act on what matters to you.',
-  '1. Call inbox: requests you owe, and every channel with your unread count.',
-  '2. Read each channel with unread posts with channel_read (reading from the top marks it read); open threads with channel_read({read:{threadId}}).',
-  '3. For each thing that concerns you: answer it in its thread (post with replyToId) when a reply helps, create/update the work (task_write) and comment via post {channel:{task}}, hand it to its owner (post a request in a DM), or leave it.',
-  '4. Finish with a short summary: what you read, what you replied to, what work you started (with ids).',
-].join('\n');
-
 const NoBodySchema = z.undefined();
 // The request bodies above that share a wire type's name (`ScheduleSchema` is the generated
 // `Schedule` row's schema in shared/src/generated/wire.ts) stay module-private: this table is
@@ -371,10 +362,6 @@ export const buddyMutations = {
 } as const;
 
 export type BuddyMutation = keyof typeof buddyMutations;
-/** The mutations the Rust Buddy routes serve; the rest have their own route owner
- * (upstream). Expedition owner mutations were removed: no server route, no client caller
- * (the Rust cutover dropped the Node expedition host's routes). */
-export type BuddyRouteMutation = Exclude<BuddyMutation, 'upstream.update'>;
 type Contract<K extends BuddyMutation> = (typeof buddyMutations)[K];
 export type BuddyMutationBody<K extends BuddyMutation> = z.input<Contract<K>['body']>;
 type WithOptionalKey<T> = T extends { key: string } ? Omit<T, 'key'> & { key?: string } : T;
@@ -490,10 +477,4 @@ export interface BuddyMutationResults {
   'reply.retry': ReplyRetryResult;
   read: { ok: boolean };
   'upstream.update': UpstreamUpdateResult;
-}
-export type BuddyMutationRoute<K extends BuddyMutation> =
-  `${Contract<K>['method']} ${Contract<K>['status']} ${Contract<K>['path']}`;
-export function buddyMutationRoute<K extends BuddyMutation>(operation: K): BuddyMutationRoute<K> {
-  const { method, status, path } = buddyMutations[operation];
-  return `${method} ${status} ${path}` as BuddyMutationRoute<K>;
 }

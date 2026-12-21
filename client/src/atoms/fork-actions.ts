@@ -1,6 +1,19 @@
-import { type OpenConversation, buildForkDraft } from '../utils/conversation-transcript';
+import {
+  type OpenConversation,
+  buildForkDraft,
+  buildThreadTranscript,
+} from '../utils/conversation-transcript';
+import { loadFullHistory } from './actions';
 import { createConversation } from './commands';
 import { DRAFT_KEY_PREFIX } from './ui';
+
+/** Load the whole conversation history and format it as a plain-text transcript. */
+export async function loadThreadTranscript(
+  source: Omit<OpenConversation, 'messages'>
+): Promise<string> {
+  const messages = await loadFullHistory(source.row.id);
+  return buildThreadTranscript({ ...source, messages });
+}
 
 /**
  * Chat "Fork" — soft handoff into a new conversation. One implementation for
@@ -18,4 +31,12 @@ export function forkConversation(source: OpenConversation): string {
   // the route change that renders it.
   localStorage.setItem(`${DRAFT_KEY_PREFIX}${forkedId}`, buildForkDraft(source));
   return forkedId;
+}
+
+/** Load the whole conversation history and fork it into a new conversation draft. */
+export async function forkFullConversation(
+  source: Omit<OpenConversation, 'messages'>
+): Promise<string> {
+  const messages = await loadFullHistory(source.row.id);
+  return forkConversation({ ...source, messages });
 }

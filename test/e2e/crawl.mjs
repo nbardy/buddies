@@ -73,8 +73,9 @@ async function apiGet(pathname) {
 // ── What to crawl ──────────────────────────────────────────────────────────
 
 /**
- * Conversation ids come only over the WebSocket (`hello` carries every row). Buddy rows are
- * the DMs: `?dm=` takes a conversation id, and a Buddies `dm_…` id is not one.
+ * Conversation ids come over the WebSocket (`hello` carries a bounded recent-first slice, with
+ * older pages via `GET /api/conversations`). Buddy rows are the DMs: `?dm=` takes a conversation
+ * id, and a Buddies `dm_…` id is not one.
  */
 async function wsConversations() {
   const socket = new WebSocket(`${fx.url.replace(/^http/, 'ws')}${WS_PATH}`, {

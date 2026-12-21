@@ -11,16 +11,15 @@ import {
   loadEarlierMessages,
   queueMessage,
   readConversation,
+  retryConversationDetails,
   setConversationDone,
 } from '../../atoms/actions';
 import { setConversationConfig } from '../../atoms/commands';
 import {
   baseOf,
   commandFor,
-  connectionAtom,
   detailOf,
   groupsFamily,
-  loadCompleteOf,
   messagesOf,
   queueOf,
   rowFamily,
@@ -32,6 +31,7 @@ import { useConversationDraft } from '../../hooks/useConversationDraft';
 import { uploadFilesWithDrainRetry } from '../../hooks/usePendingAttachments';
 import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { useProviderCatalog } from '../../hooks/useProviderCatalog';
+import { TypingDots } from '../../ui/TypingDots';
 import { rowBuddy } from '../../utils/conversation-row';
 import { ConfigOverlay } from '../../views/config/ConfigOverlay';
 import { modelSummary } from '../../views/config/config-options';
@@ -41,7 +41,7 @@ import { BuddySigil } from './BuddySigil';
 import type { OpenDm } from './ChannelAuthor';
 import { AttachButton, ComposerHint, type ComposerSubmit, useAutosize } from './ChannelComposer';
 import { ChannelHistory, ChannelLoader } from './ChannelLoader';
-import { ChannelMarkdown, TypingDots } from './ChannelMarkdown';
+import { ChannelMarkdown } from './ChannelMarkdown';
 import { dayRow } from './ChannelRows';
 import { CopyLinkButton } from './CopyLinkButton';
 import {
@@ -145,13 +145,14 @@ export function ChannelDmRoute(props: {
 }) {
   const { conversationId, directory } = props;
   const row = useAtomValue(rowFamily(conversationId));
-  const listLoaded = loadCompleteOf(useAtomValue(connectionAtom).server);
+  const bodies = useConversationBodies(conversationId);
   const buddy = rowBuddy(row);
   // Fix-guard: an id absent from a fully loaded list (a channel id in ?dm=, a deleted chat)
   // spun on "Opening DM…" forever. But a DM created over HTTP (builder.open, a new direct chat)
   // is navigated to before its row patch arrives on the socket, so "not found" waits out a grace
-  // instead of flashing a role=alert on every create. Guard: channel-dm.test.tsx "unknown DM id".
-  const missing = row === null && listLoaded;
+  // instead of flashing a role=alert on every create. `bodies.missingStatus` owns list/pagination/
+  // retry gating. Guard: channel-dm.test.tsx.
+  const missing = row === null && bodies.missingStatus === 'not-found';
   const missingSince = missing ? markMissing(conversationId) : null;
   const [, wake] = useState(0);
   useEffect(() => {
@@ -161,6 +162,21 @@ export function ChannelDmRoute(props: {
     const timer = setTimeout(() => wake((n) => n + 1), left);
     return () => clearTimeout(timer);
   }, [missingSince]);
+  if (row === null && bodies.missingStatus === 'retry') {
+    return (
+      <div className="empty-state ui-muted" role="alert">
+        <p>{bodies.error}</p>
+        <button
+          type="button"
+          className="channel-inline-action"
+          onClick={() => void retryConversationDetails(conversationId)}
+        >
+          Retry
+        </button>
+        {props.backTo !== null && <Link to={props.backTo}>Back</Link>}
+      </div>
+    );
+  }
   if (missingSince !== null && Date.now() - missingSince >= DM_ROW_GRACE_MS) {
     return (
       <div className="empty-state ui-muted" role="alert">
@@ -173,13 +189,14 @@ export function ChannelDmRoute(props: {
   // Pattern: fix-guards (docs/patterns.md#fix-guards)
   // Builder was routed to the legacy chat on both shells. It shares DM history and composition
   // without a Buddy's chain or defaults (`buddy: null`). Guard: channel-dm.test.tsx.
-  if (row.kind.t === 'builder') return <ChannelDm {...props} buddy={null} />;
+  if (row.kind.t === 'builder') return <ChannelDm {...props} bodies={bodies} buddy={null} />;
   if (buddy === null) return props.other;
   const member = directory.activeMembers.find((entry) => entry.id === buddy.buddyId);
   const linkPath = channelLinkPath(directory.workspaceId, { kind: 'dm', conversationId });
   return (
     <ChannelDm
       {...props}
+      bodies={bodies}
       buddy={{
         buddyId: buddy.buddyId,
         name: member?.name ?? 'Buddy',
@@ -197,8 +214,12 @@ function ChannelDm({
   backTo,
   onConversation,
   composeShell,
+  bodies,
   buddy,
-}: Parameters<typeof ChannelDmRoute>[0] & { buddy: Buddy | null }) {
+}: Parameters<typeof ChannelDmRoute>[0] & {
+  bodies: ReturnType<typeof useConversationBodies>;
+  buddy: Buddy | null;
+}) {
   const f = FRAMES[frame];
   const mobile = frame === 'mobile';
   const name = buddy?.name ?? 'Buddy Builder';
@@ -206,7 +227,6 @@ function ChannelDm({
   const transcript = useAtomValue(transcriptFamily(conversationId));
   const groups = useAtomValue(groupsFamily(conversationId));
   const command = useAtomValue(commandFor(conversationId)).config;
-  const bodies = useConversationBodies(conversationId);
   const { catalog } = useProviderCatalog();
   const [modelOpen, setModelOpen] = useState(false);
   const [limit, setLimit] = useState(DM_ROW_WINDOW);

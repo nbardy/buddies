@@ -1,6 +1,6 @@
 import { type ReactNode, useState } from 'react';
+import { TypingDots } from '../../ui/TypingDots';
 import { errorText } from './api';
-import { TypingDots } from './ChannelMarkdown';
 import './ReplyStatus.css';
 
 // Pattern: one-definition (docs/patterns.md#one-definition)

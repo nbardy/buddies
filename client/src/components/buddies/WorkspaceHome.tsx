@@ -1,14 +1,15 @@
 import { useAtomValue } from 'jotai';
+import { Suspense, lazy } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
 import { useTimeTick } from '../../hooks/useTimeTick';
+import { loadRouteChunk } from '../../pwa/chunk-reload';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ConfigDropdown } from '../ConfigDropdown';
 import { BuddySigil, WorkspaceEmblem } from './BuddySigil';
 import { CHANNEL_BACKSTOP_MS, anyUnread, ownerUnreadTotal, useOwnerUnread } from './owner-unread';
-import { WorkspaceTeamForm } from './WorkspaceTeamForm';
 import {
   type WorkspaceActivity,
   type WorkspaceHomeRow,
@@ -16,6 +17,12 @@ import {
 } from './workspace-home';
 import './ChannelLanding.css';
 import './WorkspaceHome.css';
+
+const WorkspaceTeamForm = lazy(async () => ({
+  default: await loadRouteChunk(() =>
+    import('./WorkspaceTeamForm').then((m) => m.WorkspaceTeamForm)
+  ),
+}));
 
 // `/` — every Buddy workspace, the four most recently active as tiles, and
 // "New workspace" from a folder (owner, #channels-feature 2026-09-25; port of
@@ -76,7 +83,9 @@ export function WorkspaceHome() {
                   ✕
                 </button>
               )}
-              <WorkspaceTeamForm />
+              <Suspense fallback={null}>
+                <WorkspaceTeamForm />
+              </Suspense>
             </section>
           ) : (
             <button

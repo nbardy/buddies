@@ -114,9 +114,3 @@ export const TurnAttemptSnapshotSchema: z.ZodType<TurnAttemptSnapshot> = z.union
     terminalAt: z.string(),
   }),
 ]);
-
-export function isTerminalAttemptState(state: TurnAttemptState): state is TerminalTurnAttemptState {
-  return (
-    state === 'succeeded' || state === 'failed' || state === 'cancelled' || state === 'interrupted'
-  );
-}

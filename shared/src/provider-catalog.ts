@@ -127,17 +127,3 @@ export const ProviderCatalogSchema = z
     });
   });
 export type ProviderCatalog = z.infer<typeof ProviderCatalogSchema>;
-
-export function findProviderCatalogEntry(
-  catalog: ProviderCatalog,
-  provider: Provider
-): ProviderCatalogEntry | undefined {
-  return catalog.providers.find((entry) => entry.id === provider);
-}
-
-export function findModelDefinition(
-  entry: ProviderCatalogEntry,
-  modelId: string
-): ModelDefinition | undefined {
-  return entry.models.find((model) => model.id === modelId);
-}

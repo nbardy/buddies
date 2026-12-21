@@ -7,6 +7,7 @@ import type {
   CreateKind,
   Message,
   QueuedMessage,
+  RowCursor,
   SubAgent,
   TurnAttemptSnapshot,
 } from '@unleashd/shared';
@@ -125,6 +126,22 @@ export function loadCompleteOf(server: ServerState): boolean {
 // actions.ts), so no reader filters them again.
 // -----------------------------------------------------------------------------
 
+export interface ConversationListMeta {
+  totalRows: number | null;
+  hasMore: boolean;
+  nextCursor: RowCursor | null;
+  loadingMore: boolean;
+}
+
+export const EMPTY_CONVERSATION_LIST_META: ConversationListMeta = {
+  totalRows: null,
+  hasMore: false,
+  nextCursor: null,
+  loadingMore: false,
+};
+
+export const conversationListMetaAtom = atom<ConversationListMeta>(EMPTY_CONVERSATION_LIST_META);
+
 const conversationIndexAtom = atom<ConversationIndex>(EMPTY_CONVERSATION_INDEX);
 
 export const rowStore = keyedAtoms<ConversationRow, null>({
@@ -199,7 +216,7 @@ export type Transcript =
       messages: readonly Message[];
       detail: ConversationDetail;
     }
-  | { tag: 'failed'; error: string };
+  | { tag: 'failed'; error: string; notFound?: boolean };
 
 export type LoadedTranscript = Extract<Transcript, { tag: 'loaded' }>;
 
