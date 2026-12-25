@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { type Call, type Contract, normalizeContract } from '../src/expedition/author';
-import { type CallDeps, execute, readAnswer, releaseRun } from '../src/expedition/call';
+import {
+  type CallDeps,
+  capabilitiesOf,
+  execute,
+  prompt,
+  readAnswer,
+  releaseRun,
+  withBoardCapabilities,
+  withBoardPrompt,
+} from '../src/expedition/call';
+import { createBoardClient } from '../src/expedition/cli';
 import { argv, command, resolveBase } from '../src/expedition/exec';
 import { priceUsd } from '../src/providers/pricing';
 
@@ -204,5 +215,81 @@ test('resolveBase detects hand-added remote default branch instead of dirty bran
     assert.equal(res.commit, main);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('expedition board helpers wire prompt, capabilities, and loopback lease lifecycle', async () => {
+  const lease = {
+    mcpUrl: 'http://127.0.0.1:4321/mcp',
+    bearer: 'gr_tok_1',
+    buddyId: 'buddy_123',
+    buddyName: 'buddy-a1b2c3d4',
+    channelId: 'list_exp1',
+    channelName: 'expedition-abcd1234',
+  };
+  const caps = capabilitiesOf({ t: 'read', reads: ['/tmp/r'], web: false });
+  const basePrompt = prompt('do work', { x: 1 }, caps, { type: 'object' }, 'codex');
+  const boardPrompt = withBoardPrompt(basePrompt, lease);
+  assert.ok(!boardPrompt.includes('No helpers, scheduling, or MCP.'));
+  assert.ok(boardPrompt.includes('buddy-a1b2c3d4 (buddy_123)'));
+  assert.ok(boardPrompt.includes('#expedition-abcd1234 (channelId: list_exp1)'));
+  assert.ok(boardPrompt.indexOf('SHARED BOARD') < boardPrompt.indexOf('ANSWER FORMAT'));
+
+  const scoped = withBoardCapabilities(caps, lease);
+  assert.ok(scoped.capabilities && scoped.capabilities.mcp !== 'none');
+  assert.equal(scoped.capabilities.mcp.servers.unleashd_buddy?.kind, 'http');
+  assert.equal(
+    scoped.capabilities.mcp.servers.unleashd_buddy?.headers?.Authorization,
+    'Bearer gr_tok_1'
+  );
+  assert.equal(scoped.mcpServers, undefined);
+
+  // Mock loopback board server
+  const calls: Array<{ url: string; auth: string | undefined; body: unknown }> = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', () => {
+      calls.push({
+        url: req.url ?? '',
+        auth: req.headers.authorization,
+        body: raw ? JSON.parse(raw) : null,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(req.url === '/expedition/turn/open' ? lease : { ok: true }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    assert.equal(createBoardClient({}), undefined);
+    const client = createBoardClient({
+      EXPEDITION_BOARD_URL: `http://127.0.0.1:${addr.port}`,
+      EXPEDITION_BOARD_SECRET: 'eb_secret_1',
+    });
+    assert.ok(client);
+    const opened = await client.openTurn({
+      stepKey: 'lane-1',
+      title: 'Lane 1',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+    });
+    assert.deepEqual(opened, lease);
+    await client.closeTurn(lease);
+    await client.closeBoard();
+    assert.deepEqual(
+      calls.map((c) => [c.url, c.auth]),
+      [
+        ['/expedition/turn/open', 'Bearer eb_secret_1'],
+        ['/expedition/turn/close', 'Bearer eb_secret_1'],
+        ['/expedition/board/close', 'Bearer eb_secret_1'],
+      ]
+    );
+    assert.deepEqual(calls[1]!.body, { bearer: 'gr_tok_1', buddyId: 'buddy_123' });
+  } finally {
+    server.close();
   }
 });

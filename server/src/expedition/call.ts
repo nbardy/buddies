@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { type TurnCapabilities, type TurnGit, parseModelString } from '@nbardy/agent-cli';
+import {
+  type McpServerSpec,
+  type TurnCapabilities,
+  type TurnGit,
+  parseModelString,
+} from '@nbardy/agent-cli';
 import type { ExpeditionRef, ExpeditionResult } from '@unleashd/shared';
 import Ajv from 'ajv';
 import { type Usage, priceUsd } from '../providers/pricing';
@@ -109,6 +114,56 @@ export const capabilitiesOf = (turn: Turn): TurnCapabilities => ({
   schedule: 'off',
   mcp: 'none',
 });
+export type ExpeditionBoardLease = {
+  mcpUrl: string;
+  bearer: string;
+  buddyId: string;
+  buddyName: string;
+  channelId: string;
+  channelName: string;
+};
+
+const BOARD_MCP_NAME = 'unleashd_buddy';
+
+export function withBoardPrompt(basePrompt: string, board: ExpeditionBoardLease): string {
+  const patched = basePrompt.replace(
+    'No helpers, scheduling, or MCP.',
+    'No helpers or scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
+  );
+  const block =
+    `SHARED BOARD (${BOARD_MCP_NAME} MCP)\n` +
+    `Identity: ${board.buddyName} (${board.buddyId}) | Channel: #${board.channelName} (channelId: ${board.channelId})\n` +
+    `Read sibling updates with channel_read({ read: { channelId: "${board.channelId}" } }).\n` +
+    `Post concise updates with post({ channel: { id: "${board.channelId}" }, body: "...", key: "<unique-key>" }) at turn start (plan/hypothesis) and turn end (results/commit/blockers).`;
+  const marker = '\n\nANSWER FORMAT\n';
+  const idx = patched.indexOf(marker);
+  if (idx >= 0) {
+    return `${patched.slice(0, idx)}\n\n${block}${patched.slice(idx)}`;
+  }
+  return `${patched}\n\n${block}`;
+}
+
+export function withBoardCapabilities(
+  caps: TurnCapabilities | undefined,
+  board: ExpeditionBoardLease
+): { capabilities?: TurnCapabilities; mcpServers?: Record<string, McpServerSpec> } {
+  const server: McpServerSpec = {
+    kind: 'http',
+    url: board.mcpUrl,
+    headers: { Authorization: `Bearer ${board.bearer}` },
+    required: false,
+  };
+  if (caps) {
+    return {
+      capabilities: {
+        ...caps,
+        mcp: { t: 'only', servers: { [BOARD_MCP_NAME]: server } },
+      },
+    };
+  }
+  return { mcpServers: { [BOARD_MCP_NAME]: server } };
+}
+
 export function prompt(
   brief: string,
   inputs: unknown,

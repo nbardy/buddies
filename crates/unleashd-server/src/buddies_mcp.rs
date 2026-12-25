@@ -39,9 +39,10 @@ use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::docs::{entries, join_entries};
 use unleashd_buddies::types::{
-    Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelRef, Cursor, DocKind,
-    DocRef, DocScope, DocWrite, ListScope, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint, Run, RunConfig, RunInput,
-    RunStatus, ScheduleInput, SearchQuery, SteerBoundary, Steering, TaskQuery, TaskStatus, TaskWrite, ThreadUnread, Workspace,
+    Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelKind, ChannelRef,
+    Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint,
+    Run, RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, SteerBoundary, Steering, TaskQuery, TaskStatus, TaskWrite,
+    ThreadUnread, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -73,6 +74,14 @@ pub enum TurnGrantRole {
         review: String,
         usage: Arc<ReviewerUsage>,
         mode: ReviewMode,
+    },
+    /// An ephemeral Buddy turn inside an expedition: `post` and `channel_read` on its expedition's
+    /// `expedition-<id>` shared channel only, nothing else.
+    ExpeditionWorker {
+        buddy_id: String,
+        workspace_id: String,
+        channel_id: String,
+        expedition_id: String,
     },
 }
 
@@ -153,7 +162,7 @@ impl TurnGrantRole {
                 subscribes_self: *subscribes_self,
             }),
             Self::Builder { conversation_id } => Some(SealedRole::Builder { conversation_id: conversation_id.clone() }),
-            Self::Reviewer { .. } => None,
+            Self::Reviewer { .. } | Self::ExpeditionWorker { .. } => None,
         }
     }
 }
@@ -176,15 +185,28 @@ pub fn token_hash(token: &str) -> String {
 
 fn actor_of(role: &TurnGrantRole) -> Actor {
     match role {
-        TurnGrantRole::Buddy { buddy_id, .. } | TurnGrantRole::Reviewer { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
+        TurnGrantRole::Buddy { buddy_id, .. }
+        | TurnGrantRole::Reviewer { buddy_id, .. }
+        | TurnGrantRole::ExpeditionWorker { buddy_id, .. } => Actor::Buddy { id: buddy_id.clone() },
         TurnGrantRole::Builder { .. } => Actor::Owner,
     }
+}
+
+/// Loopback capability for one expedition host process (`bin/expedition.mjs`) to lease ephemeral
+/// `buddy-<uuid>` turn grants on its `expedition-<id>` channel and archive the channel at settle.
+#[derive(Debug, Clone)]
+pub struct ExpeditionBoardAuth {
+    pub expedition_id: String,
+    pub workspace_id: String,
+    pub channel_id: Option<String>,
 }
 
 #[derive(Default)]
 pub struct GrantStore {
     /// token hash → grant.
     grants: Mutex<HashMap<String, TurnGrant>>,
+    /// board secret hash → expedition board lease capability.
+    boards: Mutex<HashMap<String, ExpeditionBoardAuth>>,
 }
 
 impl GrantStore {
@@ -195,6 +217,30 @@ impl GrantStore {
     // A poisoned lock only means a panic elsewhere mid-insert; the map itself stays valid.
     fn map(&self) -> MutexGuard<'_, HashMap<String, TurnGrant>> {
         self.grants.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn board_map(&self) -> MutexGuard<'_, HashMap<String, ExpeditionBoardAuth>> {
+        self.boards.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn issue_board(&self, expedition_id: String, workspace_id: String) -> String {
+        let secret = format!("eb_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        self.board_map().insert(token_hash(&secret), ExpeditionBoardAuth { expedition_id, workspace_id, channel_id: None });
+        secret
+    }
+
+    pub fn lookup_board(&self, secret: &str) -> Option<ExpeditionBoardAuth> {
+        self.board_map().get(&token_hash(secret)).cloned()
+    }
+
+    pub fn set_board_channel(&self, secret: &str, channel_id: String) {
+        if let Some(entry) = self.board_map().get_mut(&token_hash(secret)) {
+            entry.channel_id = Some(channel_id);
+        }
+    }
+
+    pub fn revoke_board(&self, secret: &str) -> Option<ExpeditionBoardAuth> {
+        self.board_map().remove(&token_hash(secret))
     }
 
     pub fn issue(&self, role: TurnGrantRole) -> TurnGrant {
@@ -294,7 +340,12 @@ pub fn serve_endpoint(listeners: Vec<tokio::net::TcpListener>, state: AppState) 
 
 fn router(state: AppState) -> Router {
     let mcp = axum::routing::post(mcp_post).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::NO_CONTENT });
-    Router::new().route("/mcp", mcp).with_state(state)
+    Router::new()
+        .route("/mcp", mcp)
+        .route("/expedition/turn/open", axum::routing::post(expedition_turn_open))
+        .route("/expedition/turn/close", axum::routing::post(expedition_turn_close))
+        .route("/expedition/board/close", axum::routing::post(expedition_board_close))
+        .with_state(state)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -387,6 +438,9 @@ async fn call_tool(state: &AppState, grant: &TurnGrant, name: &str, args: Value)
     if let TurnGrantRole::Reviewer { buddy_id, workspace_id, review, usage, mode } = &grant.role {
         return reviewer_call(state, grant, (buddy_id, workspace_id, review), (usage, mode), name, args).await;
     }
+    if let TurnGrantRole::ExpeditionWorker { buddy_id, workspace_id, channel_id, expedition_id } = &grant.role {
+        return expedition_worker_call(state, grant, (buddy_id, workspace_id, channel_id, expedition_id), name, args).await;
+    }
     let Some(tool) = visible(grant).find(|tool| tool.name == name) else {
         return tool_error(format!("[denied] {name} is not available to this turn"));
     };
@@ -415,6 +469,7 @@ const WORKER: u8 = 1; // a Buddy-authored seat
 const OWNER: u8 = 2; // an owner-authored Buddy seat
 const BUILDER: u8 = 4; // the Buddy Builder chat
 const REVIEWER: u8 = 8; // the memory reviewer
+const EXPEDITION_WORKER: u8 = 16; // an ephemeral expedition worker on its expedition-<id> board
 const SEAT: u8 = WORKER | OWNER;
 
 struct Tool {
@@ -435,6 +490,7 @@ fn audience(grant: &TurnGrant) -> u8 {
     match (&grant.role, &grant.actor) {
         (TurnGrantRole::Builder { .. }, _) => BUILDER,
         (TurnGrantRole::Reviewer { .. }, _) => REVIEWER,
+        (TurnGrantRole::ExpeditionWorker { .. }, _) => EXPEDITION_WORKER,
         (TurnGrantRole::Buddy { .. }, Actor::Owner) => OWNER,
         (TurnGrantRole::Buddy { .. }, Actor::Buddy { .. }) => WORKER,
     }
@@ -467,7 +523,7 @@ macro_rules! tool {
 static TOOLS: &[Tool] = &[
     tool!(
         "post",
-        SEAT,
+        SEAT | EXPEDITION_WORKER,
         true,
         post_schema,
         "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."
@@ -482,7 +538,7 @@ static TOOLS: &[Tool] = &[
     tool!("channel", SEAT, true, channel_schema, "Create a public channel, or rename, archive or restore one."),
     tool!(
         "channel_read",
-        SEAT,
+        SEAT | EXPEDITION_WORKER,
         false,
         channel_read_schema,
         "Read a channel (newest first), a thread, or search every channel here; returns {posts, next} (page older: `next` as `before`). Search text: words (all match; stems and one typo count), \"phrase\", -excluded, OR, @Name (posts by that Buddy or @owner). Reading from the newest post marks it read."
@@ -1754,7 +1810,7 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
         // `run --id` with no plan boots the run and continues it when held.
         ExpeditionAction::Continue { id, .. } => match authorize_expedition(state, seat, &id).await? {
             Some(msg) => issues(msg),
-            None => expedition::host(&id, &["run", "--id", &id]).await,
+            None => expedition::host(state, &id, Some(seat.workspace_id.as_str()), &["run", "--id", &id]).await,
         },
         ExpeditionAction::Rewrite { id, why } => match authorize_expedition(state, seat, &id).await? {
             Some(msg) => issues(msg),
@@ -1765,10 +1821,343 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
                 let snapshot = std::env::temp_dir().join(format!("expedition-{id}-{}.ts", uuid::Uuid::new_v4().simple()));
                 std::fs::copy(&plan, &snapshot).map_err(|e| bad(format!("cannot read {}: {e}", plan.display())))?;
                 let snapshot = snapshot.to_string_lossy().into_owned();
-                expedition::host(&id, &["rewrite", &id, &snapshot, "--why", &why]).await
+                expedition::host(state, &id, Some(seat.workspace_id.as_str()), &["rewrite", &id, &snapshot, "--why", &why]).await
             }
         },
     }
+}
+
+// ---- expedition worker ephemeral board (MCP + loopback lease bridge) --------------------------
+
+fn expedition_channel_name(expedition_id: &str) -> String {
+    let suffix = expedition_id.strip_prefix("exp_").unwrap_or(expedition_id);
+    let raw = format!("expedition-{suffix}");
+    raw.chars().take(80).collect()
+}
+
+/// One ephemeral expedition worker MCP tool call: `post` and `channel_read` strictly scoped to its
+/// own `expedition-<id>` channel, with zero Buddy wakes or cross-channel access.
+async fn expedition_worker_call(
+    state: &AppState,
+    grant: &TurnGrant,
+    (_buddy_id, workspace_id, channel_id, _expedition_id): (&String, &String, &String, &String),
+    name: &str,
+    args: Value,
+) -> Value {
+    let actor = grant.actor.clone();
+    let result: ApiResult<Value> = match name {
+        "post" => match parse::<PostArgs>(args) {
+            Err(error) => Err(error),
+            Ok(a) => (async {
+                if a.answers.is_some() {
+                    return Err(ApiError::Forbidden("expedition workers cannot answer Buddy requests".into()));
+                }
+                if a.kind != PostKind::Inform {
+                    return Err(ApiError::Forbidden("expedition workers can only post inform messages".into()));
+                }
+                if a.worker.is_some() || a.task_id.is_some() {
+                    return Err(ApiError::Forbidden("expedition workers cannot attach worker runs or taskIds".into()));
+                }
+                match a.channel {
+                    None => {}
+                    Some(ChannelArg::Id { ref id }) if id == channel_id => {}
+                    Some(_) => {
+                        return Err(ApiError::Forbidden(format!("expedition workers can only post to channel {channel_id}")));
+                    }
+                }
+                len_in("body", &a.body, 1, 32_000)?;
+                if a.evidence.len() > 32 || a.evidence.iter().any(|e| e.is_empty() || e.chars().count() > 4000) {
+                    return Err(bad("evidence takes at most 32 entries of 1..=4000 characters"));
+                }
+                if let Some(purpose) = &a.purpose {
+                    len_in("purpose", purpose, 0, 200)?;
+                }
+                let key = idem_key(a.key)?;
+                let target = ChannelRef::Id { id: channel_id.clone() };
+                let (sent, channel) = state
+                    .buddies_write(move |s| {
+                        let channel = s.open_channel(&actor, target.clone())?;
+                        let input = PostInput {
+                            kind: PostKind::Inform,
+                            body: a.body,
+                            purpose: a.purpose,
+                            evidence: a.evidence,
+                            reply_to_id: a.reply_to_id,
+                            task_id: None,
+                            from_conversation_id: None,
+                            // Ephemeral expedition workers are driven by the expedition host; never wake Buddy runs.
+                            mentions: Vec::new(),
+                            run_config: None,
+                            broadcast: false,
+                            key,
+                        };
+                        let sent = s.write_post(&actor, target, input)?;
+                        Ok((sent, channel))
+                    })
+                    .await?;
+                let mut view = to_json(&sent.post)?;
+                view["mentioned"] = json!([]);
+                if sent.created {
+                    state.events.emit_buddy(BuddyEvent::Posted { post: sent.post, channel });
+                    state.notify_buddies_changed();
+                }
+                Ok(view)
+            })
+            .await,
+        },
+        "channel_read" => match parse::<ChannelReadArgs>(args) {
+            Err(error) => Err(error),
+            Ok(a) => (async {
+                if !(1..=100).contains(&a.limit) {
+                    return Err(bad("limit must be 1..=100"));
+                }
+                let (limit, before) = (a.limit, a.before);
+                let allowed_channel = channel_id.clone();
+                match classify_read(a.read)? {
+                    Read::Channel(id) if id == allowed_channel => {
+                        let query = PostQuery::Channel { channel_id: id };
+                        let page = state
+                            .buddies_write(move |s| {
+                                let page = s.list_posts(&actor, query.clone(), before.clone(), limit)?;
+                                if let (None, Some(newest)) = (&before, page.posts.first()) {
+                                    s.mark_read(&actor, &allowed_channel, &newest.id)?;
+                                }
+                                Ok(page)
+                            })
+                            .await?;
+                        to_json(&page)
+                    }
+                    Read::Channel(_) => Err(ApiError::Forbidden(format!("expedition workers can only read channel {channel_id}"))),
+                    Read::Thread(root_id) => {
+                        let page = state
+                            .buddies_write(move |s| {
+                                let root = s.get_post(&actor, &root_id)?;
+                                if root.channel_id != allowed_channel {
+                                    return Err(CoreError::Denied(format!(
+                                        "expedition workers can only read threads in channel {allowed_channel}"
+                                    )));
+                                }
+                                s.list_posts(&actor, PostQuery::Thread { root_id }, before, limit)
+                            })
+                            .await?;
+                        to_json(&page)
+                    }
+                    Read::Search(mut q) => {
+                        if !q.channels.is_empty() && q.channels.iter().any(|c| c != &allowed_channel) {
+                            return Err(ApiError::Forbidden(format!("expedition workers can only search channel {channel_id}")));
+                        }
+                        q.channels = vec![allowed_channel];
+                        let workspace = workspace_id.clone();
+                        to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?)
+                    }
+                    Read::Follow(..) => {
+                        Err(ApiError::Forbidden("expedition workers cannot subscribe to threads; call channel_read directly".into()))
+                    }
+                }
+            })
+            .await,
+        },
+        other => Err(ApiError::Forbidden(format!("{other} is not available to an expedition worker"))),
+    };
+    match result {
+        Ok(result) => json!({ "content": [text(result.to_string())] }),
+        Err(error) => tool_error(format!("[{}] {error}", error.status_and_code().1)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpeditionTurnOpenReq {
+    step_key: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn expedition_turn_open(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(secret) = bearer(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing board bearer").into_response();
+    };
+    let Some(board) = state.grants.lookup_board(secret) else {
+        return (StatusCode::UNAUTHORIZED, "unknown or revoked board bearer").into_response();
+    };
+    let req: ExpeditionTurnOpenReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid request: {e}")).into_response(),
+    };
+    let step_key = req.step_key.trim().to_string();
+    if step_key.is_empty() || step_key.len() > 160 {
+        return (StatusCode::BAD_REQUEST, "stepKey must be 1..=160 chars").into_response();
+    }
+    let channel_name = expedition_channel_name(&board.expedition_id);
+    let short = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let buddy_slug = format!("buddy-{short}");
+    let role_label = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&step_key);
+    let role = clip(&format!("Ephemeral expedition worker ({role_label})"), 200);
+    let workspace_id = board.workspace_id.clone();
+    let expedition_id = board.expedition_id.clone();
+    let channel_name_w = channel_name.clone();
+    let buddy_slug_w = buddy_slug.clone();
+    let short_w = short.clone();
+    let opened = state
+        .buddies_write(move |s| {
+            let mut ch = match s.create_channel(
+                &Actor::Owner,
+                ChannelInput {
+                    workspace_id: workspace_id.clone(),
+                    name: channel_name_w.clone(),
+                    purpose: format!("Shared message board for expedition {expedition_id}"),
+                    key: format!("expedition-board:{expedition_id}"),
+                },
+            ) {
+                Ok(ch) => ch,
+                Err(CoreError::ChannelNameTaken(_)) => {
+                    let mut candidates: Vec<_> =
+                        s.inbox(&Actor::Owner, &workspace_id)?.channels.into_iter().map(|u| u.channel).collect();
+                    candidates.extend(s.archived_channels(&Actor::Owner, &workspace_id)?);
+                    candidates
+                        .into_iter()
+                        .find(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name == &channel_name_w))
+                        .ok_or_else(|| CoreError::ChannelNameTaken(channel_name_w.clone()))?
+                }
+                Err(e) => return Err(e),
+            };
+            if ch.archived_at.is_some() {
+                ch = s.set_channel_archived(
+                    &Actor::Owner,
+                    &ch.id,
+                    false,
+                    &format!("expedition-board-restore:{expedition_id}:{short_w}"),
+                )?;
+            }
+            let buddy = s.create_buddy(
+                &Actor::Owner,
+                BuddyCreate {
+                    workspace_id,
+                    slug: buddy_slug_w.clone(),
+                    name: buddy_slug_w,
+                    role,
+                    manager: ManagerRef::Nobody,
+                    provider: req.provider,
+                    model: req.model,
+                    reasoning_effort: None,
+                    key: format!("expedition-worker:{expedition_id}:{short_w}"),
+                },
+            )?;
+            Ok((ch, buddy))
+        })
+        .await;
+    let (channel, buddy) = match opened {
+        Ok(pair) => pair,
+        Err(error) => return error.into_response(),
+    };
+    state.grants.set_board_channel(secret, channel.id.clone());
+    let grant = state.grants.issue(TurnGrantRole::ExpeditionWorker {
+        buddy_id: buddy.id.clone(),
+        workspace_id: board.workspace_id,
+        channel_id: channel.id.clone(),
+        expedition_id: board.expedition_id,
+    });
+    let port = state.mcp_addr.read().await.map(|a| a.port()).unwrap_or(0);
+    let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+    state.notify_buddies_changed();
+    axum::Json(json!({
+        "mcpUrl": mcp_url,
+        "bearer": grant.token,
+        "buddyId": buddy.id,
+        "buddyName": buddy_slug,
+        "channelId": channel.id,
+        "channelName": channel_name,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpeditionTurnCloseReq {
+    bearer: String,
+    buddy_id: String,
+}
+
+async fn expedition_turn_close(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(secret) = bearer(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing board bearer").into_response();
+    };
+    let Some(board) = state.grants.lookup_board(secret) else {
+        return (StatusCode::UNAUTHORIZED, "unknown or revoked board bearer").into_response();
+    };
+    let req: ExpeditionTurnCloseReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid request: {e}")).into_response(),
+    };
+    if let Some(grant) = state.grants.lookup(&req.bearer) {
+        let owns = matches!(
+            &grant.role,
+            TurnGrantRole::ExpeditionWorker { expedition_id, buddy_id, .. }
+            if expedition_id == &board.expedition_id && buddy_id == &req.buddy_id
+        );
+        if !owns {
+            return (StatusCode::FORBIDDEN, "bearer does not belong to this expedition worker").into_response();
+        }
+        state.grants.revoke(&req.bearer);
+    }
+    let buddy_id = req.buddy_id.clone();
+    let workspace_id = board.workspace_id.clone();
+    let expedition_id = board.expedition_id.clone();
+    let archived = state
+        .buddies_write(move |s| {
+            let buddy = s.get_buddy(&buddy_id)?;
+            if buddy.workspace_id != workspace_id || !buddy.slug.starts_with("buddy-") {
+                return Err(CoreError::Denied("not an ephemeral expedition buddy".into()));
+            }
+            if buddy.status != BuddyStatus::Archived {
+                s.update_buddy(
+                    &Actor::Owner,
+                    BuddyUpdate {
+                        buddy_id: buddy.id.clone(),
+                        changes: BuddyChanges { status: Some(BuddyStatus::Archived), ..Default::default() },
+                        key: format!("expedition-worker-close:{expedition_id}:{}", buddy.id),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(error) = archived {
+        return error.into_response();
+    }
+    state.notify_buddies_changed();
+    axum::Json(json!({ "ok": true })).into_response()
+}
+
+async fn expedition_board_close(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(secret) = bearer(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing board bearer").into_response();
+    };
+    let Some(board) = state.grants.revoke_board(secret) else {
+        return (StatusCode::UNAUTHORIZED, "unknown or revoked board bearer").into_response();
+    };
+    if let Some(channel_id) = board.channel_id.clone() {
+        let expedition_id = board.expedition_id.clone();
+        let close_key = format!("expedition-board-close:{expedition_id}:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let res = state
+            .buddies_write(move |s| {
+                let ch = s.read_channel(&Actor::Owner, &channel_id)?;
+                if ch.archived_at.is_none() {
+                    s.set_channel_archived(&Actor::Owner, &channel_id, true, &close_key)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = res {
+            return error.into_response();
+        }
+        state.notify_buddies_changed();
+    }
+    axum::Json(json!({ "ok": true, "channelId": board.channel_id })).into_response()
 }
 
 // ---- live delivery at the tool boundary -------------------------------------------------------
@@ -2462,7 +2851,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_schema_is_an_object_and_names_are_unique_per_audience() {
-        for who in [WORKER, OWNER, BUILDER, REVIEWER] {
+        for who in [WORKER, OWNER, BUILDER, REVIEWER, EXPEDITION_WORKER] {
             let mut names: Vec<_> = TOOLS.iter().filter(|t| t.audience & who != 0).map(|t| t.name).collect();
             let all = names.len();
             names.sort();
@@ -2540,5 +2929,135 @@ pub(crate) mod tests {
         assert_eq!(unchanged.parent, None);
         let too_long = json!({ "evidence": ["x".repeat(crate::buddies_routes::EVIDENCE_MAX_CHARS + 1)] });
         assert!(parse_changes(too_long).is_err());
+    }
+
+    async fn board_post(state: &AppState, uri: &str, secret: Option<&str>, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+        if let Some(secret) = secret {
+            req = req.header("authorization", format!("Bearer {secret}"));
+        }
+        let res = router(state.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn expedition_worker_board_lifecycle_and_scope() {
+        let (_dir, state) = test_state().await;
+        let (workspace_id, real_buddy, _other_buddy) = two_buddies(&state).await;
+        let other_channel = state
+            .buddies_write({
+                let ws = workspace_id.clone();
+                move |s| {
+                    s.create_channel(
+                        &Actor::Owner,
+                        ChannelInput { workspace_id: ws, name: "other".into(), purpose: "other".into(), key: "ch-other".into() },
+                    )
+                }
+            })
+            .await
+            .unwrap();
+
+        // Unauthenticated board calls are refused.
+        assert_eq!(board_post(&state, "/expedition/turn/open", None, json!({ "stepKey": "s1" })).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            board_post(&state, "/expedition/turn/open", Some("eb_forged"), json!({ "stepKey": "s1" })).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let secret = state.grants.issue_board("exp_deadbeef1234".into(), workspace_id.clone());
+        let (s1, w1) = board_post(
+            &state,
+            "/expedition/turn/open",
+            Some(&secret),
+            json!({ "stepKey": "lane-a", "title": "Lane A", "provider": "codex", "model": "gpt-6.3-astra" }),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "{w1}");
+        assert_eq!(w1["channelName"], "expedition-deadbeef1234");
+        assert!(w1["buddyName"].as_str().unwrap().starts_with("buddy-"));
+        let ch_id = w1["channelId"].as_str().unwrap().to_string();
+        let b1_id = w1["buddyId"].as_str().unwrap().to_string();
+        let b1_tok = w1["bearer"].as_str().unwrap().to_string();
+
+        // Second worker reuses the same expedition-<id> channel and gets its own ephemeral buddy-<uuid>.
+        let (s2, w2) =
+            board_post(&state, "/expedition/turn/open", Some(&secret), json!({ "stepKey": "lane-b", "title": "Lane B" })).await;
+        assert_eq!(s2, StatusCode::OK, "{w2}");
+        assert_eq!(w2["channelId"], ch_id.as_str());
+        assert_ne!(w2["buddyId"], b1_id.as_str());
+        assert_ne!(w2["buddyName"], w1["buddyName"]);
+        let b2_id = w2["buddyId"].as_str().unwrap().to_string();
+        let b2_tok = w2["bearer"].as_str().unwrap().to_string();
+
+        // Tool surface is strictly [channel_read, post].
+        let mut names = tool_names(&rpc(&state, &b1_tok, "tools/list", json!({})).await);
+        names.sort();
+        assert_eq!(names, ["channel_read", "post"]);
+
+        // Worker 1 posts (with explicit channel and with default omitted channel).
+        let p1 = call(&state, &b1_tok, "post", json!({ "channel": { "id": ch_id }, "body": "hypothesis: alpha", "key": "k1" })).await;
+        assert!(p1["isError"].is_null(), "{p1}");
+        let p1_json: Value = serde_json::from_str(p1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p1_json["author"]["id"], b1_id.as_str());
+        assert_eq!(p1_json["mentioned"], json!([]));
+
+        let p2 = call(&state, &b1_tok, "post", json!({ "body": "default channel ok", "key": "k2" })).await;
+        assert!(p2["isError"].is_null(), "{p2}");
+
+        // Worker 2 reads the shared board and sees Worker 1's posts.
+        let read = call(&state, &b2_tok, "channel_read", json!({ "read": { "channelId": ch_id } })).await;
+        assert!(read["isError"].is_null(), "{read}");
+        let read_json: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read_json["posts"].as_array().unwrap().len(), 2);
+
+        // Worker 2 can search within its expedition channel.
+        let found = call(&state, &b2_tok, "channel_read", json!({ "read": { "search": { "text": "hypothesis" } } })).await;
+        assert!(found["isError"].is_null(), "{found}");
+        assert!(found["content"][0]["text"].as_str().unwrap().contains("hypothesis: alpha"));
+
+        // Scope enforcement: cross-channel posts/reads, DMs, requests, and non-board tools are denied.
+        for (name, args) in [
+            ("post", json!({ "channel": { "id": other_channel.id }, "body": "escape", "key": "x1" })),
+            ("post", json!({ "channel": { "direct": ["owner"] }, "body": "dm", "key": "x2" })),
+            ("post", json!({ "channel": { "id": ch_id }, "kind": "request", "body": "wake", "key": "x3" })),
+            ("channel_read", json!({ "read": { "channelId": other_channel.id } })),
+            ("channel_read", json!({ "read": { "search": { "text": "x", "channels": [other_channel.id] } } })),
+            ("tasks", json!({ "action": { "kind": "list", "scope": { "workspace": workspace_id } } })),
+            ("doc_read", json!({ "kind": "working" })),
+        ] {
+            let reply = call(&state, &b1_tok, name, args).await;
+            assert_eq!(reply["isError"], true, "{name}: {reply}");
+            assert!(reply.to_string().contains("[denied]"), "{name}: {reply}");
+        }
+
+        // Cannot archive a real non-ephemeral buddy through turn/close.
+        let (bad_close, _) =
+            board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": "none", "buddyId": real_buddy })).await;
+        assert_eq!(bad_close, StatusCode::FORBIDDEN);
+
+        // Closing worker 1 revokes its bearer and archives buddy1.
+        let (c1, _) =
+            board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b1_tok, "buddyId": b1_id })).await;
+        assert_eq!(c1, StatusCode::OK);
+        assert_eq!(send(&state, Some(&b1_tok), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, StatusCode::UNAUTHORIZED);
+        let b1_row = state.buddies_read({ let id = b1_id.clone(); move |s| s.get_buddy(&id) }).await.unwrap();
+        assert_eq!(b1_row.status, BuddyStatus::Archived);
+
+        let (c2, _) =
+            board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b2_tok, "buddyId": b2_id })).await;
+        assert_eq!(c2, StatusCode::OK);
+
+        // Closing the board archives the expedition-<id> channel and revokes the board secret.
+        let (bc, bc_body) = board_post(&state, "/expedition/board/close", Some(&secret), json!({})).await;
+        assert_eq!(bc, StatusCode::OK, "{bc_body}");
+        assert_eq!(bc_body["channelId"], ch_id.as_str());
+        let ch_row = state.buddies_read({ let id = ch_id.clone(); move |s| s.read_channel(&Actor::Owner, &id) }).await.unwrap();
+        assert!(ch_row.archived_at.is_some());
+        assert_eq!(
+            board_post(&state, "/expedition/turn/open", Some(&secret), json!({ "stepKey": "late" })).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

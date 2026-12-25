@@ -98,10 +98,11 @@ pub(crate) async fn call(args: &[&str]) -> ApiResult<Result<Value, String>> {
 
 /// A CLI call that hosts the run (continue, rewrite, answer to an idle run): a fast failure is
 /// reported; one still up after the grace keeps running as the run's host, its output in `log`.
-pub(crate) async fn host(id: &str, args: &[&str]) -> ApiResult<Value> {
+pub(crate) async fn host(state: &AppState, id: &str, workspace_id: Option<&str>, args: &[&str]) -> ApiResult<Value> {
     let log = std::env::temp_dir().join(format!("expedition-{id}-{}-{}.log", args[0], uuid::Uuid::new_v4().simple()));
     let file = std::fs::File::create(&log)?;
-    let mut child = tokio::process::Command::new("node")
+    let mut command = tokio::process::Command::new("node");
+    command
         .arg(cli()?)
         .args(args)
         .arg("--json")
@@ -110,11 +111,28 @@ pub(crate) async fn host(id: &str, args: &[&str]) -> ApiResult<Value> {
         .stderr(file)
         // Its own group: a run lasts hours, and stopping the server's group (launchd, Ctrl-C on the
         // dev supervisor) must not take it along.
-        .process_group(0)
-        .spawn()?;
+        .process_group(0);
+    // When the loopback MCP endpoint is bound and the expedition belongs to a workspace, hand the
+    // host a scoped board secret so each worker turn can lease an ephemeral `buddy-<uuid>` MCP
+    // grant on its `expedition-<id>` shared channel.
+    let board_secret = match (*state.mcp_addr.read().await, workspace_id.filter(|w| !w.is_empty())) {
+        (Some(addr), Some(ws)) => {
+            let secret = state.grants.issue_board(id.to_string(), ws.to_string());
+            command
+                .env("EXPEDITION_BOARD_URL", format!("http://127.0.0.1:{}", addr.port()))
+                .env("EXPEDITION_BOARD_SECRET", &secret)
+                .env("EXPEDITION_ID", id);
+            Some(secret)
+        }
+        _ => None,
+    };
+    let mut child = command.spawn()?;
     let Ok(status) = tokio::time::timeout(HOST_GRACE, child.wait()).await else {
         return Ok(json!({ "id": id, "running": true, "pid": child.id(), "log": log }));
     };
+    if let Some(secret) = &board_secret {
+        state.grants.revoke_board(secret);
+    }
     let output = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     Ok(if status?.success() { json_or_text(&output) } else { json!({ "issues": [clip(output.trim(), ERROR_CHARS)] }) })
@@ -363,7 +381,8 @@ async fn answer(State(s): State<AppState>, Route(id): Route<String>, body: Bytes
     };
     execution_allowed(&s)?;
     // `--` so an answer that starts with `-` is a value, not a flag.
-    Ok(Json(host(&id, &["answer", "--", &id, key, &value]).await?))
+    let ws = view["workspaceId"].as_str();
+    Ok(Json(host(&s, &id, ws, &["answer", "--", &id, key, &value]).await?))
 }
 
 // ---- proposals ---------------------------------------------------------------------------------
@@ -545,7 +564,8 @@ async fn approve(State(s): State<AppState>, Route(id): Route<String>, body: Byte
     if proposal["hash"] != shown {
         return Err(ApiError::conflict("plan_changed", "the plan changed after it was proposed; ask for a new proposal"));
     }
-    let launched = host(&id, &["run", "--id", &id, "--proposal", &dir.to_string_lossy()]).await?;
+    let ws = proposal["workspaceId"].as_str();
+    let launched = host(&s, &id, ws, &["run", "--id", &id, "--proposal", &dir.to_string_lossy()]).await?;
     // The run exists once its state does, whatever the host printed (a short plan can finish
     // inside the grace). Otherwise the host refused it: a plan edited since is `plan_changed`.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);

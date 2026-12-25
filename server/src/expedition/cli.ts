@@ -19,16 +19,73 @@ import { priceUsd, turnUsage } from '../providers/pricing';
 import {
   type Beat,
   type CallDeps,
+  type ExpeditionBoardLease,
   type RunTurnOutcome,
   type RunTurnRequest,
   modelOf,
+  withBoardCapabilities,
+  withBoardPrompt,
 } from './call';
 import { type CtlCommand, createExpeditions, graphOfState, readState, viewOfState } from './engine';
 import { exec, flockLocks, hash, readJson, writeJson } from './exec';
 import { assertUnchanged, checkPlan } from './propose';
 
+export type ExpeditionBoardClient = {
+  openTurn(req: {
+    stepKey: string;
+    title: string;
+    provider: string;
+    model: string;
+  }): Promise<ExpeditionBoardLease | undefined>;
+  closeTurn(lease: ExpeditionBoardLease): Promise<void>;
+  closeBoard(): Promise<void>;
+};
+
+export function createBoardClient(
+  env: NodeJS.ProcessEnv = process.env
+): ExpeditionBoardClient | undefined {
+  const baseUrl = env.EXPEDITION_BOARD_URL?.trim().replace(/\/+$/, '');
+  const secret = env.EXPEDITION_BOARD_SECRET?.trim();
+  if (!baseUrl || !secret) return undefined;
+  const postJson = async (pathname: string, payload: unknown): Promise<Response | undefined> => {
+    try {
+      return await fetch(`${baseUrl}${pathname}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${secret}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    async openTurn(req) {
+      const res = await postJson('/expedition/turn/open', req);
+      if (!res?.ok) return undefined;
+      try {
+        return (await res.json()) as ExpeditionBoardLease;
+      } catch {
+        return undefined;
+      }
+    },
+    async closeTurn(lease) {
+      await postJson('/expedition/turn/close', { bearer: lease.bearer, buddyId: lease.buddyId });
+    },
+    async closeBoard() {
+      await postJson('/expedition/board/close', {});
+    },
+  };
+}
+
 // Standalone turn runner over @nbardy/agent-cli: journalDir gives detach & adoption for free.
-export function createStandaloneDeps(runFolder: string): CallDeps {
+export function createStandaloneDeps(
+  runFolder: string,
+  board: ExpeditionBoardClient | undefined = createBoardClient()
+): CallDeps {
   const root = path.join(runFolder, 'turns');
   const live = new Map<string, { handle?: ExecutionHandle; promise?: Promise<RunTurnOutcome> }>();
   const dir = (key: string) => path.join(root, createHash('sha256').update(key).digest('hex'));
@@ -47,22 +104,38 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
   ): Promise<RunTurnOutcome> {
     const at = dir(r.key),
       journal = path.join(at, 'journal');
+    const adopting = readPid(journal) !== null;
+    const lease =
+      !adopting && board
+        ? await board.openTurn({
+            stepKey: r.key,
+            title: r.title,
+            provider: r.provider,
+            model: r.model,
+          })
+        : undefined;
     let handle: ExecutionHandle;
     try {
-      handle =
-        readPid(journal) !== null
-          ? attachExecution(journal)
-          : executeCommand({
-              harness: r.provider,
-              mode: 'conversation',
-              prompt: r.prompt,
-              cwd: r.cwd,
-              model: r.model,
-              ...(r.effort ? { reasoningEffort: r.effort } : {}),
-              ...(r.capabilities ? { capabilities: r.capabilities } : { yolo: false }),
-              journalDir: journal,
-            } as ExecuteCommandRequest);
+      const turnPrompt = lease ? withBoardPrompt(r.prompt, lease) : r.prompt;
+      const access = lease
+        ? withBoardCapabilities(r.capabilities, lease)
+        : r.capabilities
+          ? { capabilities: r.capabilities }
+          : { yolo: false as const };
+      handle = adopting
+        ? attachExecution(journal)
+        : executeCommand({
+            harness: r.provider,
+            mode: 'conversation',
+            prompt: turnPrompt,
+            cwd: r.cwd,
+            model: r.model,
+            ...(r.effort ? { reasoningEffort: r.effort } : {}),
+            ...access,
+            journalDir: journal,
+          } as ExecuteCommandRequest);
     } catch (e) {
+      if (lease) await board?.closeTurn(lease);
       return settle(r.key, {
         t: 'failed',
         cause: 'spawn_failed',
@@ -164,6 +237,7 @@ export function createStandaloneDeps(runFolder: string): CallDeps {
       });
     } finally {
       clearTimeout(timer);
+      if (lease) await board?.closeTurn(lease);
     }
   }
 
@@ -376,11 +450,12 @@ export async function main(argv: string[]): Promise<number> {
       print({ id, detached: true, pid: child.pid });
       return 0;
     }
+    const board = createBoardClient();
     const host = createExpeditions({
       root: home,
       gate: { t: 'enabled' },
       locks: flockLocks(),
-      ...createStandaloneDeps(folder),
+      ...createStandaloneDeps(folder, board),
     });
     const closeCtl = await bindCtl(folder, (cmd) => host.applyCtl(id, cmd));
     try {
@@ -427,6 +502,7 @@ export async function main(argv: string[]): Promise<number> {
       throw e;
     }
     const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
+    if (v.status === 'met' || v.status === 'stopped') await board?.closeBoard();
     print(v);
     return v.status === 'met' ? 0 : 1;
   }
@@ -472,11 +548,12 @@ export async function main(argv: string[]): Promise<number> {
     print(remote.view ?? remote);
     return 0;
   }
+  const board = createBoardClient();
   const host = createExpeditions({
     root: home,
     gate: { t: 'enabled' },
     locks: flockLocks(),
-    ...createStandaloneDeps(folder),
+    ...createStandaloneDeps(folder, board),
   });
   const closeCtl = await bindCtl(folder, (c) => host.applyCtl(id, c));
   await host.boot(id);
@@ -487,10 +564,12 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (sub === 'stop' || sub === 'abort') {
     closeCtl();
+    if (sub === 'stop') await board?.closeBoard();
     print(res.view);
     return 0;
   }
   const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
+  if (v.status === 'met' || v.status === 'stopped') await board?.closeBoard();
   print(v);
   return v.status === 'met' ? 0 : 1;
 }
