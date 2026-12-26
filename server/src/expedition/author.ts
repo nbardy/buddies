@@ -35,6 +35,7 @@ export type WorkflowConfig = {
   contextFiles?: string[];
   unkeyedContext?: string[];
   cleanupWorktrees?: boolean;
+  agents?: boolean;
   run(): Promise<unknown>;
 };
 
@@ -51,6 +52,7 @@ export type Contract = Required<
     | 'contextFiles'
     | 'unkeyedContext'
     | 'cleanupWorktrees'
+    | 'agents'
   >
 > & {
   base?: string;
@@ -63,7 +65,7 @@ export type Call = {
   usd: number;
   minutes: number;
   needs: string[];
-  inputs: { reads?: readonly Readable[]; on?: Held<unknown> };
+  inputs: { reads?: readonly Readable[]; on?: Held<unknown> | { ref: ExpeditionRef } };
   output: object | null;
   retries?: number;
 } & (
@@ -74,7 +76,10 @@ export type Call = {
       modeSuffix?: string;
       reads: string[];
       web: boolean;
+      agents: boolean;
       checkout: boolean;
+      thread?: string;
+      baseCommit?: string;
       context?: string[];
       unkeyed?: string[];
       judge?: Judge;
@@ -97,7 +102,10 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
   by: string;
   brief: string | FileRef;
   mode?: Mode;
-  on?: Held<unknown>;
+  on?: Held<unknown> | { ref: ExpeditionRef };
+  baseCommit?: string;
+  thread?: string;
+  agents?: boolean;
   reads?: readonly Readable[];
   locks?: readonly string[];
   contextFiles?: readonly string[];
@@ -177,7 +185,10 @@ const tryAgent = <O extends z.ZodTypeAny = typeof defaultReport>(key: string, s:
       ...(m.suffix ? { modeSuffix: m.suffix } : {}),
       reads: staticReads,
       web: s.web ?? false,
+      agents: s.agents ?? c.agents,
       checkout: m.checkout,
+      ...(s.thread ? { thread: s.thread } : {}),
+      ...(s.baseCommit ? { baseCommit: s.baseCommit } : {}),
       usd: s.usd ?? c.call.usd,
       minutes: s.minutes ?? c.call.minutes,
       needs: [...(s.locks ?? m.locks)],
@@ -337,6 +348,7 @@ export function normalizeContract(c: WorkflowConfig, defaultRepo: string): Contr
     contextFiles: c.contextFiles ?? [],
     unkeyedContext: c.unkeyedContext ?? [],
     cleanupWorktrees: c.cleanupWorktrees ?? false,
+    agents: c.agents ?? false,
   };
 }
 

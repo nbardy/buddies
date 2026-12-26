@@ -22,7 +22,7 @@ export const EXPEDITION_PROPOSAL = 'expedition-small:';
 export type ExpeditionRef = { id: string; commit?: string; base?: string };
 export type ExpeditionResult =
   | { t: 'passed' | 'failed'; out: unknown; ref: ExpeditionRef; why?: string }
-  | { t: 'errored'; why: string }
+  | { t: 'errored'; why: string; salvageCommit?: string; conversationId?: string }
   | { t: 'cancelled'; partial: ExpeditionRef }
   | { t: 'refused'; reason: string };
 export type ExpeditionStep = {

@@ -135,6 +135,7 @@ export function createStandaloneDeps(
             cwd: r.cwd,
             model: r.model,
             ...(r.effort ? { reasoningEffort: r.effort } : {}),
+            ...(r.resumeSessionId ? { resumeSessionId: r.resumeSessionId } : {}),
             ...access,
             journalDir: journal,
           } as ExecuteCommandRequest);

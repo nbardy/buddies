@@ -92,6 +92,7 @@ export type PersistedState = {
   questions: Record<string, ExpeditionQuestion>;
   answers: Record<string, unknown>;
   discussion?: ExpeditionDiscussion;
+  threads?: Record<string, { sessionId: string; provider: string; stepHash: string }>;
 };
 type Active = {
   key: string;
@@ -366,8 +367,16 @@ export function createExpeditions(d: Ports) {
           admitted = false;
         try {
           onBeat({ at: now(), phase: 'queued' });
-          const release = await locks.acquire(call.needs, contract.pools, active.abort.signal);
+          const threadLock =
+            call.t === 'agent' && call.thread
+              ? `__thread:${hash(call.thread).slice(0, 16)}`
+              : undefined;
+          const lockNames = threadLock ? [...call.needs, threadLock] : call.needs;
+          const lockPools = threadLock ? { ...contract.pools, [threadLock]: 1 } : contract.pools;
+          const release = await locks.acquire(lockNames, lockPools, active.abort.signal);
           try {
+            const resumeSession =
+              call.t === 'agent' && call.thread ? r.state.threads?.[call.thread] : undefined;
             const deps: CallDeps = {
               resolve: d.resolve,
               cancelTurn: d.cancelTurn,
@@ -399,7 +408,22 @@ export function createExpeditions(d: Ports) {
               signal: active.abort.signal,
               beat: onBeat,
               cleanupWorktrees: Boolean(d.cleanupWorktrees || contract.cleanupWorktrees),
+              ...(resumeSession ? { resumeSession } : {}),
             });
+            if (
+              call.t === 'agent' &&
+              call.thread &&
+              receipt.result.t === 'passed' &&
+              receipt.conversationId &&
+              receipt.provider
+            ) {
+              r.state.threads ??= {};
+              r.state.threads[call.thread] = {
+                sessionId: receipt.conversationId,
+                provider: receipt.provider,
+                stepHash: h,
+              };
+            }
           } finally {
             release();
           }
@@ -547,6 +571,7 @@ export function createExpeditions(d: Ports) {
                     : {}),
                   reads: [],
                   web: false,
+                  agents: false,
                   checkout: false,
                   usd: cap.usd,
                   minutes: cap.minutes,

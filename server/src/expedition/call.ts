@@ -22,6 +22,7 @@ export type RunTurnRequest = {
   capabilities?: TurnCapabilities;
   maxRuntimeMs: number;
   title: string;
+  resumeSessionId?: string;
 };
 export type RunTurnOutcome = (
   | { t: 'complete'; text: string }
@@ -59,15 +60,25 @@ export type CallDeps = {
 export type Receipt = {
   result: ExpeditionResult;
   cost: number;
+  provider?: string;
   conversationId?: string;
   commit?: string;
+  salvageCommit?: string;
   why?: string;
   review?: Receipt & { who: string };
   retry?: 'transport' | 'answer';
 };
 export type Turn =
-  | { t: 'read'; reads: string[]; web: boolean }
-  | { t: 'checkout'; tree: string; temp: string; reads: string[]; web: boolean; git: TurnGit };
+  | { t: 'read'; reads: string[]; web: boolean; agents?: boolean }
+  | {
+      t: 'checkout';
+      tree: string;
+      temp: string;
+      reads: string[];
+      web: boolean;
+      agents?: boolean;
+      git: TurnGit;
+    };
 
 export const verdict = {
   type: 'object',
@@ -110,7 +121,7 @@ export const capabilitiesOf = (turn: Turn): TurnCapabilities => ({
         },
   web: turn.web ? 'on' : 'off',
   instructions: turn.t === 'read' ? 'none' : 'project',
-  agents: 'off',
+  agents: turn.agents ? 'on' : 'off',
   schedule: 'off',
   mcp: 'none',
 });
@@ -126,10 +137,15 @@ export type ExpeditionBoardLease = {
 const BOARD_MCP_NAME = 'unleashd_buddy';
 
 export function withBoardPrompt(basePrompt: string, board: ExpeditionBoardLease): string {
-  const patched = basePrompt.replace(
-    'No helpers, scheduling, or MCP.',
-    'No helpers or scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
-  );
+  const patched = basePrompt
+    .replace(
+      'No helpers, scheduling, or MCP.',
+      'No helpers or scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
+    )
+    .replace(
+      'Subagent helpers allowed. No scheduling or MCP.',
+      'Subagent helpers allowed; no scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
+    );
   const block =
     `SHARED BOARD (${BOARD_MCP_NAME} MCP)\n` +
     `Identity: ${board.buddyName} (${board.buddyId}) | Channel: #${board.channelName} (channelId: ${board.channelId})\n` +
@@ -175,7 +191,11 @@ export function prompt(
     caps.files.t === 'write'
       ? `Write and commit only in ${caps.files.dir}; private temp ${caps.files.temp}. Git commit metadata is writable. Shell chains and heredocs are allowed. Use mktemp "$TMPDIR/x.XXXXXX". Report refusals; never escape the sandbox.`
       : `Read only: ${caps.files.roots.join(', ')}. Codex: use the shell tool (exec_command, directly or through the code execution tool) to open the files before answering; the shell can read files without writing them.`;
-  return `${brief}\n\nINPUTS\n${JSON.stringify(inputs)}\n\nLIMITS (${provider})\n${loc}\nWeb ${caps.web}. No helpers, scheduling, or MCP. ${caps.instructions === 'project' ? 'Load project instructions.' : 'No additional instructions requested.'}\nCodex read roots, helper exclusion, shell-off intent and global instructions are advisory. Claude checkout shell reads are advisory.\n\nANSWER FORMAT\nThe final message is your answer: LAST fenced json block, otherwise the whole message as JSON, otherwise its last complete top-level JSON value. End with JSON matching ${JSON.stringify(schema)}. Bare JSON or progress followed by JSON is allowed. Files are relative paths inside your own directory.`;
+  const helperLine =
+    caps.agents === 'on'
+      ? 'Subagent helpers allowed. No scheduling or MCP.'
+      : 'No helpers, scheduling, or MCP.';
+  return `${brief}\n\nINPUTS\n${JSON.stringify(inputs)}\n\nLIMITS (${provider})\n${loc}\nWeb ${caps.web}. ${helperLine} ${caps.instructions === 'project' ? 'Load project instructions.' : 'No additional instructions requested.'}\nCodex read roots, helper exclusion, shell-off intent and global instructions are advisory. Claude checkout shell reads are advisory.\n\nANSWER FORMAT\nThe final message is your answer: LAST fenced json block, otherwise the whole message as JSON, otherwise its last complete top-level JSON value. End with JSON matching ${JSON.stringify(schema)}. Bare JSON or progress followed by JSON is allowed. Files are relative paths inside your own directory.`;
 }
 export async function worktreeGit(tree: string, branch: string): Promise<TurnGit> {
   const [admin, common] = (
@@ -266,9 +286,7 @@ export async function writeGitDiff(
       `[diff truncated: ${sizeLabel} exceeded ${maxBytes}-byte limit; showing git diff --stat + excerpt]`,
       '',
       stat,
-      ...(excerpt
-        ? ['', `--- diff excerpt (first ${excerptBuf.length} bytes) ---`, excerpt]
-        : []),
+      ...(excerpt ? ['', `--- diff excerpt (first ${excerptBuf.length} bytes) ---`, excerpt] : []),
     ].join('\n')
   );
 }
@@ -305,6 +323,42 @@ export async function releaseRun(folder: string, repo: string): Promise<void> {
   await exec('git', repo, ['worktree', 'prune']);
 }
 
+async function salvageWorktree(
+  tree: string,
+  repo: string,
+  refName: string,
+  base?: string
+): Promise<string | undefined> {
+  if (!fs.existsSync(path.join(tree, '.git'))) return undefined;
+  const status = await exec('git', tree, ['status', '--porcelain']);
+  if (status.code !== 0) return undefined;
+  const headRes = await exec('git', tree, ['rev-parse', '--verify', 'HEAD']);
+  const head = headRes.code === 0 ? headRes.stdout.trim() : '';
+  if (status.stdout.trim() !== '') {
+    await git(tree, ['add', '-A']);
+    const treeSha = await git(tree, ['write-tree']);
+    const commitSha = await git(tree, [
+      '-c',
+      'user.name=Expedition Salvage',
+      '-c',
+      'user.email=salvage@expedition.local',
+      'commit-tree',
+      treeSha,
+      ...(head ? ['-p', head] : []),
+      '-m',
+      `expedition salvage ${refName}`,
+    ]);
+    await git(repo, ['update-ref', refName, commitSha]);
+    await exec('git', tree, ['reset', '-q']);
+    return commitSha;
+  }
+  if (base && head && head !== base) {
+    await git(repo, ['update-ref', refName, head]);
+    return head;
+  }
+  return undefined;
+}
+
 export async function execute(
   d: CallDeps,
   c: Exclude<Call, { t: 'question' }>,
@@ -318,18 +372,25 @@ export async function execute(
     signal: AbortSignal;
     beat?: (b: Beat) => void;
     cleanupWorktrees?: boolean;
+    resumeSession?: { sessionId: string; provider: string };
   }
 ): Promise<Receipt> {
-  const tk = turnKey(at.token, at.attempt ?? 1),
-    own = path.join(at.folder, 'work', tk);
+  const tk = turnKey(at.token, at.attempt ?? 1);
+  const isThread = c.t === 'agent' && Boolean(c.thread);
+  const lane = isThread ? `thread-${hash(c.thread).slice(0, 16)}` : tk;
+  const own = path.join(at.folder, 'work', lane);
   fs.mkdirSync(own, { recursive: true });
-  const tree = path.join(own, tk),
+  const tree = path.join(own, lane),
     temp = path.join(own, 'tmp'),
-    branch = `expedition/${tk}`;
+    branch = `expedition/${lane}`;
   const cleanupWorktrees = Boolean(at.cleanupWorktrees || at.contract.cleanupWorktrees);
   let postCommitReady = false;
-  const base = c.inputs.on?.ref.commit ?? at.base,
-    ref: ExpeditionRef = { id: at.token, base, commit: base };
+  let salvagedInBody = false;
+  const base =
+    (c.t === 'agent' && c.baseCommit ? c.baseCommit : undefined) ??
+    c.inputs.on?.ref.commit ??
+    at.base;
+  const ref: ExpeditionRef = { id: at.token, base, commit: base };
   const readTrees: string[] = [],
     turns: string[] = [];
   const errored = (why: string, retry?: 'transport' | 'answer'): Receipt => ({
@@ -349,10 +410,19 @@ export async function execute(
         await git(
           at.repo,
           exists.code === 0
-            ? ['worktree', 'add', tree, branch]
-            : ['cambium', 'add', '-json', '-b', branch, '-name', tk, '-ephemeral', tree, base]
+            ? ['worktree', 'add', '-B', branch, tree, base]
+            : ['cambium', 'add', '-json', '-b', branch, '-name', lane, '-ephemeral', tree, base]
         );
       } else await git(at.repo, ['worktree', 'add', '--detach', tree, base]);
+    } else if (write) {
+      await salvageWorktree(tree, at.repo, `refs/expedition-salvage/${tk}`);
+      await git(tree, ['checkout', '-f', '-B', branch, base]);
+      await git(tree, ['reset', '--hard', base]);
+      await git(tree, ['clean', '-fd']);
+    } else {
+      await git(tree, ['checkout', '-f', '--detach', base]);
+      await git(tree, ['reset', '--hard', base]);
+      await git(tree, ['clean', '-fd']);
     }
     fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
   };
@@ -366,9 +436,11 @@ export async function execute(
     cwd: string,
     usd: number,
     inputs: unknown,
-    minutes = c.minutes
+    minutes = c.minutes,
+    resumeSessionId?: string
   ): Promise<Receipt> => {
-    if (at.signal.aborted) return { cost: 0, result: { t: 'cancelled', partial: ref } };
+    if (at.signal.aborted)
+      return { cost: 0, provider: model.provider, result: { t: 'cancelled', partial: ref } };
     turns.push(key);
     const o = await d.runTurn(
       {
@@ -379,6 +451,7 @@ export async function execute(
         prompt: prompt(brief, inputs, caps, schema, model.provider),
         maxRuntimeMs: Math.ceil(minutes * 60_000),
         title: `Expedition ${c.key}`,
+        ...(resumeSessionId ? { resumeSessionId } : {}),
       },
       at.beat
     );
@@ -394,9 +467,16 @@ export async function execute(
       const retry = o.t === 'failed' ? RETRY.get(o.cause) : undefined;
       return {
         cost,
+        provider: model.provider,
         conversationId: o.conversationId,
         result:
-          o.t === 'cancelled' ? { t: 'cancelled', partial: ref } : { t: 'errored', why: o.detail },
+          o.t === 'cancelled'
+            ? { t: 'cancelled', partial: ref }
+            : {
+                t: 'errored',
+                why: o.detail,
+                ...(o.conversationId ? { conversationId: o.conversationId } : {}),
+              },
         ...(retry ? { retry } : {}),
       };
     }
@@ -406,14 +486,20 @@ export async function execute(
     } catch (e) {
       return {
         cost,
+        provider: model.provider,
         conversationId: o.conversationId,
-        result: { t: 'errored', why: `${e}; ${o.text.slice(0, 160)}` },
+        result: {
+          t: 'errored',
+          why: `${e}; ${o.text.slice(0, 160)}`,
+          ...(o.conversationId ? { conversationId: o.conversationId } : {}),
+        },
         retry: 'answer',
       };
     }
     const dec = schema === verdict ? (out as { verdict: string; why: string }) : undefined;
     return {
       cost,
+      provider: model.provider,
       conversationId: o.conversationId,
       why: dec?.why,
       result: { t: dec?.verdict === 'no' ? 'failed' : 'passed', why: dec?.why, out, ref },
@@ -460,6 +546,11 @@ export async function execute(
     const readLines: string[] = [];
     try {
       writer = await d.resolve(c.by);
+      if (at.resumeSession && at.resumeSession.provider !== writer.provider) {
+        throw new Error(
+          `Thread provider mismatch: cannot resume ${at.resumeSession.provider} session with ${writer.provider}`
+        );
+      }
       judge = !c.judge
         ? undefined
         : 'check' in c.judge
@@ -471,7 +562,7 @@ export async function execute(
         .join('');
       renderedBrief = `${ctx}${typeof c.brief === 'string' ? c.brief : readContainedFile(allowed, c.brief.file).content}${c.modeSuffix ? `\n\n${c.modeSuffix}` : ''}`;
       if (c.checkout) await checkout(true);
-      pinned = !c.checkout && c.inputs.on?.ref.commit;
+      pinned = !c.checkout && (c.baseCommit || c.inputs.on?.ref.commit);
       if (pinned) {
         await checkout(false);
         await writeGitDiff(at.repo, at.base, base, path.join(own, 'changes.diff'));
@@ -521,9 +612,10 @@ export async function execute(
               temp,
               reads: roots,
               web: c.web,
+              agents: c.agents,
               git: await worktreeGit(tree, branch),
             }
-          : { t: 'read', reads: roots, web: c.web }
+          : { t: 'read', reads: roots, web: c.web, agents: c.agents }
       );
     } catch (e) {
       return errored(String(e));
@@ -538,20 +630,49 @@ export async function execute(
       caps,
       cwd,
       c.usd,
-      c.inputs
+      c.inputs,
+      c.minutes,
+      at.resumeSession?.sessionId
     );
-    const postErr = (why: string): Receipt => ({
-      cost: r.cost,
-      conversationId: r.conversationId,
-      commit: ref.commit,
-      result: { t: 'errored', why },
-    });
+    const attachSalvage = async (baseReceipt: Receipt): Promise<Receipt> => {
+      if (!c.checkout || baseReceipt.result.t === 'passed') return baseReceipt;
+      const salvageCommit = await salvageWorktree(
+        tree,
+        at.repo,
+        `refs/expedition-salvage/${tk}`,
+        base
+      ).catch(() => undefined);
+      if (!salvageCommit) return baseReceipt;
+      salvagedInBody = true;
+      return {
+        ...baseReceipt,
+        salvageCommit,
+        result:
+          baseReceipt.result.t === 'errored'
+            ? { ...baseReceipt.result, salvageCommit }
+            : baseReceipt.result,
+      };
+    };
+    const postErr = (why: string): Promise<Receipt> =>
+      attachSalvage({
+        cost: r.cost,
+        provider: writer.provider,
+        conversationId: r.conversationId,
+        commit: ref.commit,
+        result: {
+          t: 'errored',
+          why,
+          ...(r.conversationId ? { conversationId: r.conversationId } : {}),
+        },
+      });
     try {
       if (c.checkout) {
         ref.commit = await git(tree, ['rev-parse', 'HEAD']);
         postCommitReady = true;
       }
-      if (r.result.t !== 'passed') return { ...r, commit: ref.commit };
+      if (r.result.t !== 'passed') {
+        return await attachSalvage({ ...r, provider: writer.provider, commit: ref.commit });
+      }
       if (typeof r.result.out === 'object' && r.result.out && 'files' in r.result.out) {
         for (const f of (r.result.out as { files: string[] }).files) {
           const rel = path.relative(fs.realpathSync(cwd), fs.realpathSync(path.resolve(cwd, f)));
@@ -565,7 +686,7 @@ export async function execute(
         }
       }
     } catch (e) {
-      return postErr(String(e));
+      return await postErr(String(e));
     }
 
     let why: string | undefined, reviewReceipt: Receipt['review'];
@@ -591,7 +712,7 @@ export async function execute(
             judge.seat,
             `THE CODE: exact commit ${ref.commit} at ${judged}; diff ${diff}. Open both and quote code.\n${rubric}`,
             verdict,
-            capabilitiesOf({ t: 'read', reads: [judged, own], web: false }),
+            capabilitiesOf({ t: 'read', reads: [judged, own], web: false, agents: false }),
             own,
             max.usd,
             r.result,
@@ -601,7 +722,7 @@ export async function execute(
           reviewReceipt = { ...rev, who: judge.by };
         }
       } catch (e) {
-        return postErr(`Review could not finish: ${e}`);
+        return await postErr(`Review could not finish: ${e}`);
       } finally {
         if (fs.existsSync(judged))
           await exec('git', at.repo, ['worktree', 'remove', '--force', judged]);
@@ -609,6 +730,7 @@ export async function execute(
     }
     return {
       ...r,
+      provider: writer.provider,
       cost: r.cost + (reviewReceipt?.cost ?? 0),
       review: reviewReceipt,
       commit: ref.commit,
@@ -621,37 +743,50 @@ export async function execute(
     at.signal.removeEventListener('abort', cancel);
     for (const d of readTrees)
       if (fs.existsSync(d)) await exec('git', at.repo, ['worktree', 'remove', '--force', d]);
-    if (c.t === 'agent' && c.checkout) {
-      await exec('git', at.repo, [
-        'cambium',
-        'remove',
-        '-safe',
-        '-json',
-        '-salvage-ref',
-        `refs/expedition-salvage/${tk}`,
-        tk,
-      ]);
-      if (cleanupWorktrees && fs.existsSync(tree)) {
-        // Post-commit cleanup: once the step's commit is durably anchored in the repo's git
-        // objects (or the tree has zero tracked modifications), force-reclaim the worktree even
-        // if cambium refused on untracked/ignored build artifacts or git worktree add was used.
-        const commitAnchored =
-          postCommitReady &&
-          Boolean(ref.commit) &&
-          (await exec('git', at.repo, ['cat-file', '-e', `${ref.commit}^{commit}`])).code === 0;
-        const cleanTracked =
-          !commitAnchored &&
-          (
-            await exec('git', tree, ['status', '--porcelain', '--untracked-files=no'])
-          ).stdout.trim() === '';
-        if (commitAnchored || cleanTracked) {
-          await exec('git', at.repo, ['cambium', 'remove', '-force', '-json', tk]);
-          if (fs.existsSync(tree)) {
-            await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
-          }
-          if (fs.existsSync(tree)) {
-            fs.rmSync(tree, { recursive: true, force: true });
-            await exec('git', at.repo, ['worktree', 'prune']);
+    if (isThread) {
+      // Retain lane-pinned worktree for subsequent steps on the same thread; releaseRun() cleans on stop.
+    } else if (c.t === 'agent' && c.checkout) {
+      if (salvagedInBody) {
+        await exec('git', at.repo, ['cambium', 'remove', '-force', '-json', tk]);
+        if (fs.existsSync(tree)) {
+          await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
+        }
+        if (fs.existsSync(tree)) {
+          fs.rmSync(tree, { recursive: true, force: true });
+          await exec('git', at.repo, ['worktree', 'prune']);
+        }
+      } else {
+        await exec('git', at.repo, [
+          'cambium',
+          'remove',
+          '-safe',
+          '-json',
+          '-salvage-ref',
+          `refs/expedition-salvage/${tk}`,
+          tk,
+        ]);
+        if (cleanupWorktrees && fs.existsSync(tree)) {
+          // Post-commit cleanup: once the step's commit is durably anchored in the repo's git
+          // objects (or the tree has zero tracked modifications), force-reclaim the worktree even
+          // if cambium refused on untracked/ignored build artifacts or git worktree add was used.
+          const commitAnchored =
+            postCommitReady &&
+            Boolean(ref.commit) &&
+            (await exec('git', at.repo, ['cat-file', '-e', `${ref.commit}^{commit}`])).code === 0;
+          const cleanTracked =
+            !commitAnchored &&
+            (
+              await exec('git', tree, ['status', '--porcelain', '--untracked-files=no'])
+            ).stdout.trim() === '';
+          if (commitAnchored || cleanTracked) {
+            await exec('git', at.repo, ['cambium', 'remove', '-force', '-json', tk]);
+            if (fs.existsSync(tree)) {
+              await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
+            }
+            if (fs.existsSync(tree)) {
+              fs.rmSync(tree, { recursive: true, force: true });
+              await exec('git', at.repo, ['worktree', 'prune']);
+            }
           }
         }
       }
@@ -659,7 +794,7 @@ export async function execute(
       await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
     }
     fs.rmSync(temp, { recursive: true, force: true });
-    if (cleanupWorktrees && !fs.existsSync(tree)) {
+    if (!isThread && cleanupWorktrees && !fs.existsSync(tree)) {
       fs.rmSync(own, { recursive: true, force: true });
     }
   }

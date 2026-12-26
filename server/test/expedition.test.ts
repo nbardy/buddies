@@ -894,7 +894,11 @@ export default workflow({
         const timer = setTimeout(() => {
           clearInterval(wait);
           child.kill('SIGKILL');
-          reject(new Error(`timed out after ${timeoutMs}ms waiting for ${runArgs.join(' ')}; stderr=${stderr}`));
+          reject(
+            new Error(
+              `timed out after ${timeoutMs}ms waiting for ${runArgs.join(' ')}; stderr=${stderr}`
+            )
+          );
         }, timeoutMs);
         const wait = setInterval(() => {
           if (sent || !fs.existsSync(sock) || !fs.existsSync(stateFile)) return;
@@ -911,7 +915,9 @@ export default workflow({
             if (err) {
               clearTimeout(timer);
               child.kill('SIGKILL');
-              reject(new Error(`action ${actionArgs.join(' ')} failed: ${err.message}; stderr=${e2}`));
+              reject(
+                new Error(`action ${actionArgs.join(' ')} failed: ${err.message}; stderr=${e2}`)
+              );
             }
           });
         }, 50);
@@ -1125,5 +1131,294 @@ test('flockLocks scopes default lock directory to EXPEDITION_HOME/.locks', async
     if (prevLockDir === undefined) delete process.env.EXPEDITION_LOCK_DIR;
     else process.env.EXPEDITION_LOCK_DIR = prevLockDir;
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('thread continuity forwards conversationId i1->i2->i3, preserves cache across pause/resume, and serializes concurrent steps on the same thread', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    type Deferred = { req: RunTurnRequest; resolve: (o: RunTurnOutcome) => void };
+    const inflight = new Map<string, Deferred>();
+    const calls: Array<{ title: string; resumeSessionId?: string }> = [];
+
+    const mkHost = () =>
+      createExpeditions({
+        root,
+        gate: { t: 'enabled' },
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async (k) => {
+          const d = inflight.get(k);
+          if (d) {
+            inflight.delete(k);
+            d.resolve({
+              t: 'cancelled',
+              conversationId: 'c-cancelled',
+              usage: { t: 'unreported', why: 'cancel', requests: [] },
+            });
+          }
+        },
+        runTurn: (req) => {
+          calls.push({ title: req.title, resumeSessionId: req.resumeSessionId });
+          return new Promise<RunTurnOutcome>((resolve) => {
+            inflight.set(req.key, { req, resolve });
+          });
+        },
+      });
+
+    const planFile = path.join(repo, 'thread-chain.workflow.ts');
+    fs.writeFileSync(
+      planFile,
+      `import { agent, workflow } from 'expedition';
+export default workflow({
+  goal: 'thread chain test',
+  budget: { usd: 10, hours: 1 },
+  pools: { claude: 4 },
+  async run() {
+    const i1 = await agent('i1', { by: 'claude:claude-haiku-5-5:low', brief: 'turn 1', thread: 'lane-1' });
+    const i2 = await agent('i2', { by: 'claude:claude-haiku-5-5:low', brief: 'turn 2', thread: 'lane-1', reads: [i1] });
+    const i3 = await agent('i3', { by: 'claude:claude-haiku-5-5:low', brief: 'turn 3', thread: 'lane-1', reads: [i2] });
+    return { i1: i1.out, i2: i2.out, i3: i3.out };
+  },
+});`
+    );
+
+    let host = mkHost();
+    const src = fs.readFileSync(planFile, 'utf8');
+    await host.launch({ id: 'th1', file: planFile, hash: hash(src), repo });
+
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition i1'));
+    const t1 = [...inflight.values()].find((d) => d.req.title === 'Expedition i1')!;
+    assert.equal(t1.req.resumeSessionId, undefined);
+    inflight.delete(t1.req.key);
+    t1.resolve({ ...okOutcome({ summary: 'd1', files: [] }), conversationId: 'sess-1' });
+
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition i2'));
+    const t2 = [...inflight.values()].find((d) => d.req.title === 'Expedition i2')!;
+    assert.equal(t2.req.resumeSessionId, 'sess-1');
+    inflight.delete(t2.req.key);
+    t2.resolve({ ...okOutcome({ summary: 'd2', files: [] }), conversationId: 'sess-2' });
+
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition i3'));
+    assert.equal(readState(path.join(root, 'th1'))?.threads?.['lane-1']?.sessionId, 'sess-2');
+
+    // Pause while i3 is in-flight, reboot host, and resume: i1 & i2 MUST replay from cache!
+    await host.act('th1', { t: 'owner' }, 'pause', 'handoff');
+    await host.close();
+    host = mkHost();
+    await host.boot('th1');
+    await host.act('th1', { t: 'owner' }, 'resume', 'back');
+
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition i3'));
+    const t3 = [...inflight.values()].find((d) => d.req.title === 'Expedition i3')!;
+    assert.equal(t3.req.resumeSessionId, 'sess-2');
+    assert.equal(calls.filter((c) => c.title === 'Expedition i1').length, 1);
+    assert.equal(calls.filter((c) => c.title === 'Expedition i2').length, 1);
+    inflight.delete(t3.req.key);
+    t3.resolve({ ...okOutcome({ summary: 'd3', files: [] }), conversationId: 'sess-3' });
+
+    await waitFor(() => host.view('th1').status === 'met');
+    assert.equal(readState(path.join(root, 'th1'))?.threads?.['lane-1']?.sessionId, 'sess-3');
+    await host.close();
+
+    // Concurrency serialization: two parallel steps sharing a thread must serialize (maxConcurrent === 1)
+    // and the second must receive the first step's conversationId.
+    let activeCount = 0;
+    let maxActive = 0;
+    const seenParallel: Array<{ title: string; resumeSessionId?: string }> = [];
+    let seq = 0;
+    const pHost = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async (req) => {
+        activeCount++;
+        maxActive = Math.max(maxActive, activeCount);
+        seenParallel.push({ title: req.title, resumeSessionId: req.resumeSessionId });
+        await new Promise((r) => setTimeout(r, 40));
+        activeCount--;
+        seq++;
+        return { ...okOutcome({ summary: `p${seq}`, files: [] }), conversationId: `psess-${seq}` };
+      },
+      loadPlan: async () => ({
+        goal: 'thread serialization',
+        pools: { claude: 4 },
+        async run() {
+          return parallel(
+            agent('pa', { by: 'claude:claude-haiku-5-5:low', brief: 'a', thread: 'shared-lane' }),
+            agent('pb', { by: 'claude:claude-haiku-5-5:low', brief: 'b', thread: 'shared-lane' })
+          );
+        },
+      }),
+    });
+    const pFile = path.join(dir, 'par.ts');
+    fs.writeFileSync(pFile, '// par');
+    await pHost.launch({ id: 'th-par', file: pFile, hash: hash('// par'), repo });
+    await waitFor(() => pHost.view('th-par').status === 'met');
+    assert.equal(maxActive, 1, 'concurrent steps on same thread must serialize');
+    assert.equal(seenParallel.length, 2);
+    assert.equal(seenParallel[0]!.resumeSessionId, undefined);
+    assert.equal(seenParallel[1]!.resumeSessionId, 'psess-1');
+    await pHost.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('timed-out step does not populate state.threads and surfaces salvageCommit for baseCommit recovery', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    const seenResumes: Array<{ title: string; resumeSessionId?: string }> = [];
+    const host = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async (req) => {
+        seenResumes.push({ title: req.title, resumeSessionId: req.resumeSessionId });
+        if (req.title === 'Expedition i1') {
+          fs.writeFileSync(path.join(req.cwd, 'draft.txt'), 'from-timeout\n');
+          return {
+            t: 'failed',
+            cause: 'max_runtime_timeout',
+            detail: 'Stopped after 60000 ms',
+            conversationId: 'sess-timed-out',
+            usage: {
+              t: 'reported',
+              tokens: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        }
+        assert.equal(
+          fs.readFileSync(path.join(req.cwd, 'draft.txt'), 'utf8').trim(),
+          'from-timeout'
+        );
+        return {
+          ...okOutcome({ summary: 'recovered', files: ['draft.txt'] }),
+          conversationId: 'sess-good',
+        };
+      },
+      loadPlan: async () => ({
+        goal: 'timeout salvage without polluting threads',
+        pools: { claude: 2 },
+        async run() {
+          const i1 = await agent.try('i1', {
+            by: 'claude:claude-haiku-5-5:low',
+            mode: 'write',
+            brief: 'attempt 1',
+            thread: 'fragile',
+          });
+          assert.equal(i1.t, 'errored');
+          assert.ok(i1.salvageCommit, 'timed-out write step must expose salvageCommit');
+          const i2 = await agent('i2', {
+            by: 'claude:claude-haiku-5-5:low',
+            mode: 'write',
+            brief: 'recover from salvage',
+            thread: 'fragile',
+            baseCommit: i1.salvageCommit,
+          });
+          return { i2: i2.out };
+        },
+      }),
+    });
+
+    const planFile = path.join(dir, 'salvage.ts');
+    fs.writeFileSync(planFile, '// salvage');
+    await host.launch({ id: 'th-sal', file: planFile, hash: hash('// salvage'), repo });
+    await waitFor(() => host.view('th-sal').status === 'met');
+
+    assert.deepEqual(seenResumes, [
+      { title: 'Expedition i1', resumeSessionId: undefined },
+      { title: 'Expedition i2', resumeSessionId: undefined },
+    ]);
+    assert.equal(readState(path.join(root, 'th-sal'))?.threads?.fragile?.sessionId, 'sess-good');
+    await host.close();
+
+    // Judge failure (verdict: 'no') must also NOT advance state.threads.
+    const judgeHost = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async (req) => {
+        if (req.key.endsWith('/review')) {
+          return {
+            ...okOutcome({ verdict: 'no', why: 'rejected' }),
+            conversationId: 'sess-judge-no',
+          };
+        }
+        return {
+          ...okOutcome({ summary: 'worker-out', files: [] }),
+          conversationId: 'sess-worker-failed-judge',
+        };
+      },
+      loadPlan: async () => ({
+        goal: 'judge fail must not populate threads',
+        pools: { claude: 2 },
+        async run() {
+          const r = await agent.try('j1', {
+            by: 'claude:claude-haiku-5-5:low',
+            brief: 'work',
+            thread: 'judged-lane',
+            judge: { review: 'check', by: 'claude:claude-haiku-5-5:low' },
+          });
+          assert.equal(r.t, 'failed');
+          return { failed: true };
+        },
+      }),
+    });
+    const jFile = path.join(dir, 'judge-fail.ts');
+    fs.writeFileSync(jFile, '// judge-fail');
+    await judgeHost.launch({ id: 'th-jf', file: jFile, hash: hash('// judge-fail'), repo });
+    await waitFor(() => judgeHost.view('th-jf').status === 'met');
+    assert.equal(readState(path.join(root, 'th-jf'))?.threads?.['judged-lane'], undefined);
+    await judgeHost.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createStandaloneDeps forwards resumeSessionId to agent-cli execution', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-resume-cli-'));
+  const bin = path.join(dir, 'bin');
+  const argvFile = path.join(dir, 'argv.txt');
+  const oldPath = process.env.PATH;
+  try {
+    fs.mkdirSync(bin);
+    const lines = [
+      { type: 'system', subtype: 'init', session_id: 'sess-prev' },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'ok',
+        session_id: 'sess-prev',
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    ];
+    fs.writeFileSync(
+      path.join(bin, 'claude'),
+      `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argvFile)}\ncat >/dev/null\ncat <<'EOF'\n${lines.map((l) => JSON.stringify(l)).join('\n')}\nEOF\n`,
+      { mode: 0o755 }
+    );
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    const outcome = await createStandaloneDeps(path.join(dir, 'run')).runTurn({
+      key: 'k-resume',
+      title: 'Expedition k-resume',
+      provider: 'claude',
+      model: 'claude-haiku-5-5',
+      effort: 'low',
+      prompt: 'continue',
+      cwd: dir,
+      maxRuntimeMs: 20_000,
+      resumeSessionId: 'sess-prev',
+    });
+    assert.equal(outcome.t, 'complete', JSON.stringify(outcome));
+    const args = fs.readFileSync(argvFile, 'utf8').trim().split('\n');
+    const idx = args.indexOf('--resume');
+    assert.ok(idx >= 0 && args[idx + 1] === 'sess-prev', `expected --resume sess-prev in ${args}`);
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

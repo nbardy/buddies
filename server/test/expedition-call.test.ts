@@ -113,6 +113,7 @@ test('execute books $0 on unresolvable seat, preserves real cost on post-turn th
       brief: 'inspect',
       reads: ['a.txt'],
       web: false,
+      agents: false,
       checkout: false,
       usd: 5,
       minutes: 5,
@@ -322,6 +323,7 @@ test('optional post-commit worktree cleanup reclaims work/<tk> bloat while prese
       brief: 'commit a file',
       reads: [],
       web: false,
+      agents: false,
       checkout: true,
       usd: 1,
       minutes: 5,
@@ -425,6 +427,7 @@ test('reads diff exceeding 512 KiB (>1 MiB) falls back cleanly to git diff --sta
       brief: 'inspect prior commit',
       reads: [],
       web: false,
+      agents: false,
       checkout: false,
       usd: 1,
       minutes: 5,
@@ -477,6 +480,353 @@ test('reads diff exceeding 512 KiB (>1 MiB) falls back cleanly to git diff --sta
       Buffer.byteLength(diffContent, 'utf8') < MAX_DIFF_BYTES,
       `truncated diff must stay below ${MAX_DIFF_BYTES} bytes`
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agents capability toggles capabilitiesOf, prompt, and withBoardPrompt cleanly', () => {
+  const lease = {
+    mcpUrl: 'http://127.0.0.1:4321/mcp',
+    bearer: 'gr_tok_2',
+    buddyId: 'buddy_456',
+    buddyName: 'buddy-feedface',
+    channelId: 'list_exp2',
+    channelName: 'expedition-feedface',
+  };
+
+  const offCaps = capabilitiesOf({ t: 'read', reads: ['/tmp/r'], web: false });
+  assert.equal(offCaps.agents, 'off');
+  const offPrompt = prompt('do work', { x: 1 }, offCaps, { type: 'object' }, 'claude');
+  assert.ok(offPrompt.includes('No helpers, scheduling, or MCP.'));
+  const offBoard = withBoardPrompt(offPrompt, lease);
+  assert.ok(
+    offBoard.includes(
+      'No helpers or scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
+    )
+  );
+
+  const onCaps = capabilitiesOf({ t: 'read', reads: ['/tmp/r'], web: false, agents: true });
+  assert.equal(onCaps.agents, 'on');
+  const onPrompt = prompt('do work', { x: 1 }, onCaps, { type: 'object' }, 'claude');
+  assert.ok(onPrompt.includes('Subagent helpers allowed. No scheduling or MCP.'));
+  assert.ok(!onPrompt.includes('No helpers, scheduling, or MCP.'));
+  const onBoard = withBoardPrompt(onPrompt, lease);
+  assert.ok(
+    onBoard.includes(
+      'Subagent helpers allowed; no scheduling. Shared expedition board MCP (unleashd_buddy) is attached.'
+    )
+  );
+  assert.ok(!onBoard.includes('Subagent helpers allowed. No scheduling or MCP.'));
+});
+
+test('threaded checkout reuses work/thread-<h> with cleanupWorktrees, preserves gitignored caches, excludes judge from resumeSessionId, and cleans up on releaseRun', async () => {
+  const { dir, repo, folder, g } = makeRepo();
+  try {
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'cache/\n');
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'add', '.gitignore');
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'add gitignore');
+    const headBase = g('rev-parse', 'HEAD');
+
+    const c = normalizeContract(
+      { goal: 'thread reuse', repo, cleanupWorktrees: true, run: async () => ({}) },
+      repo
+    );
+    const outSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['summary', 'files'],
+    };
+    const mkCall = (
+      key: string,
+      overrides: Partial<Extract<Call, { t: 'agent' }>> = {}
+    ): Extract<Call, { t: 'agent' }> => ({
+      t: 'agent',
+      key,
+      by: 'claude:claude-haiku-5-5:low',
+      brief: `step ${key}`,
+      reads: [],
+      web: false,
+      agents: true,
+      checkout: true,
+      thread: 'lane-alpha',
+      usd: 1,
+      minutes: 5,
+      needs: [],
+      inputs: {},
+      output: outSchema,
+      ...overrides,
+    });
+
+    let cwd1 = '';
+    const r1 = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          cwd1 = req.cwd;
+          assert.equal(req.resumeSessionId, undefined);
+          assert.equal(req.capabilities?.agents, 'on');
+          fs.writeFileSync(path.join(req.cwd, 'step1.txt'), 'v1\n');
+          execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'add', 'step1.txt'], {
+            cwd: req.cwd,
+          });
+          execFileSync(
+            'git',
+            ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'step 1'],
+            { cwd: req.cwd }
+          );
+          // Leave both a gitignored cache file and an untracked file to verify re-entry hygiene.
+          fs.mkdirSync(path.join(req.cwd, 'cache'), { recursive: true });
+          fs.writeFileSync(path.join(req.cwd, 'cache', 'warm.bin'), 'warm-cache');
+          fs.writeFileSync(path.join(req.cwd, 'stray.txt'), 'dirty-stray\n');
+          return {
+            t: 'complete',
+            text: JSON.stringify({ summary: 's1', files: ['step1.txt'] }),
+            conversationId: 'sess-1',
+            usage: {
+              t: 'reported',
+              tokens: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      mkCall('s1'),
+      {
+        token: 'tok-1',
+        folder,
+        repo,
+        base: headBase,
+        contract: c,
+        signal: new AbortController().signal,
+      }
+    );
+
+    assert.equal(r1.result.t, 'passed', JSON.stringify(r1));
+    assert.equal(r1.provider, 'claude');
+    assert.match(cwd1, /work\/thread-[0-9a-f]{16}\/thread-[0-9a-f]{16}$/);
+    assert.equal(
+      fs.existsSync(cwd1),
+      true,
+      'threaded worktree must survive cleanupWorktrees: true'
+    );
+    assert.equal(fs.existsSync(path.join(path.dirname(cwd1), 'tmp')), false, 'tmp must be cleaned');
+
+    // Step 2 re-enters the same thread with a review judge:
+    // - reuses exact cwd1
+    // - salvages dirty stray.txt into refs/expedition-salvage/tok-2 and removes stray.txt
+    // - preserves gitignored cache/warm.bin
+    // - forwards resumeSessionId ONLY to primary worker, NEVER to judge
+    const seenTurns: Array<{
+      key: string;
+      cwd: string;
+      resumeSessionId?: string;
+      agents?: string;
+    }> = [];
+    const r2 = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          seenTurns.push({
+            key: req.key,
+            cwd: req.cwd,
+            resumeSessionId: req.resumeSessionId,
+            agents: req.capabilities?.agents,
+          });
+          if (req.key.endsWith('/review')) {
+            return {
+              t: 'complete',
+              text: JSON.stringify({ verdict: 'yes', why: 'looks good' }),
+              conversationId: 'sess-judge',
+              usage: {
+                t: 'reported',
+                tokens: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+              },
+            };
+          }
+          assert.equal(req.cwd, cwd1);
+          assert.equal(fs.existsSync(path.join(req.cwd, 'stray.txt')), false);
+          assert.equal(
+            fs.readFileSync(path.join(req.cwd, 'cache', 'warm.bin'), 'utf8'),
+            'warm-cache'
+          );
+          assert.equal(fs.readFileSync(path.join(req.cwd, 'step1.txt'), 'utf8').trim(), 'v1');
+          fs.writeFileSync(path.join(req.cwd, 'step2.txt'), 'v2\n');
+          execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'add', 'step2.txt'], {
+            cwd: req.cwd,
+          });
+          execFileSync(
+            'git',
+            ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'step 2'],
+            { cwd: req.cwd }
+          );
+          return {
+            t: 'complete',
+            text: JSON.stringify({ summary: 's2', files: ['step2.txt'] }),
+            conversationId: 'sess-2',
+            usage: {
+              t: 'reported',
+              tokens: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      mkCall('s2', {
+        inputs: { on: { out: { summary: 's1' }, ref: { id: 'tok-1', commit: r1.commit } } },
+        judge: { review: 'verify', by: 'claude:claude-haiku-5-5:low' },
+      }),
+      {
+        token: 'tok-2',
+        folder,
+        repo,
+        base: headBase,
+        contract: c,
+        signal: new AbortController().signal,
+        resumeSession: { sessionId: 'sess-1', provider: 'claude' },
+      }
+    );
+
+    assert.equal(r2.result.t, 'passed', JSON.stringify(r2));
+    assert.equal(seenTurns.length, 2);
+    assert.equal(seenTurns[0]!.resumeSessionId, 'sess-1');
+    assert.equal(seenTurns[0]!.agents, 'on');
+    assert.equal(seenTurns[1]!.key, 'tok-2/review');
+    assert.equal(
+      seenTurns[1]!.resumeSessionId,
+      undefined,
+      'judge must never receive resumeSessionId'
+    );
+    assert.equal(seenTurns[1]!.agents, 'off', 'judge must never inherit worker agents: on');
+    assert.equal(
+      g('show', 'refs/expedition-salvage/tok-2:stray.txt'),
+      'dirty-stray',
+      'dirty re-entry work must be salvaged to refs/expedition-salvage/<tk>'
+    );
+
+    // Terminal releaseRun cleans up work/thread-* worktrees.
+    await releaseRun(folder, repo);
+    assert.equal(fs.existsSync(path.join(folder, 'work')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('execute returns salvageCommit on timeout/error and fails fast at $0 on thread provider mismatch', async () => {
+  const { dir, repo, folder, base, g } = makeRepo();
+  try {
+    const c = contractOf(repo);
+    const outSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['summary', 'files'],
+    };
+    const writeCall: Extract<Call, { t: 'agent' }> = {
+      t: 'agent',
+      key: 'timed-out',
+      by: 'claude:claude-haiku-5-5:low',
+      brief: 'edit file',
+      reads: [],
+      web: false,
+      agents: false,
+      checkout: true,
+      thread: 'salvage-lane',
+      usd: 1,
+      minutes: 5,
+      needs: [],
+      inputs: {},
+      output: outSchema,
+    };
+
+    const timedOut = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          fs.writeFileSync(path.join(req.cwd, 'wip.txt'), 'unsaved-progress\n');
+          return {
+            t: 'failed',
+            cause: 'max_runtime_timeout',
+            detail: 'Stopped after 300000 ms',
+            conversationId: 'sess-timeout',
+            usage: {
+              t: 'reported',
+              tokens: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      writeCall,
+      { token: 'tok-to', folder, repo, base, contract: c, signal: new AbortController().signal }
+    );
+
+    assert.equal(timedOut.result.t, 'errored');
+    assert.ok(timedOut.salvageCommit && /^[0-9a-f]{40}$/.test(timedOut.salvageCommit));
+    assert.equal(timedOut.result.salvageCommit, timedOut.salvageCommit);
+    assert.equal(timedOut.result.conversationId, 'sess-timeout');
+    assert.equal(g('rev-parse', 'refs/expedition-salvage/tok-to'), timedOut.salvageCommit);
+    assert.equal(g('show', `${timedOut.salvageCommit}:wip.txt`), 'unsaved-progress');
+
+    // Resume directly from salvageCommit via baseCommit on the next call.
+    const resumed = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          assert.equal(
+            fs.readFileSync(path.join(req.cwd, 'wip.txt'), 'utf8').trim(),
+            'unsaved-progress'
+          );
+          return {
+            t: 'complete',
+            text: JSON.stringify({ summary: 'recovered', files: ['wip.txt'] }),
+            conversationId: 'sess-recovered',
+            usage: {
+              t: 'reported',
+              tokens: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      { ...writeCall, key: 'recover', baseCommit: timedOut.salvageCommit },
+      { token: 'tok-rec', folder, repo, base, contract: c, signal: new AbortController().signal }
+    );
+    assert.equal(resumed.result.t, 'passed', JSON.stringify(resumed));
+
+    // Provider mismatch guard fails fast at $0 before spawning.
+    let spawnCount = 0;
+    const mismatch = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async () => {
+          spawnCount++;
+          throw new Error('must not spawn');
+        },
+      },
+      writeCall,
+      {
+        token: 'tok-mm',
+        folder,
+        repo,
+        base,
+        contract: c,
+        signal: new AbortController().signal,
+        resumeSession: { sessionId: 'sess-codex', provider: 'codex' },
+      }
+    );
+    assert.equal(spawnCount, 0);
+    assert.equal(mismatch.cost, 0);
+    assert.equal(mismatch.result.t, 'errored');
+    assert.match(mismatch.result.why, /provider mismatch/i);
+
+    await releaseRun(folder, repo);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
