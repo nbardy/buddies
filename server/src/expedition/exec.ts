@@ -303,9 +303,18 @@ while(1){my @h;my $ok=1;for my $s(@ARGV){my($n,$l)=$s=~/^(.+):(\d+)$/ or die;my 
 for my $i(0..$l-1){open(my $f,'>>',"$d/$n.$i") or die $!;if(flock($f,LOCK_EX|LOCK_NB)){$g=$f;last}close($f)}
 if($g){push @h,$g}else{$ok=0;last}}if($ok){print "ok\n";while(<STDIN>){}exit 0}close($_) for @h;usleep(150000+int(rand(100000)))}`;
 
+export function defaultLockDir(dir?: string, env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    dir ??
+    env.EXPEDITION_LOCK_DIR ??
+    (env.EXPEDITION_HOME
+      ? path.join(env.EXPEDITION_HOME, '.locks')
+      : path.join(os.homedir(), '.expedition', 'locks'))
+  );
+}
+
 export function flockLocks(dir?: string): Locks {
-  const root =
-    dir ?? process.env.EXPEDITION_LOCK_DIR ?? path.join(os.homedir(), '.expedition', 'locks');
+  const root = defaultLockDir(dir);
   if (!findBin('perl')) throw new Error('flockLocks requires perl on PATH');
   return {
     acquire(names, limits, signal) {

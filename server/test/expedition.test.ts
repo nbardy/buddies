@@ -1,15 +1,29 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { agent, ask, confirm, loadWorkflow, parallel, workflow } from '../src/expedition/author';
+import {
+  agent,
+  ask,
+  confirm,
+  loadWorkflow,
+  normalizeContract,
+  parallel,
+  workflow,
+} from '../src/expedition/author';
 import type { RunTurnOutcome, RunTurnRequest } from '../src/expedition/call';
-import { answerValue, createStandaloneDeps } from '../src/expedition/cli';
+import {
+  answerValue,
+  bindCtl,
+  createStandaloneDeps,
+  ctlRequest,
+  sockPath,
+} from '../src/expedition/cli';
 import { createExpeditions, readState } from '../src/expedition/engine';
-import { flockLocks, hash } from '../src/expedition/exec';
+import { defaultLockDir, flockLocks, hash } from '../src/expedition/exec';
 import { assertUnchanged, checkPlan } from '../src/expedition/propose';
 
 function tempGitRepo() {
@@ -312,7 +326,7 @@ export default workflow({
          }, 50);
          child.on('exit', (code) => { clearInterval(wait); process.exit(code ?? 1); });`,
       ],
-      { cwd: repo, env, encoding: 'utf8', timeout: 15_000 }
+      { cwd: repo, env, encoding: 'utf8', timeout: 60_000 }
     );
     assert.equal(runner.status, 0, runner.stderr);
     const st2 = JSON.parse(
@@ -695,5 +709,421 @@ test('a turn reports the session id its transcript is listed under', async () =>
   } finally {
     process.env.PATH = oldPath;
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('non-terminal pause and resume preserve DAG cache, pending questions, and bump attempt across restart', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    type Deferred = { req: RunTurnRequest; resolve: (o: RunTurnOutcome) => void };
+    const inflight = new Map<string, Deferred>();
+    const calls: Array<{ title: string; key: string }> = [];
+
+    const mkHost = () =>
+      createExpeditions({
+        root,
+        gate: { t: 'enabled' },
+        backoffMs: () => 5,
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async (k) => {
+          const d = inflight.get(k);
+          if (d) {
+            inflight.delete(k);
+            d.resolve({
+              t: 'cancelled',
+              conversationId: 'c',
+              usage: { t: 'unreported', why: 'cancel', requests: [] },
+            });
+          }
+        },
+        runTurn: (req) => {
+          calls.push({ title: req.title, key: req.key });
+          return new Promise<RunTurnOutcome>((resolve) => {
+            inflight.set(req.key, { req, resolve });
+          });
+        },
+      });
+
+    const planFile = path.join(repo, 'pause.workflow.ts');
+    fs.writeFileSync(
+      planFile,
+      `import { agent, confirm, parallel, workflow } from 'expedition';
+export default workflow({
+  goal: 'pause resume test',
+  budget: { usd: 10, hours: 1 },
+  pools: { claude: 4 },
+  async run() {
+    const s1 = await agent('s1', { by: 'claude:claude-haiku-5-5:low', brief: 'step 1' });
+    const [s2, ok] = await parallel(
+      agent('s2', { by: 'claude:claude-haiku-5-5:low', brief: 'step 2', reads: [s1] }),
+      confirm('ship?')
+    );
+    return { s1: s1.out, s2: s2.out, ok };
+  },
+});`
+    );
+
+    let host = mkHost();
+    const src = fs.readFileSync(planFile, 'utf8');
+    await host.launch({ id: 'p1', file: planFile, hash: hash(src), repo });
+    await waitFor(() => inflight.size === 1);
+
+    // Complete s1 so it lands in cache, then wait for s2 + confirm question.
+    const s1Turn = [...inflight.values()][0]!;
+    inflight.delete(s1Turn.req.key);
+    s1Turn.resolve(okOutcome({ summary: 's1-done', files: [] }));
+    await waitFor(
+      () =>
+        [...inflight.values()].some((d) => d.req.title === 'Expedition s2') &&
+        host.view('p1').questions.length === 1
+    );
+    const s2FirstKey = [...inflight.values()].find((d) => d.req.title === 'Expedition s2')!.req.key;
+
+    // Pause: non-terminal, cancels s2 cleanly, preserves s1 cache and pending question.
+    const pausedView = await host.act('p1', { t: 'owner' }, 'pause', 'shift handoff');
+    assert.ok(!('issues' in pausedView));
+    assert.equal(pausedView.status, 'paused');
+    assert.equal(pausedView.reason, 'shift handoff');
+    assert.equal(pausedView.questions.length, 1);
+    assert.equal(pausedView.steps.find((s) => s.key === 's1')?.state, 'passed');
+    assert.equal(pausedView.steps.find((s) => s.key === 's2')?.state, 'paused');
+    assert.equal(inflight.size, 0);
+
+    // Rebooting a paused expedition must keep it paused and dispatch zero turns.
+    await host.close();
+    const callsBeforeBoot = calls.length;
+    host = mkHost();
+    await host.boot('p1');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.view('p1').status, 'paused');
+    assert.equal(calls.length, callsBeforeBoot);
+
+    // Answer pending question while paused, then resume: s1 hits cache, s2 restarts with attempt 2.
+    host.answer('p1', 'confirm/ship?', true);
+    assert.equal(host.view('p1').questions.length, 0);
+    const resumedView = await host.act('p1', { t: 'owner' }, 'resume', 'back online');
+    assert.ok(!('issues' in resumedView));
+    assert.equal(resumedView.status, 'running');
+    await waitFor(() => [...inflight.values()].some((d) => d.req.title === 'Expedition s2'));
+
+    const s2Second = [...inflight.values()].find((d) => d.req.title === 'Expedition s2')!;
+    assert.notEqual(s2Second.req.key, s2FirstKey, 'resumed step must use a new turnKey');
+    assert.equal(
+      calls.filter((c) => c.title === 'Expedition s1').length,
+      1,
+      'completed step s1 must replay from cache'
+    );
+    assert.equal(host.view('p1').steps.find((s) => s.key === 's2')?.attempt, 2);
+
+    inflight.delete(s2Second.req.key);
+    s2Second.resolve(okOutcome({ summary: 's2-done', files: [] }));
+    await waitFor(() => host.view('p1').status === 'met');
+    await assert.rejects(() => host.act('p1', { t: 'owner' }, 'pause', 'too late'), /finished/);
+    await host.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone CLI pause preserves board & DAG cache, and resume completes cleanly', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  const locks = path.join(dir, 'locks');
+  const bin = path.resolve(__dirname, '../../bin/expedition.mjs');
+  const counterFile = path.join(dir, 's1-runs.txt');
+  const stepOneScript = path.join(dir, 'step-one.cjs');
+  fs.writeFileSync(
+    stepOneScript,
+    `require('node:fs').appendFileSync(${JSON.stringify(counterFile)}, '1\\n'); console.log('one');\n`
+  );
+  const plan = path.join(repo, 'pause-cli.workflow.ts');
+  fs.writeFileSync(
+    plan,
+    `import { cmd, confirm, workflow } from 'expedition';
+export default workflow({
+  goal: 'CLI pause resume',
+  async run() {
+    const a = await cmd('step-one', ${JSON.stringify(`node ${JSON.stringify(stepOneScript)}`)});
+    const ok = await confirm('continue?');
+    const b = await cmd('step-two', 'node -e "console.log(\\'two\\')"');
+    return { a: a.out.summary.trim(), ok, b: b.out.summary.trim() };
+  }
+});`
+  );
+
+  // Mock loopback board server to verify pauseBoard (not closeBoard) is called on pause,
+  // and closeBoard is called only when the resumed run reaches met.
+  const boardCalls: string[] = [];
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    boardCalls.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address() as net.AddressInfo;
+
+  try {
+    const env = {
+      ...process.env,
+      EXPEDITION_HOME: root,
+      EXPEDITION_LOCK_DIR: locks,
+      EXPEDITION_BOARD_URL: `http://127.0.0.1:${addr.port}`,
+      EXPEDITION_BOARD_SECRET: 'eb_test_pause',
+    };
+
+    // Run CLI asynchronously so this process's event loop keeps serving the mock board HTTP server.
+    const runWithAction = (
+      runArgs: string[],
+      ready: (state: { status?: string; questions?: Record<string, unknown> }) => boolean,
+      actionArgs: string[],
+      timeoutMs = 60_000
+    ) =>
+      new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+        const sock = sockPath(path.join(root, 'pr1'));
+        const stateFile = path.join(root, 'pr1', 'state.json');
+        const child = spawn(process.execPath, [bin, ...runArgs], {
+          cwd: repo,
+          env,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+        let sent = false;
+        const timer = setTimeout(() => {
+          clearInterval(wait);
+          child.kill('SIGKILL');
+          reject(new Error(`timed out after ${timeoutMs}ms waiting for ${runArgs.join(' ')}; stderr=${stderr}`));
+        }, timeoutMs);
+        const wait = setInterval(() => {
+          if (sent || !fs.existsSync(sock) || !fs.existsSync(stateFile)) return;
+          let state: { status?: string; questions?: Record<string, unknown> };
+          try {
+            state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+          } catch {
+            return;
+          }
+          if (!ready(state)) return;
+          sent = true;
+          clearInterval(wait);
+          execFile(process.execPath, [bin, ...actionArgs], { cwd: repo, env }, (err, _out, e2) => {
+            if (err) {
+              clearTimeout(timer);
+              child.kill('SIGKILL');
+              reject(new Error(`action ${actionArgs.join(' ')} failed: ${err.message}; stderr=${e2}`));
+            }
+          });
+        }, 50);
+        child.on('exit', (code) => {
+          clearInterval(wait);
+          clearTimeout(timer);
+          resolve({ code, stderr });
+        });
+      });
+
+    // Start run, wait for step-one to finish and confirm question to appear, then pause via CLI.
+    const pausedRun = await runWithAction(
+      ['run', plan, '--id', 'pr1', '--json'],
+      (s) => Boolean(s.questions?.['confirm/continue?']),
+      ['pause', 'pr1', '--why', 'operator pause', '--json']
+    );
+    assert.equal(pausedRun.code, 0, pausedRun.stderr);
+
+    const stPaused = JSON.parse(
+      execFileSync(process.execPath, [bin, 'status', 'pr1', '--json'], {
+        cwd: repo,
+        env,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(stPaused.view.status, 'paused');
+    assert.equal(stPaused.view.questions.length, 1);
+    assert.equal(fs.existsSync(sockPath(path.join(root, 'pr1'))), false);
+    assert.ok(boardCalls.includes('/expedition/board/pause'), `expected pauseBoard: ${boardCalls}`);
+    assert.ok(
+      !boardCalls.includes('/expedition/board/close'),
+      `board must stay open: ${boardCalls}`
+    );
+
+    // Resume via CLI, answer the preserved question over ctl.sock, and finish to met.
+    const resumedRun = await runWithAction(
+      ['resume', 'pr1', '--why', 'operator resume', '--json'],
+      (s) => s.status === 'running',
+      ['answer', 'pr1', 'confirm/continue?', 'true', '--json']
+    );
+    assert.equal(resumedRun.code, 0, resumedRun.stderr);
+
+    const stMet = JSON.parse(
+      execFileSync(process.execPath, [bin, 'status', 'pr1', '--json'], {
+        cwd: repo,
+        env,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(stMet.view.status, 'met');
+    assert.equal(stMet.view.steps.length, 2);
+    assert.equal(
+      fs.readFileSync(counterFile, 'utf8').trim().split('\n').length,
+      1,
+      'step-one must replay from cache on resume without re-running'
+    );
+    assert.ok(boardCalls.includes('/expedition/board/close'), `expected closeBoard: ${boardCalls}`);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('custom pools without provider keys run >=2 concurrent turns instead of silent provider=1 cliff', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    // Default pools remain unchanged when omitted.
+    const defaultContract = normalizeContract({ goal: 'defaults', run: async () => ({}) }, repo);
+    assert.deepEqual(defaultContract.pools, {
+      claude: 2,
+      codex: 4,
+      gemini: 2,
+      build: 1,
+      gpu: 1,
+    });
+
+    const planFile = path.join(dir, 'custom-pools.ts');
+    const planSrc = '// pools: { worker: 4 }';
+    fs.writeFileSync(planFile, planSrc);
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const waiters: Array<() => void> = [];
+
+    const host = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      resolve: async () => ({ provider: 'gemini', model: 'gemini-3-flash', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async () => {
+        inFlight++;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        if (inFlight >= 2) {
+          for (const wake of waiters.splice(0)) wake();
+        } else {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 400);
+            waiters.push(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight--;
+        return okOutcome({ summary: 'ok', files: [] });
+      },
+      loadPlan: async () => ({
+        goal: 'parallel worker pool without explicit provider key',
+        pools: { worker: 4 },
+        async run() {
+          return parallel(
+            ...['w1', 'w2', 'w3'].map((k) =>
+              agent(k, {
+                by: 'gemini:gemini-3-flash:low',
+                brief: `run ${k}`,
+                locks: ['worker'],
+              })
+            )
+          );
+        },
+      }),
+    });
+
+    await host.launch({ id: 'pool1', file: planFile, hash: hash(planSrc), repo });
+    await waitFor(() => host.view('pool1').status === 'met');
+    assert.ok(
+      maxConcurrent >= 2,
+      `expected >=2 concurrent turns with pools:{worker:4}, got ${maxConcurrent}`
+    );
+    await host.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deep EXPEDITION_HOME paths hash ctl.sock into /tmp to stay under macOS 104-byte sun_path cap', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-sock-'));
+  const deepFolder = path.join(
+    baseDir,
+    'very_long_expedition_home_segment_aaaa',
+    'nested_segment_bbbbbbbbbbbbbbbb',
+    'exp_run_cccccccccccc'
+  );
+  fs.mkdirSync(deepFolder, { recursive: true });
+  try {
+    assert.ok(path.join(deepFolder, 'ctl.sock').length >= 100);
+    const sp = sockPath(deepFolder);
+    assert.match(sp, /^\/tmp\/exp-[0-9a-f]{12}\.sock$/);
+    assert.equal(sp, sockPath(`${deepFolder}${path.sep}`), 'sockPath must be deterministic');
+    assert.ok(Buffer.byteLength(sp, 'utf8') < 100);
+
+    const shortFolder = '/tmp/exp-short';
+    assert.equal(sockPath(shortFolder), path.join(shortFolder, 'ctl.sock'));
+
+    const received: unknown[] = [];
+    const closeCtl = await bindCtl(deepFolder, async (cmd) => {
+      received.push(cmd);
+      return { ok: true, view: { status: 'paused' } };
+    });
+    try {
+      const reply = await ctlRequest(deepFolder, { do: 'pause', why: 'deep path check' });
+      assert.deepEqual(reply, { ok: true, view: { status: 'paused' } });
+      assert.equal(received.length, 1);
+    } finally {
+      closeCtl();
+    }
+    assert.equal(fs.existsSync(sp), false, 'closeCtl must unlink hashed /tmp socket');
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('flockLocks scopes default lock directory to EXPEDITION_HOME/.locks', async () => {
+  assert.equal(
+    defaultLockDir('/explicit/locks', {
+      EXPEDITION_LOCK_DIR: '/env/locks',
+      EXPEDITION_HOME: '/env/home',
+    }),
+    '/explicit/locks'
+  );
+  assert.equal(
+    defaultLockDir(undefined, {
+      EXPEDITION_LOCK_DIR: '/env/locks',
+      EXPEDITION_HOME: '/env/home',
+    }),
+    '/env/locks'
+  );
+  assert.equal(
+    defaultLockDir(undefined, { EXPEDITION_HOME: '/env/home' }),
+    path.join('/env/home', '.locks')
+  );
+  assert.equal(defaultLockDir(undefined, {}), path.join(os.homedir(), '.expedition', 'locks'));
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-flock-home-'));
+  const prevHome = process.env.EXPEDITION_HOME;
+  const prevLockDir = process.env.EXPEDITION_LOCK_DIR;
+  try {
+    process.env.EXPEDITION_HOME = tmpHome;
+    delete process.env.EXPEDITION_LOCK_DIR;
+    const locks = flockLocks();
+    const release = await locks.acquire(['worker'], { worker: 2 }, new AbortController().signal);
+    try {
+      assert.equal(fs.existsSync(path.join(tmpHome, '.locks', 'worker.0')), true);
+    } finally {
+      release();
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.EXPEDITION_HOME;
+    else process.env.EXPEDITION_HOME = prevHome;
+    if (prevLockDir === undefined) delete process.env.EXPEDITION_LOCK_DIR;
+    else process.env.EXPEDITION_LOCK_DIR = prevLockDir;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

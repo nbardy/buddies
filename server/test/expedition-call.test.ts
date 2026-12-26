@@ -8,7 +8,9 @@ import { test } from 'node:test';
 import { type Call, type Contract, normalizeContract } from '../src/expedition/author';
 import {
   type CallDeps,
+  MAX_DIFF_BYTES,
   capabilitiesOf,
+  cleanupWorkDir,
   execute,
   prompt,
   readAnswer,
@@ -279,17 +281,203 @@ test('expedition board helpers wire prompt, capabilities, and loopback lease lif
     });
     assert.deepEqual(opened, lease);
     await client.closeTurn(lease);
+    await client.pauseBoard();
     await client.closeBoard();
     assert.deepEqual(
       calls.map((c) => [c.url, c.auth]),
       [
         ['/expedition/turn/open', 'Bearer eb_secret_1'],
         ['/expedition/turn/close', 'Bearer eb_secret_1'],
+        ['/expedition/board/pause', 'Bearer eb_secret_1'],
         ['/expedition/board/close', 'Bearer eb_secret_1'],
       ]
     );
     assert.deepEqual(calls[1]!.body, { bearer: 'gr_tok_1', buddyId: 'buddy_123' });
   } finally {
     server.close();
+  }
+});
+
+test('optional post-commit worktree cleanup reclaims work/<tk> bloat while preserving committed git objects', async () => {
+  const { dir, repo, folder, base, g } = makeRepo();
+  try {
+    // Pre-create the branch so checkout uses plain `git worktree add` (the exact case where
+    // `cambium remove -safe` cannot reclaim the directory and work/ bloats to GB).
+    const token = 'cleanup-step';
+    g('branch', `expedition/${token}`, base);
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'target/\n*.bin\n');
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'add', '.gitignore');
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'ignore build artifacts');
+    const headBase = g('rev-parse', 'HEAD');
+    g('branch', '-f', `expedition/${token}`, headBase);
+
+    const c = normalizeContract(
+      { goal: 'cleanup test', repo, cleanupWorktrees: true, run: async () => ({}) },
+      repo
+    );
+    const writeCall: Extract<Call, { t: 'agent' }> = {
+      t: 'agent',
+      key: 'writer',
+      by: 'claude:claude-haiku-5-5:low',
+      brief: 'commit a file',
+      reads: [],
+      web: false,
+      checkout: true,
+      usd: 1,
+      minutes: 5,
+      needs: [],
+      inputs: {},
+      output: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['summary', 'files'],
+      },
+    };
+
+    const receipt = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          fs.writeFileSync(path.join(req.cwd, 'result.txt'), 'committed-payload\n');
+          execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t', 'add', 'result.txt'], {
+            cwd: req.cwd,
+          });
+          execFileSync(
+            'git',
+            ['-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'worker commit'],
+            { cwd: req.cwd }
+          );
+          // Simulate untracked & ignored build bloat left behind after commit.
+          fs.mkdirSync(path.join(req.cwd, 'target'), { recursive: true });
+          fs.writeFileSync(path.join(req.cwd, 'target', 'heavy.bin'), Buffer.alloc(64 * 1024, 7));
+          fs.writeFileSync(path.join(req.cwd, 'scratch.bin'), Buffer.alloc(16 * 1024, 3));
+          return {
+            t: 'complete',
+            text: JSON.stringify({ summary: 'committed', files: ['result.txt'] }),
+            conversationId: 'c-clean',
+            usage: {
+              t: 'reported',
+              tokens: { input: 100, output: 100, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      writeCall,
+      {
+        token,
+        folder,
+        repo,
+        base: headBase,
+        contract: c,
+        signal: new AbortController().signal,
+      }
+    );
+
+    assert.equal(receipt.result.t, 'passed', JSON.stringify(receipt));
+    assert.ok(receipt.commit && receipt.commit !== headBase);
+    assert.equal(
+      g('show', `${receipt.commit}:result.txt`),
+      'committed-payload',
+      'committed file must remain durable in git objects'
+    );
+    assert.equal(
+      fs.existsSync(path.join(folder, 'work', token)),
+      false,
+      'work/<tk> directory and build artifacts must be reclaimed after commit'
+    );
+    const worktrees = g('worktree', 'list', '--porcelain');
+    assert.ok(!worktrees.includes(path.join(folder, 'work', token)), worktrees);
+
+    // Also verify cleanupWorkDir removes lingering work/ scratch trees cleanly.
+    const stray = path.join(folder, 'work', 'stray');
+    const strayTree = path.join(stray, 'stray');
+    fs.mkdirSync(stray, { recursive: true });
+    g('worktree', 'add', '--detach', strayTree, headBase);
+    assert.equal(fs.existsSync(strayTree), true);
+    await cleanupWorkDir(folder, repo);
+    assert.equal(fs.existsSync(path.join(folder, 'work')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('reads diff exceeding 512 KiB (>1 MiB) falls back cleanly to git diff --stat + truncated excerpt', async () => {
+  const { dir, repo, folder, base, g } = makeRepo();
+  try {
+    g('checkout', '-qb', 'big-diff');
+    // ~1.2 MiB diff: exceeds 512 KiB cap and previously risked blowing 1 MiB default maxBuffer.
+    const line = 'metric_row_0123456789_abcdef_0123456789_abcdef_0123456789_abcdef\n';
+    fs.writeFileSync(path.join(repo, 'big_output.txt'), line.repeat(20_000));
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'add', 'big_output.txt');
+    g('-c', 'user.name=T', '-c', 'user.email=t@t', 'commit', '-qm', 'add large artifact');
+    const bigCommit = g('rev-parse', 'HEAD');
+    g('checkout', '-q', base);
+
+    const c = normalizeContract({ goal: 'reads large diff', repo, run: async () => ({}) }, repo);
+    const readCall: Extract<Call, { t: 'agent' }> = {
+      t: 'agent',
+      key: 'reader',
+      by: 'claude:claude-haiku-5-5:low',
+      brief: 'inspect prior commit',
+      reads: [],
+      web: false,
+      checkout: false,
+      usd: 1,
+      minutes: 5,
+      needs: [],
+      inputs: { reads: [{ id: 'held-step', commit: bigCommit }] },
+      output: {
+        type: 'object',
+        properties: { summary: { type: 'string' } },
+        required: ['summary'],
+      },
+    };
+
+    let diffContent = '';
+    const receipt = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async (req) => {
+          const match = req.prompt.match(/diff (\S+\.diff)/);
+          assert.ok(match, `expected diff path in prompt: ${req.prompt}`);
+          diffContent = fs.readFileSync(match[1]!, 'utf8');
+          return {
+            t: 'complete',
+            text: JSON.stringify({ summary: 'read large diff cleanly' }),
+            conversationId: 'c-big',
+            usage: {
+              t: 'reported',
+              tokens: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+            },
+          };
+        },
+      },
+      readCall,
+      {
+        token: 'read-big',
+        folder,
+        repo,
+        base,
+        contract: c,
+        signal: new AbortController().signal,
+      }
+    );
+
+    assert.equal(receipt.result.t, 'passed', JSON.stringify(receipt));
+    assert.match(diffContent, /\[diff truncated: .* exceeded 524288-byte limit/);
+    assert.match(diffContent, /big_output\.txt/);
+    assert.match(diffContent, /--- diff excerpt \(first \d+ bytes\) ---/);
+    assert.match(diffContent, /metric_row_0123456789/);
+    assert.ok(
+      Buffer.byteLength(diffContent, 'utf8') < MAX_DIFF_BYTES,
+      `truncated diff must stay below ${MAX_DIFF_BYTES} bytes`
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

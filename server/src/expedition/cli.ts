@@ -38,6 +38,7 @@ export type ExpeditionBoardClient = {
     model: string;
   }): Promise<ExpeditionBoardLease | undefined>;
   closeTurn(lease: ExpeditionBoardLease): Promise<void>;
+  pauseBoard(): Promise<void>;
   closeBoard(): Promise<void>;
 };
 
@@ -74,6 +75,9 @@ export function createBoardClient(
     },
     async closeTurn(lease) {
       await postJson('/expedition/turn/close', { bearer: lease.bearer, buddyId: lease.buddyId });
+    },
+    async pauseBoard() {
+      await postJson('/expedition/board/pause', {});
     },
     async closeBoard() {
       await postJson('/expedition/board/close', {});
@@ -280,9 +284,15 @@ export function createStandaloneDeps(
 }
 
 // Single-writer Unix domain socket (<run>/ctl.sock): acts as both the runner lock and <1 ms RPC channel.
-const sockPath = (folder: string) => path.join(folder, 'ctl.sock');
+// macOS caps sockaddr_un.sun_path at 104 bytes; fall back to a deterministic short /tmp path when deep.
+export function sockPath(folder: string): string {
+  const direct = path.join(folder, 'ctl.sock');
+  if (Buffer.byteLength(direct, 'utf8') < 100) return direct;
+  const tag = createHash('sha256').update(path.resolve(folder)).digest('hex').slice(0, 12);
+  return path.join('/tmp', `exp-${tag}.sock`);
+}
 
-function ctlRequest(
+export function ctlRequest(
   folder: string,
   cmd: CtlCommand
 ): Promise<{ ok: boolean; view?: unknown; error?: string } | null> {
@@ -304,7 +314,7 @@ function ctlRequest(
   });
 }
 
-async function bindCtl(
+export async function bindCtl(
   folder: string,
   onCmd: (cmd: CtlCommand) => Promise<unknown>
 ): Promise<() => void> {
@@ -372,7 +382,7 @@ async function stayRunning(
     closeCtl();
     if (!json)
       console.error(
-        `\nDetached from ${id}. Resume: expedition run --id ${id} | Stop: expedition stop ${id}`
+        `\nDetached from ${id}. Resume: expedition resume ${id} | Pause: expedition pause ${id} | Stop: expedition stop ${id}`
       );
     process.exit(0);
   };
@@ -381,7 +391,9 @@ async function stayRunning(
   try {
     for (;;) {
       const v = host.view(id);
-      if (['met', 'stopped'].includes(v.status) || detached) return v;
+      if (detached) return v;
+      if (['met', 'stopped'].includes(v.status)) return v;
+      if (v.status === 'paused' && v.reserved === 0) return v;
       await new Promise((r) => setTimeout(r, 200));
     }
   } finally {
@@ -394,7 +406,9 @@ async function stayRunning(
 export async function main(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === 'help' || sub === '--help') {
-    console.log('Usage: expedition <run|check|status|abort|rewrite|answer|stop> [args] [--json]');
+    console.log(
+      'Usage: expedition <run|check|status|pause|resume|abort|rewrite|answer|stop> [args] [--json]'
+    );
     return 0;
   }
   const { values: flags, positionals: pos } = parseArgs({
@@ -406,6 +420,7 @@ export async function main(argv: string[]): Promise<number> {
       json: { type: 'boolean', default: false },
       detach: { type: 'boolean', default: false },
       'keep-worktrees': { type: 'boolean', default: false },
+      'cleanup-worktrees': { type: 'boolean', default: false },
       repo: { type: 'string' },
       at: { type: 'string' },
       out: { type: 'string' },
@@ -413,6 +428,9 @@ export async function main(argv: string[]): Promise<number> {
     },
   });
   const home = runHome(),
+    cleanupWorktrees = Boolean(
+      flags['cleanup-worktrees'] || process.env.EXPEDITION_CLEANUP_WORKTREES === '1'
+    ),
     print = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
   if (sub === 'status') {
@@ -443,7 +461,14 @@ export async function main(argv: string[]): Promise<number> {
     if (flags.detach) {
       const child = spawn(
         process.execPath,
-        [process.argv[1]!, 'run', ...(planArg ? [planArg] : []), '--id', id],
+        [
+          process.argv[1]!,
+          'run',
+          ...(planArg ? [planArg] : []),
+          '--id',
+          id,
+          ...(cleanupWorktrees ? ['--cleanup-worktrees'] : []),
+        ],
         { detached: true, stdio: 'ignore', env: process.env }
       );
       child.unref();
@@ -455,6 +480,7 @@ export async function main(argv: string[]): Promise<number> {
       root: home,
       gate: { t: 'enabled' },
       locks: flockLocks(),
+      cleanupWorktrees,
       ...createStandaloneDeps(folder, board),
     });
     const closeCtl = await bindCtl(folder, (cmd) => host.applyCtl(id, cmd));
@@ -503,44 +529,70 @@ export async function main(argv: string[]): Promise<number> {
     }
     const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
     if (v.status === 'met' || v.status === 'stopped') await board?.closeBoard();
+    else if (v.status === 'paused') await board?.pauseBoard();
     print(v);
-    return v.status === 'met' ? 0 : 1;
+    return v.status === 'met' || v.status === 'paused' ? 0 : 1;
   }
 
   const id = pos[0];
   if (!id) throw new Error(`expedition ${sub} requires <id>`);
   const folder = path.join(home, id);
+  if (sub === 'resume' && flags.detach) {
+    const child = spawn(
+      process.execPath,
+      [
+        process.argv[1]!,
+        'resume',
+        id,
+        ...(flags.why ? ['--why', flags.why] : []),
+        ...(cleanupWorktrees ? ['--cleanup-worktrees'] : []),
+        ...(flags.json ? ['--json'] : []),
+      ],
+      { detached: true, stdio: 'ignore', env: process.env }
+    );
+    child.unref();
+    print({ id, detached: true, pid: child.pid });
+    return 0;
+  }
   const cmd: CtlCommand =
-    sub === 'abort'
-      ? (() => {
-          if (!pos[1]) throw new Error('expedition abort <id> <stepKey>');
-          return { do: 'abort', key: pos[1], why: flags.why ?? 'aborted via CLI' };
-        })()
-      : sub === 'rewrite'
-        ? (() => {
-            if (!pos[1]) throw new Error('expedition rewrite <id> <plan.ts>');
-            fs.copyFileSync(path.resolve(pos[1]), path.join(folder, 'plan.expedition.ts'));
-            return { do: 'rewrite', why: flags.why ?? 'rewritten via CLI' };
-          })()
-        : sub === 'answer'
+    sub === 'pause'
+      ? {
+          do: 'pause',
+          why: flags.why ?? 'paused via CLI',
+          ...(cleanupWorktrees ? { cleanupWorktrees: true } : {}),
+        }
+      : sub === 'resume'
+        ? { do: 'resume', why: flags.why ?? 'resumed via CLI' }
+        : sub === 'abort'
           ? (() => {
-              if (!pos[1] || pos[2] === undefined)
-                throw new Error('expedition answer <id> <key> <value>');
-              return {
-                do: 'answer',
-                key: pos[1],
-                value: answerValue(readState(folder)?.questions[pos[1]]?.kind, pos[2]),
-              };
+              if (!pos[1]) throw new Error('expedition abort <id> <stepKey>');
+              return { do: 'abort', key: pos[1], why: flags.why ?? 'aborted via CLI' };
             })()
-          : sub === 'stop'
-            ? {
-                do: 'stop',
-                why: flags.why ?? 'stopped via CLI',
-                ...(flags['keep-worktrees'] ? { keepWorktrees: true } : {}),
-              }
-            : (() => {
-                throw new Error(`Unknown command: ${sub}`);
-              })();
+          : sub === 'rewrite'
+            ? (() => {
+                if (!pos[1]) throw new Error('expedition rewrite <id> <plan.ts>');
+                fs.copyFileSync(path.resolve(pos[1]), path.join(folder, 'plan.expedition.ts'));
+                return { do: 'rewrite', why: flags.why ?? 'rewritten via CLI' };
+              })()
+            : sub === 'answer'
+              ? (() => {
+                  if (!pos[1] || pos[2] === undefined)
+                    throw new Error('expedition answer <id> <key> <value>');
+                  return {
+                    do: 'answer',
+                    key: pos[1],
+                    value: answerValue(readState(folder)?.questions[pos[1]]?.kind, pos[2]),
+                  };
+                })()
+              : sub === 'stop'
+                ? {
+                    do: 'stop',
+                    why: flags.why ?? 'stopped via CLI',
+                    ...(flags['keep-worktrees'] ? { keepWorktrees: true } : {}),
+                  }
+                : (() => {
+                    throw new Error(`Unknown command: ${sub}`);
+                  })();
 
   const remote = await ctlRequest(folder, cmd);
   if (remote) {
@@ -553,6 +605,7 @@ export async function main(argv: string[]): Promise<number> {
     root: home,
     gate: { t: 'enabled' },
     locks: flockLocks(),
+    cleanupWorktrees,
     ...createStandaloneDeps(folder, board),
   });
   const closeCtl = await bindCtl(folder, (c) => host.applyCtl(id, c));
@@ -562,16 +615,18 @@ export async function main(argv: string[]): Promise<number> {
     closeCtl();
     throw new Error(res.error);
   }
-  if (sub === 'stop' || sub === 'abort') {
+  if (sub === 'stop' || sub === 'abort' || sub === 'pause') {
     closeCtl();
     if (sub === 'stop') await board?.closeBoard();
+    else if (sub === 'pause') await board?.pauseBoard();
     print(res.view);
     return 0;
   }
   const v = await stayRunning(host, id, closeCtl, Boolean(flags.json));
   if (v.status === 'met' || v.status === 'stopped') await board?.closeBoard();
+  else if (v.status === 'paused') await board?.pauseBoard();
   print(v);
-  return v.status === 'met' ? 0 : 1;
+  return v.status === 'met' || v.status === 'paused' ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {

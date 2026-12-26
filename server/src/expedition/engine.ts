@@ -22,6 +22,7 @@ import {
   type Beat,
   type CallDeps,
   type Receipt,
+  cleanupWorkDir,
   defaultCap,
   execute,
   readContainedFile,
@@ -44,6 +45,8 @@ export type Actor = { t: 'buddy'; id: string } | { t: 'owner' };
 export type CtlCommand =
   | { do: 'abort'; key: string; why: string }
   | { do: 'answer'; key: string; value: string | boolean }
+  | { do: 'pause'; why: string; cleanupWorktrees?: boolean }
+  | { do: 'resume'; why: string }
   | { do: 'rewrite' | 'continue'; why: string }
   | { do: 'stop'; why: string; keepWorktrees?: boolean };
 export type GraphView = {
@@ -54,6 +57,7 @@ export type Ports = CallDeps & {
   root: string;
   gate: ExecutionGate;
   locks?: Locks;
+  cleanupWorktrees?: boolean;
   wake?(id: string, buddyId: string, question: string, folder: string, key: string): Promise<void>;
   openDiscussion?(
     id: string,
@@ -97,7 +101,7 @@ type Active = {
   attempt: number;
   cap: number;
   abort: AbortController;
-  reason?: 'abort' | 'rewrite' | 'stop';
+  reason?: 'abort' | 'rewrite' | 'pause' | 'stop';
   promise: Promise<ExpeditionResult>;
 };
 
@@ -252,7 +256,7 @@ export function createExpeditions(d: Ports) {
   }
 
   async function hold(r: Run, reason: string) {
-    if (r.state.status === 'stopped') return;
+    if (r.state.status === 'stopped' || r.state.status === 'paused') return;
     r.state.status = 'held';
     r.state.reason = reason;
     save(r, { t: 'status', status: 'held', reason });
@@ -264,11 +268,11 @@ export function createExpeditions(d: Ports) {
   }
 
   function dispatch(r: Run, call: Call, evalVersion: number): Promise<ExpeditionResult> {
-    if (evalVersion !== r.version || r.state.status === 'stopped')
+    if (evalVersion !== r.version || r.state.status === 'stopped' || r.state.status === 'paused')
       return Promise.resolve({ t: 'cancelled', partial: { id: 'stale' } });
     if (call.t === 'question')
       return askOwner(r, call.key, call.question, call.kind).then((out) =>
-        r.state.status === 'stopped'
+        r.state.status === 'stopped' || r.state.status === 'paused'
           ? { t: 'cancelled', partial: { id: call.key } }
           : { t: 'passed', out, ref: { id: call.key } }
       );
@@ -302,12 +306,20 @@ export function createExpeditions(d: Ports) {
       return Promise.resolve(receipt.result);
     }
 
+    const prev = r.state.steps[h];
+    // Steps previously paused or cancelled already settled their prior turn key as cancelled;
+    // advance the attempt so resume starts a fresh turn instead of replaying the cancelled outcome.
+    // Crashed/detached `running` steps keep their attempt so standalone journal adoption works.
+    const startAttempt =
+      prev && (prev.state === 'paused' || prev.state === 'cancelled')
+        ? prev.attempt + 1
+        : (prev?.attempt ?? 1);
     const active: Active = {
       key: call.key,
       hash: h,
       sid,
       version: evalVersion,
-      attempt: 1,
+      attempt: startAttempt,
       cap,
       abort: new AbortController(),
       promise: undefined as never,
@@ -318,13 +330,15 @@ export function createExpeditions(d: Ports) {
       sid,
       who: call.t === 'agent' ? call.by : 'command',
       state: 'running',
-      cost: 0,
-      attempt: 1,
+      cost: prev?.cost ?? 0,
+      attempt: startAttempt,
+      ...(prev?.conversationId ? { conversationId: prev.conversationId } : {}),
+      ...(prev?.commit ? { commit: prev.commit } : {}),
       inputs: call.inputs as StepRec['inputs'],
     };
     r.active.set(h, active);
     r.state.steps[h] = rec;
-    save(r, { t: 'start', key: call.key, hash: h, attempt: 1 });
+    save(r, { t: 'start', key: call.key, hash: h, attempt: startAttempt });
 
     let lastBeat = 0;
     const onBeat = (b: Beat) => {
@@ -358,11 +372,11 @@ export function createExpeditions(d: Ports) {
               resolve: d.resolve,
               cancelTurn: d.cancelTurn,
               runTurn: async (req, beat) => {
-                const slot = await locks.acquire(
-                  [req.provider],
-                  contract.pools,
-                  active.abort.signal
-                );
+                const slot =
+                  Object.hasOwn(contract.pools, req.provider) &&
+                  contract.pools[req.provider] !== undefined
+                    ? await locks.acquire([req.provider], contract.pools, active.abort.signal)
+                    : () => {};
                 try {
                   if (active.abort.signal.aborted)
                     throw Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -384,6 +398,7 @@ export function createExpeditions(d: Ports) {
               contract,
               signal: active.abort.signal,
               beat: onBeat,
+              cleanupWorktrees: Boolean(d.cleanupWorktrees || contract.cleanupWorktrees),
             });
           } finally {
             release();
@@ -412,6 +427,13 @@ export function createExpeditions(d: Ports) {
           save(r, { t: 'result', key: call.key, hash: h, state: rec.state, cost: receipt.cost });
           return receipt.result;
         }
+        if (active.reason === 'pause') {
+          rec.state = 'paused';
+          rec.why = 'paused';
+          rec.beat = undefined;
+          save(r, { t: 'paused', key: call.key, hash: h });
+          return { t: 'cancelled', partial: { id: sid } };
+        }
         if (active.reason === 'rewrite' || active.reason === 'stop' || active.reason === 'abort') {
           rec.state = 'cancelled';
           rec.why = active.reason;
@@ -430,7 +452,7 @@ export function createExpeditions(d: Ports) {
         if (
           receipt.result.t === 'errored' &&
           receipt.retry &&
-          active.attempt <= maxRetries &&
+          active.attempt - startAttempt < maxRetries &&
           r.state.spend + r.reserved() <= contract.budget.usd + 1e-9
         ) {
           const delay = backoff(active.attempt);
@@ -468,7 +490,7 @@ export function createExpeditions(d: Ports) {
     };
     try {
       const wf = await load(planFile);
-      if (ver !== r.version || r.state.status === 'stopped') return;
+      if (ver !== r.version || r.state.status === 'stopped' || r.state.status === 'paused') return;
       const sweep = setImmediate(dropStale);
       let raw: unknown;
       try {
@@ -573,9 +595,9 @@ export function createExpeditions(d: Ports) {
   async function act(
     id: string,
     who: string | Actor,
-    action: 'continue' | 'stop' | 'rewrite',
+    action: 'continue' | 'pause' | 'resume' | 'stop' | 'rewrite',
     why: string,
-    opts?: { keepWorktrees?: boolean }
+    opts?: { keepWorktrees?: boolean; cleanupWorktrees?: boolean }
   ): Promise<ExpeditionView | { issues: string[] }> {
     allowed();
     const actor: Actor = typeof who === 'string' ? { t: 'buddy', id: who } : who,
@@ -583,6 +605,37 @@ export function createExpeditions(d: Ports) {
     if (actor.t === 'buddy' && r.state.contract.leader !== `buddy:${actor.id}`)
       throw new Error('Only the manager may act');
     if (r.state.status === 'stopped') throw new Error('Expedition is finished');
+    if ((action === 'pause' || action === 'resume') && r.state.status === 'met')
+      throw new Error('Expedition is finished');
+    if (action === 'pause') {
+      const inflight = [...r.active.values()].map((a) => a.promise);
+      r.state.status = 'paused';
+      r.state.reason = why;
+      for (const a of r.active.values()) {
+        a.reason = 'pause';
+        a.abort.abort();
+        void d.cancelTurn(turnKey(a.sid, a.attempt)).catch(() => {});
+      }
+      // Unblock evaluate() cleanly without clearing persisted pending questions or answers.
+      for (const [k, res] of r.waiters) {
+        res(undefined);
+        r.waiters.delete(k);
+      }
+      save(r, { t: 'status', status: 'paused', reason: why });
+      await Promise.allSettled(inflight);
+      if (opts?.cleanupWorktrees && !d.loadPlan)
+        await cleanupWorkDir(r.folder, r.state.repo).catch(() => {});
+      return viewOfState(r.state, r.reserved());
+    }
+    if (action === 'resume') {
+      if (r.state.status === 'running' && (r.active.size > 0 || r.waiters.size > 0))
+        return viewOfState(r.state, r.reserved());
+      r.state.status = 'running';
+      r.state.reason = why;
+      save(r, { t: 'resume', version: r.version, why });
+      void evaluate(r);
+      return viewOfState(r.state, r.reserved());
+    }
     if (action === 'stop') {
       const inflight = [...r.active.values()].map((a) => a.promise);
       for (const a of r.active.values()) {
@@ -663,7 +716,11 @@ export function createExpeditions(d: Ports) {
                 { t: 'owner' },
                 cmd.do,
                 cmd.why,
-                cmd.do === 'stop' ? { keepWorktrees: cmd.keepWorktrees } : undefined
+                cmd.do === 'stop'
+                  ? { keepWorktrees: cmd.keepWorktrees }
+                  : cmd.do === 'pause'
+                    ? { cleanupWorktrees: cmd.cleanupWorktrees }
+                    : undefined
               );
       return 'issues' in out
         ? { ok: false, error: out.issues.join('\n') }
@@ -707,7 +764,8 @@ export function createExpeditions(d: Ports) {
         if (!state) continue;
         const r = new Run(folder, state);
         runs.set(id, r);
-        if (d.gate.t === 'enabled' && !['met', 'stopped'].includes(state.status)) void evaluate(r);
+        if (d.gate.t === 'enabled' && !['met', 'stopped', 'paused'].includes(state.status))
+          void evaluate(r);
       }
     },
     async launch(

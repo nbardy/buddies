@@ -48,7 +48,7 @@ export type ExpeditionView = {
   at: number;
   repo: string;
   managerId: string;
-  status: 'running' | 'held' | 'met' | 'stopped';
+  status: 'running' | 'paused' | 'held' | 'met' | 'stopped';
   goal: string;
   budget: { usd: number; hours: number };
   spend: number;
@@ -65,6 +65,7 @@ export const ExpeditionStatus = z.enum([
   'proposed',
   'declined',
   'running',
+  'paused',
   'held',
   'met',
   'stopped',
@@ -121,6 +122,7 @@ export type ExpeditionState =
   | 'declined'
   | 'running'
   | 'waiting'
+  | 'paused'
   | 'held'
   | 'done'
   | 'stopped'

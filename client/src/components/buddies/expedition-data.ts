@@ -17,6 +17,7 @@ export const EXPEDITION_STATE: Record<ExpeditionState, string> = {
   declined: 'Declined',
   running: 'Running',
   waiting: 'Waiting on you',
+  paused: 'Paused',
   held: 'Held',
   done: 'Done',
   stopped: 'Stopped',
@@ -47,3 +48,8 @@ export const answerExpedition = (id: string, key: string, value: string | boolea
 export const approveExpedition = (id: string, hash: string) => post(id, 'approve', { hash });
 
 export const declineExpedition = (id: string) => post(id, 'decline', {});
+
+export const pauseExpedition = (id: string, why?: string) => post(id, 'pause', why ? { why } : {});
+
+export const resumeExpedition = (id: string, why?: string) =>
+  post(id, 'resume', why ? { why } : {});

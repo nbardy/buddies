@@ -344,6 +344,7 @@ fn router(state: AppState) -> Router {
         .route("/mcp", mcp)
         .route("/expedition/turn/open", axum::routing::post(expedition_turn_open))
         .route("/expedition/turn/close", axum::routing::post(expedition_turn_close))
+        .route("/expedition/board/pause", axum::routing::post(expedition_board_pause))
         .route("/expedition/board/close", axum::routing::post(expedition_board_close))
         .with_state(state)
 }
@@ -607,7 +608,7 @@ static TOOLS: &[Tool] = &[
         SEAT,
         true,
         expedition_schema,
-        "Expeditions: propose {file,at?:'base'} checks a plan (absolute file, or repo-relative with at:'base' to take the committed one) and asks the owner; nothing runs until they approve. list, status {id} read. Manager Buddy may continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
+        "Expeditions: propose {file,at?:'base'} checks a plan (absolute file, or repo-relative with at:'base' to take the committed one) and asks the owner; nothing runs until they approve. list, status {id} read. Manager Buddy may pause|resume|continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,cleanupWorktrees?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
     ),
 ];
 
@@ -1748,6 +1749,14 @@ enum ExpeditionAction {
         #[allow(dead_code)] // validated on input to match EXPEDITION_TOOL wire shape
         why: String,
     },
+    Pause {
+        id: String,
+        why: String,
+    },
+    Resume {
+        id: String,
+        why: String,
+    },
     Stop {
         id: String,
         why: String,
@@ -1803,9 +1812,23 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
             Some(msg) => issues(msg),
             None => expedition::call(&["abort", &id, &key, "--why", &why]).await?.or_else(issues),
         },
+        ExpeditionAction::Pause { id, why } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => expedition::call(&["pause", &id, "--why", &why]).await?.or_else(issues),
+        },
+        ExpeditionAction::Resume { id, why } => match authorize_expedition(state, seat, &id).await? {
+            Some(msg) => issues(msg),
+            None => expedition::host(state, &id, Some(seat.workspace_id.as_str()), &["resume", &id, "--why", &why]).await,
+        },
         ExpeditionAction::Stop { id, why } => match authorize_expedition(state, seat, &id).await? {
             Some(msg) => issues(msg),
-            None => expedition::call(&["stop", &id, "--why", &why]).await?.or_else(issues),
+            None => {
+                let out = expedition::call(&["stop", &id, "--why", &why]).await?.or_else(issues)?;
+                if out.get("issues").is_none() {
+                    let _ = archive_expedition_board(state, &seat.workspace_id, &id).await;
+                }
+                Ok(out)
+            }
         },
         // `run --id` with no plan boots the run and continues it when held.
         ExpeditionAction::Continue { id, .. } => match authorize_expedition(state, seat, &id).await? {
@@ -1848,114 +1871,118 @@ async fn expedition_worker_call(
     let result: ApiResult<Value> = match name {
         "post" => match parse::<PostArgs>(args) {
             Err(error) => Err(error),
-            Ok(a) => (async {
-                if a.answers.is_some() {
-                    return Err(ApiError::Forbidden("expedition workers cannot answer Buddy requests".into()));
-                }
-                if a.kind != PostKind::Inform {
-                    return Err(ApiError::Forbidden("expedition workers can only post inform messages".into()));
-                }
-                if a.worker.is_some() || a.task_id.is_some() {
-                    return Err(ApiError::Forbidden("expedition workers cannot attach worker runs or taskIds".into()));
-                }
-                match a.channel {
-                    None => {}
-                    Some(ChannelArg::Id { ref id }) if id == channel_id => {}
-                    Some(_) => {
-                        return Err(ApiError::Forbidden(format!("expedition workers can only post to channel {channel_id}")));
+            Ok(a) => {
+                (async {
+                    if a.answers.is_some() {
+                        return Err(ApiError::Forbidden("expedition workers cannot answer Buddy requests".into()));
                     }
-                }
-                len_in("body", &a.body, 1, 32_000)?;
-                if a.evidence.len() > 32 || a.evidence.iter().any(|e| e.is_empty() || e.chars().count() > 4000) {
-                    return Err(bad("evidence takes at most 32 entries of 1..=4000 characters"));
-                }
-                if let Some(purpose) = &a.purpose {
-                    len_in("purpose", purpose, 0, 200)?;
-                }
-                let key = idem_key(a.key)?;
-                let target = ChannelRef::Id { id: channel_id.clone() };
-                let (sent, channel) = state
-                    .buddies_write(move |s| {
-                        let channel = s.open_channel(&actor, target.clone())?;
-                        let input = PostInput {
-                            kind: PostKind::Inform,
-                            body: a.body,
-                            purpose: a.purpose,
-                            evidence: a.evidence,
-                            reply_to_id: a.reply_to_id,
-                            task_id: None,
-                            from_conversation_id: None,
-                            // Ephemeral expedition workers are driven by the expedition host; never wake Buddy runs.
-                            mentions: Vec::new(),
-                            run_config: None,
-                            broadcast: false,
-                            key,
-                        };
-                        let sent = s.write_post(&actor, target, input)?;
-                        Ok((sent, channel))
-                    })
-                    .await?;
-                let mut view = to_json(&sent.post)?;
-                view["mentioned"] = json!([]);
-                if sent.created {
-                    state.events.emit_buddy(BuddyEvent::Posted { post: sent.post, channel });
-                    state.notify_buddies_changed();
-                }
-                Ok(view)
-            })
-            .await,
+                    if a.kind != PostKind::Inform {
+                        return Err(ApiError::Forbidden("expedition workers can only post inform messages".into()));
+                    }
+                    if a.worker.is_some() || a.task_id.is_some() {
+                        return Err(ApiError::Forbidden("expedition workers cannot attach worker runs or taskIds".into()));
+                    }
+                    match a.channel {
+                        None => {}
+                        Some(ChannelArg::Id { ref id }) if id == channel_id => {}
+                        Some(_) => {
+                            return Err(ApiError::Forbidden(format!("expedition workers can only post to channel {channel_id}")));
+                        }
+                    }
+                    len_in("body", &a.body, 1, 32_000)?;
+                    if a.evidence.len() > 32 || a.evidence.iter().any(|e| e.is_empty() || e.chars().count() > 4000) {
+                        return Err(bad("evidence takes at most 32 entries of 1..=4000 characters"));
+                    }
+                    if let Some(purpose) = &a.purpose {
+                        len_in("purpose", purpose, 0, 200)?;
+                    }
+                    let key = idem_key(a.key)?;
+                    let target = ChannelRef::Id { id: channel_id.clone() };
+                    let (sent, channel) = state
+                        .buddies_write(move |s| {
+                            let channel = s.open_channel(&actor, target.clone())?;
+                            let input = PostInput {
+                                kind: PostKind::Inform,
+                                body: a.body,
+                                purpose: a.purpose,
+                                evidence: a.evidence,
+                                reply_to_id: a.reply_to_id,
+                                task_id: None,
+                                from_conversation_id: None,
+                                // Ephemeral expedition workers are driven by the expedition host; never wake Buddy runs.
+                                mentions: Vec::new(),
+                                run_config: None,
+                                broadcast: false,
+                                key,
+                            };
+                            let sent = s.write_post(&actor, target, input)?;
+                            Ok((sent, channel))
+                        })
+                        .await?;
+                    let mut view = to_json(&sent.post)?;
+                    view["mentioned"] = json!([]);
+                    if sent.created {
+                        state.events.emit_buddy(BuddyEvent::Posted { post: sent.post, channel });
+                        state.notify_buddies_changed();
+                    }
+                    Ok(view)
+                })
+                .await
+            }
         },
         "channel_read" => match parse::<ChannelReadArgs>(args) {
             Err(error) => Err(error),
-            Ok(a) => (async {
-                if !(1..=100).contains(&a.limit) {
-                    return Err(bad("limit must be 1..=100"));
-                }
-                let (limit, before) = (a.limit, a.before);
-                let allowed_channel = channel_id.clone();
-                match classify_read(a.read)? {
-                    Read::Channel(id) if id == allowed_channel => {
-                        let query = PostQuery::Channel { channel_id: id };
-                        let page = state
-                            .buddies_write(move |s| {
-                                let page = s.list_posts(&actor, query.clone(), before.clone(), limit)?;
-                                if let (None, Some(newest)) = (&before, page.posts.first()) {
-                                    s.mark_read(&actor, &allowed_channel, &newest.id)?;
-                                }
-                                Ok(page)
-                            })
-                            .await?;
-                        to_json(&page)
+            Ok(a) => {
+                (async {
+                    if !(1..=100).contains(&a.limit) {
+                        return Err(bad("limit must be 1..=100"));
                     }
-                    Read::Channel(_) => Err(ApiError::Forbidden(format!("expedition workers can only read channel {channel_id}"))),
-                    Read::Thread(root_id) => {
-                        let page = state
-                            .buddies_write(move |s| {
-                                let root = s.get_post(&actor, &root_id)?;
-                                if root.channel_id != allowed_channel {
-                                    return Err(CoreError::Denied(format!(
-                                        "expedition workers can only read threads in channel {allowed_channel}"
-                                    )));
-                                }
-                                s.list_posts(&actor, PostQuery::Thread { root_id }, before, limit)
-                            })
-                            .await?;
-                        to_json(&page)
-                    }
-                    Read::Search(mut q) => {
-                        if !q.channels.is_empty() && q.channels.iter().any(|c| c != &allowed_channel) {
-                            return Err(ApiError::Forbidden(format!("expedition workers can only search channel {channel_id}")));
+                    let (limit, before) = (a.limit, a.before);
+                    let allowed_channel = channel_id.clone();
+                    match classify_read(a.read)? {
+                        Read::Channel(id) if id == allowed_channel => {
+                            let query = PostQuery::Channel { channel_id: id };
+                            let page = state
+                                .buddies_write(move |s| {
+                                    let page = s.list_posts(&actor, query.clone(), before.clone(), limit)?;
+                                    if let (None, Some(newest)) = (&before, page.posts.first()) {
+                                        s.mark_read(&actor, &allowed_channel, &newest.id)?;
+                                    }
+                                    Ok(page)
+                                })
+                                .await?;
+                            to_json(&page)
                         }
-                        q.channels = vec![allowed_channel];
-                        let workspace = workspace_id.clone();
-                        to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?)
+                        Read::Channel(_) => Err(ApiError::Forbidden(format!("expedition workers can only read channel {channel_id}"))),
+                        Read::Thread(root_id) => {
+                            let page = state
+                                .buddies_write(move |s| {
+                                    let root = s.get_post(&actor, &root_id)?;
+                                    if root.channel_id != allowed_channel {
+                                        return Err(CoreError::Denied(format!(
+                                            "expedition workers can only read threads in channel {allowed_channel}"
+                                        )));
+                                    }
+                                    s.list_posts(&actor, PostQuery::Thread { root_id }, before, limit)
+                                })
+                                .await?;
+                            to_json(&page)
+                        }
+                        Read::Search(mut q) => {
+                            if !q.channels.is_empty() && q.channels.iter().any(|c| c != &allowed_channel) {
+                                return Err(ApiError::Forbidden(format!("expedition workers can only search channel {channel_id}")));
+                            }
+                            q.channels = vec![allowed_channel];
+                            let workspace = workspace_id.clone();
+                            to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?)
+                        }
+                        Read::Follow(..) => {
+                            Err(ApiError::Forbidden("expedition workers cannot subscribe to threads; call channel_read directly".into()))
+                        }
                     }
-                    Read::Follow(..) => {
-                        Err(ApiError::Forbidden("expedition workers cannot subscribe to threads; call channel_read directly".into()))
-                    }
-                }
-            })
-            .await,
+                })
+                .await
+            }
         },
         other => Err(ApiError::Forbidden(format!("{other} is not available to an expedition worker"))),
     };
@@ -2015,8 +2042,7 @@ async fn expedition_turn_open(State(state): State<AppState>, headers: HeaderMap,
             ) {
                 Ok(ch) => ch,
                 Err(CoreError::ChannelNameTaken(_)) => {
-                    let mut candidates: Vec<_> =
-                        s.inbox(&Actor::Owner, &workspace_id)?.channels.into_iter().map(|u| u.channel).collect();
+                    let mut candidates: Vec<_> = s.inbox(&Actor::Owner, &workspace_id)?.channels.into_iter().map(|u| u.channel).collect();
                     candidates.extend(s.archived_channels(&Actor::Owner, &workspace_id)?);
                     candidates
                         .into_iter()
@@ -2026,12 +2052,8 @@ async fn expedition_turn_open(State(state): State<AppState>, headers: HeaderMap,
                 Err(e) => return Err(e),
             };
             if ch.archived_at.is_some() {
-                ch = s.set_channel_archived(
-                    &Actor::Owner,
-                    &ch.id,
-                    false,
-                    &format!("expedition-board-restore:{expedition_id}:{short_w}"),
-                )?;
+                ch =
+                    s.set_channel_archived(&Actor::Owner, &ch.id, false, &format!("expedition-board-restore:{expedition_id}:{short_w}"))?;
             }
             let buddy = s.create_buddy(
                 &Actor::Owner,
@@ -2131,6 +2153,45 @@ async fn expedition_turn_close(State(state): State<AppState>, headers: HeaderMap
     }
     state.notify_buddies_changed();
     axum::Json(json!({ "ok": true })).into_response()
+}
+
+async fn archive_expedition_board(state: &AppState, workspace_id: &str, expedition_id: &str) -> ApiResult<()> {
+    let channel_name = expedition_channel_name(expedition_id);
+    let ws = workspace_id.to_string();
+    let close_key = format!("expedition-board-close:{expedition_id}:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let archived = state
+        .buddies_write(move |s| {
+            let found = s
+                .inbox(&Actor::Owner, &ws)?
+                .channels
+                .into_iter()
+                .map(|u| u.channel)
+                .find(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name == &channel_name));
+            if let Some(ch) = found
+                && ch.archived_at.is_none()
+            {
+                s.set_channel_archived(&Actor::Owner, &ch.id, true, &close_key)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await?;
+    if archived {
+        state.notify_buddies_changed();
+    }
+    Ok(())
+}
+
+/// Non-terminal pause: revoke the exiting host process's board secret without archiving the
+/// `#expedition-<id>` channel so a later `resume` reattaches to the same board and message history.
+async fn expedition_board_pause(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(secret) = bearer(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing board bearer").into_response();
+    };
+    let Some(board) = state.grants.revoke_board(secret) else {
+        return (StatusCode::UNAUTHORIZED, "unknown or revoked board bearer").into_response();
+    };
+    axum::Json(json!({ "ok": true, "channelId": board.channel_id, "preserved": true })).into_response()
 }
 
 async fn expedition_board_close(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2536,6 +2597,8 @@ fn expedition_schema() -> Value {
         tagged("do", "status", json!({ "id": string() }), &["id"]),
         tagged("do", "abort", json!({ "id": string(), "key": id(), "why": id() }), &["id", "key", "why"]),
         manage("continue"),
+        manage("pause"),
+        manage("resume"),
         manage("stop"),
         manage("rewrite"),
     ])
@@ -2982,8 +3045,7 @@ pub(crate) mod tests {
         let b1_tok = w1["bearer"].as_str().unwrap().to_string();
 
         // Second worker reuses the same expedition-<id> channel and gets its own ephemeral buddy-<uuid>.
-        let (s2, w2) =
-            board_post(&state, "/expedition/turn/open", Some(&secret), json!({ "stepKey": "lane-b", "title": "Lane B" })).await;
+        let (s2, w2) = board_post(&state, "/expedition/turn/open", Some(&secret), json!({ "stepKey": "lane-b", "title": "Lane B" })).await;
         assert_eq!(s2, StatusCode::OK, "{w2}");
         assert_eq!(w2["channelId"], ch_id.as_str());
         assert_ne!(w2["buddyId"], b1_id.as_str());
@@ -3038,26 +3100,98 @@ pub(crate) mod tests {
         assert_eq!(bad_close, StatusCode::FORBIDDEN);
 
         // Closing worker 1 revokes its bearer and archives buddy1.
-        let (c1, _) =
-            board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b1_tok, "buddyId": b1_id })).await;
+        let (c1, _) = board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b1_tok, "buddyId": b1_id })).await;
         assert_eq!(c1, StatusCode::OK);
         assert_eq!(send(&state, Some(&b1_tok), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await.0, StatusCode::UNAUTHORIZED);
-        let b1_row = state.buddies_read({ let id = b1_id.clone(); move |s| s.get_buddy(&id) }).await.unwrap();
+        let b1_row = state
+            .buddies_read({
+                let id = b1_id.clone();
+                move |s| s.get_buddy(&id)
+            })
+            .await
+            .unwrap();
         assert_eq!(b1_row.status, BuddyStatus::Archived);
 
-        let (c2, _) =
-            board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b2_tok, "buddyId": b2_id })).await;
+        let (c2, _) = board_post(&state, "/expedition/turn/close", Some(&secret), json!({ "bearer": b2_tok, "buddyId": b2_id })).await;
         assert_eq!(c2, StatusCode::OK);
 
         // Closing the board archives the expedition-<id> channel and revokes the board secret.
         let (bc, bc_body) = board_post(&state, "/expedition/board/close", Some(&secret), json!({})).await;
         assert_eq!(bc, StatusCode::OK, "{bc_body}");
         assert_eq!(bc_body["channelId"], ch_id.as_str());
-        let ch_row = state.buddies_read({ let id = ch_id.clone(); move |s| s.read_channel(&Actor::Owner, &id) }).await.unwrap();
+        let ch_row = state
+            .buddies_read({
+                let id = ch_id.clone();
+                move |s| s.read_channel(&Actor::Owner, &id)
+            })
+            .await
+            .unwrap();
         assert!(ch_row.archived_at.is_some());
         assert_eq!(
             board_post(&state, "/expedition/turn/open", Some(&secret), json!({ "stepKey": "late" })).await.0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn expedition_board_pause_preserves_channel_and_resumes_cleanly() {
+        let (_dir, state) = test_state().await;
+        let (workspace_id, _, _) = two_buddies(&state).await;
+
+        let secret1 = state.grants.issue_board("exp_pause1234567".into(), workspace_id.clone());
+        let (s1, w1) = board_post(&state, "/expedition/turn/open", Some(&secret1), json!({ "stepKey": "step-a", "title": "Step A" })).await;
+        assert_eq!(s1, StatusCode::OK, "{w1}");
+        let ch_id = w1["channelId"].as_str().unwrap().to_string();
+        let b1_id = w1["buddyId"].as_str().unwrap().to_string();
+        let b1_tok = w1["bearer"].as_str().unwrap().to_string();
+
+        // Worker 1 posts before pause, then closes its turn cleanly.
+        let p1 = call(&state, &b1_tok, "post", json!({ "channel": { "id": ch_id }, "body": "before pause checkpoint", "key": "p1" })).await;
+        assert!(p1["isError"].is_null(), "{p1}");
+        let (c1, _) = board_post(&state, "/expedition/turn/close", Some(&secret1), json!({ "bearer": b1_tok, "buddyId": b1_id })).await;
+        assert_eq!(c1, StatusCode::OK);
+
+        // Pausing the board revokes secret1 while keeping #expedition-pause1234567 unarchived.
+        let (bp, bp_body) = board_post(&state, "/expedition/board/pause", Some(&secret1), json!({})).await;
+        assert_eq!(bp, StatusCode::OK, "{bp_body}");
+        assert_eq!(bp_body["channelId"], ch_id.as_str());
+        assert_eq!(bp_body["preserved"], true);
+        assert_eq!(
+            board_post(&state, "/expedition/turn/open", Some(&secret1), json!({ "stepKey": "stale" })).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let ch_paused = state
+            .buddies_read({
+                let id = ch_id.clone();
+                move |s| s.read_channel(&Actor::Owner, &id)
+            })
+            .await
+            .unwrap();
+        assert!(ch_paused.archived_at.is_none(), "paused expedition must keep its board channel open");
+
+        // Resumed host issues a fresh board secret and reattaches to the exact same channel with history intact.
+        let secret2 = state.grants.issue_board("exp_pause1234567".into(), workspace_id.clone());
+        let (s2, w2) = board_post(&state, "/expedition/turn/open", Some(&secret2), json!({ "stepKey": "step-b", "title": "Step B" })).await;
+        assert_eq!(s2, StatusCode::OK, "{w2}");
+        assert_eq!(w2["channelId"], ch_id.as_str(), "resumed worker must reuse the preserved board channel");
+        let b2_id = w2["buddyId"].as_str().unwrap().to_string();
+        let b2_tok = w2["bearer"].as_str().unwrap().to_string();
+
+        let read = call(&state, &b2_tok, "channel_read", json!({ "read": { "channelId": ch_id } })).await;
+        assert!(read["isError"].is_null(), "{read}");
+        assert!(read["content"][0]["text"].as_str().unwrap().contains("before pause checkpoint"));
+
+        let (c2, _) = board_post(&state, "/expedition/turn/close", Some(&secret2), json!({ "bearer": b2_tok, "buddyId": b2_id })).await;
+        assert_eq!(c2, StatusCode::OK);
+        let (bc, _) = board_post(&state, "/expedition/board/close", Some(&secret2), json!({})).await;
+        assert_eq!(bc, StatusCode::OK);
+        let ch_closed = state
+            .buddies_read({
+                let id = ch_id.clone();
+                move |s| s.read_channel(&Actor::Owner, &id)
+            })
+            .await
+            .unwrap();
+        assert!(ch_closed.archived_at.is_some());
     }
 }

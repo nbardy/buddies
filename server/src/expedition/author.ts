@@ -34,6 +34,7 @@ export type WorkflowConfig = {
   doneReview?: { usd: number; minutes: number };
   contextFiles?: string[];
   unkeyedContext?: string[];
+  cleanupWorktrees?: boolean;
   run(): Promise<unknown>;
 };
 
@@ -49,6 +50,7 @@ export type Contract = Required<
     | 'pools'
     | 'contextFiles'
     | 'unkeyedContext'
+    | 'cleanupWorktrees'
   >
 > & {
   base?: string;
@@ -334,6 +336,7 @@ export function normalizeContract(c: WorkflowConfig, defaultRepo: string): Contr
     ...(c.doneReview ? { doneReview: c.doneReview } : {}),
     contextFiles: c.contextFiles ?? [],
     unkeyedContext: c.unkeyedContext ?? [],
+    cleanupWorktrees: c.cleanupWorktrees ?? false,
   };
 }
 

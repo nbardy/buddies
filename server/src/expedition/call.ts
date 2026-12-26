@@ -235,10 +235,73 @@ function baseTree(folder: string, repo: string, base: string): Promise<string> {
   return p;
 }
 
+export const MAX_DIFF_BYTES = 512 * 1024;
+const DIFF_EXCERPT_BYTES = 64 * 1024;
+
+export async function writeGitDiff(
+  repo: string,
+  from: string,
+  to: string,
+  dest: string,
+  maxBytes = MAX_DIFF_BYTES
+): Promise<void> {
+  const r = await exec('git', repo, ['diff', from, to]);
+  const overflow = r.code !== 0 && /maxBuffer/i.test(r.stderr);
+  if (r.code !== 0 && !overflow) {
+    throw new Error(`git diff ${from} ${to}: ${r.stderr.slice(-600)}`);
+  }
+  const totalBytes = Buffer.byteLength(r.stdout, 'utf8');
+  if (!overflow && totalBytes <= maxBytes) {
+    fs.writeFileSync(dest, r.stdout.trim());
+    return;
+  }
+  const stat = await git(repo, ['diff', '--stat', from, to]);
+  const excerptLimit = Math.min(DIFF_EXCERPT_BYTES, maxBytes);
+  const excerptBuf = Buffer.from(r.stdout, 'utf8').subarray(0, excerptLimit);
+  const excerpt = excerptBuf.toString('utf8').replace(/\uFFFD$/, '');
+  const sizeLabel = overflow ? '>16 MiB (maxBuffer)' : `${totalBytes} bytes`;
+  fs.writeFileSync(
+    dest,
+    [
+      `[diff truncated: ${sizeLabel} exceeded ${maxBytes}-byte limit; showing git diff --stat + excerpt]`,
+      '',
+      stat,
+      ...(excerpt
+        ? ['', `--- diff excerpt (first ${excerptBuf.length} bytes) ---`, excerpt]
+        : []),
+    ].join('\n')
+  );
+}
+
+export async function cleanupWorkDir(folder: string, repo: string): Promise<void> {
+  const workDir = path.join(folder, 'work');
+  if (!fs.existsSync(workDir)) return;
+  for (const entry of fs.readdirSync(workDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const own = path.join(workDir, entry.name);
+    const candidates = [path.join(own, entry.name), path.join(own, 'judge')];
+    const readDir = path.join(own, 'r');
+    if (fs.existsSync(readDir)) {
+      for (const r of fs.readdirSync(readDir, { withFileTypes: true })) {
+        if (r.isDirectory()) candidates.push(path.join(readDir, r.name));
+      }
+    }
+    for (const candidate of candidates) {
+      if (fs.existsSync(path.join(candidate, '.git'))) {
+        await exec('git', repo, ['worktree', 'remove', '--force', candidate]);
+      }
+    }
+    fs.rmSync(own, { recursive: true, force: true });
+  }
+  fs.rmSync(workDir, { recursive: true, force: true });
+  await exec('git', repo, ['worktree', 'prune']);
+}
+
 export async function releaseRun(folder: string, repo: string): Promise<void> {
   const baseDir = path.join(folder, 'base');
   bases.delete(baseDir);
   if (fs.existsSync(baseDir)) await exec('git', repo, ['worktree', 'remove', '--force', baseDir]);
+  await cleanupWorkDir(folder, repo);
   await exec('git', repo, ['worktree', 'prune']);
 }
 
@@ -254,6 +317,7 @@ export async function execute(
     contract: Contract;
     signal: AbortSignal;
     beat?: (b: Beat) => void;
+    cleanupWorktrees?: boolean;
   }
 ): Promise<Receipt> {
   const tk = turnKey(at.token, at.attempt ?? 1),
@@ -262,6 +326,8 @@ export async function execute(
   const tree = path.join(own, tk),
     temp = path.join(own, 'tmp'),
     branch = `expedition/${tk}`;
+  const cleanupWorktrees = Boolean(at.cleanupWorktrees || at.contract.cleanupWorktrees);
+  let postCommitReady = false;
   const base = c.inputs.on?.ref.commit ?? at.base,
     ref: ExpeditionRef = { id: at.token, base, commit: base };
   const readTrees: string[] = [],
@@ -408,10 +474,7 @@ export async function execute(
       pinned = !c.checkout && c.inputs.on?.ref.commit;
       if (pinned) {
         await checkout(false);
-        fs.writeFileSync(
-          path.join(own, 'changes.diff'),
-          await git(at.repo, ['diff', at.base, base])
-        );
+        await writeGitDiff(at.repo, at.base, base, path.join(own, 'changes.diff'));
       }
       const roots: string[] = [];
       for (const p of c.reads) {
@@ -444,7 +507,7 @@ export async function execute(
             readTrees.push(dir);
           }
           const diff = path.join(rdir, `${cm.slice(0, 12)}.diff`);
-          fs.writeFileSync(diff, await git(at.repo, ['diff', at.base, cm]));
+          await writeGitDiff(at.repo, at.base, cm, diff);
           roots.push(dir);
           readLines.push(`READS: commit ${cm} at ${dir}; diff ${diff}`);
         }
@@ -484,7 +547,10 @@ export async function execute(
       result: { t: 'errored', why },
     });
     try {
-      if (c.checkout) ref.commit = await git(tree, ['rev-parse', 'HEAD']);
+      if (c.checkout) {
+        ref.commit = await git(tree, ['rev-parse', 'HEAD']);
+        postCommitReady = true;
+      }
       if (r.result.t !== 'passed') return { ...r, commit: ref.commit };
       if (typeof r.result.out === 'object' && r.result.out && 'files' in r.result.out) {
         for (const f of (r.result.out as { files: string[] }).files) {
@@ -514,7 +580,7 @@ export async function execute(
           if (chk.code !== 0) why = chk.tail;
         } else {
           const diff = path.join(own, 'changes.diff');
-          fs.writeFileSync(diff, await git(at.repo, ['diff', base, ref.commit!]));
+          await writeGitDiff(at.repo, base, ref.commit!, diff);
           const max = at.contract.doneReview ?? defaultCap(at.contract);
           const rubric =
             typeof judge.review === 'string'
@@ -555,7 +621,7 @@ export async function execute(
     at.signal.removeEventListener('abort', cancel);
     for (const d of readTrees)
       if (fs.existsSync(d)) await exec('git', at.repo, ['worktree', 'remove', '--force', d]);
-    if (c.t === 'agent' && c.checkout)
+    if (c.t === 'agent' && c.checkout) {
       await exec('git', at.repo, [
         'cambium',
         'remove',
@@ -565,8 +631,36 @@ export async function execute(
         `refs/expedition-salvage/${tk}`,
         tk,
       ]);
-    else if (fs.existsSync(tree))
+      if (cleanupWorktrees && fs.existsSync(tree)) {
+        // Post-commit cleanup: once the step's commit is durably anchored in the repo's git
+        // objects (or the tree has zero tracked modifications), force-reclaim the worktree even
+        // if cambium refused on untracked/ignored build artifacts or git worktree add was used.
+        const commitAnchored =
+          postCommitReady &&
+          Boolean(ref.commit) &&
+          (await exec('git', at.repo, ['cat-file', '-e', `${ref.commit}^{commit}`])).code === 0;
+        const cleanTracked =
+          !commitAnchored &&
+          (
+            await exec('git', tree, ['status', '--porcelain', '--untracked-files=no'])
+          ).stdout.trim() === '';
+        if (commitAnchored || cleanTracked) {
+          await exec('git', at.repo, ['cambium', 'remove', '-force', '-json', tk]);
+          if (fs.existsSync(tree)) {
+            await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
+          }
+          if (fs.existsSync(tree)) {
+            fs.rmSync(tree, { recursive: true, force: true });
+            await exec('git', at.repo, ['worktree', 'prune']);
+          }
+        }
+      }
+    } else if (fs.existsSync(tree)) {
       await exec('git', at.repo, ['worktree', 'remove', '--force', tree]);
+    }
     fs.rmSync(temp, { recursive: true, force: true });
+    if (cleanupWorktrees && !fs.existsSync(tree)) {
+      fs.rmSync(own, { recursive: true, force: true });
+    }
   }
 }

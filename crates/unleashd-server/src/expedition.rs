@@ -36,6 +36,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/expeditions", get(list))
         .route("/api/expeditions/{id}", get(one))
         .route("/api/expeditions/{id}/answer", post(answer))
+        .route("/api/expeditions/{id}/pause", post(pause))
+        .route("/api/expeditions/{id}/resume", post(resume))
         .route("/api/expeditions/{id}/approve", post(approve))
         .route("/api/expeditions/{id}/decline", post(decline))
 }
@@ -385,6 +387,37 @@ async fn answer(State(s): State<AppState>, Route(id): Route<String>, body: Bytes
     Ok(Json(host(&s, &id, ws, &["answer", "--", &id, key, &value]).await?))
 }
 
+/// Non-terminal pause: stops active turns and exits the host cleanly while preserving DAG state,
+/// pending questions, and the `#expedition-<id>` message board for a later `resume`.
+async fn pause(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let body: Value =
+        if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))? };
+    let why = body["why"].as_str().unwrap_or("paused by owner");
+    let view = row(&s, &id).await?;
+    if !view["proposal"].is_null() {
+        return Err(ApiError::conflict("not_started", "cannot pause a proposal before approval"));
+    }
+    execution_allowed(&s)?;
+    match call(&["pause", &id, "--why", why]).await? {
+        Ok(view) => Ok(Json(view)),
+        Err(msg) => Err(ApiError::conflict("pause_failed", msg)),
+    }
+}
+
+/// Resume a paused (or held) expedition, reusing its cached DAG state and preserved `#expedition-<id>` board.
+async fn resume(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let body: Value =
+        if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))? };
+    let why = body["why"].as_str().unwrap_or("resumed by owner");
+    let view = row(&s, &id).await?;
+    if !view["proposal"].is_null() {
+        return Err(ApiError::conflict("not_started", "cannot resume a proposal before approval"));
+    }
+    execution_allowed(&s)?;
+    let ws = view["workspaceId"].as_str();
+    Ok(Json(host(&s, &id, ws, &["resume", &id, "--why", why]).await?))
+}
+
 // ---- proposals ---------------------------------------------------------------------------------
 
 /// Approve and decline are one-at-a-time: a double click or a retry waits here, then finds the
@@ -638,6 +671,11 @@ mod tests {
         assert_eq!(row["steps"][1]["conversationId"], "sess-1");
         assert!(row["steps"][0].get("sid").is_none() && row["steps"][0].get("beat").is_none());
         assert_eq!(row["questions"][0]["kind"], "confirm");
+        let mut paused = state("r1", "/repo");
+        paused["status"] = json!("paused");
+        let paused_row = run_row(&paused).unwrap();
+        assert_eq!(paused_row["status"], "paused");
+        assert_eq!(paused_row["questions"][0]["kind"], "confirm", "a paused run preserves open questions");
         let mut stopped = state("r1", "/repo");
         stopped["status"] = json!("stopped");
         assert_eq!(run_row(&stopped).unwrap()["questions"], json!([]), "a stopped run waits on nobody");
@@ -858,10 +896,15 @@ mod tests {
         assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("plan_changed")), "an edited plan file: {body}");
         std::fs::write(&file, original).unwrap();
         // The manager's own actions are for runs: none of them may start or touch a proposal.
-        for act in ["continue", "rewrite", "stop"] {
+        for act in ["continue", "pause", "resume", "rewrite", "stop"] {
             let reply = tool(&state, &grant.token, json!({ "do": act, "id": id, "why": "go" })).await;
             assert!(reply["issues"][0].as_str().unwrap().starts_with("Not started"), "{act}: {reply}");
             assert!(!home.join(&id).join("state.json").exists(), "{act} started the proposal");
+        }
+        // Owner REST pause/resume routes also refuse unapproved proposals.
+        for route in ["pause", "resume"] {
+            let (status, body) = post(&state, &format!("/api/expeditions/{id}/{route}"), json!({ "why": "early" })).await;
+            assert_eq!((status.as_u16(), body["code"].as_str()), (409, Some("not_started")), "{route}: {body}");
         }
         let (first, second) = tokio::join!(post(&state, &uri, json!({ "hash": hash })), post(&state, &uri, json!({ "hash": hash })));
         assert_eq!((first.0.as_u16(), second.0.as_u16()), (200, 200), "{} {}", first.1, second.1);

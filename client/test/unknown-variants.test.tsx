@@ -41,10 +41,16 @@ const row = (id: string, status: string) => ({
 });
 
 test('an expedition status from a newer server keeps the list and reads as unknown', () => {
-  const rows = ExpeditionRow.array().parse([row('a', 'running'), row('b', 'paused_v9')]);
-  assert.deepEqual(rows.map(expeditionState), ['running', 'unknown']);
-  assert.equal(isSettled(rows[1]), false, 'it is still polled');
-  assert.match(EXPEDITION_STATE[expeditionState(rows[1])], /Reload/);
+  const rows = ExpeditionRow.array().parse([
+    row('a', 'running'),
+    row('p', 'paused'),
+    row('b', 'paused_v9'),
+  ]);
+  assert.deepEqual(rows.map(expeditionState), ['running', 'paused', 'unknown']);
+  assert.equal(isSettled(rows[1]), false, 'a paused run is non-terminal and stays polled');
+  assert.equal(EXPEDITION_STATE[expeditionState(rows[1])], 'Paused');
+  assert.equal(isSettled(rows[2]), false, 'it is still polled');
+  assert.match(EXPEDITION_STATE[expeditionState(rows[2])], /Reload/);
 });
 
 const message = (parts: unknown[]) => ({
