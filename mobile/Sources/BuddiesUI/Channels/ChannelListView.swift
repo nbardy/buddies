@@ -4,10 +4,44 @@ import BuddiesWire
 import SwiftUI
 
 /// Desktop-unified Channels rail (`ChannelBrowser.css` / `channels@phone.png`):
-/// deep `--pane-base` canvas, clean Slack-like rows without heavy grouped-list boxes,
+/// deep `--pane-base` canvas, clean full-bleed rows with rounded inset highlights,
 /// glowing Workspace emblem switcher, bold-bright unread vs muted-read channels,
-/// and glowing bioluminescent Buddy sigils.
+/// and glowing bioluminescent Buddy sigils with quick actions.
 public struct ChannelListView: View {
+    private enum BuddyWebTab: String, Identifiable {
+        case memory
+        case schedules
+
+        var id: String { rawValue }
+
+        var titleSuffix: String {
+            switch self {
+            case .memory: "Memory"
+            case .schedules: "Schedules"
+            }
+        }
+
+        func path(for buddyId: String) -> String {
+            let encoded = buddyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? buddyId
+            switch self {
+            case .memory: return "/buddies/\(encoded)/memory"
+            case .schedules: return "/buddies/\(encoded)/schedules"
+            }
+        }
+    }
+
+    private struct BuddyWebSheet: Identifiable {
+        let id = UUID()
+        let buddyName: String
+        let tab: BuddyWebTab
+        let url: URL
+    }
+
+    private enum CreateField: Hashable {
+        case name
+        case purpose
+    }
+
     @Environment(\.buddiesTheme) private var theme
 
     private let connection: AppConnectionStore
@@ -22,6 +56,8 @@ public struct ChannelListView: View {
     @State private var newChannelPurpose = ""
     @State private var createError: String?
     @State private var isCreatingChannel = false
+    @State private var activeWebSheet: BuddyWebSheet?
+    @FocusState private var focusedCreateField: CreateField?
 
     public init(
         connection: AppConnectionStore,
@@ -96,6 +132,14 @@ public struct ChannelListView: View {
         return map
     }
 
+    private var rowHoverColor: Color {
+        theme.rawTextBright.withAlpha(0.05).color
+    }
+
+    private var rowPressColor: Color {
+        theme.rawTextBright.withAlpha(0.09).color
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             ConnectionBannerView(state: connection.connectionState) {
@@ -126,17 +170,11 @@ public struct ChannelListView: View {
             ToolbarItem(placement: .topBarLeading) {
                 workspaceSwitcherMenu
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                createChannelButton
-            }
         }
         #else
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 workspaceSwitcherMenu
-            }
-            ToolbarItem(placement: .primaryAction) {
-                createChannelButton
             }
         }
         #endif
@@ -146,9 +184,20 @@ public struct ChannelListView: View {
         .sheet(isPresented: $showCreateChannelSheet) {
             createChannelSheet
         }
+        .sheet(item: $activeWebSheet) { item in
+            WebFallbackSheet(
+                title: "\(item.buddyName) · \(item.tab.titleSuffix)",
+                url: item.url,
+                authToken: connection.activeProfile?.token,
+                sessionCookie: connection.activeProfile?.cookieHeader
+            )
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
+        }
     }
 
-    // MARK: - Desktop-Unified Rail Content (No heavy grouped boxes)
+    // MARK: - Desktop-Unified Rail Content
 
     private var railScrollContent: some View {
         ScrollView {
@@ -165,8 +214,8 @@ public struct ChannelListView: View {
 
                 // Threads shortcut row (matches desktop rail top items)
                 threadsRow
-                    .padding(.top, 10)
-                    .padding(.bottom, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 10)
 
                 // CHANNELS section
                 railSectionHeader("CHANNELS", showsAdd: true)
@@ -194,7 +243,7 @@ public struct ChannelListView: View {
 
                 // BUDDIES section
                 railSectionHeader("BUDDIES", showsAdd: false)
-                    .padding(.top, 22)
+                    .padding(.top, 18)
 
                 if isLoading && activeBuddies.isEmpty {
                     VStack(spacing: 6) {
@@ -225,10 +274,10 @@ public struct ChannelListView: View {
     }
 
     private func railSectionHeader(_ title: String, showsAdd: Bool) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(title)
                 .font(BuddiesTheme.sectionLabelFont)
-                .tracking(0.9)
+                .tracking(0.85)
                 .foregroundStyle(theme.textMuted)
 
             Spacer()
@@ -240,16 +289,17 @@ public struct ChannelListView: View {
                     Image(systemName: "plus")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RailIconButtonStyle(highlight: rowPressColor, hoverHighlight: rowHoverColor))
                 .disabled(activeWorkspaceId == nil)
                 .accessibilityLabel("New channel")
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 6)
+        .frame(minHeight: showsAdd ? 44 : 32)
+        .padding(.leading, 18)
+        .padding(.trailing, showsAdd ? 4 : 18)
     }
 
     private var threadsRow: some View {
@@ -273,17 +323,19 @@ public struct ChannelListView: View {
                     Text("\(totalUnreadThreads)")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .frame(minWidth: 20)
                         .background(theme.danger, in: Capsule())
                         .monospacedDigit()
                 }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
+            .frame(minHeight: 42)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
+        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
     }
 
     private func channelRow(_ channel: Channel) -> some View {
@@ -296,13 +348,13 @@ public struct ChannelListView: View {
         } label: {
             HStack(spacing: 12) {
                 Text("#")
-                    .font(.system(size: 16, weight: .medium, design: .monospaced))
-                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted)
+                    .font(.system(size: 16, weight: hasUnread ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted.opacity(0.8))
                     .frame(width: 24)
 
                 Text(info.name)
                     .font(.system(size: 16, weight: hasUnread ? .bold : .regular))
-                    .foregroundStyle(hasUnread ? theme.textBright : theme.textSecondary)
+                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -316,9 +368,10 @@ public struct ChannelListView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
+            .frame(minHeight: 40)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
+        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
     }
 
     private func buddyRow(_ buddy: Buddy) -> some View {
@@ -353,23 +406,48 @@ public struct ChannelListView: View {
                         .foregroundStyle(theme.danger)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
+                        .frame(minWidth: 20)
                         .background(theme.dangerSoft, in: Capsule())
                         .monospacedDigit()
+                        .accessibilityLabel("\(counts.blocked) blocked tasks")
                 } else if let counts, counts.open > 0 {
                     Text("\(counts.open)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(theme.textMuted)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
+                        .frame(minWidth: 20)
                         .background(theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
                         .monospacedDigit()
+                        .accessibilityLabel("\(counts.open) open tasks")
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
+        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
+        .contextMenu {
+            Button {
+                Haptics.selection()
+                onOpenBuddyDM(buddy)
+            } label: {
+                Label("Open DM", systemImage: "bubble.left")
+            }
+
+            Button {
+                openWebSheet(for: buddy, tab: .memory)
+            } label: {
+                Label("Memory", systemImage: "brain")
+            }
+
+            Button {
+                openWebSheet(for: buddy, tab: .schedules)
+            } label: {
+                Label("Schedules", systemImage: "calendar.badge.clock")
+            }
+        }
     }
 
     // MARK: - Toolbar Controls
@@ -409,52 +487,94 @@ public struct ChannelListView: View {
         .accessibilityLabel("Switch workspace")
     }
 
-    private var createChannelButton: some View {
-        Button {
-            prepareAndOpenCreateSheet()
-        } label: {
-            Image(systemName: "plus")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(theme.textSecondary)
-        }
-        .disabled(activeWorkspaceId == nil)
-        .accessibilityLabel("Create channel")
-    }
-
     // MARK: - Create Channel Sheet
 
     private var createChannelSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Channel Details") {
-                    TextField("Channel name (e.g. launch)", text: $newChannelName)
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .autocorrectionDisabled()
-                        .listRowBackground(theme.elevSurface1)
+        let nameShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let purposeShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
-                    TextField("Purpose (optional)", text: $newChannelPurpose, axis: .vertical)
-                        .lineLimit(2...4)
-                        .listRowBackground(theme.elevSurface1)
-                }
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("CHANNEL NAME")
+                            .font(BuddiesTheme.sectionLabelFont)
+                            .tracking(0.8)
+                            .foregroundStyle(theme.textMuted)
 
-                if let createError {
-                    Section {
-                        InlineErrorCard(message: createError)
-                            .listRowBackground(Color.clear)
+                        HStack(spacing: 8) {
+                            Text("#")
+                                .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(focusedCreateField == .name ? theme.primary : theme.textMuted)
+
+                            TextField("launch", text: $newChannelName)
+                                .font(.system(size: 16))
+                                .foregroundStyle(theme.textPrimary)
+                                .textFieldStyle(.plain)
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                                .focused($focusedCreateField, equals: .name)
+                                .submitLabel(.next)
+                                .onSubmit {
+                                    focusedCreateField = .purpose
+                                }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(theme.paneBase, in: nameShape)
+                        .overlay {
+                            nameShape.strokeBorder(
+                                focusedCreateField == .name ? theme.primary.opacity(0.65) : theme.borderSubtle,
+                                lineWidth: 1
+                            )
+                        }
                     }
-                }
 
-                Section {
-                    Text("Channels live inside \(activeWorkspace?.name ?? "this workspace") and are visible to its Buddies.")
-                        .font(.caption)
-                        .foregroundStyle(theme.textSecondary)
-                        .listRowBackground(Color.clear)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("PURPOSE (OPTIONAL)")
+                            .font(BuddiesTheme.sectionLabelFont)
+                            .tracking(0.8)
+                            .foregroundStyle(theme.textMuted)
+
+                        TextField("What is this channel about?", text: $newChannelPurpose, axis: .vertical)
+                            .font(.system(size: 15))
+                            .foregroundStyle(theme.textPrimary)
+                            .textFieldStyle(.plain)
+                            .lineLimit(3...5)
+                            .focused($focusedCreateField, equals: .purpose)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: 84, alignment: .topLeading)
+                            .background(theme.paneBase, in: purposeShape)
+                            .overlay {
+                                purposeShape.strokeBorder(
+                                    focusedCreateField == .purpose ? theme.primary.opacity(0.65) : theme.borderSubtle,
+                                    lineWidth: 1
+                                )
+                            }
+                    }
+
+                    if let createError {
+                        InlineErrorCard(message: createError)
+                    }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "number")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.textMuted)
+                            .padding(.top, 2)
+
+                        Text("Channels live inside \(activeWorkspace?.name ?? "this workspace") and are visible to its Buddies.")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 2)
                 }
+                .padding(20)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
             .buddiesPane(.raised)
             .navigationTitle("New Channel")
             #if os(iOS)
@@ -465,13 +585,17 @@ public struct ChannelListView: View {
                     Button("Cancel") {
                         showCreateChannelSheet = false
                     }
+                    .foregroundStyle(theme.textSecondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     createSubmitButton
                 }
             }
+            .onAppear {
+                focusedCreateField = .name
+            }
             #if os(macOS)
-            .frame(minWidth: 380, minHeight: 280)
+            .frame(minWidth: 400, minHeight: 320)
             #endif
         }
         .environment(\.buddiesTheme, theme)
@@ -501,6 +625,14 @@ public struct ChannelListView: View {
     }
 
     // MARK: - Actions
+
+    private func openWebSheet(for buddy: Buddy, tab: BuddyWebTab) {
+        guard let url = connection.authenticatedWebURL(forPath: tab.path(for: buddy.id)) else {
+            connection.channelsStore.lastError = "Could not build web URL for \(buddy.name)."
+            return
+        }
+        activeWebSheet = BuddyWebSheet(buddyName: buddy.name, tab: tab, url: url)
+    }
 
     private func prepareAndOpenCreateSheet() {
         Haptics.impact(.light)
@@ -563,12 +695,83 @@ public struct ChannelListView: View {
     }
 }
 
+// MARK: - Rail Button Styles
+
 private struct RailRowButtonStyle: ButtonStyle {
-    let highlight: Color
+    let pressHighlight: Color
+    let hoverHighlight: Color
 
     func makeBody(configuration: Configuration) -> some View {
+        RailRowHighlightContainer(
+            configuration: configuration,
+            pressHighlight: pressHighlight,
+            hoverHighlight: hoverHighlight
+        )
+    }
+}
+
+private struct RailRowHighlightContainer: View {
+    let configuration: ButtonStyleConfiguration
+    let pressHighlight: Color
+    let hoverHighlight: Color
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let fill: Color = configuration.isPressed
+            ? pressHighlight
+            : (isHovered ? hoverHighlight : .clear)
+
         configuration.label
-            .background(configuration.isPressed ? highlight : Color.clear)
+            .background {
+                shape
+                    .fill(fill)
+                    .padding(.horizontal, 8)
+            }
+            .onHover { hovering in
+                isHovered = hovering
+            }
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private struct RailIconButtonStyle: ButtonStyle {
+    let highlight: Color
+    let hoverHighlight: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        RailIconHighlightContainer(
+            configuration: configuration,
+            highlight: highlight,
+            hoverHighlight: hoverHighlight
+        )
+    }
+}
+
+private struct RailIconHighlightContainer: View {
+    let configuration: ButtonStyleConfiguration
+    let highlight: Color
+    let hoverHighlight: Color
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let fill: Color = configuration.isPressed
+            ? highlight
+            : (isHovered ? hoverHighlight : .clear)
+
+        configuration.label
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(fill)
+                    .frame(width: 28, height: 28)
+            }
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }

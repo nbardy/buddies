@@ -44,7 +44,8 @@ public struct ExpandingTextView: View {
             minHeight: minHeight,
             maxHeight: maxHeight,
             textColor: UIColor(theme.textPrimary),
-            placeholderColor: UIColor(theme.textMuted),
+            // Desktop ChannelComposer.css uses 62% primary ink for legible placeholders on elevated surfaces.
+            placeholderColor: UIColor(theme.textPrimary.opacity(0.62)),
             tintColor: UIColor(theme.primary),
             isFocused: $isFocused,
             onSubmit: onSubmit
@@ -53,8 +54,9 @@ public struct ExpandingTextView: View {
         ZStack(alignment: .topLeading) {
             if text.isEmpty {
                 Text(placeholder)
-                    .font(.body)
-                    .foregroundStyle(theme.textMuted)
+                    .font(.system(size: 15.5, weight: .regular))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(theme.textPrimary.opacity(0.62))
                     .padding(.top, 8)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -64,6 +66,7 @@ public struct ExpandingTextView: View {
                 minHeight: minHeight,
                 maxHeight: maxHeight,
                 textColor: NSColor(theme.textPrimary),
+                tintColor: NSColor(theme.primary),
                 isFocused: $isFocused,
                 onSubmit: onSubmit
             )
@@ -206,7 +209,7 @@ private struct iOSExpandingTextView: UIViewRepresentable {
             let oldText = uiView.text ?? ""
             let oldSelection = uiView.selectedRange
             context.coordinator.isApplyingExternalUpdate = true
-            uiView.text = text
+            uiView.setExternalText(text)
             let newSelection = CaretPreservation.adjustedSelection(
                 oldText: oldText,
                 newText: text,
@@ -322,6 +325,18 @@ final class AutoSizingUITextView: UITextView {
 
     private let placeholderLabel = UILabel()
     private var lastReportedWidth: CGFloat = 0
+    private var appliedTextColor: UIColor?
+    private var appliedPlaceholderColor: UIColor?
+    private var appliedTintColor: UIColor?
+    private var composerFont: UIFont = UIFontMetrics(forTextStyle: .body).scaledFont(
+        for: UIFont.systemFont(ofSize: 15.5, weight: .regular)
+    )
+    private lazy var composerParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3.5
+        style.lineBreakMode = .byWordWrapping
+        return style
+    }()
 
     override var keyCommands: [UIKeyCommand]? {
         var commands = super.keyCommands ?? []
@@ -348,10 +363,11 @@ final class AutoSizingUITextView: UITextView {
         self.maxHeight = maxHeight
 
         backgroundColor = .clear
-        font = UIFont.preferredFont(forTextStyle: .body)
+        font = composerFont
         adjustsFontForContentSizeCategory = true
         textColor = .label
         tintColor = .tintColor
+        typingAttributes = currentTypingAttributes(textColor: .label)
 
         textContainerInset = UIEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
         textContainer.lineFragmentPadding = 0
@@ -371,10 +387,10 @@ final class AutoSizingUITextView: UITextView {
         returnKeyType = .default
 
         placeholderLabel.text = placeholder
-        placeholderLabel.font = font
+        placeholderLabel.font = composerFont
         placeholderLabel.textColor = .placeholderText
-        placeholderLabel.numberOfLines = 1
-        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.numberOfLines = 0
+        placeholderLabel.lineBreakMode = .byWordWrapping
         placeholderLabel.isUserInteractionEnabled = false
         placeholderLabel.isAccessibilityElement = false
         placeholderLabel.adjustsFontForContentSizeCategory = true
@@ -383,8 +399,8 @@ final class AutoSizingUITextView: UITextView {
 
         NSLayoutConstraint.activate([
             placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: textContainerInset.top),
-            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: textContainerInset.left),
-            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -textContainerInset.right),
+            placeholderLabel.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor, constant: textContainerInset.left),
+            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: frameLayoutGuide.trailingAnchor, constant: -textContainerInset.right),
         ])
     }
 
@@ -394,10 +410,85 @@ final class AutoSizingUITextView: UITextView {
         }
     }
 
+    func setExternalText(_ newText: String) {
+        let color = appliedTextColor ?? textColor ?? .label
+        attributedText = NSAttributedString(
+            string: newText,
+            attributes: currentTypingAttributes(textColor: color)
+        )
+        typingAttributes = currentTypingAttributes(textColor: color)
+    }
+
     func applyThemeColors(text: UIColor, placeholder: UIColor, tint: UIColor) {
-        textColor = text
-        placeholderLabel.textColor = placeholder
-        tintColor = tint
+        if !Self.colorsEqual(appliedTintColor, tint, in: traitCollection) {
+            tintColor = tint
+            appliedTintColor = tint
+        }
+
+        if !Self.colorsEqual(appliedPlaceholderColor, placeholder, in: traitCollection) {
+            placeholderLabel.textColor = placeholder
+            appliedPlaceholderColor = placeholder
+        }
+
+        guard !Self.colorsEqual(appliedTextColor, text, in: traitCollection) else {
+            return
+        }
+
+        // Never mutate textStorage attributes during active IME composition;
+        // leave appliedTextColor unset so the next updateUIView retries once committed.
+        guard markedTextRange == nil else { return }
+
+        let savedSelection = selectedRange
+        let savedOffset = contentOffset
+        typingAttributes = currentTypingAttributes(textColor: text)
+
+        if textStorage.length > 0 {
+            textStorage.beginEditing()
+            textStorage.addAttributes(
+                [
+                    .foregroundColor: text,
+                    .font: font ?? composerFont,
+                    .paragraphStyle: composerParagraphStyle,
+                ],
+                range: NSRange(location: 0, length: textStorage.length)
+            )
+            textStorage.endEditing()
+        } else {
+            textColor = text
+        }
+
+        if selectedRange != savedSelection {
+            let maxLen = textStorage.length
+            let safeLoc = max(0, min(savedSelection.location, maxLen))
+            let safeLen = max(0, min(savedSelection.length, maxLen - safeLoc))
+            selectedRange = NSRange(location: safeLoc, length: safeLen)
+        }
+        if contentOffset != savedOffset {
+            setContentOffset(savedOffset, animated: false)
+        }
+        appliedTextColor = text
+    }
+
+    private func currentTypingAttributes(textColor: UIColor) -> [NSAttributedString.Key: Any] {
+        [
+            .font: font ?? composerFont,
+            .foregroundColor: textColor,
+            .paragraphStyle: composerParagraphStyle,
+        ]
+    }
+
+    private static func colorsEqual(_ lhs: UIColor?, _ rhs: UIColor?, in traits: UITraitCollection) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        let c1 = lhs.resolvedColor(with: traits)
+        let c2 = rhs.resolvedColor(with: traits)
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        guard c1.getRed(&r1, green: &g1, blue: &b1, alpha: &a1),
+              c2.getRed(&r2, green: &g2, blue: &b2, alpha: &a2) else {
+            return c1 == c2
+        }
+        let eps: CGFloat = 0.002
+        return abs(r1 - r2) < eps && abs(g1 - g2) < eps && abs(b1 - b2) < eps && abs(a1 - a2) < eps
     }
 
     func updatePlaceholderVisibility() {
@@ -458,6 +549,7 @@ private struct macOSExpandingTextView: NSViewRepresentable {
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let textColor: NSColor
+    let tintColor: NSColor
     @Binding var isFocused: Bool
     let onSubmit: (() -> Void)?
 
@@ -477,9 +569,8 @@ private struct macOSExpandingTextView: NSViewRepresentable {
         let textView = ComposerNSTextView()
         textView.delegate = context.coordinator
         textView.configure()
-        textView.textColor = textColor
-        textView.insertionPointColor = textColor
-        textView.string = text
+        textView.applyThemeColors(text: textColor, tint: tintColor)
+        textView.setExternalText(text)
         textView.onReturnSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.handleReturnSubmit() ?? false
         }
@@ -491,14 +582,13 @@ private struct macOSExpandingTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? ComposerNSTextView else { return }
-        textView.textColor = textColor
-        textView.insertionPointColor = textColor
+        textView.applyThemeColors(text: textColor, tint: tintColor)
 
         if !textView.hasMarkedText() && textView.string != text {
             let oldText = textView.string
             let oldSelection = textView.selectedRange()
             context.coordinator.isApplyingExternalUpdate = true
-            textView.string = text
+            textView.setExternalText(text)
             let newSelection = CaretPreservation.adjustedSelection(
                 oldText: oldText,
                 newText: text,
@@ -610,6 +700,16 @@ private struct macOSExpandingTextView: NSViewRepresentable {
 final class ComposerNSTextView: NSTextView {
     var onReturnSubmit: (() -> Bool)?
 
+    private var appliedTextColor: NSColor?
+    private var appliedTintColor: NSColor?
+    private let composerFont = NSFont.systemFont(ofSize: 15.5, weight: .regular)
+    private lazy var composerParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3.5
+        style.lineBreakMode = .byWordWrapping
+        return style
+    }()
+
     func configure() {
         drawsBackground = false
         isRichText = false
@@ -625,14 +725,75 @@ final class ComposerNSTextView: NSTextView {
         isHorizontallyResizable = false
         autoresizingMask = [.width]
 
-        font = NSFont.preferredFont(forTextStyle: .body)
+        font = composerFont
         textColor = .labelColor
-        insertionPointColor = .labelColor
+        insertionPointColor = .controlAccentColor
+        defaultParagraphStyle = composerParagraphStyle
+        typingAttributes = currentTypingAttributes(textColor: .labelColor)
 
         textContainerInset = NSSize(width: 0, height: 8)
         textContainer?.lineFragmentPadding = 0
         textContainer?.widthTracksTextView = true
         textContainer?.containerSize = NSSize(width: 280, height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    func setExternalText(_ newText: String) {
+        let color = appliedTextColor ?? textColor ?? .labelColor
+        string = newText
+        if let textStorage, textStorage.length > 0 {
+            textStorage.addAttributes(
+                currentTypingAttributes(textColor: color),
+                range: NSRange(location: 0, length: textStorage.length)
+            )
+        }
+        typingAttributes = currentTypingAttributes(textColor: color)
+    }
+
+    func applyThemeColors(text: NSColor, tint: NSColor) {
+        if !Self.colorsEqual(appliedTintColor, tint) {
+            insertionPointColor = tint
+            appliedTintColor = tint
+        }
+
+        guard !Self.colorsEqual(appliedTextColor, text), !hasMarkedText() else { return }
+
+        let savedSelection = selectedRange()
+        typingAttributes = currentTypingAttributes(textColor: text)
+        if let textStorage, textStorage.length > 0 {
+            textStorage.beginEditing()
+            textStorage.addAttributes(
+                currentTypingAttributes(textColor: text),
+                range: NSRange(location: 0, length: textStorage.length)
+            )
+            textStorage.endEditing()
+        } else {
+            textColor = text
+        }
+        if selectedRange() != savedSelection {
+            setSelectedRange(savedSelection)
+        }
+        appliedTextColor = text
+    }
+
+    private func currentTypingAttributes(textColor: NSColor) -> [NSAttributedString.Key: Any] {
+        [
+            .font: font ?? composerFont,
+            .foregroundColor: textColor,
+            .paragraphStyle: composerParagraphStyle,
+        ]
+    }
+
+    private static func colorsEqual(_ lhs: NSColor?, _ rhs: NSColor?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        guard let c1 = lhs.usingColorSpace(.sRGB),
+              let c2 = rhs.usingColorSpace(.sRGB) else {
+            return lhs == rhs
+        }
+        let eps: CGFloat = 0.002
+        return abs(c1.redComponent - c2.redComponent) < eps
+            && abs(c1.greenComponent - c2.greenComponent) < eps
+            && abs(c1.blueComponent - c2.blueComponent) < eps
+            && abs(c1.alphaComponent - c2.alphaComponent) < eps
     }
 
     func measuredContentHeight(forWidth width: CGFloat) -> CGFloat {

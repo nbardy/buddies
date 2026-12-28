@@ -90,6 +90,9 @@ public struct SettingsView: View {
                     showServerSwitcher = false
                 }
             }
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
         }
         .sheet(isPresented: $showVoicePicker) {
             VoicePickerSheet(
@@ -97,9 +100,15 @@ public struct SettingsView: View {
                 voice: voice,
                 hapticsEnabled: preferences.hapticsEnabled
             )
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
         }
         .sheet(isPresented: $showDictationTest) {
             DictationTestSheet(voice: voice)
+                .environment(\.buddiesTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.primary)
         }
         .sheet(item: $activeWebSheet) { destination in
             if let url = resolvedWebURL(for: destination.path) {
@@ -109,6 +118,9 @@ public struct SettingsView: View {
                     authToken: connection.activeProfile?.token,
                     sessionCookie: connection.activeProfile?.cookieHeader
                 )
+                .environment(\.buddiesTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.primary)
             }
         }
         .confirmationDialog(
@@ -175,7 +187,7 @@ public struct SettingsView: View {
             if let lastError = connection.lastError, !lastError.isEmpty {
                 Label(lastError, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.danger)
             }
 
             if connection.activeProfile != nil {
@@ -209,17 +221,17 @@ public struct SettingsView: View {
     private func connectionStatusPill(_ state: WebSocketConnectionState) -> some View {
         let meta: (label: String, color: Color) = switch state {
         case .connected:
-            ("Connected", .green)
+            ("Connected", theme.success)
         case .connecting:
-            ("Connecting", .orange)
+            ("Connecting", theme.warning)
         case .reconnecting(let attempt):
-            ("Retry \(attempt)", .orange)
+            ("Retry \(attempt)", theme.warning)
         case .disconnected:
-            ("Offline", .secondary)
+            ("Offline", theme.textMuted)
         case .protocolOutdated(let version):
-            ("Outdated v\(version)", .red)
+            ("Outdated v\(version)", theme.danger)
         case .authFailed:
-            ("Auth Failed", .red)
+            ("Auth Failed", theme.danger)
         }
 
         return HStack(spacing: 5) {
@@ -240,52 +252,157 @@ public struct SettingsView: View {
     private var paletteSection: some View {
         let allPalettes = mergedPalettes
         let activeKey = connection.serverColorPaletteKey ?? preferences.paletteKey
+        let orderedKeys = orderedPaletteKeys(from: allPalettes)
+        let columns = [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+        ]
 
         return Section {
-            ForEach(orderedPaletteKeys(from: allPalettes), id: \.self) { key in
-                if let palette = allPalettes[key] {
-                    let isSelected = key == activeKey
-                    Button {
-                        triggerHaptic()
-                        preferences.paletteKey = key
-                        BuddiesTheme.apply(key: key, palette: palette)
-                        Task {
-                            await connection.setColorPalette(key)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            paletteSwatches(palette)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(palette.name)
-                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(theme.textBright)
-                                if key.hasPrefix("custom_") {
-                                    Text("Custom palette")
-                                        .font(.caption2)
-                                        .foregroundStyle(theme.textMuted)
-                                }
-                            }
-
-                            Spacer()
-
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(theme.primary)
-                            }
-                        }
-                        .contentShape(Rectangle())
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(orderedKeys, id: \.self) { key in
+                    if let palette = allPalettes[key] {
+                        paletteCard(
+                            key: key,
+                            palette: palette,
+                            isSelected: key == activeKey
+                        )
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(theme.elevSurface1)
                 }
             }
+            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            .listRowBackground(Color.clear)
         } header: {
             Text("Color Palette")
         } footer: {
             Text("Synced with your desktop Unleashd settings (/api/settings).")
         }
+    }
+
+    private func paletteCard(key: String, palette: Palette16, isSelected: Bool) -> some View {
+        let bgCanvas = (OKLCHColor(hexString: palette.bgCanvas) ?? OKLCHColor(hex: 0x282A36)).color
+        let bgSurface = (OKLCHColor(hexString: palette.bgSurface) ?? OKLCHColor(hex: 0x44475A)).color
+        let textBright = (OKLCHColor(hexString: palette.textBright) ?? .white).color
+        let textSubtle = (OKLCHColor(hexString: palette.textSubtle) ?? OKLCHColor(hex: 0xBFBFBF)).color
+        let accentDots: [Color] = [
+            (OKLCHColor(hexString: palette.primary) ?? OKLCHColor(hex: 0xBD93F9)).color,
+            (OKLCHColor(hexString: palette.user) ?? OKLCHColor(hex: 0x8BE9FD)).color,
+            (OKLCHColor(hexString: palette.ai) ?? OKLCHColor(hex: 0x50FA7B)).color,
+            (OKLCHColor(hexString: palette.success) ?? OKLCHColor(hex: 0x50FA7B)).color,
+            (OKLCHColor(hexString: palette.danger) ?? OKLCHColor(hex: 0xFF5555)).color,
+        ]
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return Button {
+            triggerHaptic()
+            withAnimation(.easeInOut(duration: 0.22)) {
+                preferences.paletteKey = key
+                BuddiesTheme.apply(key: key, palette: palette)
+            }
+            Task {
+                await connection.setColorPalette(key)
+            }
+        } label: {
+            VStack(spacing: 0) {
+                // Mini header bar matching desktop ChatPreview surface strip
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(accentDots[0])
+                        .frame(width: 6, height: 6)
+                        .shadow(color: accentDots[0].opacity(0.65), radius: 2.5)
+
+                    Capsule()
+                        .fill(textSubtle.opacity(0.45))
+                        .frame(width: 34, height: 4)
+
+                    Spacer(minLength: 4)
+
+                    if isSelected {
+                        ZStack {
+                            Circle()
+                                .fill(theme.primary)
+                                .frame(width: 16, height: 16)
+                                .shadow(color: theme.primary.opacity(0.55), radius: 4)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(theme.textOnAccent)
+                        }
+                        .transition(.scale.combined(with: .opacity))
+                    } else {
+                        Circle()
+                            .strokeBorder(textSubtle.opacity(0.35), lineWidth: 1)
+                            .frame(width: 16, height: 16)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(bgSurface)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(textBright.opacity(0.08))
+                        .frame(height: 1)
+                }
+
+                // Mini canvas body: bright title + 5 glowing accent dots
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(palette.name)
+                            .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                            .foregroundStyle(textBright)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+
+                        Spacer(minLength: 0)
+
+                        if key.hasPrefix("custom_") {
+                            Text("Custom")
+                                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                .foregroundStyle(textSubtle)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(textBright.opacity(0.1), in: Capsule())
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(Array(accentDots.enumerated()), id: \.offset) { _, dot in
+                            Circle()
+                                .fill(dot)
+                                .frame(width: 10, height: 10)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                                }
+                                .shadow(color: dot.opacity(0.62), radius: 3.5, x: 0, y: 0)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(bgCanvas)
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    isSelected ? theme.primary : theme.borderSubtle,
+                    lineWidth: isSelected ? 2 : 1
+                )
+            }
+            .shadow(
+                color: isSelected
+                    ? theme.primary.opacity(0.38)
+                    : Color.black.opacity(theme.ambientShadowOpacity * 0.6),
+                radius: isSelected ? 9 : 4,
+                x: 0,
+                y: isSelected ? 2 : 1.5
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(palette.name)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private var mergedPalettes: [String: Palette16] {
@@ -304,26 +421,6 @@ public struct SettingsView: View {
         let customKeys = map.keys.filter { !Palette16.builtInOrder.contains($0) }.sorted()
         keys.append(contentsOf: customKeys)
         return keys
-    }
-
-    private func paletteSwatches(_ palette: Palette16) -> some View {
-        let colors: [Color] = [
-            (OKLCHColor(hexString: palette.bgCanvas) ?? .black).color,
-            (OKLCHColor(hexString: palette.bgSurface) ?? .black).color,
-            (OKLCHColor(hexString: palette.primary) ?? .white).color,
-            (OKLCHColor(hexString: palette.user) ?? .white).color,
-            (OKLCHColor(hexString: palette.ai) ?? .white).color,
-        ]
-        return HStack(spacing: 0) {
-            ForEach(Array(colors.enumerated()), id: \.offset) { _, swatch in
-                swatch.frame(width: 11, height: 22)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(theme.borderDefault, lineWidth: 1)
-        }
     }
 
     // MARK: - Section 2: Kokoro-82M CoreML TTS
@@ -547,25 +644,25 @@ public struct SettingsView: View {
         switch status {
         case .ready:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(theme.success)
         case .downloading, .loading:
             ProgressView()
                 .controlSize(.small)
         case .unloaded:
             Image(systemName: "circle.dashed")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.textMuted)
         case .error:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(theme.danger)
         }
     }
 
     private func engineStatusColor(_ status: VoiceEngineStatus) -> Color {
         switch status {
-        case .ready: return .green
-        case .downloading, .loading: return .orange
-        case .unloaded: return .secondary
-        case .error: return .red
+        case .ready: return theme.success
+        case .downloading, .loading: return theme.warning
+        case .unloaded: return theme.textMuted
+        case .error: return theme.danger
         }
     }
 
@@ -649,6 +746,7 @@ private struct VoicePickerSheet: View {
     let voice: VoiceCoordinator
     let hapticsEnabled: Bool
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var searchText: String = ""
 
@@ -680,6 +778,7 @@ private struct VoicePickerSheet: View {
                     Section("Featured Voices") {
                         ForEach(filteredFeatured) { option in
                             voiceRow(option)
+                                .listRowBackground(theme.elevSurface1)
                         }
                     }
                 }
@@ -687,13 +786,17 @@ private struct VoicePickerSheet: View {
                 Section(trimmedQuery.isEmpty ? "All \(KokoroVoiceOption.allVoices.count) Voices" : "Matching Voices") {
                     if filteredAllVoices.isEmpty {
                         ContentUnavailableView.search(text: searchText)
+                            .listRowBackground(theme.elevSurface1)
                     } else {
                         ForEach(filteredAllVoices) { option in
                             voiceRow(option)
+                                .listRowBackground(theme.elevSurface1)
                         }
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .buddiesPane(.base)
             .searchable(text: $searchText, prompt: "Search name, accent, or gender")
             .navigationTitle("Kokoro Voices")
             #if os(iOS)
@@ -716,6 +819,9 @@ private struct VoicePickerSheet: View {
             .frame(minWidth: 420, minHeight: 500)
             #endif
         }
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .tint(theme.primary)
     }
 
     private func voiceRow(_ option: KokoroVoiceOption) -> some View {
@@ -731,16 +837,16 @@ private struct VoicePickerSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(option.displayName)
                             .font(.body.weight(isSelected ? .semibold : .regular))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isSelected ? theme.textBright : theme.textPrimary)
                         Text("\(option.accent) · \(option.gender) · \(option.id)")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     }
                     Spacer()
                     if isSelected {
                         Image(systemName: "checkmark")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(BuddiesTheme.accent)
+                            .foregroundStyle(theme.primary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -757,7 +863,7 @@ private struct VoicePickerSheet: View {
             } label: {
                 Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(BuddiesTheme.accent)
+                    .foregroundStyle(theme.primary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPreviewing ? "Stop preview" : "Preview \(option.displayName)")
@@ -777,6 +883,7 @@ private struct VoicePickerSheet: View {
 private struct DictationTestSheet: View {
     let voice: VoiceCoordinator
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var lastResult: String = ""
 
@@ -795,15 +902,16 @@ private struct DictationTestSheet: View {
                 VStack(spacing: 8) {
                     Image(systemName: isActive ? "waveform.circle.fill" : "mic.circle.fill")
                         .font(.system(size: 56))
-                        .foregroundStyle(isActive ? BuddiesTheme.danger : BuddiesTheme.accent)
+                        .foregroundStyle(isActive ? theme.danger : theme.primary)
                         .symbolEffect(.pulse, isActive: voice.dictationState == .listening)
 
                     Text(statusTitle)
                         .font(.headline)
+                        .foregroundStyle(theme.textBright)
 
                     Text(voice.parakeetVersion.displayName)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                 }
                 .padding(.top, 12)
 
@@ -811,9 +919,9 @@ private struct DictationTestSheet: View {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(Color.secondary.opacity(0.18))
+                            .fill(theme.borderSubtle)
                         Capsule()
-                            .fill(voice.dictationState == .listening ? BuddiesTheme.danger : BuddiesTheme.accent)
+                            .fill(voice.dictationState == .listening ? theme.danger : theme.primary)
                             .frame(width: proxy.size.width * CGFloat(min(max(voice.audioLevel, 0), 1)))
                             .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
                     }
@@ -826,7 +934,7 @@ private struct DictationTestSheet: View {
                         if voice.confirmedTranscript.isEmpty && voice.volatileTranscript.isEmpty && lastResult.isEmpty {
                             Text("Tap Start Dictation and speak to verify on-device Parakeet transcription.")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.textSecondary)
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .padding(.top, 16)
                         } else if !voice.confirmedTranscript.isEmpty || !voice.volatileTranscript.isEmpty {
@@ -836,7 +944,7 @@ private struct DictationTestSheet: View {
                         } else {
                             Text(lastResult)
                                 .font(.body)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(theme.textPrimary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -845,12 +953,16 @@ private struct DictationTestSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(transcriptBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                }
                 .padding(.horizontal, 20)
 
                 if case .error(let message) = voice.dictationState {
                     Label(message, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(theme.danger)
                         .padding(.horizontal, 20)
                 }
 
@@ -871,11 +983,13 @@ private struct DictationTestSheet: View {
                             }
                         } label: {
                             Label("Stop", systemImage: "stop.fill")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(theme.textOnAccent)
                                 .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.danger, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.large)
+                        .buttonStyle(.plain)
                         .disabled(voice.dictationState == .finalizing)
                     } else {
                         if !lastResult.isEmpty {
@@ -893,15 +1007,20 @@ private struct DictationTestSheet: View {
                             }
                         } label: {
                             Label("Start Dictation", systemImage: "mic.fill")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(theme.textOnAccent)
                                 .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 20)
             }
+            .scrollContentBackground(.hidden)
+            .buddiesPane(.raised)
             .navigationTitle("Dictation Test")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -930,13 +1049,16 @@ private struct DictationTestSheet: View {
                 }
             }
         }
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .tint(theme.primary)
     }
 
     private var liveTranscriptText: AttributedString {
         var result = AttributedString()
         if !voice.confirmedTranscript.isEmpty {
             var confirmed = AttributedString(voice.confirmedTranscript)
-            confirmed.foregroundColor = .primary
+            confirmed.foregroundColor = theme.textPrimary
             result.append(confirmed)
         }
         if !voice.confirmedTranscript.isEmpty && !voice.volatileTranscript.isEmpty {
@@ -944,7 +1066,7 @@ private struct DictationTestSheet: View {
         }
         if !voice.volatileTranscript.isEmpty {
             var volatile = AttributedString(voice.volatileTranscript)
-            volatile.foregroundColor = .secondary
+            volatile.foregroundColor = theme.textSecondary
             volatile.inlinePresentationIntent = .emphasized
             result.append(volatile)
         }
@@ -962,6 +1084,6 @@ private struct DictationTestSheet: View {
     }
 
     private var transcriptBackground: Color {
-        BuddiesTheme.surface
+        theme.elevSurface1
     }
 }

@@ -100,13 +100,16 @@ public struct ThreadView: View {
         return threadPostIds.contains(sourceId)
     }
 
-    private var replyCountLabel: String {
+    private var replyCount: Int {
         let statCount = channelsStore.threadStats(for: channelId)[rootPostId]?.replies ?? 0
-        let count = max(replies.count, statCount)
-        switch count {
+        return max(replies.count, statCount)
+    }
+
+    private var replyCountLabel: String {
+        switch replyCount {
         case 0: return "No replies yet"
         case 1: return "1 reply"
-        default: return "\(count) replies"
+        default: return "\(replyCount) replies"
         }
     }
 
@@ -120,6 +123,8 @@ public struct ThreadView: View {
 
                     if let rootPost {
                         postRow(for: rootPost)
+                            .padding(.vertical, 4)
+                            .background(theme.elevSurface1.opacity(theme.isLight ? 0.55 : 0.36))
 
                         replyCountDivider
 
@@ -162,6 +167,8 @@ public struct ThreadView: View {
                         .frame(height: 12)
                         .id(Self.bottomAnchorID)
                 }
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .buddiesPane(.raised)
@@ -298,17 +305,33 @@ public struct ThreadView: View {
     }
 
     private var replyCountDivider: some View {
-        HStack(spacing: BuddiesTheme.Spacing.md) {
-            Text(replyCountLabel)
-                .font(BuddiesTheme.captionFont)
-                .foregroundStyle(BuddiesTheme.textSecondary)
+        HStack(spacing: BuddiesTheme.Spacing.sm) {
+            HStack(spacing: 5) {
+                if replyCount > 0 {
+                    Text("\(replyCount)")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(theme.user)
+                        .monospacedDigit()
+                    Text(replyCount == 1 ? "reply" : "replies")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                } else {
+                    Text(replyCountLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textMuted)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4)
+            .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.pill)
 
             Rectangle()
-                .fill(BuddiesTheme.hairline)
+                .fill(theme.borderSubtle)
                 .frame(height: 1)
         }
         .padding(.horizontal, BuddiesTheme.Spacing.lg)
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
+        .padding(.top, 10)
+        .padding(.bottom, BuddiesTheme.Spacing.sm)
     }
 
     private func loadOlderRepliesButton(proxy: ScrollViewProxy) -> some View {
@@ -334,10 +357,13 @@ public struct ThreadView: View {
                     Text(isLoading ? "Loading…" : "Load older replies")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(BuddiesTheme.accent)
+                .foregroundStyle(theme.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(BuddiesTheme.accentSoft, in: Capsule())
+                .background(theme.primarySoft, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
+                }
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -364,13 +390,14 @@ public struct ThreadView: View {
                 }
                 .padding(.horizontal, BuddiesTheme.Spacing.md)
                 .padding(.vertical, BuddiesTheme.Spacing.xs)
-                .background(BuddiesTheme.canvas)
+                .background(theme.paneRaised)
             }
 
             if !threadRespondingEntries.isEmpty {
                 ChannelFeedRespondingStrip(
                     entries: threadRespondingEntries,
-                    connection: connection
+                    connection: connection,
+                    paneTier: .raised
                 )
             }
 

@@ -643,11 +643,15 @@ public struct MarkdownContentView: View {
 
     public var body: some View {
         let blocks = MarkdownBlockParser.parse(displayedMarkdown)
+        let isCollapsed = canCollapse && !isExpanded
 
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
-                blockView(block)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks) { block in
+                    blockView(block)
+                }
             }
+            .modifier(CollapsedFadeMask(active: isCollapsed))
 
             if canCollapse {
                 Button {
@@ -655,17 +659,25 @@ public struct MarkdownContentView: View {
                         isExpanded.toggle()
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text(isExpanded ? "Show less" : "Show more")
+                            .font(.system(size: 12.5, weight: .semibold))
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
+                            .font(.system(size: 10, weight: .bold))
                     }
-                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(theme.primary)
-                    .padding(.top, 2)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5.5)
+                    .background(theme.primarySoft, in: Capsule(style: .continuous))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(theme.primary.opacity(0.28), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .padding(.top, isCollapsed ? 0 : 2)
+                .accessibilityLabel(isExpanded ? "Show less" : "Show more")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -694,34 +706,64 @@ public struct MarkdownContentView: View {
             MarkdownCodeBlockView(language: language, code: code)
 
         case .quote(_, let text):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(theme.borderEmphasis)
-                    .frame(width: 3)
-
-                Text(MarkdownBlockParser.renderInline(text, theme: theme))
-                    .font(BuddiesTheme.postBodyFont)
-                    .foregroundStyle(theme.textSecondary)
-                    .lineSpacing(2.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-            .padding(.vertical, 2)
+            Text(MarkdownBlockParser.renderInline(text, theme: theme))
+                .font(BuddiesTheme.postBodyFont)
+                .foregroundStyle(theme.textSecondary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 13)
+                .padding(.trailing, 10)
+                .padding(.vertical, 7)
+                .background(
+                    theme.rawTextBright.withAlpha(0.03).color,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 2,
+                        bottomLeadingRadius: 2,
+                        bottomTrailingRadius: BuddiesTheme.Radius.xs,
+                        topTrailingRadius: BuddiesTheme.Radius.xs,
+                        style: .continuous
+                    )
+                )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(theme.borderEmphasis)
+                        .frame(width: 3)
+                }
 
         case .bulletList(_, let items):
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("•")
-                            .foregroundStyle(theme.textMuted)
-                            .frame(width: 12, alignment: .center)
+                    if let task = Self.parseTaskListItem(item) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: task.isChecked ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(task.isChecked ? theme.success : theme.textMuted)
+                                .frame(width: 16, alignment: .center)
+                                .padding(.top, 2.5)
+                                .accessibilityLabel(task.isChecked ? "Completed" : "Incomplete")
 
-                        Text(MarkdownBlockParser.renderInline(item, theme: theme))
-                            .font(BuddiesTheme.postBodyFont)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineSpacing(2.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                            Text(MarkdownBlockParser.renderInline(task.text, theme: theme))
+                                .font(BuddiesTheme.postBodyFont)
+                                .foregroundStyle(task.isChecked ? theme.textSecondary : theme.textPrimary)
+                                .lineSpacing(2.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("•")
+                                .foregroundStyle(theme.textMuted)
+                                .frame(width: 12, alignment: .center)
+
+                            Text(MarkdownBlockParser.renderInline(item, theme: theme))
+                                .font(BuddiesTheme.postBodyFont)
+                                .foregroundStyle(theme.textPrimary)
+                                .lineSpacing(2.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
                     }
                 }
             }
@@ -769,6 +811,38 @@ public struct MarkdownContentView: View {
         default: return .system(size: 15, weight: .semibold)
         }
     }
+
+    private static func parseTaskListItem(_ item: String) -> (isChecked: Bool, text: String)? {
+        if item.hasPrefix("[ ] ") {
+            return (false, String(item.dropFirst(4)))
+        }
+        if item.hasPrefix("[x] ") || item.hasPrefix("[X] ") {
+            return (true, String(item.dropFirst(4)))
+        }
+        return nil
+    }
+}
+
+private struct CollapsedFadeMask: ViewModifier {
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        if active {
+            content.mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0.0),
+                        .init(color: .black, location: 0.74),
+                        .init(color: .black.opacity(0.15), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        } else {
+            content
+        }
+    }
 }
 
 // MARK: - Code Block View
@@ -783,33 +857,51 @@ private struct MarkdownCodeBlockView: View {
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(headerTitle)
-                    .font(.caption.weight(.medium).monospaced())
-                    .foregroundStyle(theme.textMuted)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(theme.rawTextBright.withAlpha(0.06).color, in: Capsule(style: .continuous))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(theme.borderSubtle, lineWidth: 0.5)
+                    )
 
                 Spacer(minLength: 8)
 
                 Button(action: copyCode) {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.caption2.weight(.semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .contentTransition(.symbolEffect(.replace))
                         Text(copied ? "Copied" : "Copy")
-                            .font(.caption.weight(.medium))
+                            .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(copied ? theme.success : theme.textSecondary)
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .contentShape(Rectangle())
+                    .padding(.vertical, 3.5)
+                    .padding(.horizontal, 8)
+                    .background(
+                        copied ? theme.successSoft : theme.rawTextBright.withAlpha(0.06).color,
+                        in: Capsule(style: .continuous)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(copied ? theme.success.opacity(0.42) : theme.borderSubtle, lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Copied" : "Copy code")
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(theme.elevSurface2.opacity(0.65))
+            .background(theme.elevSurface2)
 
             Rectangle()
                 .fill(theme.borderSubtle)
@@ -819,17 +911,46 @@ private struct MarkdownCodeBlockView: View {
                 Text(code.isEmpty ? " " : code)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(theme.textEmphasis)
-                    .lineSpacing(2)
+                    .lineSpacing(2.5)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
             }
         }
-        .background(theme.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .background(theme.codeBackground)
+        .clipShape(shape)
+        .overlay {
+            shape
+                .strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: theme.specularTop, location: 0.0),
+                            .init(color: .clear, location: 0.22),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            shape
                 .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: Color.black.opacity(theme.keyShadowOpacity * 0.65),
+            radius: 2,
+            x: 0,
+            y: 1
+        )
+        .shadow(
+            color: Color.black.opacity(theme.ambientShadowOpacity * 0.6),
+            radius: 6,
+            x: 0,
+            y: 3
         )
         .onDisappear {
             resetTask?.cancel()
@@ -846,13 +967,9 @@ private struct MarkdownCodeBlockView: View {
 
     private func copyCode() {
         ClipboardHelper.copy(code)
+        Haptics.impact(.light)
 
-        #if os(iOS)
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.impactOccurred()
-        #endif
-
-        withAnimation(.easeInOut(duration: 0.15)) {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
             copied = true
         }
 
@@ -870,6 +987,8 @@ private struct MarkdownCodeBlockView: View {
 // MARK: - Inline Image View
 
 private struct MarkdownImageView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let alt: String
     let source: String
     let resolveMediaURL: ((String) -> URL?)?
@@ -888,7 +1007,7 @@ private struct MarkdownImageView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             if let url = resolvedURL {
                 AsyncImage(url: url) { phase in
                     switch phase {
@@ -898,15 +1017,17 @@ private struct MarkdownImageView: View {
                         placeholderCard(subtitle: "Unable to load image")
                     case .empty:
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
+                            .fill(theme.elevSurface1)
                             .frame(maxWidth: .infinity)
                             .frame(height: 140)
                             .overlay {
                                 ProgressView()
+                                    .tint(theme.textMuted)
                             }
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                    .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                                    .allowsHitTesting(false)
                             )
                     @unknown default:
                         placeholderCard(subtitle: "Unable to load image")
@@ -919,7 +1040,7 @@ private struct MarkdownImageView: View {
             if !alt.isEmpty {
                 Text(alt)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textMuted)
                     .lineLimit(2)
             }
         }
@@ -927,14 +1048,29 @@ private struct MarkdownImageView: View {
 
     @ViewBuilder
     private func imageView(_ image: Image, url: URL) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let styled = image
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: 360, alignment: .leading)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(maxHeight: 360)
+            .background(theme.elevSurface1, in: shape)
+            .clipShape(shape)
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                shape
+                    .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(
+                color: Color.black.opacity(theme.keyShadowOpacity * 0.6),
+                radius: 3,
+                x: 0,
+                y: 1.5
+            )
+            .shadow(
+                color: Color.black.opacity(theme.ambientShadowOpacity * 0.55),
+                radius: 8,
+                x: 0,
+                y: 3
             )
 
         if let onOpenImage {
@@ -944,37 +1080,42 @@ private struct MarkdownImageView: View {
                 styled
             }
             .buttonStyle(.plain)
+            .contentShape(shape)
             .accessibilityLabel(alt.isEmpty ? "Open image" : "Open image: \(alt)")
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             styled
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func placeholderCard(subtitle: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "photo")
-                .font(.title3)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(theme.textMuted)
+                .frame(width: 34, height: 34)
+                .background(theme.elevSurface2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(alt.isEmpty ? fallbackTitle : alt)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                 Text(subtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textMuted)
             }
 
             Spacer(minLength: 0)
         }
         .padding(12)
-        .background(Color.primary.opacity(0.045))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
+        .buddiesElevation(.level1, cornerRadius: 10)
     }
 
     private var fallbackTitle: String {

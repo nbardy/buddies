@@ -153,7 +153,7 @@ public struct PostRowView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, isContinuation ? 3 : 12)
-        .padding(.bottom, 5)
+        .padding(.bottom, isContinuation ? 3 : 5)
         .contentShape(Rectangle())
         .contextMenu {
             contextMenuItems
@@ -348,11 +348,14 @@ public struct PostRowView: View {
                 Text(stat.replies == 1 ? "1 reply" : "\(stat.replies) replies")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(theme.user)
+                    .monospacedDigit()
 
                 Text("·")
-                    .foregroundStyle(theme.textMuted)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(theme.textMuted.opacity(0.75))
 
                 RelativeTimestampText(isoString: stat.lastReplyAt)
+                    .foregroundStyle(theme.textMuted)
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
@@ -360,8 +363,8 @@ public struct PostRowView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .buddiesElevation(.level1, cornerRadius: 8)
-            .contentShape(Rectangle())
+            .buddiesElevation(.level1, cornerRadius: 8, showBorder: true, borderColor: theme.borderSubtle)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)

@@ -10,6 +10,7 @@ public struct WebFallbackSheet: View {
     public let authToken: String?
     public let sessionCookie: String?
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @StateObject private var controller = WebFallbackController()
 
@@ -39,13 +40,14 @@ public struct WebFallbackSheet: View {
                 if controller.isLoading && controller.progress < 1.0 {
                     ProgressView(value: max(0.05, controller.progress))
                         .progressViewStyle(.linear)
-                        .tint(BuddiesTheme.accent)
+                        .tint(theme.primary)
                 }
 
                 if let errorMessage = controller.errorMessage {
                     errorOverlay(message: errorMessage)
                 }
             }
+            .buddiesPane(.center)
             .navigationTitle(title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -110,26 +112,35 @@ public struct WebFallbackSheet: View {
             .frame(minWidth: 720, minHeight: 560)
             #endif
         }
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .tint(theme.primary)
     }
 
     private func errorOverlay(message: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 36))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.textMuted)
             Text("Couldn't Load Page")
                 .font(.headline)
+                .foregroundStyle(theme.textBright)
             Text(message)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
             Button {
                 controller.reload()
             } label: {
                 Label("Retry", systemImage: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.textOnAccent)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(theme.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,7 +148,7 @@ public struct WebFallbackSheet: View {
     }
 
     private var overlayBackground: Color {
-        BuddiesTheme.canvas
+        theme.paneCenter
     }
 }
 

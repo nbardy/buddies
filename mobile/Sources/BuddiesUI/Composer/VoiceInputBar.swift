@@ -96,21 +96,28 @@ public struct VoiceInputBar: View {
         case .preparing:
             ProgressView()
                 .controlSize(.small)
+                .tint(theme.primary)
                 .accessibilityLabel("Preparing dictation")
         case .listening:
-            Circle()
-                .fill(Color.red)
-                .frame(width: 9, height: 9)
-                .shadow(color: .red.opacity(0.45), radius: 4)
-                .accessibilityLabel("Listening")
+            ZStack {
+                Circle()
+                    .fill(theme.danger.opacity(0.24))
+                    .frame(width: 15, height: 15)
+                Circle()
+                    .fill(theme.danger)
+                    .frame(width: 8.5, height: 8.5)
+                    .shadow(color: theme.danger.opacity(0.55), radius: 4)
+            }
+            .accessibilityLabel("Listening")
         case .finalizing:
             ProgressView()
                 .controlSize(.small)
+                .tint(theme.primary)
                 .accessibilityLabel("Finalizing transcript")
         case .error:
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(theme.warning)
                 .accessibilityLabel("Dictation error")
         }
     }
@@ -124,7 +131,7 @@ public struct VoiceInputBar: View {
                 let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
                 Text(Self.formatDuration(elapsed))
                     .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textSecondary)
                     .accessibilityLabel("Elapsed time \(elapsed) seconds")
             }
         }
@@ -143,6 +150,7 @@ public struct VoiceInputBar: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(theme.rawTextBright.withAlpha(0.08).color, in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Cancel dictation")
@@ -157,6 +165,7 @@ public struct VoiceInputBar: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(theme.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Retry dictation")
@@ -187,6 +196,7 @@ public struct VoiceInputBar: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(theme.primary, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(voice.dictationState == .preparing || voice.dictationState == .finalizing)
@@ -202,7 +212,7 @@ public struct VoiceInputBar: View {
         case .error(let message):
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(theme.warning)
                 .lineLimit(3)
         default:
             let confirmed = voice.confirmedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -211,7 +221,7 @@ public struct VoiceInputBar: View {
             if confirmed.isEmpty && volatile.isEmpty {
                 Text(placeholderText)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textSecondary)
                     .italic()
                     .lineLimit(2)
             } else {
@@ -227,7 +237,7 @@ public struct VoiceInputBar: View {
         var result = AttributedString()
         if !confirmed.isEmpty {
             var confirmedAttr = AttributedString(confirmed)
-            confirmedAttr.foregroundColor = .primary
+            confirmedAttr.foregroundColor = theme.textPrimary
             result.append(confirmedAttr)
         }
         if !volatile.isEmpty {
@@ -235,7 +245,7 @@ public struct VoiceInputBar: View {
                 result.append(AttributedString(" "))
             }
             var volatileAttr = AttributedString(volatile)
-            volatileAttr.foregroundColor = .secondary
+            volatileAttr.foregroundColor = theme.textSecondary
             volatileAttr.font = .subheadline.italic()
             result.append(volatileAttr)
         }
@@ -279,6 +289,8 @@ public struct VoiceInputBar: View {
 
 /// Smooth, low-overhead animated waveform driven by normalized RMS audio level (`0...1`).
 private struct LiveWaveformView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let level: Float
     let isActive: Bool
 
@@ -291,7 +303,7 @@ private struct LiveWaveformView: View {
             // Boost quiet speech slightly so natural voice levels read clearly on screen.
             let boosted = pow(clamped, 0.65)
 
-            HStack(spacing: 3) {
+            let bars = HStack(spacing: 3) {
                 ForEach(0..<barCount, id: \.self) { index in
                     let heightFraction = Self.barHeight(
                         index: index,
@@ -301,11 +313,26 @@ private struct LiveWaveformView: View {
                         isActive: isActive
                     )
                     Capsule()
-                        .fill(isActive ? Color.red.opacity(0.85) : Color.secondary.opacity(0.35))
                         .frame(width: 2.5, height: max(3, 20 * heightFraction))
                 }
             }
             .animation(.easeOut(duration: 0.08), value: level)
+
+            Group {
+                if isActive {
+                    LinearGradient(
+                        colors: [theme.danger, theme.primary],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .mask(bars)
+                    .shadow(color: theme.danger.opacity(0.32), radius: 3, x: 0, y: 0)
+                    .shadow(color: theme.primary.opacity(0.24), radius: 4, x: 0, y: 0)
+                } else {
+                    bars
+                        .foregroundStyle(theme.textSecondary.opacity(0.35))
+                }
+            }
         }
         .accessibilityHidden(true)
     }

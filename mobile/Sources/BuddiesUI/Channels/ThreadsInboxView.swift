@@ -3,9 +3,12 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Inbox listing followed threads across a workspace with channel badges,
-/// unread indicators, root snippets, reply counts, and latest reply previews.
+/// Desktop-unified Threads inbox (`ThreadsPane.css`):
+/// clean `paneCenter` canvas with Material 3 level-1 cards, subtle unread tint and border,
+/// glowing author sigils, channel `#name` pills, and vertical-bar latest-reply previews.
 public struct ThreadsInboxView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let workspaceId: String
     public let connection: AppConnectionStore
     public let voice: VoiceCoordinator
@@ -35,12 +38,16 @@ public struct ThreadsInboxView: View {
 
     public var body: some View {
         ScrollView {
-            LazyVStack(spacing: BuddiesTheme.Spacing.sm) {
+            LazyVStack(spacing: BuddiesTheme.Spacing.md) {
                 if threads.isEmpty && isLoading {
                     ForEach(0..<5, id: \.self) { _ in
                         SkeletonRowView(showsAvatar: true, lineCount: 3)
-                            .padding(BuddiesTheme.Spacing.md)
-                            .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
+                            .padding(14)
+                            .buddiesElevation(
+                                .level1,
+                                cornerRadius: BuddiesTheme.Radius.md,
+                                specularTop: true
+                            )
                     }
                 } else if threads.isEmpty, let error = channelsStore.lastError {
                     InlineErrorCard(message: error) {
@@ -65,12 +72,14 @@ public struct ThreadsInboxView: View {
                                 connection: connection
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ThreadCardButtonStyle())
                     }
                 }
             }
+            .frame(maxWidth: 760)
             .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            .padding(.vertical, BuddiesTheme.Spacing.md)
+            .padding(.vertical, BuddiesTheme.Spacing.lg)
+            .frame(maxWidth: .infinity)
         }
         .buddiesPane(.center)
         .navigationTitle("Threads")
@@ -95,6 +104,8 @@ public struct ThreadsInboxView: View {
 // MARK: - Followed Thread Row
 
 private struct FollowedThreadRow: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let thread: FollowedThread
     let connection: AppConnectionStore
 
@@ -136,42 +147,50 @@ private struct FollowedThreadRow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
 
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            // Header: channel badge + reply count + unread badge + timestamp
+        VStack(alignment: .leading, spacing: 11) {
+            // Header: channel #name pill + reply count + unread indicator + timestamp
             HStack(spacing: BuddiesTheme.Spacing.sm) {
                 Text(channelLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isUnread ? theme.userBright : theme.primaryBright)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(BuddiesTheme.accentSoft, in: Capsule())
+                    .background(isUnread ? theme.user.opacity(0.16) : theme.primarySoft, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                isUnread ? theme.user.opacity(0.32) : theme.primary.opacity(0.22),
+                                lineWidth: 0.75
+                            )
+                    }
                     .lineLimit(1)
 
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     Image(systemName: "bubble.left.and.bubble.right")
                         .font(.caption2)
                     Text("\(thread.replies)")
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                 }
-                .foregroundStyle(BuddiesTheme.textTertiary)
+                .foregroundStyle(theme.textMuted)
 
                 Spacer(minLength: BuddiesTheme.Spacing.xs)
 
                 if isUnread {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Circle()
-                            .fill(BuddiesTheme.accent)
+                            .fill(theme.user)
                             .frame(width: 7, height: 7)
 
                         if unreadCount > 0 {
                             Text("\(unreadCount)")
-                                .font(.caption2.weight(.bold))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.textOnAccent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(BuddiesTheme.accent, in: Capsule())
+                                .frame(minWidth: 19)
+                                .background(theme.user, in: Capsule())
                         }
                     }
                     .accessibilityLabel(unreadCount > 0 ? "\(unreadCount) unread replies" : "Unread replies")
@@ -182,69 +201,86 @@ private struct FollowedThreadRow: View {
                 }
             }
 
-            // Root post author & snippet
-            HStack(alignment: .top, spacing: BuddiesTheme.Spacing.sm) {
+            // Root post glowing sigil, author & snippet
+            HStack(alignment: .top, spacing: 10) {
                 if thread.root.author.isOwner {
-                    AvatarView.owner(size: 28)
+                    AvatarView.owner(size: 32)
                 } else {
                     AvatarView(
                         id: thread.root.author.buddyId ?? thread.root.author.actorKey,
                         name: rootAuthorName,
-                        size: 28
+                        size: 32
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(rootAuthorName)
-                        .font(.subheadline.weight(isUnread ? .semibold : .medium))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                        .font(.system(size: 14.5, weight: isUnread ? .bold : .semibold))
+                        .foregroundStyle(isUnread ? theme.textBright : theme.textPrimary)
                         .lineLimit(1)
 
                     Text(ChannelFeedHelpers.plainSnippet(from: thread.root.body))
-                        .font(.subheadline)
-                        .foregroundStyle(BuddiesTheme.textSecondary)
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // Latest reply preview
+            // Sleek vertical-bar latest reply preview
             if let latestReply {
                 let replyAuthorName = ChannelFeedHelpers.authorName(for: latestReply.author, connection: connection)
 
-                HStack(alignment: .top, spacing: BuddiesTheme.Spacing.sm) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(isUnread ? BuddiesTheme.accent : BuddiesTheme.hairline)
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(isUnread ? theme.user : theme.borderDefault)
                         .frame(width: 2.5)
                         .padding(.vertical, 2)
 
                     latestReplyPreviewText(authorName: replyAuthorName, body: latestReply.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .padding(.leading, 4)
+                .padding(.top, 1)
             }
         }
-        .padding(BuddiesTheme.Spacing.md)
+        .padding(14)
+        .background {
+            if isUnread {
+                shape.fill(theme.user.opacity(0.08))
+            }
+        }
         .buddiesElevation(
             .level1,
             cornerRadius: BuddiesTheme.Radius.md,
             showBorder: true,
-            borderColor: isUnread ? BuddiesTheme.userAccent.opacity(0.38) : nil
+            borderColor: isUnread ? theme.user.opacity(0.35) : nil,
+            specularTop: true
         )
         .contentShape(shape)
     }
 
     private func latestReplyPreviewText(authorName: String, body: String) -> Text {
         var authorAttr = AttributedString("\(authorName): ")
-        authorAttr.font = .caption.weight(.semibold)
-        authorAttr.foregroundColor = isUnread ? BuddiesTheme.accent : BuddiesTheme.textPrimary
+        authorAttr.font = .system(size: 12.5, weight: .semibold)
+        authorAttr.foregroundColor = isUnread ? theme.userBright : theme.textPrimary
 
-        var bodyAttr = AttributedString(ChannelFeedHelpers.plainSnippet(from: body, maxLength: 100))
-        bodyAttr.font = .caption
-        bodyAttr.foregroundColor = BuddiesTheme.textSecondary
+        var bodyAttr = AttributedString(ChannelFeedHelpers.plainSnippet(from: body, maxLength: 120))
+        bodyAttr.font = .system(size: 12.5)
+        bodyAttr.foregroundColor = theme.textSecondary
 
         return Text(authorAttr + bodyAttr)
+    }
+}
+
+private struct ThreadCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }

@@ -111,11 +111,17 @@ public enum MentionParser {
     }
 }
 
-/// Horizontal scrollable pill strip shown above the composer when typing `@...`.
+/// Desktop-unified `@mention` picker tray (`.channel-composer-picker` in
+/// `ChannelComposer.css`) displayed above the composer when typing `@...`.
 public struct MentionAutocompleteBar: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let query: String
     public let buddies: [Buddy]
     public let onSelect: (Buddy) -> Void
+
+    private static let rowHeight: CGFloat = 38
+    private static let maxVisibleRows = 5
 
     public init(
         query: String,
@@ -134,60 +140,106 @@ public struct MentionAutocompleteBar: View {
     public var body: some View {
         let currentMatches = matches
         if !currentMatches.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 8) {
-                    ForEach(currentMatches) { buddy in
-                        Button {
-                            #if os(iOS)
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            #endif
-                            onSelect(buddy)
-                        } label: {
-                            MentionPill(buddy: buddy)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            buddy.role.isEmpty
-                                ? "Mention \(buddy.name)"
-                                : "Mention \(buddy.name), \(buddy.role)"
-                        )
-                        .accessibilityHint("Inserts Buddy mention token")
+            Group {
+                if currentMatches.count <= Self.maxVisibleRows {
+                    pickerRows(currentMatches)
+                } else {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        pickerRows(currentMatches)
                     }
+                    .frame(height: Self.rowHeight * CGFloat(Self.maxVisibleRows) + 12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
             }
-            .frame(maxHeight: 54)
+            .padding(5)
+            .buddiesElevation(
+                .level3,
+                cornerRadius: 11,
+                showBorder: true,
+                borderColor: theme.borderDefault,
+                specularTop: true
+            )
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func pickerRows(_ currentMatches: [Buddy]) -> some View {
+        LazyVStack(spacing: 2) {
+            ForEach(currentMatches) { buddy in
+                Button {
+                    Haptics.impact(.light)
+                    onSelect(buddy)
+                } label: {
+                    MentionRow(buddy: buddy)
+                }
+                .buttonStyle(MentionRowButtonStyle())
+                .accessibilityLabel(
+                    buddy.role.isEmpty
+                        ? "Mention \(buddy.name)"
+                        : "Mention \(buddy.name), \(buddy.role)"
+                )
+                .accessibilityHint("Inserts Buddy mention token")
+            }
         }
     }
 }
 
-private struct MentionPill: View {
+private struct MentionRow: View {
     @Environment(\.buddiesTheme) private var theme
     let buddy: Buddy
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             AvatarView(buddy: buddy, size: 24)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(buddy.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
+            Text(buddy.name)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(theme.textBright)
+                .lineLimit(1)
 
-                if !buddy.role.isEmpty {
-                    Text(buddy.role)
-                        .font(.caption2)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                }
+            if !buddy.role.isEmpty {
+                // Desktop ChannelComposer.css uses 72% primary ink for >=4.5:1 on elevSurface3.
+                Text(buddy.role)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textPrimary.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
+
+            Spacer(minLength: 0)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 12)
-        .padding(.vertical, 5)
-        .buddiesElevation(.level3, cornerRadius: 10, specularTop: true)
+        .padding(.horizontal, 8)
+        .frame(height: 36)
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+}
+
+private struct MentionRowButtonStyle: ButtonStyle {
+    @Environment(\.buddiesTheme) private var theme
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                backgroundColor(isPressed: configuration.isPressed),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.1), value: isHovered)
+            #if os(macOS) || os(iOS)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            #endif
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isPressed {
+            return theme.user.opacity(0.24)
+        }
+        if isHovered {
+            return theme.user.opacity(0.14)
+        }
+        return .clear
     }
 }

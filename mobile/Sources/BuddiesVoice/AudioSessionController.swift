@@ -119,8 +119,9 @@ public actor AudioSessionController: AudioPlaybackControlling, AudioCaptureContr
         pendingBufferCount += 1
         let generation = playbackGeneration
         playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let controller = self else { return }
             Task {
-                await self?.handleBufferCompleted(generation: generation)
+                await controller.handleBufferCompleted(generation: generation)
             }
         }
 

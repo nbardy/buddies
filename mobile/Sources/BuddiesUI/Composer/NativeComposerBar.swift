@@ -44,6 +44,7 @@ public enum ComposerMode: Sendable, Equatable {
 /// `@mention` autocomplete, live Parakeet dictation, and attachments).
 public struct NativeComposerBar: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.displayScale) private var displayScale
 
     @Binding public var text: String
     public let mode: ComposerMode
@@ -132,7 +133,7 @@ public struct NativeComposerBar: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // 1. Mention autocomplete bar
+            // 1. Mention autocomplete tray (desktop .channel-composer-picker)
             if let activeMention {
                 MentionAutocompleteBar(
                     query: activeMention.query,
@@ -141,7 +142,8 @@ public struct NativeComposerBar: View {
                         text = MentionParser.insertMention(buddy: buddy, into: text)
                     }
                 )
-                .padding(.top, 4)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
 
             // 2. Parakeet live voice dictation bar
@@ -152,7 +154,7 @@ public struct NativeComposerBar: View {
             // 3. Staged attachments strip
             if !attachments.isEmpty {
                 attachmentStrip
-                    .padding(.top, 6)
+                    .padding(.top, 8)
             }
 
             // Optional subtle queue badge
@@ -172,14 +174,23 @@ public struct NativeComposerBar: View {
             // 4. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
             composerCard
                 .padding(.horizontal, 12)
-                .padding(.top, 6)
+                .padding(.top, 8)
                 .padding(.bottom, 10)
         }
+        .frame(maxWidth: 820)
+        .frame(maxWidth: .infinity)
         .background(containerBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(theme.borderSubtle.opacity(0.75))
+                .frame(height: 1 / max(displayScale, 1))
+                .allowsHitTesting(false)
+        }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: voice.dictationState)
         .animation(.easeInOut(duration: 0.18), value: attachments.count)
-        .animation(.easeOut(duration: 0.16), value: isFocused)
+        .animation(.easeOut(duration: 0.18), value: isFocused)
+        .animation(.easeOut(duration: 0.16), value: hasDraftContent)
     }
 
     private var attachmentStrip: some View {
@@ -201,31 +212,33 @@ public struct NativeComposerBar: View {
     private var composerCard: some View {
         let isElevated = isFocused || voice.dictationState == .listening
 
-        return VStack(spacing: 4) {
+        return VStack(spacing: 0) {
             ExpandingTextView(
                 text: $text,
                 placeholder: placeholderText,
-                minHeight: 36,
+                minHeight: 38,
                 maxHeight: 152,
                 isFocused: $isFocused,
                 onSubmit: handleSubmit
             )
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 if let onPickAttachment {
                     Button {
                         Haptics.impact(.light)
                         onPickAttachment()
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                             .frame(width: 28, height: 28)
                             .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ComposerPressStyle())
                     .accessibilityLabel("Attach file")
                 }
 
@@ -239,18 +252,24 @@ public struct NativeComposerBar: View {
                         }
                         isFocused = true
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text("@")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(theme.rawTextBright.withAlpha(0.07).color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .frame(width: 20, height: 20)
+                                .background(theme.rawTextBright.withAlpha(0.08).color, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(theme.borderSubtle, lineWidth: 0.75)
+                                )
                             Text("Mention")
-                                .font(.caption)
+                                .font(.system(size: 12.5, weight: .medium))
                         }
                         .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 36)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ComposerPressStyle())
                     .accessibilityLabel("Mention a Buddy")
                 }
 
@@ -259,8 +278,8 @@ public struct NativeComposerBar: View {
                 micButton
                 trailingActionButtons
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 4)
         }
         .buddiesElevation(
             isElevated ? .level3 : .level2,
@@ -284,11 +303,11 @@ public struct NativeComposerBar: View {
                             .tint(theme.primary)
                     case .listening:
                         Image(systemName: "waveform")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(theme.danger)
                     case .idle, .error:
                         Image(systemName: "mic")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
                     }
                 }
@@ -305,8 +324,10 @@ public struct NativeComposerBar: View {
                         .offset(x: -1, y: 1)
                 }
             }
+            .frame(width: 36, height: 36)
+            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerPressStyle())
         .disabled(voice.dictationState == .preparing || voice.dictationState == .finalizing)
         .accessibilityLabel(micAccessibilityLabel)
     }
@@ -325,8 +346,10 @@ public struct NativeComposerBar: View {
                             .foregroundStyle(theme.warning)
                             .frame(width: 30, height: 30)
                             .background(theme.warningSoft, in: Circle())
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ComposerPressStyle())
                     .disabled(isSending)
                     .accessibilityLabel("Interrupt and send immediately")
                 }
@@ -344,8 +367,10 @@ public struct NativeComposerBar: View {
                         .foregroundStyle(.white)
                         .frame(width: 30, height: 30)
                         .background(theme.danger, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(width: 36, height: 36)
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ComposerPressStyle())
                 .accessibilityLabel("Stop running turn")
             }
         } else {
@@ -365,7 +390,7 @@ public struct NativeComposerBar: View {
                 } else {
                     Text("Send")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(hasDraftContent ? theme.textOnAccent : theme.textMuted)
+                        .foregroundStyle(hasDraftContent ? theme.textOnAccent : theme.textSecondary.opacity(0.7))
                 }
             }
             .padding(.horizontal, 14)
@@ -374,9 +399,13 @@ public struct NativeComposerBar: View {
                 hasDraftContent ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
+            .frame(minHeight: 36)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComposerPressStyle())
         .disabled(!hasDraftContent || isSending)
+        .padding(.leading, 2)
+        .padding(.trailing, 2)
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -427,9 +456,18 @@ public struct NativeComposerBar: View {
             return theme.danger.opacity(0.6)
         }
         if isFocused {
-            return theme.borderEmphasis
+            return theme.primary.opacity(0.6)
         }
         return theme.borderSubtle
+    }
+}
+
+private struct ComposerPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.78 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -470,10 +508,12 @@ private struct AttachmentChip: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.black.opacity(0.7))
+                    .foregroundStyle(.white, Color.black.opacity(0.72))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .offset(x: 5, y: -5)
+            .buttonStyle(ComposerPressStyle())
+            .offset(x: 9, y: -9)
             .accessibilityLabel("Remove \(attachment.filename)")
         }
         .padding(.top, 4)

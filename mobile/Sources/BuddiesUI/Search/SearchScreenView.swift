@@ -143,6 +143,8 @@ public struct SearchScreenView: View {
         .padding(.horizontal, BuddiesTheme.Spacing.lg)
         .padding(.top, BuddiesTheme.Spacing.sm)
         .padding(.bottom, BuddiesTheme.Spacing.md)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
         .background(theme.paneCenter)
     }
 
@@ -158,15 +160,17 @@ public struct SearchScreenView: View {
                     message: emptyPromptMessage
                 )
                 .padding(.top, BuddiesTheme.Spacing.xl)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
             }
         } else if searchStore.isSearching && !hasAnyResultsInCurrentScope {
             VStack(spacing: BuddiesTheme.Spacing.md) {
                 ProgressView()
                     .controlSize(.regular)
-                    .tint(BuddiesTheme.accent)
+                    .tint(theme.primary)
                 Text("Searching \"\(trimmedQuery)\"…")
                     .font(.subheadline)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
+                    .foregroundStyle(theme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !hasAnyResultsInCurrentScope {
@@ -181,6 +185,8 @@ public struct SearchScreenView: View {
                     action: hasResultsOutsideScope ? { selectedScope = .all } : nil
                 )
                 .padding(.top, BuddiesTheme.Spacing.xl)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
             }
         } else {
             ScrollView {
@@ -189,9 +195,10 @@ public struct SearchScreenView: View {
                         HStack(spacing: BuddiesTheme.Spacing.sm) {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(theme.primary)
                             Text("Updating results…")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(BuddiesTheme.textSecondary)
+                                .foregroundStyle(theme.textSecondary)
                         }
                         .padding(.horizontal, BuddiesTheme.Spacing.xs)
                     }
@@ -252,6 +259,8 @@ public struct SearchScreenView: View {
                 }
                 .padding(.horizontal, BuddiesTheme.Spacing.lg)
                 .padding(.bottom, BuddiesTheme.Spacing.xl)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
             }
         }
     }
@@ -267,14 +276,14 @@ public struct SearchScreenView: View {
         HStack(spacing: 6) {
             Image(systemName: icon)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.accent)
+                .foregroundStyle(theme.primary)
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textSecondary)
+                .foregroundStyle(theme.textSecondary)
                 .textCase(.uppercase)
             Text("\(count)")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textTertiary)
+                .foregroundStyle(theme.textMuted)
                 .monospacedDigit()
             Spacer()
         }
@@ -311,6 +320,7 @@ public struct SearchScreenView: View {
 // MARK: - Result Cards
 
 private struct ChannelHitCard: View {
+    @Environment(\.buddiesTheme) private var theme
     let channel: Channel
 
     private var presentation: (icon: String, name: String, subtitle: String) {
@@ -330,31 +340,31 @@ private struct ChannelHitCard: View {
         HStack(spacing: BuddiesTheme.Spacing.md) {
             Image(systemName: presentation.icon)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.accent)
+                .foregroundStyle(theme.primary)
                 .frame(width: 34, height: 34)
-                .background(BuddiesTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(theme.primarySoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(presentation.name)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                        .foregroundStyle(theme.textBright)
                         .lineLimit(1)
 
                     if channel.archivedAt != nil {
                         Text("Archived")
                             .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(BuddiesTheme.textTertiary)
+                            .foregroundStyle(theme.textMuted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(BuddiesTheme.codeBackground, in: Capsule())
+                            .background(theme.codeBackground, in: Capsule())
                     }
                 }
 
                 if !presentation.subtitle.isEmpty {
                     Text(presentation.subtitle)
                         .font(.caption)
-                        .foregroundStyle(BuddiesTheme.textSecondary)
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(2)
                 }
             }
@@ -363,7 +373,7 @@ private struct ChannelHitCard: View {
 
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textTertiary)
+                .foregroundStyle(theme.textMuted)
         }
         .padding(BuddiesTheme.Spacing.md)
         .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
@@ -372,6 +382,7 @@ private struct ChannelHitCard: View {
 }
 
 private struct PostHitCard: View {
+    @Environment(\.buddiesTheme) private var theme
     let post: Post
     let query: String
     let authorName: String
@@ -389,16 +400,16 @@ private struct PostHitCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(authorName)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                        .foregroundStyle(theme.textBright)
                         .lineLimit(1)
 
                     if post.rootId != nil {
                         Text("Thread reply")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(BuddiesTheme.textTertiary)
+                            .foregroundStyle(theme.textMuted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(BuddiesTheme.codeBackground, in: Capsule())
+                            .background(theme.codeBackground, in: Capsule())
                     }
 
                     Spacer(minLength: 4)
@@ -406,9 +417,9 @@ private struct PostHitCard: View {
                     RelativeTimestampText(isoString: post.createdAt, style: .compact)
                 }
 
-                Text(highlightedSnippet(post.body, query: query))
+                Text(highlightedSnippet(post.body, query: query, theme: theme))
                     .font(.subheadline)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -420,6 +431,7 @@ private struct PostHitCard: View {
 }
 
 private struct ConversationHitCard: View {
+    @Environment(\.buddiesTheme) private var theme
     let hit: GlobalSearchHit
     let query: String
     let title: String
@@ -436,27 +448,28 @@ private struct ConversationHitCard: View {
             HStack(alignment: .firstTextBaseline, spacing: BuddiesTheme.Spacing.sm) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textPrimary)
+                    .foregroundStyle(theme.textBright)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 RelativeTimestampText(isoString: hit.timestamp, style: .compact)
             }
 
-            Text(highlightedSnippet(hit.snippet, query: query))
+            Text(highlightedSnippet(hit.snippet, query: query, theme: theme))
                 .font(.subheadline)
-                .foregroundStyle(BuddiesTheme.textSecondary)
+                .foregroundStyle(theme.textSecondary)
                 .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
+                let isAssistant = hit.role.lowercased() == "assistant"
                 Text(hit.role.capitalized)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(hit.role.lowercased() == "assistant" ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
+                    .foregroundStyle(isAssistant ? theme.primary : theme.textSecondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
-                        hit.role.lowercased() == "assistant" ? BuddiesTheme.accentSoft : BuddiesTheme.codeBackground,
+                        isAssistant ? theme.primarySoft : theme.codeBackground,
                         in: Capsule()
                     )
 
@@ -468,14 +481,14 @@ private struct ConversationHitCard: View {
                             .lineLimit(1)
                     }
                     .font(.caption2)
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .foregroundStyle(theme.textMuted)
                 }
 
                 Spacer()
 
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .foregroundStyle(theme.textMuted)
             }
         }
         .padding(BuddiesTheme.Spacing.md)
@@ -486,7 +499,7 @@ private struct ConversationHitCard: View {
 
 // MARK: - Highlight Helper
 
-private func highlightedSnippet(_ text: String, query: String) -> AttributedString {
+private func highlightedSnippet(_ text: String, query: String, theme: ResolvedTheme) -> AttributedString {
     let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var attributed = AttributedString(cleaned)
     let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -494,8 +507,8 @@ private func highlightedSnippet(_ text: String, query: String) -> AttributedStri
 
     var searchRange = attributed.startIndex..<attributed.endIndex
     while let match = attributed[searchRange].range(of: trimmedQuery, options: [.caseInsensitive, .diacriticInsensitive]) {
-        attributed[match].foregroundColor = BuddiesTheme.textPrimary
-        attributed[match].backgroundColor = BuddiesTheme.accentSoft
+        attributed[match].foregroundColor = theme.textBright
+        attributed[match].backgroundColor = theme.primarySoft
         attributed[match].inlinePresentationIntent = .stronglyEmphasized
         searchRange = match.upperBound..<attributed.endIndex
     }

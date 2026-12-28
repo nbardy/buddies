@@ -24,6 +24,7 @@ public struct ConversationListView: View {
     @State private var isPresentingNewChat = false
     @State private var pendingDeleteRow: ConversationRow?
     @State private var actionError: String?
+    @Namespace private var filterNamespace
 
     public init(
         connection: AppConnectionStore,
@@ -52,6 +53,19 @@ public struct ConversationListView: View {
         }
     }
 
+    private func rowCount(for filter: Filter) -> Int {
+        store.rows.reduce(0) { count, row in
+            switch filter {
+            case .active:
+                return count + (!row.done && !Self.isBuddyRow(row) ? 1 : 0)
+            case .buddies:
+                return count + (!row.done && Self.isBuddyRow(row) ? 1 : 0)
+            case .done:
+                return count + (row.done ? 1 : 0)
+            }
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             filterHeader
@@ -70,6 +84,7 @@ public struct ConversationListView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(theme.primary)
                 }
                 .accessibilityLabel("New conversation")
             }
@@ -84,6 +99,10 @@ public struct ConversationListView: View {
                     }
                 }
             )
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
+            .presentationBackground(theme.paneRaised)
         }
         .confirmationDialog(
             "Delete Conversation?",
@@ -108,32 +127,120 @@ public struct ConversationListView: View {
     // MARK: - Filter Header
 
     private var filterHeader: some View {
-        VStack(spacing: BuddiesTheme.Spacing.sm) {
-            Picker("Conversation filter", selection: $selectedFilter) {
-                ForEach(Filter.allCases) { filter in
-                    Text(filter.rawValue).tag(filter)
+        VStack(spacing: 0) {
+            VStack(spacing: BuddiesTheme.Spacing.sm) {
+                filterSegmentedControl
+
+                if let errorMessage = actionError ?? store.lastError {
+                    InlineErrorCard(
+                        message: errorMessage,
+                        retryTitle: "Dismiss",
+                        onRetry: {
+                            actionError = nil
+                            store.lastError = nil
+                        }
+                    )
                 }
             }
-            .pickerStyle(.segmented)
-            .onChange(of: selectedFilter) { _, _ in
-                Haptics.selection()
-            }
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, BuddiesTheme.Spacing.lg)
+            .padding(.top, BuddiesTheme.Spacing.sm)
+            .padding(.bottom, BuddiesTheme.Spacing.md)
+        }
+        .background(theme.paneBase)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.borderSubtle)
+                .frame(height: 1)
+        }
+    }
 
-            if let errorMessage = actionError ?? store.lastError {
-                InlineErrorCard(
-                    message: errorMessage,
-                    retryTitle: "Dismiss",
-                    onRetry: {
-                        actionError = nil
-                        store.lastError = nil
+    private var filterSegmentedControl: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 3) {
+            ForEach(Filter.allCases) { filter in
+                let isSelected = selectedFilter == filter
+                let count = rowCount(for: filter)
+
+                Button {
+                    guard selectedFilter != filter else { return }
+                    Haptics.selection()
+                    withAnimation(.snappy(duration: 0.24, extraBounce: 0.06)) {
+                        selectedFilter = filter
                     }
-                )
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(filter.rawValue)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? theme.textBright : theme.textSecondary)
+
+                        if count > 0 {
+                            Text("\(count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(isSelected ? theme.primaryBright : theme.textMuted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    isSelected
+                                        ? theme.primarySoft
+                                        : theme.rawTextBright.withAlpha(theme.isLight ? 0.07 : 0.06).color,
+                                    in: Capsule()
+                                )
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background {
+                        if isSelected {
+                            let activeShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            activeShape
+                                .fill(theme.elevSurface2)
+                                .overlay {
+                                    activeShape
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                stops: [
+                                                    .init(color: theme.specularTop, location: 0.0),
+                                                    .init(color: .clear, location: 0.35),
+                                                ],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            ),
+                                            lineWidth: 1
+                                        )
+                                }
+                                .overlay {
+                                    activeShape
+                                        .strokeBorder(theme.borderDefault, lineWidth: 1)
+                                }
+                                .shadow(
+                                    color: Color.black.opacity(theme.keyShadowOpacity * 0.55),
+                                    radius: 2,
+                                    x: 0,
+                                    y: 1
+                                )
+                                .matchedGeometryEffect(id: "conversationFilterActivePill", in: filterNamespace)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(filter.rawValue), \(count) conversations")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, BuddiesTheme.Spacing.lg)
-        .padding(.top, BuddiesTheme.Spacing.sm)
-        .padding(.bottom, BuddiesTheme.Spacing.md)
-        .background(theme.paneBase)
+        .padding(3)
+        .background(
+            theme.isLight ? theme.borderSubtle.opacity(0.65) : theme.bgDarkest.opacity(0.68),
+            in: trackShape
+        )
+        .overlay {
+            trackShape
+                .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 
     // MARK: - List & Empty States
@@ -151,7 +258,10 @@ public struct ConversationListView: View {
                             .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
                     }
                 }
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, BuddiesTheme.Spacing.lg)
+                .padding(.top, BuddiesTheme.Spacing.md)
                 .padding(.bottom, BuddiesTheme.Spacing.xl)
             }
         } else if rows.isEmpty {
@@ -162,6 +272,9 @@ public struct ConversationListView: View {
                         loadMoreFooter
                     }
                 }
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, BuddiesTheme.Spacing.lg)
                 .padding(.top, BuddiesTheme.Spacing.xl)
             }
         } else {
@@ -181,7 +294,9 @@ public struct ConversationListView: View {
                             isBuddy: Self.isBuddyRow(row)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ConversationRowButtonStyle())
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(
@@ -201,7 +316,7 @@ public struct ConversationListView: View {
                                 systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle"
                             )
                         }
-                        .tint(row.done ? BuddiesTheme.accent : BuddiesTheme.success)
+                        .tint(row.done ? theme.primary : theme.success)
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
@@ -209,7 +324,7 @@ public struct ConversationListView: View {
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
-                        .tint(BuddiesTheme.danger)
+                        .tint(theme.danger)
                     }
                     .contextMenu {
                         Button {
@@ -240,6 +355,8 @@ public struct ConversationListView: View {
 
                 if store.hasMore {
                     loadMoreFooter
+                        .frame(maxWidth: 820)
+                        .frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                         .listRowInsets(
@@ -255,6 +372,7 @@ public struct ConversationListView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(theme.paneBase)
+            .padding(.top, 4)
         }
     }
 
@@ -302,10 +420,14 @@ public struct ConversationListView: View {
                     Text(store.isLoadingMore ? "Loading…" : "Load more")
                         .font(.subheadline.weight(.semibold))
                 }
-                .foregroundStyle(BuddiesTheme.accent)
+                .foregroundStyle(theme.primaryBright)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(BuddiesTheme.accentSoft, in: Capsule())
+                .background(theme.primarySoft, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(theme.primary.opacity(0.30), lineWidth: 1)
+                }
             }
             .buttonStyle(.plain)
             .disabled(store.isLoadingMore)
@@ -401,6 +523,35 @@ public struct ConversationListView: View {
 
 // MARK: - Row Card
 
+private struct ConversationRowButtonStyle: ButtonStyle {
+    @Environment(\.buddiesTheme) private var theme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
+        configuration.label
+            .overlay {
+                if configuration.isPressed {
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: theme.borderEmphasis, location: 0.0),
+                                    .init(color: theme.borderDefault, location: 0.30),
+                                    .init(color: theme.borderSubtle, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(configuration.isPressed ? 0.988 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 private struct ConversationRowCard: View {
     @Environment(\.buddiesTheme) private var theme
 
@@ -412,6 +563,8 @@ private struct ConversationRowCard: View {
     let cwdLabel: String
     let isBuddy: Bool
 
+    @State private var isHovered = false
+
     private var avatarStatus: AvatarStatus {
         AvatarStatus.from(row.run)
     }
@@ -420,7 +573,22 @@ private struct ConversationRowCard: View {
         row.run == .running || row.run == .streaming
     }
 
+    private var providerTint: Color {
+        theme.providerColor(for: row.provider)
+    }
+
+    private var cardBorderColor: Color {
+        if row.run == .streaming {
+            return theme.success.opacity(isHovered ? 0.50 : 0.34)
+        }
+        if row.run == .running {
+            return theme.primary.opacity(isHovered ? 0.46 : 0.30)
+        }
+        return isHovered ? theme.borderEmphasis : theme.borderSubtle
+    }
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
         HStack(alignment: .top, spacing: BuddiesTheme.Spacing.md) {
             AvatarView(
                 id: avatarIdentity,
@@ -430,6 +598,7 @@ private struct ConversationRowCard: View {
                 status: isLive || row.run == .queued ? avatarStatus : nil,
                 isActive: isLive
             )
+            .opacity(row.done ? 0.72 : 1.0)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: BuddiesTheme.Spacing.sm) {
@@ -459,26 +628,36 @@ private struct ConversationRowCard: View {
                     Spacer(minLength: 4)
 
                     if isLive {
-                        Text(row.run == .streaming ? "Streaming" : "Running")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                (row.run == .streaming ? theme.success : theme.primary)
-                                    .opacity(0.16),
-                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            )
+                        let statusColor = row.run == .streaming ? theme.success : theme.primary
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(statusColor)
+                                .frame(width: 5, height: 5)
+                            Text(row.run == .streaming ? "Streaming" : "Running")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(statusColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(statusColor.opacity(0.30), lineWidth: 1)
+                        }
                     } else if row.run == .queued {
                         Text("Queued")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.queue)
+                            .foregroundStyle(theme.queueBright)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(theme.queueSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(theme.queue.opacity(0.30), lineWidth: 1)
+                            }
                     }
 
-                    HStack(spacing: 2) {
+                    HStack(spacing: 2.5) {
                         Image(systemName: "bubble.left")
                             .font(.system(size: 10))
                         Text("\(row.messageCount)")
@@ -491,8 +670,18 @@ private struct ConversationRowCard: View {
         }
         .padding(.horizontal, BuddiesTheme.Spacing.md)
         .padding(.vertical, 12)
-        .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.md)
-        .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
+        .buddiesElevation(
+            isHovered ? .level2 : .level1,
+            cornerRadius: BuddiesTheme.Radius.md,
+            borderColor: cardBorderColor,
+            specularTop: isHovered
+        )
+        .contentShape(shape)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
     }
 
     private var avatarIdentity: String {
@@ -503,22 +692,29 @@ private struct ConversationRowCard: View {
     }
 
     private var providerPill: some View {
-        let tint = theme.providerColor(for: row.provider)
-        return HStack(spacing: 4) {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(providerTint)
+                .frame(width: 5, height: 5)
             Text(providerLabel.uppercased())
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-            if let modelLabel, !modelLabel.isEmpty {
+                .fixedSize(horizontal: true, vertical: false)
+            if !isLive, let modelLabel, !modelLabel.isEmpty {
                 Text("·")
-                    .opacity(0.6)
+                    .opacity(0.55)
                 Text(modelLabel)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .lineLimit(1)
             }
         }
-        .foregroundStyle(tint)
+        .foregroundStyle(providerTint)
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
-        .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .background(providerTint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(providerTint.opacity(0.28), lineWidth: 1)
+        }
         .lineLimit(1)
     }
 }
@@ -526,6 +722,7 @@ private struct ConversationRowCard: View {
 // MARK: - New Conversation Sheet
 
 private struct NewConversationSheet: View {
+    @Environment(\.buddiesTheme) private var theme
     let connection: AppConnectionStore
     let onCreated: (ConversationRow?) -> Void
 
@@ -570,26 +767,34 @@ private struct NewConversationSheet: View {
                     }
                 }
 
-                Section("Working Directory") {
+                Section {
                     TextField("/path/to/repo", text: $workingDirectory)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         #endif
                         .font(BuddiesTheme.monoFont)
+                        .foregroundStyle(theme.textPrimary)
+                        .listRowBackground(theme.elevSurface1)
+                } header: {
+                    Text("WORKING DIRECTORY")
+                        .font(BuddiesTheme.sectionLabelFont)
+                        .foregroundStyle(theme.textSecondary)
                 }
 
-                Section("Provider & Model") {
+                Section {
                     if !providers.isEmpty {
                         Picker("Provider", selection: $selectedProviderId) {
                             ForEach(providers) { provider in
                                 Text(provider.displayName).tag(provider.id)
                             }
                         }
+                        .foregroundStyle(theme.textPrimary)
                         .onChange(of: selectedProviderId) { _, _ in
                             selectedModelId = ""
                             selectedEffort = ""
                         }
+                        .listRowBackground(theme.elevSurface1)
 
                         if let provider = activeProvider {
                             Picker("Model", selection: $selectedModelId) {
@@ -603,9 +808,11 @@ private struct NewConversationSheet: View {
                                     .tag(model.id)
                                 }
                             }
+                            .foregroundStyle(theme.textPrimary)
                             .onChange(of: selectedModelId) { _, _ in
                                 selectedEffort = ""
                             }
+                            .listRowBackground(theme.elevSurface1)
                         }
 
                         if !availableEfforts.isEmpty {
@@ -615,6 +822,8 @@ private struct NewConversationSheet: View {
                                     Text(level).tag(level)
                                 }
                             }
+                            .foregroundStyle(theme.textPrimary)
+                            .listRowBackground(theme.elevSurface1)
                         }
                     } else {
                         TextField("Provider ID (e.g. claude)", text: $selectedProviderId)
@@ -622,17 +831,40 @@ private struct NewConversationSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             #endif
+                            .foregroundStyle(theme.textPrimary)
+                            .listRowBackground(theme.elevSurface1)
                         Text("Model catalog not loaded yet; using provider default.")
                             .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
+                            .foregroundStyle(theme.textSecondary)
+                            .listRowBackground(theme.elevSurface1)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(theme.providerColor(for: trimmedProvider))
+                            .frame(width: 6, height: 6)
+                        Text("PROVIDER & MODEL")
+                            .font(BuddiesTheme.sectionLabelFont)
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
 
-                Section("Initial Message (Optional)") {
+                Section {
                     TextEditor(text: $initialMessage)
                         .frame(minHeight: 96)
+                        .font(BuddiesTheme.postBodyFont)
+                        .foregroundStyle(theme.textPrimary)
+                        .scrollContentBackground(.hidden)
+                        .listRowBackground(theme.elevSurface1)
+                } header: {
+                    Text("INITIAL MESSAGE (OPTIONAL)")
+                        .font(BuddiesTheme.sectionLabelFont)
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .buddiesPane(.raised)
             .navigationTitle("New Chat")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -642,6 +874,7 @@ private struct NewConversationSheet: View {
                     Button("Cancel") {
                         dismiss()
                     }
+                    .foregroundStyle(theme.textSecondary)
                     .disabled(isCreating)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -651,6 +884,7 @@ private struct NewConversationSheet: View {
                         if isCreating {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(theme.primary)
                         } else {
                             Text("Create")
                                 .fontWeight(.semibold)
@@ -659,6 +893,9 @@ private struct NewConversationSheet: View {
                     .disabled(isCreating || trimmedCwd.isEmpty || trimmedProvider.isEmpty)
                 }
             }
+            #if os(macOS)
+            .frame(minWidth: 420, minHeight: 380)
+            #endif
             .onAppear {
                 if workingDirectory.isEmpty {
                     workingDirectory = connection.defaultCwd
@@ -668,6 +905,10 @@ private struct NewConversationSheet: View {
                 }
             }
         }
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .tint(theme.primary)
+        .presentationBackground(theme.paneRaised)
     }
 
     private var trimmedCwd: String {

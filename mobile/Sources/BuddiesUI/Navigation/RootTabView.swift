@@ -197,6 +197,7 @@ public struct RootTabView: View {
         .environment(\.buddiesTheme, theme)
         .preferredColorScheme(effectiveColorScheme(for: theme))
         .tint(theme.primary)
+        .animation(.easeInOut(duration: 0.22), value: activePaletteKey)
         .onAppear {
             BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
             syncPreferencesToVoice()
@@ -261,6 +262,7 @@ public struct RootTabView: View {
             .environment(\.buddiesTheme, theme)
             .preferredColorScheme(effectiveColorScheme(for: theme))
             .tint(theme.primary)
+            .animation(.easeInOut(duration: 0.22), value: activePaletteKey)
             #if os(macOS)
             .frame(minWidth: 520, minHeight: 560)
             #endif
@@ -300,6 +302,8 @@ public struct RootTabView: View {
         .toolbarBackground(theme.paneBase, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarColorScheme(theme.colorScheme, for: .tabBar)
+        #else
+        .background(theme.paneBase)
         #endif
     }
 
@@ -413,6 +417,7 @@ public struct RootTabView: View {
         #if os(iOS)
         .toolbarBackground(theme.paneBase, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
+        .toolbarColorScheme(theme.colorScheme, for: .tabBar)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             MiniVoicePlayerBar(voice: voice)

@@ -18,7 +18,8 @@ public struct ConnectionBannerView: View {
 
     public var body: some View {
         Group {
-            if let presentation = Self.presentation(for: state) {
+            if let presentation = presentation(for: state) {
+                let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
                 HStack(spacing: BuddiesTheme.Spacing.sm) {
                     if presentation.showsSpinner {
                         ProgressView()
@@ -32,9 +33,11 @@ public struct ConnectionBannerView: View {
 
                     Text(presentation.message)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                        .foregroundStyle(theme.textBright)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .id(presentation.message)
+                        .transition(.opacity)
 
                     Spacer(minLength: BuddiesTheme.Spacing.xs)
 
@@ -46,37 +49,73 @@ public struct ConnectionBannerView: View {
                             Text(actionTitle)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(presentation.tint)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 5)
-                                .background(presentation.tint.opacity(0.14), in: Capsule())
+                                .background(presentation.tint.opacity(theme.isLight ? 0.14 : 0.18), in: Capsule())
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(presentation.tint.opacity(theme.isLight ? 0.28 : 0.34), lineWidth: 1)
+                                }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.buddiesLift)
                     }
                 }
-                .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                .padding(.vertical, BuddiesTheme.Spacing.sm)
-                .background(presentation.background)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(BuddiesTheme.hairline)
-                        .frame(height: 1)
+                .padding(.horizontal, BuddiesTheme.Spacing.md)
+                .padding(.vertical, 9)
+                .background {
+                    ZStack {
+                        shape
+                            .fill(.ultraThinMaterial)
+                            .opacity(theme.isLight ? 0.72 : 0.36)
+                        shape.fill(theme.elevSurface3.opacity(theme.isLight ? 0.56 : 0.74))
+                        shape.fill(presentation.tint.opacity(theme.isLight ? 0.08 : 0.12))
+                    }
                 }
+                .overlay {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: theme.specularTop, location: 0.0),
+                                .init(color: presentation.tint.opacity(theme.isLight ? 0.26 : 0.32), location: 0.35),
+                                .init(color: presentation.tint.opacity(theme.isLight ? 0.22 : 0.24), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+                }
+                .shadow(
+                    color: Color.black.opacity(theme.keyShadowOpacity * 0.58),
+                    radius: 3,
+                    x: 0,
+                    y: 2
+                )
+                .shadow(
+                    color: Color.black.opacity(theme.ambientShadowOpacity * 0.85),
+                    radius: 10,
+                    x: 0,
+                    y: 4
+                )
+                .padding(.horizontal, BuddiesTheme.Spacing.md)
+                .padding(.top, BuddiesTheme.Spacing.xs)
+                .padding(.bottom, BuddiesTheme.Spacing.xs)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.22), value: state)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state)
     }
 
     private struct BannerPresentation {
         let icon: String
         let message: String
         let tint: Color
-        let background: Color
         let showsSpinner: Bool
         let actionTitle: String?
     }
 
-    private static func presentation(for state: WebSocketConnectionState) -> BannerPresentation? {
+    private func presentation(for state: WebSocketConnectionState) -> BannerPresentation? {
         switch state {
         case .connected:
             return nil
@@ -84,8 +123,7 @@ public struct ConnectionBannerView: View {
             return BannerPresentation(
                 icon: "arrow.triangle.2.circlepath",
                 message: "Connecting…",
-                tint: BuddiesTheme.accent,
-                background: BuddiesTheme.accentSoft,
+                tint: theme.primary,
                 showsSpinner: true,
                 actionTitle: nil
             )
@@ -94,8 +132,7 @@ public struct ConnectionBannerView: View {
             return BannerPresentation(
                 icon: "arrow.triangle.2.circlepath",
                 message: message,
-                tint: BuddiesTheme.warning,
-                background: BuddiesTheme.warning.opacity(0.13),
+                tint: theme.warning,
                 showsSpinner: true,
                 actionTitle: "Retry"
             )
@@ -103,8 +140,7 @@ public struct ConnectionBannerView: View {
             return BannerPresentation(
                 icon: "wifi.slash",
                 message: "Disconnected from server",
-                tint: BuddiesTheme.danger,
-                background: BuddiesTheme.danger.opacity(0.12),
+                tint: theme.danger,
                 showsSpinner: false,
                 actionTitle: "Reconnect"
             )
@@ -112,8 +148,7 @@ public struct ConnectionBannerView: View {
             return BannerPresentation(
                 icon: "exclamationmark.triangle.fill",
                 message: "App update required (server v\(serverVersion))",
-                tint: BuddiesTheme.warning,
-                background: BuddiesTheme.warning.opacity(0.14),
+                tint: theme.warning,
                 showsSpinner: false,
                 actionTitle: nil
             )
@@ -121,8 +156,7 @@ public struct ConnectionBannerView: View {
             return BannerPresentation(
                 icon: "lock.slash.fill",
                 message: "Authentication failed — check your access key",
-                tint: BuddiesTheme.danger,
-                background: BuddiesTheme.danger.opacity(0.13),
+                tint: theme.danger,
                 showsSpinner: false,
                 actionTitle: "Reconnect"
             )
@@ -156,26 +190,63 @@ public struct EmptyStateView: View {
     }
 
     public var body: some View {
-        VStack(spacing: BuddiesTheme.Spacing.md) {
+        VStack(spacing: BuddiesTheme.Spacing.lg) {
             ZStack {
                 Circle()
-                    .fill(BuddiesTheme.accentSoft)
-                    .frame(width: 60, height: 60)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                theme.primary.opacity(theme.isLight ? 0.18 : 0.24),
+                                theme.elevSurface2,
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 64, height: 64)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: theme.specularTop, location: 0.0),
+                                        .init(color: theme.primary.opacity(theme.isLight ? 0.24 : 0.30), location: 0.45),
+                                        .init(color: theme.borderSubtle, location: 1.0),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                    }
+                    .shadow(
+                        color: theme.primary.opacity(theme.isLight ? 0.14 : 0.22),
+                        radius: 12,
+                        x: 0,
+                        y: 4
+                    )
+                    .shadow(
+                        color: Color.black.opacity(theme.keyShadowOpacity * 0.45),
+                        radius: 3,
+                        x: 0,
+                        y: 1.5
+                    )
 
                 Image(systemName: icon)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
+                    .font(.system(size: 25, weight: .semibold))
+                    .foregroundStyle(theme.isLight ? theme.primary : theme.primaryBright)
             }
 
-            VStack(spacing: BuddiesTheme.Spacing.xs) {
+            VStack(spacing: 6) {
                 Text(title)
                     .font(BuddiesTheme.headlineFont)
-                    .foregroundStyle(BuddiesTheme.textPrimary)
+                    .foregroundStyle(theme.textBright)
                     .multilineTextAlignment(.center)
 
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineSpacing(2)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 300)
@@ -189,12 +260,48 @@ public struct EmptyStateView: View {
                     Text(actionTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(theme.textOnAccent)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.vertical, 10)
-                        .background(theme.primary, in: Capsule())
+                        .background(
+                            LinearGradient(
+                                colors: [
+                                    theme.isLight ? theme.primary : theme.primaryBright.opacity(0.92),
+                                    theme.primary,
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: Color.white.opacity(theme.isLight ? 0.34 : 0.24), location: 0.0),
+                                            .init(color: .clear, location: 0.55),
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
+                        }
+                        .shadow(
+                            color: theme.primary.opacity(theme.isLight ? 0.26 : 0.36),
+                            radius: 8,
+                            x: 0,
+                            y: 3
+                        )
+                        .shadow(
+                            color: Color.black.opacity(theme.keyShadowOpacity * 0.45),
+                            radius: 2,
+                            x: 0,
+                            y: 1
+                        )
                 }
-                .buttonStyle(.plain)
-                .padding(.top, BuddiesTheme.Spacing.xs)
+                .buttonStyle(.buddiesLift)
+                .padding(.top, 2)
             }
         }
         .padding(BuddiesTheme.Spacing.xl)
@@ -226,11 +333,11 @@ public struct InlineErrorCard: View {
         HStack(alignment: .center, spacing: BuddiesTheme.Spacing.md) {
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.title3)
-                .foregroundStyle(BuddiesTheme.danger)
+                .foregroundStyle(theme.danger)
 
             Text(message)
                 .font(.subheadline)
-                .foregroundStyle(BuddiesTheme.textPrimary)
+                .foregroundStyle(theme.textEmphasis)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -241,19 +348,61 @@ public struct InlineErrorCard: View {
                 } label: {
                     Text(retryTitle)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(BuddiesTheme.danger)
+                        .foregroundStyle(theme.isLight ? theme.danger : theme.dangerBright)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(BuddiesTheme.danger.opacity(0.14), in: Capsule())
+                        .background(theme.danger.opacity(theme.isLight ? 0.12 : 0.18), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(theme.danger.opacity(theme.isLight ? 0.28 : 0.36), lineWidth: 1)
+                        }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.buddiesLift)
             }
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .background(BuddiesTheme.danger.opacity(0.08), in: shape)
-        .overlay {
-            shape.strokeBorder(BuddiesTheme.danger.opacity(0.24), lineWidth: 1)
+        .padding(.leading, BuddiesTheme.Spacing.md + 3)
+        .padding(.trailing, BuddiesTheme.Spacing.md)
+        .padding(.vertical, BuddiesTheme.Spacing.md)
+        .background {
+            ZStack {
+                shape.fill(theme.surfaceGradient(for: .level2))
+                shape.fill(theme.danger.opacity(theme.isLight ? 0.08 : 0.11))
+            }
         }
+        .overlay(alignment: .leading) {
+            // Left accent bar echoing desktop `.restart-recovery`
+            Rectangle()
+                .fill(theme.danger)
+                .frame(width: 3)
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    stops: [
+                        .init(color: theme.specularTop.opacity(0.6), location: 0.0),
+                        .init(color: theme.danger.opacity(theme.isLight ? 0.28 : 0.34), location: 0.35),
+                        .init(color: theme.danger.opacity(theme.isLight ? 0.24 : 0.28), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1
+            )
+            .allowsHitTesting(false)
+        }
+        .shadow(
+            color: Color.black.opacity(theme.keyShadowOpacity * 0.42),
+            radius: 2,
+            x: 0,
+            y: 1
+        )
+        .shadow(
+            color: Color.black.opacity(theme.ambientShadowOpacity * 0.58),
+            radius: 6,
+            x: 0,
+            y: 2.5
+        )
     }
 }
 
@@ -274,95 +423,74 @@ public struct SkeletonRowView: View {
     }
 
     public var body: some View {
+        skeletonLayout(fill: baseFill)
+            .overlay {
+                if !reduceMotion {
+                    GeometryReader { proxy in
+                        let width = max(proxy.size.width, 1)
+                        LinearGradient(
+                            stops: [
+                                .init(color: theme.textEmphasis.opacity(0.0), location: 0.0),
+                                .init(color: theme.textEmphasis.opacity(0.08), location: 0.25),
+                                .init(color: theme.textEmphasis.opacity(0.16), location: 0.5),
+                                .init(color: theme.textEmphasis.opacity(0.08), location: 0.75),
+                                .init(color: theme.textEmphasis.opacity(0.0), location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: width * 0.75)
+                        .offset(x: shimmerPhase * width * 1.45)
+                    }
+                    .mask {
+                        skeletonLayout(fill: .white)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .onAppear {
+                guard !reduceMotion else { return }
+                shimmerPhase = -0.85
+                withAnimation(.linear(duration: 1.45).repeatForever(autoreverses: false)) {
+                    shimmerPhase = 1.05
+                }
+            }
+            .accessibilityHidden(true)
+    }
+
+    private var baseFill: Color {
+        theme.textEmphasis.opacity(0.08)
+    }
+
+    private func skeletonLayout(fill: Color) -> some View {
         HStack(alignment: .top, spacing: BuddiesTheme.Spacing.md) {
             if showsAvatar {
                 Circle()
-                    .fill(baseFill)
+                    .fill(fill)
                     .frame(width: 36, height: 36)
             }
 
             VStack(alignment: .leading, spacing: 8) {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(baseFill)
+                    .fill(fill)
                     .frame(width: 132, height: 12)
 
                 if lineCount >= 2 {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(baseFill)
+                        .fill(fill)
                         .frame(maxWidth: .infinity)
                         .frame(height: 11)
                 }
 
                 if lineCount >= 3 {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(baseFill)
+                        .fill(fill)
                         .frame(width: 210, height: 11)
                 }
 
                 if lineCount >= 4 {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(baseFill)
-                        .frame(width: 156, height: 11)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
-        .overlay {
-            if !reduceMotion {
-                GeometryReader { proxy in
-                    let width = max(proxy.size.width, 1)
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: Color.white.opacity(0.28), location: 0.5),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: width * 0.7)
-                    .offset(x: shimmerPhase * width * 1.4)
-                }
-                .mask {
-                    skeletonMask
-                }
-                .allowsHitTesting(false)
-            }
-        }
-        .onAppear {
-            guard !reduceMotion else { return }
-            shimmerPhase = -0.8
-            withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
-                shimmerPhase = 1.0
-            }
-        }
-        .accessibilityHidden(true)
-    }
-
-    private var baseFill: Color {
-        BuddiesTheme.textTertiary.opacity(0.18)
-    }
-
-    private var skeletonMask: some View {
-        HStack(alignment: .top, spacing: BuddiesTheme.Spacing.md) {
-            if showsAvatar {
-                Circle().frame(width: 36, height: 36)
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .frame(width: 132, height: 12)
-                if lineCount >= 2 {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 11)
-                }
-                if lineCount >= 3 {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .frame(width: 210, height: 11)
-                }
-                if lineCount >= 4 {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(fill)
                         .frame(width: 156, height: 11)
                 }
             }
@@ -409,13 +537,13 @@ public struct RelativeTimestampText: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 Text(Self.formatted(date, relativeTo: context.date, style: style))
                     .font(BuddiesTheme.captionFont)
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .foregroundStyle(theme.textMuted)
                     .monospacedDigit()
             }
         } else {
             Text(fallbackText)
                 .font(BuddiesTheme.captionFont)
-                .foregroundStyle(BuddiesTheme.textTertiary)
+                .foregroundStyle(theme.textMuted)
         }
     }
 

@@ -304,6 +304,8 @@ public struct ChannelFeedView: View {
                     .frame(height: 12)
                     .id(Self.bottomAnchorID)
             }
+            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
         .onScrollGeometryChange(for: Bool.self) { geo in
@@ -340,10 +342,13 @@ public struct ChannelFeedView: View {
                     Text(isLoading ? "Loading…" : "Load older messages")
                         .font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(BuddiesTheme.accent)
+                .foregroundStyle(theme.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(BuddiesTheme.accentSoft, in: Capsule())
+                .background(theme.primarySoft, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
+                }
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -370,13 +375,14 @@ public struct ChannelFeedView: View {
                 }
                 .padding(.horizontal, BuddiesTheme.Spacing.md)
                 .padding(.vertical, BuddiesTheme.Spacing.xs)
-                .background(BuddiesTheme.canvas)
+                .background(theme.paneCenter)
             }
 
             if !respondingEntries.isEmpty {
                 ChannelFeedRespondingStrip(
                     entries: respondingEntries,
-                    connection: connection
+                    connection: connection,
+                    paneTier: .center
                 )
             }
 
@@ -642,11 +648,105 @@ enum ChannelFeedHelpers {
     }
 }
 
+// MARK: - Animated Typing Dots (Matches desktop ui-typing-dots)
+
+/// Three pulsing dots matching `client/src/ui/TypingDots.tsx` and `.ui-typing-dots`
+/// (`1.2s` ease-in-out cycle, `0 / 0.15 / 0.30s` phase offsets, respects Reduce Motion).
+struct TypingDotsView: View {
+    enum Size {
+        case sm
+        case md
+        case lg
+
+        var dotDiameter: CGFloat {
+            switch self {
+            case .sm: 4.5
+            case .md: 6
+            case .lg: 8
+            }
+        }
+
+        var gap: CGFloat {
+            switch self {
+            case .sm: 3.5
+            case .md: 5
+            case .lg: 6
+            }
+        }
+    }
+
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let size: Size
+    let tint: Color?
+
+    init(size: Size = .sm, tint: Color? = nil) {
+        self.size = size
+        self.tint = tint
+    }
+
+    private var resolvedColor: Color {
+        tint ?? theme.primary
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let now = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: size.gap) {
+                ForEach(0..<3, id: \.self) { index in
+                    let state = dotState(time: now, index: index)
+                    Circle()
+                        .fill(resolvedColor)
+                        .frame(width: size.dotDiameter, height: size.dotDiameter)
+                        .opacity(state.opacity)
+                        .scaleEffect(state.scale)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func dotState(time: TimeInterval, index: Int) -> (opacity: Double, scale: CGFloat) {
+        if reduceMotion {
+            return (0.6, 1.0)
+        }
+        let period = 1.2
+        let delay = Double(index) * 0.15
+        let phase = (time - delay).truncatingRemainder(dividingBy: period)
+        let normalized = (phase < 0 ? phase + period : phase) / period
+
+        // Mirrors CSS keyframes: 0%, 60%, 100% -> (0.25, 0.8); 30% -> (1.0, 1.0)
+        let pulse: Double
+        if normalized < 0.3 {
+            let t = normalized / 0.3
+            pulse = smoothStep(t)
+        } else if normalized < 0.6 {
+            let t = (normalized - 0.3) / 0.3
+            pulse = 1.0 - smoothStep(t)
+        } else {
+            pulse = 0.0
+        }
+
+        let opacity = 0.25 + (0.75 * pulse)
+        let scale = 0.8 + (0.2 * pulse)
+        return (opacity, CGFloat(scale))
+    }
+
+    private func smoothStep(_ t: Double) -> Double {
+        let clamped = min(max(t, 0.0), 1.0)
+        return clamped * clamped * (3.0 - 2.0 * clamped)
+    }
+}
+
 // MARK: - Live Responding Indicator Strip
 
 struct ChannelFeedRespondingStrip: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let entries: [Responding]
     let connection: AppConnectionStore
+    var paneTier: BuddiesPaneTier = .center
 
     private struct AggregatedResponder: Identifiable {
         let id: String
@@ -701,51 +801,63 @@ struct ChannelFeedRespondingStrip: View {
             return "\(formatList(activeItems)) responding · \(formatList(queuedItems)) queued"
         } else if !activeItems.isEmpty {
             let verb = activeItems.count == 1 ? "is" : "are"
-            return "\(formatList(activeItems)) \(verb) responding…"
+            return "\(formatList(activeItems)) \(verb) responding"
         } else {
             let verb = queuedItems.count == 1 ? "is" : "are"
-            return "\(formatList(queuedItems)) \(verb) queued…"
+            return "\(formatList(queuedItems)) \(verb) queued"
         }
     }
 
     var body: some View {
         let items = aggregated
         if !items.isEmpty {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(items.contains(where: \.isRunning) ? BuddiesTheme.accent : BuddiesTheme.warning)
+            let hasRunning = items.contains(where: \.isRunning)
+            let indicatorTint = hasRunning ? theme.primary : theme.warning
+            let baseColor = theme.paneColor(for: paneTier)
 
-                HStack(spacing: -6) {
+            HStack(spacing: BuddiesTheme.Spacing.sm) {
+                HStack(spacing: -5) {
                     ForEach(items.prefix(3)) { item in
                         AvatarView(
                             id: item.id,
                             name: item.name,
                             size: 18,
+                            shape: .squircle,
                             status: nil,
-                            isActive: false
+                            isActive: item.isRunning
+                        )
+                        .shadow(
+                            color: item.isRunning ? theme.primary.opacity(0.45) : .clear,
+                            radius: item.isRunning ? 4 : 0,
+                            x: 0,
+                            y: 0
                         )
                         .overlay {
-                            Circle()
-                                .strokeBorder(BuddiesTheme.surface, lineWidth: 1.2)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(baseColor, lineWidth: 1.4)
                         }
                     }
                 }
 
                 Text(summaryText)
-                    .font(BuddiesTheme.captionFont)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
+                    .font(BuddiesTheme.captionFont.italic())
+                    .foregroundStyle(hasRunning ? theme.textSecondary : theme.textMuted)
                     .lineLimit(1)
                     .truncationMode(.tail)
+
+                TypingDotsView(size: .sm, tint: indicatorTint)
+                    .padding(.leading, 1)
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            .padding(.vertical, 6)
-            .background(BuddiesTheme.surface.opacity(0.95))
+            .padding(.vertical, 7)
+            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .background(theme.elevSurface1.opacity(theme.isLight ? 0.92 : 0.96))
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(BuddiesTheme.hairline)
+                    .fill(theme.borderSubtle)
                     .frame(height: 0.5)
             }
             .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -880,7 +992,9 @@ struct ChannelFeedEditPostSheet: View {
     let post: Post
     let onSave: (String) async throws -> Post
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var isEditorFocused: Bool
     @State private var draftBody: String
     @State private var isSaving = false
     @State private var errorMessage: String?
@@ -895,8 +1009,12 @@ struct ChannelFeedEditPostSheet: View {
         draftBody.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var hasChanges: Bool {
+        trimmedDraft != post.body.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var canSave: Bool {
-        !isSaving && !trimmedDraft.isEmpty && trimmedDraft != post.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        !isSaving && !trimmedDraft.isEmpty && hasChanges
     }
 
     var body: some View {
@@ -906,24 +1024,62 @@ struct ChannelFeedEditPostSheet: View {
                     InlineErrorCard(message: errorMessage)
                 }
 
-                TextEditor(text: $draftBody)
-                    .font(BuddiesTheme.bodyFont)
-                    .scrollContentBackground(.hidden)
-                    .padding(BuddiesTheme.Spacing.sm)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
+                VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
+                    HStack {
+                        Text("EDITING MESSAGE")
+                            .font(BuddiesTheme.sectionLabelFont)
+                            .tracking(0.6)
+                            .foregroundStyle(theme.textMuted)
+
+                        Spacer(minLength: 0)
+
+                        Text(hasChanges ? "Unsaved changes" : "No changes")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(hasChanges ? theme.warning : theme.textMuted)
+                    }
+
+                    TextEditor(text: $draftBody)
+                        .font(BuddiesTheme.postBodyFont)
+                        .foregroundStyle(theme.textPrimary)
+                        .tint(theme.primary)
+                        .scrollContentBackground(.hidden)
+                        .focused($isEditorFocused)
+                        .padding(BuddiesTheme.Spacing.sm)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .buddiesElevation(
+                            .level2,
+                            cornerRadius: BuddiesTheme.Radius.md,
+                            showBorder: true,
+                            borderColor: isEditorFocused ? theme.primary.opacity(0.6) : theme.borderDefault,
+                            specularTop: true
+                        )
+                        .animation(.easeOut(duration: 0.16), value: isEditorFocused)
+                }
+                .padding(BuddiesTheme.Spacing.md)
+                .buddiesElevation(
+                    .level1,
+                    cornerRadius: BuddiesTheme.Radius.lg,
+                    showBorder: true,
+                    borderColor: theme.borderSubtle,
+                    specularTop: true
+                )
             }
             .padding(BuddiesTheme.Spacing.lg)
-            .background(BuddiesTheme.canvas)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(theme.paneRaised)
             .navigationTitle("Edit Message")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(theme.paneRaised, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         dismiss()
                     }
+                    .foregroundStyle(theme.textSecondary)
                     .disabled(isSaving)
                 }
 
@@ -934,17 +1090,23 @@ struct ChannelFeedEditPostSheet: View {
                         if isSaving {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(theme.primary)
                         } else {
                             Text("Save")
                                 .fontWeight(.semibold)
+                                .foregroundStyle(canSave ? theme.primary : theme.textMuted)
                         }
                     }
                     .disabled(!canSave)
                 }
             }
+            .onAppear {
+                isEditorFocused = true
+            }
         }
+        .presentationBackground(theme.paneRaised)
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 280)
+        .frame(minWidth: 480, minHeight: 300)
         #endif
     }
 
@@ -968,7 +1130,7 @@ struct ChannelFeedEditPostSheet: View {
     }
 }
 
-// MARK: - Fullscreen Image Lightbox Sheet
+// MARK: - Fullscreen Image Lightbox Sheet (Matches desktop .channel-file-overlay)
 
 struct ChannelFeedLightboxItem: Identifiable, Equatable {
     let id = UUID()
@@ -979,101 +1141,137 @@ struct ChannelFeedLightboxItem: Identifiable, Equatable {
 struct ChannelFeedImageLightboxSheet: View {
     let item: ChannelFeedLightboxItem
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
+    private var overlayBackdrop: Color {
+        Color.black.opacity(0.92)
+    }
 
-                AsyncImage(url: item.url) { phase in
-                    switch phase {
-                    case .empty:
-                        ProgressView()
-                            .tint(.white)
-                            .controlSize(.large)
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(scale)
-                            .offset(offset)
-                            .gesture(zoomGesture)
-                            .simultaneousGesture(panGesture, including: scale > 1.01 ? .all : .none)
-                            .onTapGesture(count: 2) {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                    if scale > 1.05 {
-                                        resetZoom()
-                                    } else {
-                                        scale = 2.5
-                                        lastScale = 2.5
-                                    }
+    var body: some View {
+        ZStack {
+            overlayBackdrop
+                .ignoresSafeArea()
+                .onTapGesture {
+                    if scale <= 1.02 {
+                        dismiss()
+                    }
+                }
+
+            AsyncImage(url: item.url) { phase in
+                switch phase {
+                case .empty:
+                    ProgressView()
+                        .tint(.white.opacity(0.85))
+                        .controlSize(.large)
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .overlay {
+                            Rectangle()
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .shadow(color: Color.black.opacity(0.55), radius: 24, x: 0, y: 8)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 64)
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .gesture(zoomGesture)
+                        .simultaneousGesture(panGesture, including: scale > 1.01 ? .all : .none)
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                if scale > 1.05 {
+                                    resetZoom()
+                                } else {
+                                    scale = 2.5
+                                    lastScale = 2.5
                                 }
                             }
-                    case .failure:
-                        VStack(spacing: BuddiesTheme.Spacing.sm) {
-                            Image(systemName: "photo.badge.exclamationmark")
-                                .font(.largeTitle)
-                                .foregroundStyle(.white.opacity(0.7))
-                            Text("Unable to load image")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.75))
                         }
-                    @unknown default:
-                        EmptyView()
+                case .failure:
+                    VStack(spacing: BuddiesTheme.Spacing.sm) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.white.opacity(0.7))
+                        Text("Unable to load image")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.78))
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .safeAreaInset(edge: .bottom) {
-                let caption = item.alt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !caption.isEmpty {
-                    Text(caption)
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.9))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                        .padding(.vertical, BuddiesTheme.Spacing.sm)
-                        .frame(maxWidth: .infinity)
-                        .background(Color.black.opacity(0.6))
+                @unknown default:
+                    EmptyView()
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            #if os(iOS)
-                            .foregroundStyle(.white)
-                            #endif
-                    }
-                    .accessibilityLabel("Close image")
-                }
-
-                ToolbarItem(placement: ChannelFeedHelpers.trailingToolbarPlacement) {
-                    ShareLink(item: Self.sanitizedShareURL(item.url)) {
-                        Image(systemName: "square.and.arrow.up")
-                            #if os(iOS)
-                            .foregroundStyle(.white)
-                            #endif
-                    }
-                    .accessibilityLabel("Share image")
-                }
-            }
-            #if os(iOS)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .overlay(alignment: .top) {
+            HStack {
+                ShareLink(item: Self.sanitizedShareURL(item.url)) {
+                    lightboxControlIcon("square.and.arrow.up", weight: .semibold)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Share image")
+
+                Spacer(minLength: 0)
+
+                Button {
+                    dismiss()
+                } label: {
+                    lightboxControlIcon("xmark", weight: .bold)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close image")
+            }
+            .padding(.horizontal, BuddiesTheme.Spacing.lg)
+            .padding(.top, BuddiesTheme.Spacing.lg)
+        }
+        .safeAreaInset(edge: .bottom) {
+            let caption = item.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !caption.isEmpty {
+                Text(caption)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
+                    .padding(.vertical, BuddiesTheme.Spacing.sm)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Color.black.opacity(0.45), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    }
+                    .environment(\.colorScheme, .dark)
+                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
+                    .padding(.bottom, BuddiesTheme.Spacing.md)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationBackground(overlayBackdrop)
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 480)
         #endif
+    }
+
+    private func lightboxControlIcon(_ systemName: String, weight: Font.Weight) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 14, weight: weight))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: 36, height: 36)
+            .background(.ultraThinMaterial, in: Circle())
+            .background(Color.white.opacity(0.08), in: Circle())
+            .overlay {
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+            }
+            .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 2)
+            .environment(\.colorScheme, .dark)
+            .contentShape(Circle())
     }
 
     private static func sanitizedShareURL(_ url: URL) -> URL {

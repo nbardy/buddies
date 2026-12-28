@@ -17,12 +17,21 @@ public struct PairingOnboardingView: View {
         var id: String { rawValue }
     }
 
+    private enum FocusField: Hashable {
+        case pairingInput
+        case pairingName
+        case manualURL
+        case manualToken
+        case manualName
+    }
+
     private let connection: AppConnectionStore
     private let onPaired: (() -> Void)?
 
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
+    @FocusState private var focusedField: FocusField?
     @State private var mode: ConnectMode = .pairingLink
     @State private var pairingInput: String = ""
     @State private var pairingName: String = ""
@@ -151,7 +160,9 @@ public struct PairingOnboardingView: View {
     }
 
     private var pairingLinkSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let isSubmitDisabled = isBusy || pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 14) {
             Button {
                 clearErrors()
                 #if os(iOS)
@@ -160,26 +171,60 @@ public struct PairingOnboardingView: View {
                 macCameraNoticeVisible = true
                 #endif
             } label: {
-                HStack(spacing: 10) {
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                HStack(spacing: 12) {
                     Image(systemName: "qrcode.viewfinder")
-                        .font(.headline)
-                    Text("Scan QR Code")
-                        .fontWeight(.semibold)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(theme.primary)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            theme.primarySoft,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Scan QR Code")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.textBright)
+                        #if os(macOS)
+                        Text("Available on iPhone and iPad")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                        #else
+                        Text("Point your camera at the desktop pairing code")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                        #endif
+                    }
+
                     Spacer()
+
                     #if os(macOS)
                     Text("iOS only")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.codeBackground, in: Capsule())
                     #else
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textMuted)
                     #endif
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(fieldBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(fieldBackground, in: shape)
+                .overlay {
+                    shape.strokeBorder(theme.borderSubtle, lineWidth: 1)
+                }
+                .shadow(
+                    color: Color.black.opacity(theme.keyShadowOpacity * 0.5),
+                    radius: BuddiesElevation.level1.keyShadowRadius,
+                    x: 0,
+                    y: BuddiesElevation.level1.keyShadowY
+                )
+                .contentShape(shape)
             }
             .buttonStyle(.plain)
             .disabled(isBusy)
@@ -188,10 +233,10 @@ public struct PairingOnboardingView: View {
             if macCameraNoticeVisible {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "info.circle")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.primary)
                     Text("Camera QR scanning is available on iPhone and iPad. On macOS, paste a pairing link below or switch to Manual URL.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
             #endif
@@ -200,6 +245,7 @@ public struct PairingOnboardingView: View {
                 HStack {
                     Text("Paste Pairing Link")
                         .font(.subheadline.weight(.medium))
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
                     Button {
                         if let text = readClipboardString() {
@@ -208,27 +254,31 @@ public struct PairingOnboardingView: View {
                         }
                     } label: {
                         Label("Paste", systemImage: "doc.on.clipboard")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.primary)
                     }
                     .buttonStyle(.borderless)
                     .disabled(isBusy)
                 }
 
                 TextField(
-                    "https://my-mac.ts.net/__auth/pair?code=… or buddies://pair?…",
+                    "",
                     text: $pairingInput,
+                    prompt: Text(verbatim: "https://my-mac.ts.net/__auth/pair?code=… or buddies://pair?…")
+                        .foregroundStyle(theme.textMuted),
                     axis: .vertical
                 )
                 .lineLimit(1...3)
                 .textFieldStyle(.plain)
+                .foregroundStyle(theme.textBright)
+                .focused($focusedField, equals: .pairingInput)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 #endif
                 .padding(12)
-                .background(fieldBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(inputBackground(focused: focusedField == .pairingInput))
                 .onChange(of: pairingInput) { _, _ in
                     clearErrors()
                 }
@@ -236,65 +286,79 @@ public struct PairingOnboardingView: View {
                 if let hint = parsedPairingHint {
                     Label(hint.text, systemImage: hint.symbol)
                         .font(.caption)
-                        .foregroundStyle(hint.isWarning ? .orange : .secondary)
+                        .foregroundStyle(hint.isWarning ? theme.warning : theme.textSecondary)
                 }
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Friendly Name (optional)")
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.textPrimary)
                 TextField("e.g. Home Mac Studio", text: $pairingName)
                     .textFieldStyle(.plain)
+                    .foregroundStyle(theme.textBright)
+                    .focused($focusedField, equals: .pairingName)
                     .padding(12)
-                    .background(fieldBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(inputBackground(focused: focusedField == .pairingName))
             }
 
             Button {
+                focusedField = nil
                 Task {
                     await submitPairingLink(rawInput: pairingInput)
                 }
             } label: {
                 submitButtonLabel(title: "Pair & Connect", busyTitle: "Pairing…")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(isBusy || pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .buttonStyle(BuddiesPrimaryButtonStyle(theme: theme, isDisabled: isSubmitDisabled))
+            .disabled(isSubmitDisabled)
             .padding(.top, 4)
         }
     }
 
     private var manualEntrySection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let isSubmitDisabled = isBusy || manualURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Server URL")
                     .font(.subheadline.weight(.medium))
-                TextField("https://my-mac.ts.net or http://127.0.0.1:5173", text: $manualURLString)
+                    .foregroundStyle(theme.textPrimary)
+                TextField(
+                    "",
+                    text: $manualURLString,
+                    prompt: Text(verbatim: "https://my-mac.ts.net or http://127.0.0.1:5173")
+                        .foregroundStyle(theme.textMuted)
+                )
                     .textFieldStyle(.plain)
+                    .foregroundStyle(theme.textBright)
+                    .focused($focusedField, equals: .manualURL)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
                     #endif
                     .padding(12)
-                    .background(fieldBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(inputBackground(focused: focusedField == .manualURL))
                     .onChange(of: manualURLString) { _, _ in
                         clearErrors()
                     }
                 Text("Supports Tailscale MagicDNS, HTTPS domains, or local IP addresses.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textSecondary)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Access Key (optional)")
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.textPrimary)
                 HStack(spacing: 8) {
                     Group {
                         if revealToken {
                             TextField("Bearer token or shared secret", text: $manualToken)
                                 .textFieldStyle(.plain)
+                                .foregroundStyle(theme.textBright)
+                                .focused($focusedField, equals: .manualToken)
                                 .autocorrectionDisabled()
                                 #if os(iOS)
                                 .textInputAutocapitalization(.never)
@@ -302,6 +366,8 @@ public struct PairingOnboardingView: View {
                         } else {
                             SecureField("Bearer token or shared secret", text: $manualToken)
                                 .textFieldStyle(.plain)
+                                .foregroundStyle(theme.textBright)
+                                .focused($focusedField, equals: .manualToken)
                         }
                     }
 
@@ -309,14 +375,13 @@ public struct PairingOnboardingView: View {
                         revealToken.toggle()
                     } label: {
                         Image(systemName: revealToken ? "eye.slash" : "eye")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(revealToken ? "Hide access key" : "Show access key")
                 }
                 .padding(12)
-                .background(fieldBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(inputBackground(focused: focusedField == .manualToken))
                 .onChange(of: manualToken) { _, _ in
                     clearErrors()
                 }
@@ -325,25 +390,46 @@ public struct PairingOnboardingView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Friendly Name (optional)")
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.textPrimary)
                 TextField("e.g. Tailscale Desktop", text: $manualName)
                     .textFieldStyle(.plain)
+                    .foregroundStyle(theme.textBright)
+                    .focused($focusedField, equals: .manualName)
                     .padding(12)
-                    .background(fieldBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(inputBackground(focused: focusedField == .manualName))
             }
 
             Button {
+                focusedField = nil
                 Task {
                     await submitManualConnection()
                 }
             } label: {
                 submitButtonLabel(title: "Test & Connect", busyTitle: "Testing connection…")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(isBusy || manualURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .buttonStyle(BuddiesPrimaryButtonStyle(theme: theme, isDisabled: isSubmitDisabled))
+            .disabled(isSubmitDisabled)
             .padding(.top, 4)
         }
+    }
+
+    private func inputBackground(focused: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return shape
+            .fill(fieldBackground)
+            .overlay {
+                shape.strokeBorder(
+                    focused ? theme.primary.opacity(0.78) : theme.borderSubtle,
+                    lineWidth: focused ? 1.5 : 1
+                )
+            }
+            .shadow(
+                color: focused ? theme.primary.opacity(0.18) : .clear,
+                radius: 5,
+                x: 0,
+                y: 0
+            )
+            .animation(.easeInOut(duration: 0.16), value: focused)
     }
 
     private func submitButtonLabel(title: String, busyTitle: String) -> some View {
@@ -351,30 +437,31 @@ public struct PairingOnboardingView: View {
             if isSubmitting {
                 ProgressView()
                     .controlSize(.small)
+                    .tint(theme.textOnAccent)
                 Text(busyTitle)
             } else {
                 Text(title)
             }
         }
-        .fontWeight(.semibold)
+        .font(.subheadline.weight(.bold))
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 4)
+        .padding(.vertical, 13)
     }
 
     private func errorBanner(_ display: ErrorDisplay) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: display.symbol)
-                .foregroundStyle(.red)
+                .foregroundStyle(theme.danger)
                 .font(.body.weight(.semibold))
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(display.title)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.danger)
                 Text(display.message)
                     .font(.caption)
-                    .foregroundStyle(.primary.opacity(0.85))
+                    .foregroundStyle(theme.textPrimary.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -689,16 +776,62 @@ public struct PairingOnboardingView: View {
         #endif
     }
 
-    private var screenBackground: Color {
-        theme.paneCenter
-    }
-
-    private var cardBackground: Color {
-        theme.elevSurface2
-    }
-
     private var fieldBackground: Color {
         theme.paneBase
+    }
+}
+
+// MARK: - Bespoke Material 3 Primary CTA Button Style
+
+private struct BuddiesPrimaryButtonStyle: ButtonStyle {
+    let theme: ResolvedTheme
+    let isDisabled: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let isPressed = configuration.isPressed && !isDisabled
+
+        configuration.label
+            .foregroundStyle(isDisabled ? theme.textMuted : theme.textOnAccent)
+            .background(
+                isDisabled ? theme.elevSurface2 : theme.primary.opacity(isPressed ? 0.88 : 1.0),
+                in: shape
+            )
+            .overlay {
+                if !isDisabled {
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: theme.specularTop, location: 0.0),
+                                    .init(color: .clear, location: 0.35),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                        .allowsHitTesting(false)
+                } else {
+                    shape
+                        .strokeBorder(theme.borderSubtle, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .shadow(
+                color: isDisabled ? .clear : Color.black.opacity(theme.keyShadowOpacity),
+                radius: BuddiesElevation.level2.keyShadowRadius,
+                x: 0,
+                y: isPressed ? 1 : BuddiesElevation.level2.keyShadowY
+            )
+            .shadow(
+                color: isDisabled ? .clear : theme.primary.opacity(0.28),
+                radius: BuddiesElevation.level2.ambientShadowRadius,
+                x: 0,
+                y: isPressed ? 1.5 : BuddiesElevation.level2.ambientShadowY
+            )
+            .scaleEffect(isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isPressed)
     }
 }
 

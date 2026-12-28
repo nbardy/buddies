@@ -17,7 +17,7 @@ if [[ -z "${DEVELOPER_DIR:-}" ]]; then
   done
 fi
 
-echo "[sim-run] DEVELOPER_DIR=$DEVELOPER_DIR"
+echo "[sim-run] DEVELOPER_DIR=${DEVELOPER_DIR:-<default>}"
 
 # Find or create an available iPhone Simulator device
 UDID="$(python3 - <<'PY'

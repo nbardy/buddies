@@ -275,12 +275,19 @@ public struct ResolvedTheme: Sendable, Equatable {
     public let landingCardHover: Color
     public let landingLine: Color
 
-    // 4-tier border scale + specular highlight (index.css)
+    // 4-tier border scale + directional specular bevel (index.css)
     public let borderSubtle: Color
     public let borderDefault: Color
     public let borderEmphasis: Color
     public let borderStrong: Color
     public let specularTop: Color
+    public let specularBottom: Color
+
+    // Raw semantic hues for palette-harmonized atmospheric effects (e.g. aurora)
+    public let rawPrimary: OKLCHColor
+    public let rawUser: OKLCHColor
+    public let rawAI: OKLCHColor
+    public let rawMeta: OKLCHColor
 
     // Shadow opacities (tokens.css)
     public let keyShadowOpacity: Double
@@ -353,6 +360,10 @@ public struct ResolvedTheme: Sendable, Equatable {
         self.rawCanvas = bgCanvas
         self.rawSurface = bgSurface
         self.rawTextBright = tBright
+        self.rawPrimary = cPrimary
+        self.rawUser = cUser
+        self.rawAI = cAI
+        self.rawMeta = cMeta
 
         let lightMode = bgCanvas.relativeLuminance > 0.18
         self.isLight = lightMode
@@ -386,26 +397,28 @@ public struct ResolvedTheme: Sendable, Equatable {
             self.elevSurface5 = bgCanvas.mixedOKLCH(with: .white, selfWeight: 0.10).color
 
             self.keyShadowOpacity = 0.14
-            self.ambientShadowOpacity = 0.07
-            self.specularTop = Color.white.opacity(0.65)
-            self.landingCard = Color.white.opacity(0.55)
-            self.landingCardHover = Color.white.opacity(0.75)
+            self.ambientShadowOpacity = 0.08
+            self.specularTop = Color.white.opacity(0.82)
+            self.specularBottom = Color.black.opacity(0.06)
+            self.landingCard = Color.white.opacity(0.62)
+            self.landingCardHover = Color.white.opacity(0.82)
         } else {
             self.paneBase = base.color
             self.paneCenter = bgCanvas.color
             self.paneRaised = bgCanvas.liftedOKLCH(deltaL: 0.04).color
 
-            self.elevSurface1 = bgCanvas.liftedOKLCH(deltaL: 0.03).color
-            self.elevSurface2 = bgCanvas.liftedOKLCH(deltaL: 0.055).color
-            self.elevSurface3 = bgCanvas.liftedOKLCH(deltaL: 0.085).color
-            self.elevSurface4 = bgCanvas.liftedOKLCH(deltaL: 0.09).color
-            self.elevSurface5 = bgCanvas.liftedOKLCH(deltaL: 0.095).color
+            self.elevSurface1 = bgCanvas.liftedOKLCH(deltaL: 0.032).color
+            self.elevSurface2 = bgCanvas.liftedOKLCH(deltaL: 0.056).color
+            self.elevSurface3 = bgCanvas.liftedOKLCH(deltaL: 0.084).color
+            self.elevSurface4 = bgCanvas.liftedOKLCH(deltaL: 0.094).color
+            self.elevSurface5 = bgCanvas.liftedOKLCH(deltaL: 0.104).color
 
-            self.keyShadowOpacity = 0.42
-            self.ambientShadowOpacity = 0.24
-            self.specularTop = Color.white.opacity(0.085)
-            self.landingCard = tBright.withAlpha(0.045).color
-            self.landingCardHover = tBright.withAlpha(0.075).color
+            self.keyShadowOpacity = 0.44
+            self.ambientShadowOpacity = 0.28
+            self.specularTop = tBright.mixedOKLCH(with: .white, selfWeight: 0.45).withAlpha(0.14).color
+            self.specularBottom = Color.black.opacity(0.28)
+            self.landingCard = tBright.withAlpha(0.055).color
+            self.landingCardHover = tBright.withAlpha(0.09).color
         }
 
         // Message & code tints (index.css / ChannelContent.css)
@@ -420,7 +433,7 @@ public struct ResolvedTheme: Sendable, Equatable {
         self.borderDefault = tBright.withAlpha(lightMode ? 0.18 : 0.18).color
         self.borderEmphasis = tBright.withAlpha(lightMode ? 0.28 : 0.28).color
         self.borderStrong = tBright.withAlpha(lightMode ? 0.42 : 0.42).color
-        self.landingLine = tBright.withAlpha(lightMode ? 0.12 : 0.10).color
+        self.landingLine = tBright.withAlpha(lightMode ? 0.13 : 0.115).color
 
         // Text hierarchy (index.css)
         self.textMuted = tMuted.color
@@ -472,6 +485,55 @@ public struct ResolvedTheme: Sendable, Equatable {
         case .level4: elevSurface4
         case .level5: elevSurface5
         }
+    }
+
+    /// Directional top-to-bottom OKLCH tonal gradient giving raised surfaces crisp light
+    /// direction without washing out dark palette hues.
+    public func surfaceGradient(for elevation: BuddiesElevation) -> LinearGradient {
+        guard elevation != .level0 else {
+            return LinearGradient(
+                colors: [paneCenter, paneCenter],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+
+        let topColor: Color
+        let bottomColor: Color
+
+        if isLight {
+            let whiteLift: Double
+            let baseMix: Double
+            switch elevation {
+            case .level0: whiteLift = 0.0; baseMix = 1.0
+            case .level1: whiteLift = 0.28; baseMix = 0.82
+            case .level2: whiteLift = 0.46; baseMix = 0.64
+            case .level3: whiteLift = 0.64; baseMix = 0.46
+            case .level4: whiteLift = 0.80; baseMix = 0.28
+            case .level5: whiteLift = 0.94; baseMix = 0.10
+            }
+            topColor = rawCanvas.mixedOKLCH(with: .white, selfWeight: max(0.02, 1.0 - whiteLift)).color
+            bottomColor = rawCanvas.mixedOKLCH(with: .white, selfWeight: baseMix).color
+        } else {
+            let baseDeltaL: Double
+            let topBoost: Double
+            switch elevation {
+            case .level0: baseDeltaL = 0.0; topBoost = 0.0
+            case .level1: baseDeltaL = 0.032; topBoost = 0.014
+            case .level2: baseDeltaL = 0.056; topBoost = 0.018
+            case .level3: baseDeltaL = 0.084; topBoost = 0.020
+            case .level4: baseDeltaL = 0.094; topBoost = 0.022
+            case .level5: baseDeltaL = 0.104; topBoost = 0.024
+            }
+            topColor = rawCanvas.liftedOKLCH(deltaL: baseDeltaL + topBoost).color
+            bottomColor = rawCanvas.liftedOKLCH(deltaL: max(0.0, baseDeltaL - 0.005)).color
+        }
+
+        return LinearGradient(
+            colors: [topColor, bottomColor],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     public func paneColor(for tier: BuddiesPaneTier) -> Color {
@@ -565,6 +627,7 @@ public enum BuddiesTheme {
     public static var dialog: Color { active.elevSurface5 }
 
     public static var landingCard: Color { active.landingCard }
+    public static var landingCardHover: Color { active.landingCardHover }
     public static var landingLine: Color { active.landingLine }
 
     public static var hairline: Color { active.borderSubtle }
@@ -572,6 +635,7 @@ public enum BuddiesTheme {
     public static var borderEmphasis: Color { active.borderEmphasis }
     public static var borderStrong: Color { active.borderStrong }
     public static var specularTop: Color { active.specularTop }
+    public static var specularBottom: Color { active.specularBottom }
 
     public static var systemBackground: Color { active.paneCenter }
 
@@ -648,14 +712,22 @@ private struct BuddiesElevationModifier: ViewModifier {
     let showBorder: Bool
     let borderOverride: Color?
     let specularTop: Bool
+    let isPressed: Bool
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fill = theme.surface(for: level)
-        let border = borderOverride ?? (level.rawValue >= 3 ? theme.borderDefault : theme.borderSubtle)
+        let border = borderOverride ?? defaultBorderColor
+        let shadowScale: CGFloat = isPressed ? 0.52 : 1.0
+        let shadowOpacityScale: Double = isPressed ? 0.72 : 1.0
 
         content
-            .background(fill, in: shape)
+            .background(theme.surfaceGradient(for: level), in: shape)
+            .overlay {
+                if showBorder && level != .level0 {
+                    shape.strokeBorder(border, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay {
                 if specularTop && level != .level0 {
                     shape
@@ -663,7 +735,9 @@ private struct BuddiesElevationModifier: ViewModifier {
                             LinearGradient(
                                 stops: [
                                     .init(color: theme.specularTop, location: 0.0),
-                                    .init(color: .clear, location: 0.24),
+                                    .init(color: .clear, location: 0.28),
+                                    .init(color: .clear, location: 0.74),
+                                    .init(color: theme.specularBottom, location: 1.0),
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -673,43 +747,82 @@ private struct BuddiesElevationModifier: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .overlay {
-                if showBorder {
-                    shape.strokeBorder(border, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
             .shadow(
-                color: level == .level0 ? .clear : Color.black.opacity(theme.keyShadowOpacity),
-                radius: level.keyShadowRadius,
+                color: level == .level0 ? .clear : Color.black.opacity(theme.keyShadowOpacity * shadowOpacityScale),
+                radius: level.keyShadowRadius * shadowScale,
                 x: 0,
-                y: level.keyShadowY
+                y: level.keyShadowY * shadowScale
             )
             .shadow(
-                color: level == .level0 ? .clear : Color.black.opacity(theme.ambientShadowOpacity),
-                radius: level.ambientShadowRadius,
+                color: level == .level0 ? .clear : Color.black.opacity(theme.ambientShadowOpacity * shadowOpacityScale),
+                radius: level.ambientShadowRadius * shadowScale,
                 x: 0,
-                y: level.ambientShadowY
+                y: level.ambientShadowY * shadowScale
             )
+            .scaleEffect(isPressed ? 0.99 : 1.0)
+    }
+
+    private var defaultBorderColor: Color {
+        switch level {
+        case .level0: .clear
+        case .level1: theme.borderSubtle
+        case .level2, .level3: theme.borderDefault
+        case .level4, .level5: theme.borderEmphasis
+        }
     }
 }
 
 private struct BuddiesGlassCardModifier: ViewModifier {
     @Environment(\.buddiesTheme) private var theme
     let cornerRadius: CGFloat
+    let interactive: Bool
+
+    @State private var isHovered = false
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let activeHover = interactive && isHovered
+
         content
-            .background(theme.landingCard, in: shape)
+            .background {
+                ZStack {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .opacity(theme.isLight ? 0.42 : 0.16)
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(
+                                    color: activeHover ? theme.landingCardHover : theme.landingCardHover.opacity(0.75),
+                                    location: 0.0
+                                ),
+                                .init(color: theme.landingCard, location: 0.48),
+                                .init(
+                                    color: theme.rawCanvas.withAlpha(theme.isLight ? 0.24 : 0.22).color,
+                                    location: 1.0
+                                ),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
             .overlay {
                 shape
                     .strokeBorder(
                         LinearGradient(
                             stops: [
                                 .init(color: theme.specularTop, location: 0.0),
-                                .init(color: theme.landingLine, location: 0.35),
-                                .init(color: theme.landingLine, location: 1.0),
+                                .init(
+                                    color: activeHover ? theme.borderEmphasis.opacity(0.78) : theme.landingLine,
+                                    location: 0.26
+                                ),
+                                .init(
+                                    color: activeHover ? theme.borderDefault : theme.landingLine,
+                                    location: 0.78
+                                ),
+                                .init(color: theme.specularBottom.opacity(0.68), location: 1.0),
                             ],
                             startPoint: .top,
                             endPoint: .bottom
@@ -719,12 +832,53 @@ private struct BuddiesGlassCardModifier: ViewModifier {
                     .allowsHitTesting(false)
             }
             .shadow(
-                color: Color.black.opacity(theme.ambientShadowOpacity * 0.7),
-                radius: 8,
+                color: Color.black.opacity(theme.keyShadowOpacity * (theme.isLight ? 0.34 : 0.40)),
+                radius: activeHover ? 2.5 : 1.5,
                 x: 0,
-                y: 3
+                y: activeHover ? 1.5 : 1
+            )
+            .shadow(
+                color: Color.black.opacity(theme.ambientShadowOpacity * (activeHover ? 1.05 : 0.80)),
+                radius: activeHover ? 13 : 9,
+                x: 0,
+                y: activeHover ? 5 : 3.5
+            )
+            .offset(y: activeHover ? -1 : 0)
+            .animation(.easeOut(duration: 0.16), value: activeHover)
+            .onHover { hovering in
+                guard interactive else { return }
+                isHovered = hovering
+            }
+    }
+}
+
+/// Tactile press-lift `ButtonStyle` matching desktop's subtle interactive card & control feel.
+public struct BuddiesLiftButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    public let pressedScale: CGFloat
+    public let pressedOpacity: Double
+
+    public init(pressedScale: CGFloat = 0.975, pressedOpacity: Double = 0.92) {
+        self.pressedScale = pressedScale
+        self.pressedOpacity = pressedOpacity
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let active = configuration.isPressed
+        configuration.label
+            .scaleEffect(active && !reduceMotion ? pressedScale : 1.0)
+            .opacity(active ? pressedOpacity : 1.0)
+            .offset(y: active && !reduceMotion ? 0.5 : 0)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.78),
+                value: active
             )
     }
+}
+
+extension ButtonStyle where Self == BuddiesLiftButtonStyle {
+    /// Smooth tactile spring press-lift style for cards, pills, and action buttons.
+    public static var buddiesLift: BuddiesLiftButtonStyle { BuddiesLiftButtonStyle() }
 }
 
 private struct BuddiesChromeStyleModifier: ViewModifier {
@@ -747,14 +901,15 @@ private struct BuddiesChromeStyleModifier: ViewModifier {
 }
 
 extension View {
-    /// Applies desktop's Material 3 elevation tier: OKLCH-lifted tonal surface, hairline border,
-    /// optional top specular sheen, and two-layer key + ambient shadow.
+    /// Applies desktop's Material 3 elevation tier: OKLCH-lifted directional tonal gradient,
+    /// hairline border, optional top/bottom specular bevel, and two-layer key + ambient shadow.
     public func buddiesElevation(
         _ level: BuddiesElevation,
         cornerRadius: CGFloat = BuddiesTheme.Radius.md,
         showBorder: Bool = true,
         borderColor: Color? = nil,
-        specularTop: Bool = false
+        specularTop: Bool = false,
+        isPressed: Bool = false
     ) -> some View {
         modifier(
             BuddiesElevationModifier(
@@ -762,16 +917,19 @@ extension View {
                 cornerRadius: cornerRadius,
                 showBorder: showBorder,
                 borderOverride: borderColor,
-                specularTop: specularTop
+                specularTop: specularTop,
+                isPressed: isPressed
             )
         )
     }
 
-    /// Applies desktop's translucent landing glass card surface (`.landing-card` in `ChannelLanding.css`).
+    /// Applies desktop's translucent landing glass card surface (`.landing-card` in `ChannelLanding.css`)
+    /// with frosted tint, crisp inner specular bevel, and subtle floating depth.
     public func buddiesGlassCard(
-        cornerRadius: CGFloat = BuddiesTheme.Radius.lg
+        cornerRadius: CGFloat = BuddiesTheme.Radius.lg,
+        interactive: Bool = false
     ) -> some View {
-        modifier(BuddiesGlassCardModifier(cornerRadius: cornerRadius))
+        modifier(BuddiesGlassCardModifier(cornerRadius: cornerRadius, interactive: interactive))
     }
 
     /// Applies a resting Material 3 level-1 surface (`--elev-surface-1` + `--elev-1` + hairline).

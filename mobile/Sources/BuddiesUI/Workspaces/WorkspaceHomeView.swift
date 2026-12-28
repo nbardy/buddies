@@ -3,10 +3,10 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Desktop-unified Workspace Home (`ChannelLanding.css` / `landing@phone.png`):
-/// drifting aurora hero, bold display headline, elevated Material 3 quick-start composer,
-/// translucent glass cards for Waiting on you / followed threads, channels, glowing Buddy
-/// sigils, and recent conversations.
+/// Desktop-unified Workspace Home (`ChannelLanding.css` / `landing@phone.png` / `channels@desktop.png`):
+/// drifting aurora hero, bold balanced headline, elevated Material 3 quick-start composer,
+/// translucent glass cards for Waiting on you / followed threads, glowing Buddy sigils,
+/// channels, and recent conversations inside a centered editorial column.
 public struct WorkspaceHomeView: View {
     private enum BuddyWebTab: String, Identifiable {
         case overview
@@ -40,7 +40,12 @@ public struct WorkspaceHomeView: View {
         let url: URL
     }
 
+    private static let contentMaxWidth: CGFloat = 760
+
     @Environment(\.buddiesTheme) private var theme
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
@@ -51,6 +56,8 @@ public struct WorkspaceHomeView: View {
 
     @State private var heroDraftText = ""
     @State private var heroFocused = false
+    @State private var isHeroHovered = false
+    @State private var selectedHeroChannelId: String?
     @State private var isSendingHero = false
     @State private var isInitialLoading = false
     @State private var openingBuddyId: String?
@@ -73,6 +80,22 @@ public struct WorkspaceHomeView: View {
         self.onOpenSettings = onOpenSettings
     }
 
+    private var isCompactLayout: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
+
+    private var horizontalPadding: CGFloat {
+        isCompactLayout ? 16 : 28
+    }
+
+    private var sectionSpacing: CGFloat {
+        isCompactLayout ? 26 : 34
+    }
+
     private var activeWorkspace: WorkspaceRoster? {
         connection.selectedWorkspace
     }
@@ -90,9 +113,13 @@ public struct WorkspaceHomeView: View {
         }
     }
 
-    /// Preferred channel for the Home hero composer (`#general`, or first public channel).
+    /// Preferred channel for the Home hero composer (user pick, `#general`, or first public channel).
     private var defaultPostChannel: Channel? {
-        publicChannels.first { channel in
+        if let selectedHeroChannelId,
+           let matched = publicChannels.first(where: { $0.id == selectedHeroChannelId }) {
+            return matched
+        }
+        return publicChannels.first { channel in
             if case let .public(name, _) = channel.kind {
                 return name.lowercased() == "general"
             }
@@ -119,6 +146,17 @@ public struct WorkspaceHomeView: View {
         return workspace.buddies.filter { buddy in
             !buddy.isArchived && !connection.archivedBuddyIds.contains(buddy.id)
         }
+    }
+
+    private var liveBuddyIds: Set<String> {
+        var ids = Set<String>()
+        for row in connection.conversationsStore.rows {
+            guard row.run == .running || row.run == .streaming else { continue }
+            if case let .buddy(buddyId, _, _) = row.kind {
+                ids.insert(buddyId)
+            }
+        }
+        return ids
     }
 
     private var taskCountByBuddyId: [String: TaskCount] {
@@ -175,11 +213,12 @@ public struct WorkspaceHomeView: View {
 
             ScrollView {
                 ZStack(alignment: .top) {
-                    // Desktop signature drifting aurora behind hero
-                    AuroraBackgroundView(height: 360)
-                        .offset(y: -48)
+                    // Full-bleed desktop signature drifting aurora behind hero
+                    AuroraBackgroundView(height: isCompactLayout ? 360 : 440)
+                        .offset(y: isCompactLayout ? -44 : -56)
 
-                    LazyVStack(alignment: .leading, spacing: 26) {
+                    // Centered editorial column matching desktop proportions
+                    LazyVStack(alignment: .leading, spacing: sectionSpacing) {
                         if let errorText = actionError ?? connection.lastError {
                             InlineErrorCard(message: errorText) {
                                 actionError = nil
@@ -197,9 +236,11 @@ public struct WorkspaceHomeView: View {
                             recentConversationsSection
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 16)
-                    .padding(.bottom, 32)
+                    .frame(maxWidth: Self.contentMaxWidth, alignment: .leading)
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, isCompactLayout ? 18 : 36)
+                    .padding(.bottom, 40)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -236,6 +277,7 @@ public struct WorkspaceHomeView: View {
         }
         #endif
         .task(id: activeWorkspaceId) {
+            selectedHeroChannelId = nil
             await loadWorkspaceContent()
         }
         .sheet(item: $activeWebSheet) { item in
@@ -300,6 +342,7 @@ public struct WorkspaceHomeView: View {
                     Circle()
                         .fill(theme.success)
                         .frame(width: 6, height: 6)
+                        .shadow(color: theme.success.opacity(0.6), radius: 3)
                         .offset(x: 2, y: -1)
                 }
             }
@@ -325,21 +368,23 @@ public struct WorkspaceHomeView: View {
         .accessibilityLabel("Settings")
     }
 
-    // MARK: - Hero Section (Aurora + Headline + Elevated Material 3 Composer)
+    // MARK: - Hero Section (Aurora + Balanced Headline + Elevated Material 3 Composer)
 
     private var heroSection: some View {
-        VStack(spacing: 18) {
-            VStack(spacing: 6) {
+        VStack(spacing: isCompactLayout ? 20 : 24) {
+            VStack(spacing: 8) {
                 Text("What should the team build next?")
-                    .font(.system(size: 31, weight: .heavy, design: .default))
-                    .tracking(-0.8)
+                    .font(.system(size: isCompactLayout ? 30 : 38, weight: .heavy, design: .default))
+                    .tracking(isCompactLayout ? -0.8 : -1.1)
+                    .lineSpacing(isCompactLayout ? 1 : 2)
                     .foregroundStyle(theme.textBright)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 12)
+                    .frame(maxWidth: isCompactLayout ? 320 : 640)
             }
+            .padding(.top, isCompactLayout ? 16 : 36)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 if let activeMention {
                     MentionAutocompleteBar(
                         query: activeMention.query,
@@ -348,16 +393,22 @@ public struct WorkspaceHomeView: View {
                             heroDraftText = MentionParser.insertMention(buddy: buddy, into: heroDraftText)
                         }
                     )
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                VoiceInputBar(voice: voice) { dictated in
-                    let trimmed = dictated.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
+                if voice.dictationState != .idle {
+                    VoiceInputBar(voice: voice) { dictated in
+                        let trimmed = dictated.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
                 heroComposerCard
             }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: activeMention != nil)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: voice.dictationState != .idle)
 
             // Quiet "Working now" live chip strip (matches desktop .landing-working)
             let runningChats = connection.conversationsStore.rows.filter {
@@ -366,14 +417,16 @@ public struct WorkspaceHomeView: View {
             if !runningChats.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle()
                                 .fill(theme.success)
                                 .frame(width: 7, height: 7)
+                                .shadow(color: theme.success.opacity(0.6), radius: 4)
                             Text("Working now")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(theme.textMuted)
                         }
+                        .padding(.trailing, 2)
 
                         ForEach(runningChats.prefix(4)) { row in
                             Button {
@@ -394,16 +447,13 @@ public struct WorkspaceHomeView: View {
                                 .padding(.leading, 4)
                                 .padding(.trailing, 10)
                                 .padding(.vertical, 4)
-                                .background(theme.landingCard, in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(theme.landingLine, lineWidth: 1)
-                                }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(LandingCardButtonStyle(cornerRadius: 999))
                         }
                     }
                     .padding(.horizontal, 2)
                 }
+                .scrollClipDisabled()
             }
         }
     }
@@ -411,46 +461,59 @@ public struct WorkspaceHomeView: View {
     private var heroComposerCard: some View {
         let hasText = !heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let canSend = hasText && !isSendingHero && defaultPostChannel != nil
+        let isListening = voice.dictationState == .listening
+        let borderColor: Color = heroFocused
+            ? theme.primary.opacity(theme.isLight ? 0.48 : 0.44)
+            : (isHeroHovered ? theme.borderEmphasis : theme.landingLine)
 
         return VStack(alignment: .leading, spacing: 6) {
             ExpandingTextView(
                 text: $heroDraftText,
                 placeholder: "Describe the work — @mention a Buddy to start it",
-                minHeight: 54,
-                maxHeight: 140,
+                minHeight: isCompactLayout ? 54 : 62,
+                maxHeight: 152,
                 isFocused: $heroFocused,
                 onSubmit: sendFromHero
             )
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
 
             HStack(spacing: 8) {
+                heroPlusMenu
+
                 Button {
                     Haptics.selection()
-                    if heroDraftText.isEmpty || heroDraftText.last?.isWhitespace == true {
-                        heroDraftText += "@"
-                    } else {
-                        heroDraftText += " @"
-                    }
-                    heroFocused = true
+                    insertMentionTrigger()
                 } label: {
                     HStack(spacing: 5) {
                         Text("@")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(theme.rawTextBright.withAlpha(0.08).color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 20, height: 20)
+                            .background(
+                                theme.rawTextBright.withAlpha(0.06).color,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(theme.landingLine, lineWidth: 1)
+                            }
+
                         Text("Mention")
-                            .font(.caption.weight(.medium))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .foregroundStyle(theme.textSecondary)
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 4)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LandingScaleButtonStyle())
+                .accessibilityLabel("Mention a Buddy")
 
                 if let targetChannel = defaultPostChannel {
                     let info = Self.publicChannelInfo(targetChannel)
                     Text("· #\(info.name)")
-                        .font(.caption)
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.textMuted)
                         .lineLimit(1)
                 }
@@ -459,31 +522,32 @@ public struct WorkspaceHomeView: View {
 
                 Button {
                     Haptics.impact(.light)
-                    Task {
-                        if voice.dictationState == .listening {
-                            let spoken = await voice.stopDictation()
-                            let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
-                            }
-                        } else {
-                            await voice.startDictation()
-                        }
-                    }
+                    toggleDictation()
                 } label: {
-                    Image(systemName: voice.dictationState == .listening ? "waveform" : "mic")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(voice.dictationState == .listening ? theme.danger : theme.textSecondary)
+                    Image(systemName: isListening ? "waveform" : "mic")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(isListening ? theme.danger : theme.textSecondary)
                         .frame(width: 30, height: 30)
                         .background(
-                            voice.dictationState == .listening
+                            isListening
                                 ? theme.dangerSoft
                                 : theme.rawTextBright.withAlpha(0.07).color,
                             in: Circle()
                         )
+                        .overlay {
+                            Circle()
+                                .strokeBorder(
+                                    isListening ? theme.danger.opacity(0.38) : theme.landingLine,
+                                    lineWidth: 1
+                                )
+                        }
+                        .shadow(
+                            color: isListening ? theme.danger.opacity(0.35) : .clear,
+                            radius: 6
+                        )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dictate prompt")
+                .buttonStyle(LandingScaleButtonStyle())
+                .accessibilityLabel(isListening ? "Stop dictation" : "Dictate prompt")
 
                 Button {
                     sendFromHero()
@@ -505,33 +569,118 @@ public struct WorkspaceHomeView: View {
                         canSend ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
+                    .overlay {
+                        if !canSend {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.landingLine, lineWidth: 1)
+                        }
+                    }
+                    .shadow(
+                        color: canSend ? theme.primary.opacity(theme.isLight ? 0.25 : 0.35) : .clear,
+                        radius: 8,
+                        x: 0,
+                        y: 2
+                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LandingScaleButtonStyle())
                 .disabled(!canSend)
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
         }
         .buddiesElevation(
             heroFocused ? .level3 : .level2,
             cornerRadius: BuddiesTheme.Radius.lg,
             showBorder: true,
-            borderColor: heroFocused ? theme.borderEmphasis : theme.landingLine,
+            borderColor: borderColor,
             specularTop: true
         )
-        .animation(.easeOut(duration: 0.16), value: heroFocused)
+        .shadow(
+            color: heroFocused ? theme.primary.opacity(theme.isLight ? 0.12 : 0.20) : .clear,
+            radius: 16,
+            x: 0,
+            y: 4
+        )
+        .onHover { hovering in
+            isHeroHovered = hovering
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: heroFocused)
+        .animation(.easeOut(duration: 0.16), value: isHeroHovered)
+        .animation(.spring(response: 0.24, dampingFraction: 0.85), value: canSend)
+        .animation(.easeOut(duration: 0.18), value: isListening)
+    }
+
+    private var heroPlusMenu: some View {
+        Menu {
+            Button {
+                Haptics.selection()
+                insertMentionTrigger()
+            } label: {
+                Label("Mention a Buddy", systemImage: "at")
+            }
+
+            Button {
+                Haptics.impact(.light)
+                toggleDictation()
+            } label: {
+                Label(
+                    voice.dictationState == .listening ? "Stop dictation" : "Dictate prompt",
+                    systemImage: voice.dictationState == .listening ? "waveform" : "mic"
+                )
+            }
+
+            if publicChannels.count > 1 {
+                Divider()
+                Menu {
+                    ForEach(publicChannels) { channel in
+                        let info = Self.publicChannelInfo(channel)
+                        Button {
+                            Haptics.selection()
+                            selectedHeroChannelId = channel.id
+                        } label: {
+                            HStack {
+                                Text("#\(info.name)")
+                                if channel.id == defaultPostChannel?.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Target channel", systemImage: "number")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 28, height: 28)
+                .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
+                .overlay {
+                    Circle().strokeBorder(theme.landingLine, lineWidth: 1)
+                }
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
+        .accessibilityLabel("Quick actions")
     }
 
     // MARK: - Waiting On You / Followed Threads (Matches desktop .landing-requests)
 
     private var waitingSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let cardShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
             landingSectionHeader(
                 title: "Waiting on you",
                 count: waitingCount > 0 ? waitingCount : nil,
-                trailingTitle: followedThreads.count > 4 ? "All (\(followedThreads.count))" : nil
+                trailingTitle: followedThreads.count > 4 ? "Show all (\(followedThreads.count))" : nil
             ) {
                 if let first = followedThreads.first {
+                    Haptics.selection()
                     onOpenThread(first.channel.id, first.root.id)
                 }
             }
@@ -544,7 +693,8 @@ public struct WorkspaceHomeView: View {
                     SkeletonRowView(showsAvatar: false, lineCount: 2)
                         .padding(.horizontal, 16)
                 }
-                .buddiesGlassCard()
+                .clipShape(cardShape)
+                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             } else if followedThreads.isEmpty {
                 quietEmptyCard("You’re caught up — followed threads and Buddy requests show up here.")
             } else {
@@ -559,7 +709,8 @@ public struct WorkspaceHomeView: View {
                         waitingRow(thread)
                     }
                 }
-                .buddiesGlassCard()
+                .clipShape(cardShape)
+                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             }
         }
     }
@@ -568,57 +719,106 @@ public struct WorkspaceHomeView: View {
         let unreadInfo = Self.unreadState(for: thread.tail)
         let channelLabel = Self.channelDisplayName(thread.channel)
         let authorName = ChannelFeedHelpers.authorName(for: thread.root.author, connection: connection)
-        let snippet = ChannelFeedHelpers.plainSnippet(from: thread.root.body, maxLength: 130)
+        let snippet = ChannelFeedHelpers.plainSnippet(from: thread.root.body, maxLength: 140)
 
         return Button {
             Haptics.selection()
             onOpenThread(thread.channel.id, thread.root.id)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(unreadInfo.isUnread ? theme.primary : theme.textMuted.opacity(0.45))
-                        .frame(width: 7, height: 7)
+            Group {
+                if isCompactLayout {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 7) {
+                            unreadAccentDot(isUnread: unreadInfo.isUnread)
 
-                    Text(authorName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
-                        .lineLimit(1)
+                            Text(authorName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
+                                .lineLimit(1)
 
-                    Text(channelLabel)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                        .lineLimit(1)
+                            Text(channelLabel)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.textMuted)
+                                .lineLimit(1)
 
-                    Spacer(minLength: 4)
+                            Spacer(minLength: 4)
 
-                    if unreadInfo.newCount > 0 {
-                        Text("\(unreadInfo.newCount) new")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(theme.textOnAccent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(theme.primary, in: Capsule())
+                            if unreadInfo.newCount > 0 {
+                                newCountPill(unreadInfo.newCount)
+                            }
+
+                            RelativeTimestampText(isoString: thread.root.createdAt)
+                        }
+
+                        Text(snippet.isEmpty ? "Thread" : snippet)
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.leading)
                     }
+                } else {
+                    HStack(alignment: .center, spacing: 14) {
+                        HStack(spacing: 8) {
+                            unreadAccentDot(isUnread: unreadInfo.isUnread)
 
-                    RelativeTimestampText(isoString: thread.root.createdAt)
+                            Text(authorName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(width: 168, alignment: .leading)
+
+                        Text(snippet.isEmpty ? "Thread" : snippet)
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        HStack(spacing: 8) {
+                            if unreadInfo.newCount > 0 {
+                                newCountPill(unreadInfo.newCount)
+                            }
+                            Text(channelLabel)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.textMuted)
+                                .lineLimit(1)
+                            RelativeTimestampText(isoString: thread.root.createdAt)
+                        }
+                    }
                 }
-
-                Text(snippet.isEmpty ? "Thread" : snippet)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LandingRowButtonStyle())
     }
 
-    // MARK: - Buddies Team Cards (Horizontal glass cards with glowing sigils)
+    private func unreadAccentDot(isUnread: Bool) -> some View {
+        Circle()
+            .fill(isUnread ? theme.primary : theme.textMuted.opacity(0.42))
+            .frame(width: 7, height: 7)
+            .shadow(
+                color: isUnread ? theme.primary.opacity(theme.isLight ? 0.35 : 0.62) : .clear,
+                radius: 4
+            )
+    }
+
+    private func newCountPill(_ count: Int) -> some View {
+        Text("\(count) new")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(theme.textOnAccent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(theme.primary, in: Capsule())
+            .monospacedDigit()
+    }
+
+    // MARK: - Buddies Team Cards (Sleek glass tiles with glowing sigils)
 
     private var buddiesCarouselSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -636,8 +836,9 @@ public struct WorkspaceHomeView: View {
                             buddyTile(buddy)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                 }
+                .scrollClipDisabled()
             }
         }
     }
@@ -645,13 +846,28 @@ public struct WorkspaceHomeView: View {
     private func buddyTile(_ buddy: Buddy) -> some View {
         let counts = taskCountByBuddyId[buddy.id]
         let isOpening = openingBuddyId == buddy.id
+        let isLive = liveBuddyIds.contains(buddy.id)
+        let sigilGlow = AvatarView.color(for: buddy.name)
 
         return Button {
             openBuddyDirect(buddy)
         } label: {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top) {
-                    AvatarView(buddy: buddy, size: 38)
+                    ZStack {
+                        Circle()
+                            .fill(sigilGlow.opacity(theme.isLight ? 0.14 : 0.24))
+                            .frame(width: 46, height: 46)
+                            .blur(radius: 10)
+                            .allowsHitTesting(false)
+
+                        AvatarView(
+                            buddy: buddy,
+                            size: 40,
+                            status: isLive ? .running : nil,
+                            isActive: isLive
+                        )
+                    }
 
                     Spacer(minLength: 8)
 
@@ -659,6 +875,22 @@ public struct WorkspaceHomeView: View {
                         ProgressView()
                             .controlSize(.small)
                             .tint(theme.primary)
+                    } else if isLive {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(theme.success)
+                                .frame(width: 6, height: 6)
+                                .shadow(color: theme.success.opacity(0.65), radius: 3)
+                            Text("Live")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(theme.success)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.successSoft, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(theme.success.opacity(0.28), lineWidth: 1)
+                        }
                     } else if let counts, counts.blocked > 0 {
                         Text("\(counts.blocked) blocked")
                             .font(.system(size: 10, weight: .bold))
@@ -666,6 +898,10 @@ public struct WorkspaceHomeView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(theme.dangerSoft, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(theme.danger.opacity(0.26), lineWidth: 1)
+                            }
+                            .monospacedDigit()
                     } else if let counts, counts.open > 0 {
                         Text("\(counts.open) open")
                             .font(.system(size: 10, weight: .semibold))
@@ -673,6 +909,10 @@ public struct WorkspaceHomeView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(theme.rawTextBright.withAlpha(0.07).color, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(theme.landingLine, lineWidth: 1)
+                            }
+                            .monospacedDigit()
                     }
                 }
 
@@ -681,19 +921,23 @@ public struct WorkspaceHomeView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(theme.textBright)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     Text(buddy.role.isEmpty ? buddy.slug : buddy.role)
                         .font(.system(size: 12))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(2)
+                        .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
                 }
+
+                Spacer(minLength: 0)
             }
             .padding(14)
-            .frame(width: 196, alignment: .leading)
-            .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
+            .frame(width: isCompactLayout ? 188 : 210, height: 124, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LandingCardButtonStyle(cornerRadius: BuddiesTheme.Radius.lg))
         .disabled(isOpening)
         .contextMenu {
             Button {
@@ -722,7 +966,9 @@ public struct WorkspaceHomeView: View {
     // MARK: - Channels Section
 
     private var channelsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let cardShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
             landingSectionHeader(
                 title: "Channels",
                 count: publicChannels.isEmpty ? nil : publicChannels.count
@@ -736,7 +982,8 @@ public struct WorkspaceHomeView: View {
                     SkeletonRowView(showsAvatar: false, lineCount: 1)
                         .padding(.horizontal, 16)
                 }
-                .buddiesGlassCard()
+                .clipShape(cardShape)
+                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             } else if publicChannels.isEmpty {
                 quietEmptyCard("No channels in this workspace yet.")
             } else {
@@ -750,7 +997,8 @@ public struct WorkspaceHomeView: View {
                         channelRow(channel)
                     }
                 }
-                .buddiesGlassCard()
+                .clipShape(cardShape)
+                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             }
         }
     }
@@ -763,45 +1011,63 @@ public struct WorkspaceHomeView: View {
             Haptics.selection()
             onOpenChannel(channel)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 11) {
                 Text("#")
-                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
                     .foregroundStyle(hasUnread ? theme.primary : theme.textMuted)
-                    .frame(width: 18)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        hasUnread
+                            ? theme.primarySoft
+                            : theme.rawTextBright.withAlpha(0.04).color,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(info.name)
-                        .font(.system(size: 15, weight: hasUnread ? .bold : .medium))
+                        .font(.system(size: 14.5, weight: hasUnread ? .bold : .medium))
                         .foregroundStyle(hasUnread ? theme.textBright : theme.textPrimary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if !info.purpose.isEmpty {
                         Text(info.purpose)
                             .font(.caption)
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
                 if hasUnread {
                     Circle()
                         .fill(theme.primary)
                         .frame(width: 7, height: 7)
+                        .shadow(
+                            color: theme.primary.opacity(theme.isLight ? 0.35 : 0.62),
+                            radius: 4
+                        )
                 }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.textMuted.opacity(0.45))
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LandingRowButtonStyle())
     }
 
     // MARK: - Recent Conversations Section
 
     private var recentConversationsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let cardShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
             landingSectionHeader(title: "Recent Chats")
 
             if recentConversations.isEmpty {
@@ -817,7 +1083,8 @@ public struct WorkspaceHomeView: View {
                         conversationRow(row)
                     }
                 }
-                .buddiesGlassCard()
+                .clipShape(cardShape)
+                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             }
         }
     }
@@ -845,6 +1112,7 @@ public struct WorkspaceHomeView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.textBright)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     HStack(spacing: 6) {
                         Text(row.provider.uppercased())
@@ -852,12 +1120,24 @@ public struct WorkspaceHomeView: View {
                             .foregroundStyle(providerTint)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(providerTint.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .background(
+                                providerTint.opacity(0.15),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(providerTint.opacity(0.26), lineWidth: 0.75)
+                            }
 
                         if isLive {
-                            Text(row.run == .streaming ? "Streaming" : "Running")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(row.run == .streaming ? theme.success : theme.primary)
+                                    .frame(width: 5, height: 5)
+                                Text(row.run == .streaming ? "Streaming" : "Running")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
+                            }
                         } else {
                             Text("\(row.messageCount) msgs")
                                 .font(.caption2)
@@ -867,7 +1147,7 @@ public struct WorkspaceHomeView: View {
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
                 RelativeTimestampText(epochMillis: row.activityAt)
             }
@@ -875,7 +1155,7 @@ public struct WorkspaceHomeView: View {
             .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LandingRowButtonStyle())
     }
 
     // MARK: - Missing Workspace
@@ -902,19 +1182,23 @@ public struct WorkspaceHomeView: View {
         trailingTitle: String? = nil,
         trailingAction: (() -> Void)? = nil
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
             Text(title)
-                .font(.system(size: 17, weight: .bold))
-                .tracking(-0.2)
+                .font(.system(size: isCompactLayout ? 17 : 18, weight: .bold))
+                .tracking(-0.25)
                 .foregroundStyle(theme.textBright)
 
             if let count {
                 Text("\(count)")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.textBright)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 2)
-                    .background(theme.primary.opacity(0.26), in: Capsule())
+                    .background(theme.primary.opacity(theme.isLight ? 0.22 : 0.28), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(theme.primary.opacity(theme.isLight ? 0.28 : 0.22), lineWidth: 0.75)
+                    }
                     .monospacedDigit()
             }
 
@@ -923,10 +1207,9 @@ public struct WorkspaceHomeView: View {
             if let trailingTitle, let trailingAction {
                 Button(action: trailingAction) {
                     Text(trailingTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
+                        .font(.system(size: 12.5, weight: .medium))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LandingLinkButtonStyle())
             }
         }
     }
@@ -938,10 +1221,33 @@ public struct WorkspaceHomeView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .buddiesGlassCard()
+            .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
     }
 
     // MARK: - Actions
+
+    private func insertMentionTrigger() {
+        if heroDraftText.isEmpty || heroDraftText.last?.isWhitespace == true {
+            heroDraftText += "@"
+        } else {
+            heroDraftText += " @"
+        }
+        heroFocused = true
+    }
+
+    private func toggleDictation() {
+        Task {
+            if voice.dictationState == .listening {
+                let spoken = await voice.stopDictation()
+                let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
+                }
+            } else {
+                await voice.startDictation()
+            }
+        }
+    }
 
     private func sendFromHero() {
         let body = heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -974,6 +1280,7 @@ public struct WorkspaceHomeView: View {
     private func switchWorkspace(to workspaceId: String) {
         guard workspaceId != activeWorkspaceId else { return }
         Haptics.selection()
+        selectedHeroChannelId = nil
         connection.selectWorkspace(workspaceId)
     }
 
@@ -1045,7 +1352,7 @@ public struct WorkspaceHomeView: View {
         }
     }
 
-    private static func unreadState(for tail: FollowedThreadTail) -> (isUnread: Bool, newCount: Int) {
+    private static func unreadState(for tail: ThreadTail) -> (isUnread: Bool, newCount: Int) {
         switch tail {
         case let .unread(hidden, posts):
             return (true, hidden + posts.count)
@@ -1063,5 +1370,126 @@ public struct WorkspaceHomeView: View {
         }
         let lastPath = URL(fileURLWithPath: row.cwd).lastPathComponent
         return lastPath.isEmpty ? "Conversation" : lastPath
+    }
+}
+
+// MARK: - Landing Interaction Styles
+
+/// Subtle press and hover wash for grouped rows inside glass cards.
+private struct LandingRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LandingRowBody(configuration: configuration)
+    }
+
+    private struct LandingRowBody: View {
+        @Environment(\.buddiesTheme) private var theme
+        @State private var isHovered = false
+        let configuration: ButtonStyle.Configuration
+
+        var body: some View {
+            configuration.label
+                .background(
+                    (configuration.isPressed || isHovered)
+                        ? theme.landingCardHover
+                        : Color.clear
+                )
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+    }
+}
+
+/// Sleek glass card with hover/press highlight, specular top edge, and subtle tactile scale.
+private struct LandingCardButtonStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        LandingCardBody(configuration: configuration, cornerRadius: cornerRadius)
+    }
+
+    private struct LandingCardBody: View {
+        @Environment(\.buddiesTheme) private var theme
+        @State private var isHovered = false
+        let configuration: ButtonStyle.Configuration
+        let cornerRadius: CGFloat
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            let highlighted = configuration.isPressed || isHovered
+
+            configuration.label
+                .background(
+                    highlighted ? theme.landingCardHover : theme.landingCard,
+                    in: shape
+                )
+                .overlay {
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: highlighted ? theme.borderEmphasis : theme.specularTop, location: 0.0),
+                                    .init(color: highlighted ? theme.borderDefault : theme.landingLine, location: 0.4),
+                                    .init(color: highlighted ? theme.borderDefault : theme.landingLine, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                        .allowsHitTesting(false)
+                }
+                .shadow(
+                    color: theme.rawCanvas.withAlpha(theme.isLight ? 0.08 : 0.36).color,
+                    radius: highlighted ? 10 : 7,
+                    x: 0,
+                    y: highlighted ? 4 : 3
+                )
+                .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .animation(.spring(response: 0.22, dampingFraction: 0.8), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.15), value: isHovered)
+        }
+    }
+}
+
+/// Quiet section trailing link that tints toward `theme.primary` on hover/press.
+private struct LandingLinkButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LandingLinkBody(configuration: configuration)
+    }
+
+    private struct LandingLinkBody: View {
+        @Environment(\.buddiesTheme) private var theme
+        @State private var isHovered = false
+        let configuration: ButtonStyle.Configuration
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(
+                    (configuration.isPressed || isHovered)
+                        ? theme.primary
+                        : theme.textSecondary
+                )
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
+    }
+}
+
+/// Crisp micro-scale spring feedback for compact composer controls.
+private struct LandingScaleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
