@@ -1206,6 +1206,19 @@ struct Look {
     began: std::time::Instant,
     /// The error-journal entry is written once per turn.
     journaled: bool,
+    /// Command line of the newest child at the last sample (`silence::Standing`).
+    waiting_on: Option<String>,
+    /// The conversation a standing is published under while a notice is up; withdrawn on drop, so
+    /// a turn that ends, fails or is stopped never leaves a stale "no output" on its thread.
+    published: Option<String>,
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        if let Some(id) = self.published.take() {
+            silence::publish(&id, None);
+        }
+    }
 }
 
 impl Look {
@@ -1217,6 +1230,8 @@ impl Look {
             pid,
             began: std::time::Instant::now(),
             journaled: false,
+            waiting_on: None,
+            published: None,
         }
     }
 
@@ -1240,9 +1255,19 @@ impl Look {
             (true, None) => Some(None),
             (false, _) => None,
         };
-        match self.watch.step(silent, at, tree) {
+        // The newest child's command, for the channel thread's responding row (`silence::Standing`).
+        let (tree, command) = match tree {
+            Some(Some((tree, command))) => (Some(Some(tree)), command.map(Some)),
+            other => (other.map(|_| None), None),
+        };
+        if let Some(command) = command {
+            self.waiting_on = command;
+        }
+        let step = self.watch.step(silent, at, tree);
+        match step {
             silence::Step::Nothing => {}
             silence::Step::Notice { silent, first } => {
+                self.published = Some(conversation_id.to_string());
                 attempt.activity = Some(silence::notice_activity(silent));
                 attempt.record("running", None, None);
                 if first && !std::mem::replace(&mut self.journaled, true) {
@@ -1256,10 +1281,19 @@ impl Look {
                 }
             }
             silence::Step::Cleared => {
+                self.waiting_on = None;
+                self.published = None;
                 attempt.activity = None;
                 attempt.record("running", None, None);
             }
             silence::Step::End { silent } => return Some(silent),
+        }
+        // While a notice is up the standing is refreshed on every look, so a child that starts
+        // late (or ends) is reflected without waiting for the next `notice` of silence. Published
+        // before the attempt record of a first notice is read by anyone: both happen in this call.
+        match &self.published {
+            Some(id) => silence::publish(id, Some(silence::Standing { silent, waiting_on: self.waiting_on.clone() })),
+            None => {}
         }
         None
     }

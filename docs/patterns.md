@@ -482,6 +482,11 @@ watched with the machine awake (`Watch::heard`): neither downtime nor a sleeping
 Guards: `silence.rs` tests, `crates/unleashd-server/tests/silence.rs` (real backend, fake CLIs: an idle tree is
 noticed then ended as `provider_idle_timeout`; a tree with a child is noticed and never ended).
 The end kills the CLI alone, not its process group: the evidence is that it has no descendants.
+The notice also reaches the channel thread: `Look` publishes `silence::Standing` (minutes, newest descendant's
+command line from the same `ps` sample) per conversation while a notice is up and withdraws it on drop;
+`GET /api/buddies/channels/:id/responding` copies it into `silence` on a running row, and the thread shows "no output
+for N min — waiting on `cmd`" linked to the conversation (2026-12-28: a turn blocked on a macOS privacy prompt sat
+silent 2 h behind "replying"). Guard: `tests/silence.rs` `a_silent_thread_reply_says_what_it_waits_on`.
 
 ## execution-adoption
 **Smell:** a turn that outlives its backend is kept alive but loses what made it a Buddy turn: its tools, its

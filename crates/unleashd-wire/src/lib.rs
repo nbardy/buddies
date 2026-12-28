@@ -64,7 +64,7 @@ fn wire_roots(g: &mut SchemaGenerator) {
     // The owner Buddy API's read envelopes (crates/unleashd-server/src/buddies_routes.rs).
     roots!(g;
         routes::WorkspaceRoster, routes::BuddyDetail, routes::TaskDetailResponse, routes::ChannelPage,
-        routes::ThreadPage, routes::SearchResults, routes::DirectChain, routes::ChannelResponse,
+        routes::ThreadPage, routes::SearchResults, routes::DirectChain, routes::ChannelResponse, routes::ResponseSilence,
         routes::LiveReach, routes::ThreadSeat, routes::ThreadSeatsResult, routes::ReplyRetryResult,
         routes::MediaFile, routes::BuddyMediaResult,
     );

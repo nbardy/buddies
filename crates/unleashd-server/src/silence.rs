@@ -10,6 +10,8 @@
 //! hands the facts in, so every decision here is a unit test.
 
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// CPU a quiet tree may use over its whole quiet window (idle keepalives; measured on a parked
@@ -146,27 +148,67 @@ pub fn notice_activity(silent: Duration) -> Value {
     })
 }
 
-/// `ps` rows `pid ppid cputime` of the whole machine, reduced to `root`'s tree. `None`: `root` is
-/// not in the table.
-pub fn tree_of(table: &str, root: u32) -> Option<Tree> {
-    let rows: Vec<(u32, u32, f64)> = table
+/// What the owner is told about a silent turn: how long, and what its newest live child is running.
+/// Pattern: provider-silence (docs/patterns.md#provider-silence). Published by `Look` from the same
+/// sample the notice uses; read by the channel thread's responding row (no second sampler).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Standing {
+    pub silent: Duration,
+    /// Command line of the newest descendant (highest pid), if any.
+    pub waiting_on: Option<String>,
+}
+
+fn standing() -> &'static Mutex<HashMap<String, Standing>> {
+    static STANDING: OnceLock<Mutex<HashMap<String, Standing>>> = OnceLock::new();
+    STANDING.get_or_init(Default::default)
+}
+
+/// `Some` while a notice is up on `conversation_id`'s live turn.
+pub fn standing_of(conversation_id: &str) -> Option<Standing> {
+    standing().lock().ok()?.get(conversation_id).cloned()
+}
+
+pub fn publish(conversation_id: &str, now: Option<Standing>) {
+    if let Ok(mut map) = standing().lock() {
+        match now {
+            Some(s) => map.insert(conversation_id.to_string(), s),
+            None => map.remove(conversation_id),
+        };
+    }
+}
+
+/// `ps` rows `pid ppid cputime [command]` of the whole machine, reduced to `root`'s tree and the
+/// command line of its newest descendant. `None`: `root` is not in the table.
+pub fn tree_of(table: &str, root: u32) -> Option<(Tree, Option<String>)> {
+    let rows: Vec<(u32, u32, f64, &str)> = table
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, parse_cpu_time(fields.next()?)?))
+            // `ps` pads its columns: peel one token at a time, the command is what is left.
+            fn token(text: &str) -> Option<(&str, &str)> {
+                let text = text.trim_start();
+                Some(text.split_once(char::is_whitespace).unwrap_or((text, "")))
+            }
+            let (pid, rest) = token(line)?;
+            let (ppid, rest) = token(rest)?;
+            let (cpu, command) = token(rest)?;
+            Some((pid.parse().ok()?, ppid.parse().ok()?, parse_cpu_time(cpu)?, command.trim()))
         })
         .collect();
     let own = rows.iter().find(|(pid, ..)| *pid == root)?;
-    let (mut cpu, mut children) = (own.2, 0);
+    let (mut cpu, mut children, mut newest) = (own.2, 0, None::<(u32, &str)>);
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
-        for (pid, _, time) in rows.iter().filter(|(pid, ppid, _)| *ppid == parent && *pid != root) {
+        for (pid, _, time, command) in rows.iter().filter(|(pid, ppid, ..)| *ppid == parent && *pid != root) {
             children += 1;
             cpu += time;
+            if newest.is_none_or(|(best, _)| *pid > best) {
+                newest = Some((*pid, command));
+            }
             frontier.push(*pid);
         }
     }
-    Some(Tree { children, cpu_seconds: cpu })
+    let command = newest.map(|(_, c)| c.to_string()).filter(|c| !c.is_empty());
+    Some((Tree { children, cpu_seconds: cpu }, command))
 }
 
 /// `[dd-][hh:]mm:ss[.cc]` (Linux and macOS `ps` cputime).
@@ -180,9 +222,9 @@ pub fn parse_cpu_time(text: &str) -> Option<f64> {
 }
 
 /// The process table, once. Async and bounded: never a synchronous spawn on the event loop.
-pub async fn sample(root: u32) -> Option<Tree> {
+pub async fn sample(root: u32) -> Option<(Tree, Option<String>)> {
     let ps = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,cputime="])
+        .args(["-axo", "pid=,ppid=,cputime=,command="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -281,10 +323,17 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_child_names_what_the_turn_waits_on() {
+        let table = "  10     1   0:01.50 claude -p\n 11    10   0:00.25 sh -c find ~/Downloads\n 12    11   0:00.01   find /a  /b\n 20     1   9:00.00 other\n";
+        assert_eq!(tree_of(table, 10).and_then(|t| t.1), Some("find /a  /b".to_string()));
+        assert_eq!(tree_of(table, 12).and_then(|t| t.1), None, "no child, no command");
+    }
+
+    #[test]
     fn the_process_table_reduces_to_one_tree() {
         let table = "  1     0   0:05.00\n 10     1   0:01.50\n 11    10   0:00.25\n 12    11 1:00:00\n 20     1   9:00.00\n";
-        assert_eq!(tree_of(table, 10), Some(Tree { children: 2, cpu_seconds: 1.5 + 0.25 + 3600.0 }));
-        assert_eq!(tree_of(table, 12), Some(Tree { children: 0, cpu_seconds: 3600.0 }));
+        assert_eq!(tree_of(table, 10).map(|t| t.0), Some(Tree { children: 2, cpu_seconds: 1.5 + 0.25 + 3600.0 }));
+        assert_eq!(tree_of(table, 12).map(|t| t.0), Some(Tree { children: 0, cpu_seconds: 3600.0 }));
         assert_eq!(tree_of(table, 99), None, "a process that is gone is no evidence");
         assert_eq!(parse_cpu_time("2-01:00:00.5"), Some(2.0 * 86_400.0 + 3600.0 + 0.5));
         assert_eq!(parse_cpu_time("junk"), None);

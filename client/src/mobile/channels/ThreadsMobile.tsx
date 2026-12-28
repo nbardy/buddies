@@ -103,7 +103,7 @@ function ThreadCardMobile(props: {
           <Row key={row.key} row={row} context={context} />
         ))}
       </ol>
-      {replying !== undefined && <Replying className="mobile-channel__replying" text={replying} />}
+      {replying !== undefined && <Replying className="mobile-channel__replying" note={replying} />}
       {!thread.channel.archivedAt && (
         <ChannelComposerMobile
           title={`Thread in ${heading.mark} ${heading.name}`}

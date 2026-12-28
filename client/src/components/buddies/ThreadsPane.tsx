@@ -162,7 +162,7 @@ function ThreadCardView(props: {
           <ol className="channel-browser-messages">{rows.map((row) => renderRow(row, context))}</ol>
         </>
       )}
-      {replying !== undefined && <Replying text={replying} />}
+      {replying !== undefined && <Replying note={replying} />}
       {!thread.channel.archivedAt && (
         <ChannelComposer
           channelId={channelId}

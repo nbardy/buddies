@@ -154,7 +154,7 @@ function ThreadPane(props: {
         </ol>
         {replying !== undefined && (
           <div className="channel-thread-replying">
-            <Replying text={replying} />
+            <Replying note={replying} />
           </div>
         )}
       </Scroller>
