@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::docs::{entries, join_entries};
+use unleashd_buddies::posts::POST_BODY_MAX_CHARS;
 use unleashd_buddies::types::{
     Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelKind, ChannelRef,
     Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint,
@@ -834,7 +835,7 @@ fn inform() -> PostKind {
 }
 
 async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
-    len_in("body", &a.body, 1, 32_000)?;
+    len_in("body", &a.body, 1, POST_BODY_MAX_CHARS)?;
     if a.evidence.len() > 32 || a.evidence.iter().any(|e| e.is_empty() || e.chars().count() > 4000) {
         return Err(bad("evidence takes at most 32 entries of 1..=4000 characters"));
     }
@@ -1889,7 +1890,7 @@ async fn expedition_worker_call(
                             return Err(ApiError::Forbidden(format!("expedition workers can only post to channel {channel_id}")));
                         }
                     }
-                    len_in("body", &a.body, 1, 32_000)?;
+                    len_in("body", &a.body, 1, POST_BODY_MAX_CHARS)?;
                     if a.evidence.len() > 32 || a.evidence.iter().any(|e| e.is_empty() || e.chars().count() > 4000) {
                         return Err(bad("evidence takes at most 32 entries of 1..=4000 characters"));
                     }
@@ -2422,7 +2423,7 @@ fn post_schema() -> Value {
     let props = json!({
         "channel": channel,
         "answers": desc(id(), "A request id; not with channel"),
-        "body": desc(bounded(1, 32_000), "Exact @Name mentions; see `mentioned`"),
+        "body": desc(bounded(1, POST_BODY_MAX_CHARS), "Exact @Name mentions; see `mentioned`"),
         "kind": { "type": "string", "enum": ["inform", "request"], "default": "inform" },
         "replyToId": string(),
         "taskId": string(),
@@ -2992,6 +2993,7 @@ pub(crate) mod tests {
         assert_eq!(unchanged.parent, None);
         let too_long = json!({ "evidence": ["x".repeat(crate::buddies_routes::EVIDENCE_MAX_CHARS + 1)] });
         assert!(parse_changes(too_long).is_err());
+        assert_eq!(post_schema()["properties"]["body"]["maxLength"], json!(POST_BODY_MAX_CHARS));
     }
 
     async fn board_post(state: &AppState, uri: &str, secret: Option<&str>, body: Value) -> (StatusCode, Value) {

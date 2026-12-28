@@ -27,6 +27,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use unleashd_buddies::posts::POST_BODY_MAX_CHARS;
 use unleashd_buddies::types::{
     Actor, AnswerInput, Buddy, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, Channel, ChannelInput, ChannelKind, ChannelRef, Cursor,
     DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, ParentRef, Post, PostInput, PostKind, PostPage, PostQuery,
@@ -1156,7 +1157,7 @@ async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> Liv
 
 pub(crate) async fn post_create(State(s): State<AppState>, Path(channel_id): Id, body: Bytes) -> ApiResult<Response> {
     let p: PostBody = parse(&body)?;
-    let text = trimmed("body", &p.body, 32_000)?;
+    let text = trimmed("body", &p.body, POST_BODY_MAX_CHARS)?;
     let k = key(&p.key)?;
     if p.broadcast == Some(true) {
         return Err(bad("broadcast replies are not supported; replies stay in their thread"));
@@ -1264,7 +1265,7 @@ async fn owner_answer(
 /// An edit emits no `posted`, so it starts no Buddy replies.
 async fn post_edit(State(s): State<AppState>, Path(post_id): Id, body: Bytes) -> ApiResult<Response> {
     let b: PostEditBody = parse(&body)?;
-    let (text, k) = (trimmed("body", &b.body, 32_000)?, key(&b.key)?);
+    let (text, k) = (trimmed("body", &b.body, POST_BODY_MAX_CHARS)?, key(&b.key)?);
     if b.base_revision <= 0 {
         return Err(bad("baseRevision must be positive"));
     }
@@ -1551,5 +1552,49 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let without = crate::test_support::state_in(&other).await;
         assert_eq!(cwd_of(without).await.as_deref(), Some(other.path().to_str().unwrap()));
+    }
+
+    // Guard: owner hit the old 32,000-character cap pasting into a channel (post_01a2bd81).
+    #[tokio::test]
+    async fn posts_accept_large_bodies_up_to_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(&dir).await;
+        let workspace = state
+            .buddies_write(|s| {
+                s.create_workspace(&OWNER, WorkspaceInput { repository_identity: None, name: "ws".into(), root_path: "/tmp".into() })
+            })
+            .await
+            .unwrap();
+        let channel = state
+            .buddies_write({
+                let ws = workspace.id.clone();
+                move |s| {
+                    s.create_channel(
+                        &OWNER,
+                        ChannelInput { workspace_id: ws, name: "large-posts".into(), purpose: "test".into(), key: "ch".into() },
+                    )
+                }
+            })
+            .await
+            .unwrap();
+
+        let body_40k = "x".repeat(40_000);
+        let create_body = json!({ "body": body_40k, "key": "post-40k" }).to_string();
+        let (status, out) =
+            crate::test_support::call(router(), &state, "POST", &format!("/api/buddies/channels/{}/posts", channel.id), &create_body).await;
+        assert_eq!(status, StatusCode::CREATED, "{out}");
+        let post_id = out["post"]["id"].as_str().unwrap().to_string();
+
+        let body_at_cap = "y".repeat(POST_BODY_MAX_CHARS);
+        let edit_body = json!({ "body": body_at_cap, "baseRevision": 1, "key": "edit-cap" }).to_string();
+        let (status, out) =
+            crate::test_support::call(router(), &state, "PATCH", &format!("/api/buddies/posts/{post_id}"), &edit_body).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+
+        let over_cap = "z".repeat(POST_BODY_MAX_CHARS + 1);
+        let too_big = json!({ "body": over_cap, "key": "post-over" }).to_string();
+        let (status, out) =
+            crate::test_support::call(router(), &state, "POST", &format!("/api/buddies/channels/{}/posts", channel.id), &too_big).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
     }
 }

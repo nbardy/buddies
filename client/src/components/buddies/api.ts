@@ -8,6 +8,7 @@ import {
   type Post,
   buddyMutations,
 } from '@unleashd/shared';
+import { ZodError } from 'zod';
 import { newId } from '../../utils/ids';
 
 export class BuddyApiError extends Error {
@@ -108,5 +109,14 @@ export async function retryFailedReply(postId: string, config: ConversationConfi
   if (result.status === 'rejected') throw new Error(result.reason);
 }
 
-export const errorText = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause);
+// Format client-side Zod failures as readable text instead of raw JSON issue arrays (post_01a2bd81).
+export const errorText = (cause: unknown): string => {
+  if (cause instanceof ZodError) {
+    return cause.issues
+      .map((issue) =>
+        issue.path.length > 0 ? `${issue.path.join('.')}: ${issue.message}` : issue.message
+      )
+      .join('; ');
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+};

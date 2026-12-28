@@ -370,6 +370,10 @@ impl Ask {
     }
 }
 
+/// Maximum length of a single post body in Unicode characters across the store, REST API, MCP, and
+/// client schemas. Raised from the legacy 32,000-character Mail bound after owner pastes hit it.
+pub const POST_BODY_MAX_CHARS: usize = 256_000;
+
 impl Store {
     // Pattern: one-write-path (docs/patterns.md#one-write-path)
     // Edit the existing owner post; never insert or dispatch it again. The revision prevents lost edits.
@@ -380,7 +384,7 @@ impl Store {
             if *actor != Actor::Owner || post.author != Actor::Owner {
                 return Err(CoreError::Denied("only the owner can edit their own messages".into()));
             }
-            if body.trim().is_empty() || body.len() > 128_000 {
+            if body.trim().is_empty() || body.chars().count() > POST_BODY_MAX_CHARS {
                 return Err(CoreError::Invalid("empty or oversized post".into()));
             }
             let channel = get_channel(tx, &post.channel_id)?;

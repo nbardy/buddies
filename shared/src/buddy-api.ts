@@ -95,9 +95,13 @@ export const TaskCreateSchema = z
 export const TaskUpdateSchema = z
   .object({ baseRevision: z.number().int().positive(), changes: TaskChangesSchema.strict(), key })
   .strict();
+// Kept in sync with POST_BODY_MAX_CHARS in crates/unleashd-buddies/src/posts.rs.
+// Fix-guard: owner hit the legacy 32,000-character bound pasting into a channel (post_01a2bd81).
+export const POST_BODY_MAX_CHARS = 256_000;
+
 export const PostBodySchema = z
   .object({
-    body: z.string().trim().min(1).max(32_000),
+    body: z.string().trim().min(1).max(POST_BODY_MAX_CHARS),
     kind: z.enum(['inform', 'request']).default('inform'),
     replyToId: z.string().min(1).optional(),
     // Fix-guard: the owner rejected channel broadcast replies (2026-09-29).
@@ -118,7 +122,7 @@ export const PostBodySchema = z
   .strict();
 export const PostEditSchema = z
   .object({
-    body: z.string().trim().min(1).max(32_000),
+    body: z.string().trim().min(1).max(POST_BODY_MAX_CHARS),
     baseRevision: z.number().int().positive(),
     key,
   })

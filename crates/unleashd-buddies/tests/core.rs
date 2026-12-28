@@ -2788,6 +2788,11 @@ fn post_interactions_preserve_threads_and_deliveries_and_survive_reopen() {
     assert!(matches!(s.edit_post(&Actor::Owner, &root.id, "stale", 1, "stale"), Err(CoreError::RevisionConflict { .. })));
     assert!(matches!(s.edit_post(&Actor::Owner, &reply.id, "overwrite buddy", 1, "bad"), Err(CoreError::Denied(_))));
     assert!(matches!(s.edit_post(&buddy("ic"), &root.id, "overwrite owner", 2, "bad-actor"), Err(CoreError::Denied(_))));
+    // Edit cap counts Unicode chars, not UTF-8 bytes (a 32,001-emoji edit previously hit the 128 KB byte cap).
+    let emoji_at_cap = "🚀".repeat(unleashd_buddies::posts::POST_BODY_MAX_CHARS);
+    assert_eq!(s.edit_post(&Actor::Owner, &root.id, &emoji_at_cap, 2, "edit-cap").unwrap().edit_revision, Some(3));
+    let emoji_over_cap = "🚀".repeat(unleashd_buddies::posts::POST_BODY_MAX_CHARS + 1);
+    assert!(matches!(s.edit_post(&Actor::Owner, &root.id, &emoji_over_cap, 3, "edit-over"), Err(CoreError::Invalid(_))));
     let reacted = s.react_post(&Actor::Owner, &root.id, "🚀", true, "react").unwrap();
     assert_eq!(reacted.reactions.unwrap().len(), 1);
     s.react_post(&Actor::Owner, &root.id, "🚀", true, "react").unwrap();
@@ -2797,7 +2802,7 @@ fn post_interactions_preserve_threads_and_deliveries_and_survive_reopen() {
     let mut reopened = Store::open(f.path.to_str().unwrap()).unwrap();
     assert_eq!(reopened.get_post(&Actor::Owner, &reply.id).unwrap().root_id, Some(root.id.clone()));
     let kept = reopened.get_post(&Actor::Owner, &root.id).unwrap();
-    assert_eq!(kept.body, "updated 🚀");
+    assert_eq!(kept.body, emoji_at_cap);
     assert_eq!(kept.reactions.unwrap()[0].actor_key, "owner");
     assert_eq!(reopened.react_post(&Actor::Owner, &root.id, "🚀", false, "remove").unwrap().reactions.unwrap().len(), 0);
 }
