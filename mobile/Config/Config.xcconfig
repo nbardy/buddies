@@ -1,0 +1,2 @@
+// Local signing configuration (optional; ignored by git).
+#include? "Signing.xcconfig"

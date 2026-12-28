@@ -162,6 +162,10 @@ public final class KeychainStore: CredentialStoring, Sendable {
             return data
         case errSecItemNotFound:
             return nil
+        #if targetEnvironment(simulator)
+        case errSecMissingEntitlement:
+            return UserDefaults.standard.data(forKey: simulatorFallbackKey(account: account))
+        #endif
         default:
             throw KeychainError.unexpectedStatus(status)
         }
@@ -178,6 +182,12 @@ public final class KeychainStore: CredentialStoring, Sendable {
         if updateStatus == errSecSuccess {
             return
         }
+        #if targetEnvironment(simulator)
+        if updateStatus == errSecMissingEntitlement {
+            UserDefaults.standard.set(data, forKey: simulatorFallbackKey(account: account))
+            return
+        }
+        #endif
         if updateStatus != errSecItemNotFound {
             throw KeychainError.unexpectedStatus(updateStatus)
         }
@@ -186,6 +196,12 @@ public final class KeychainStore: CredentialStoring, Sendable {
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        #if targetEnvironment(simulator)
+        if addStatus == errSecMissingEntitlement {
+            UserDefaults.standard.set(data, forKey: simulatorFallbackKey(account: account))
+            return
+        }
+        #endif
         guard addStatus == errSecSuccess else {
             throw KeychainError.unexpectedStatus(addStatus)
         }
@@ -193,10 +209,22 @@ public final class KeychainStore: CredentialStoring, Sendable {
 
     private func deleteItem(account: String) throws {
         let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement {
+            UserDefaults.standard.removeObject(forKey: simulatorFallbackKey(account: account))
+            return
+        }
+        #endif
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)
         }
     }
+
+    #if targetEnvironment(simulator)
+    private func simulatorFallbackKey(account: String) -> String {
+        "\(service).simulator_fallback.\(account)"
+    }
+    #endif
 }
 
 /// Thread-safe in-memory credential store for unit tests and previews.

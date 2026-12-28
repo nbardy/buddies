@@ -47,3 +47,26 @@ Ran `bash mobile/scripts/build-ios.sh --ci` on the final hardened tree:
 - **Live CoreML model weight download & device audio verification** (downloading Kokoro-82M + Parakeet TDT CoreML bundles on a physical iPhone and exercising live microphone + speaker playback) was not executed in headless CI; all coordinator/queue/arbitration/sanitization/wire paths are covered by deterministic offline tests.
 - **Unwired preference toggles / P2 follow-ups**: `PreferencesStore.autoReadReplies` and `useOnDeviceSTT` are persisted in Settings UI but not yet auto-triggered on incoming messages; `Haptics` does not yet read `preferences.hapticsEnabled` globally; `AudioSessionController` iOS audio-interruption callbacks are not yet piped back to `VoiceCoordinator` UI state; APNs push notifications and `App/Assets.xcassets` app icon are follow-ups.
 - **Not pushed to `main`** (committed cleanly on branch `feat/mobile-native-swiftui` in `/Users/nicholasbardy/git/_wt/mobile-native-swiftui`, awaiting owner review/merge approval).
+
+---
+
+## Simulator & TestFlight Pipeline Update (2026-12-28)
+
+Followed `~/git/gsplats_browser/Camera/testflight` (`AIRAW`) and `~/git/car_self_driving/scripts/vision_testflight.sh` patterns:
+
+1. **iOS 26.0.1 Simulator Runtime Installed:**
+   - Installed `iOS 26.0.1 (23A8464) - A2E2A06E-F406-42ED-88D4-74486C034CFD` (`arm64`).
+   - Added `mobile/scripts/sim-run.sh` (builds `Buddies.xcodeproj` for `iphonesimulator` BEFORE booting the simulator to minimize RAM contention, installs `Buddies.app`, launches `com.bardy.buddies`, and screenshots).
+   - Caught & fixed unsigned-simulator `errSecMissingEntitlement (-34018)` in `KeychainStore.swift` (added `#if targetEnvironment(simulator)` `UserDefaults` fallback ONLY on `-34018`; signed devices still strictly use Keychain).
+   - Verified live iPhone 17 Pro Simulator launch + clean screenshot at `mobile/dist/ios-simulator-launch.png` (zero errors).
+
+2. **TestFlight Packaging & Bundle ID Registration:**
+   - Registered explicit Apple Bundle ID **`com.bardy.buddies`** (ID `5KN587TV6L`, `UNIVERSAL`, Team `HZR3NTL7J5`) via `asc bundle-ids create`.
+   - Added opaque 1024×1024 `mobile/App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png`, `mobile/App/PrivacyInfo.xcprivacy` (`UserDefaults CA92.1`, `FileTimestamp C617.1`, `SystemBootTime 35F9.1`), `ITSAppUsesNonExemptEncryption = false` + iPhone/iPad orientations in `mobile/App/Info.plist`, `mobile/Config/Config.xcconfig` + `Signing.xcconfig.example` (with local `Signing.xcconfig`, `TestFlightKey.local`, `TestFlightOwner.local` gitignored), updated `mobile/project.yml`, regenerated `mobile/Buddies.xcodeproj` via `xcodegen`, and added `mobile/testflight` (`rehearse`, `archive`, `verify`, `ship`, `status`, `assign`).
+   - Ran `cd mobile && ./testflight rehearse 1`:
+     - **`Verified unsigned com.bardy.buddies 0.1 (1) · .../dist/testflight-b1.j253lznd/Buddies.xcarchive`** (verified `arm64` iPhoneOS binary, `Assets.car`, `CFBundleIcons`, `PrivacyInfo.xcprivacy`, `Buddies.app.dSYM` DWARF symbols, all usage descriptions, and `ITSAppUsesNonExemptEncryption = false`).
+   - Re-ran `swift test`: **94/94 tests in 14 suites passed (`0.344s`)**.
+
+3. **Remaining Two Owner-Side Actions to Finish Live TestFlight Upload:**
+   - **One-time App Store Connect App Record (requires Apple ID 2FA web session):** Apple's public REST API does not expose `POST /v1/apps` (`asc web auth status` is currently unauthenticated). Create the App record once in App Store Connect (**Apps → + → New App** → iOS, Name: `Buddies`, Bundle ID: `com.bardy.buddies`, SKU: `BUDDIES-IOS-001`) or run `asc web auth login && asc web apps create --name Buddies --bundle-id com.bardy.buddies --sku BUDDIES-IOS-001`.
+   - **Signed Upload (`./testflight ship 1`) from Owner Terminal:** `AuthKey_LFPL7LL8M9.p8` lives in `~/Downloads/`, which macOS TCC blocks from non-interactive background processes. Running `cd /Users/nicholasbardy/git/_wt/mobile-native-swiftui/mobile && ./testflight ship 1` in your interactive Terminal (or moving `AuthKey_LFPL7LL8M9.p8` into `~/.appstoreconnect/private_keys/` and updating `mobile/Config/TestFlightKey.local`) signs with team `HZR3NTL7J5`, uploads Build 1 as **Internal-Only TestFlight**, creates/verifies the owner-only `Buddies · Owner` group, and assigns the build.

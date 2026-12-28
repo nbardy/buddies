@@ -158,3 +158,30 @@ Pass `-c Release` for release builds, or override `DEVELOPER_DIR` / `DERIVED_DAT
 - **Shared multiplatform entitlements file:** `project.yml` and the generated `.xcodeproj` currently point both iOS and macOS configurations to `App/Buddies.entitlements`. If platform-specific capabilities diverge (for example, macOS App Sandbox keys vs. iOS Push/Universal Links), split into per-SDK entitlements via `CODE_SIGN_ENTITLEMENTS[sdk=macosx*]` and `CODE_SIGN_ENTITLEMENTS[sdk=iphone*]`.
 - **Web fallback for desktop/admin views:** Buddy memory editing, schedules, team permissions, and full expedition inspection still open inside `WebFallbackSheet` (`WKWebView`) rather than dedicated native views.
 - **App icon & accent assets:** `project.yml` intentionally omits `ASSETCATALOG_COMPILER_APPICON_NAME` / `ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME` until `App/Assets.xcassets` is added, keeping Xcode 26 builds warning/error-free.
+
+
+## iOS Simulator & Internal TestFlight Workflow
+
+### Run on iOS Simulator (with live screenshot)
+```bash
+bash mobile/scripts/sim-run.sh mobile/dist/ios-simulator-launch.png
+```
+Builds `Buddies.xcodeproj` for `iphonesimulator` before booting the simulator (avoiding memory contention), installs `com.bardy.buddies`, launches it, and saves a PNG screenshot.
+
+### Internal-Only TestFlight (`mobile/testflight`)
+Modeled on `AIRAW`'s `Camera/testflight` release gate (bundle ID `com.bardy.buddies`, `ITSAppUsesNonExemptEncryption = false`, `testFlightInternalTestingOnly = true`, owner-only `Buddies · Owner` internal group):
+
+1. Configure local gitignored files under `mobile/Config/`:
+   - `Signing.xcconfig`: `DEVELOPMENT_TEAM = <10-char Team ID>`
+   - `TestFlightKey.local`: absolute path to `AuthKey_<KEY_ID>.p8` (0400/0600, outside repo; prefer `~/.appstoreconnect/private_keys/` over TCC-protected `~/Downloads/`)
+   - `TestFlightOwner.local`: owner App Store Connect tester email
+2. Rehearse an unsigned Release archive locally:
+   ```bash
+   cd mobile && ./testflight rehearse 1
+   ```
+3. Ensure the App Store Connect app record for `com.bardy.buddies` exists (one-time web UI **Apps → + → New App** or `asc web auth login && asc web apps create --name Buddies --bundle-id com.bardy.buddies --sku BUDDIES-IOS-001`).
+4. Ship an internal-only TestFlight build:
+   ```bash
+   cd mobile && ./testflight ship 1
+   ```
+   Use `./testflight status 1` or `./testflight assign 1` to resume checking processing or group assignment without re-uploading.

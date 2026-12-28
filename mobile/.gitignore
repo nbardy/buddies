@@ -1,13 +1,11 @@
-# SwiftPM & Xcode local build artifacts
 .build/
 .derived-data/
 .swiftpm/
-
-# Xcode per-user state
+dist/
+Config/Signing.xcconfig
+Config/TestFlightKey.local
+Config/TestFlightOwner.local
 *.xcodeproj/xcuserdata/
 *.xcodeproj/project.xcworkspace/xcuserdata/
-*.xcworkspace/xcuserdata/
 DerivedData/
-
-# OS metadata
 .DS_Store

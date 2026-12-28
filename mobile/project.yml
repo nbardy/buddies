@@ -1,36 +1,36 @@
 name: Buddies
 options:
-  bundleIdPrefix: sh.buddies
+  bundleIdPrefix: com.bardy
   deploymentTarget:
     iOS: "18.0"
     macOS: "15.0"
-  xcodeVersion: "26.0"
-  minimumXcodeGenVersion: "2.38.0"
   createIntermediateGroups: true
-  generateEmptyDirectories: false
 
 packages:
   BuddiesMobile:
     path: .
 
+fileGroups:
+  - Config
+
+configFiles:
+  Debug: Config/Config.xcconfig
+  Release: Config/Config.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+
 targets:
   Buddies:
     type: application
-    supportedDestinations:
-      - iOS
-      - macOS
-    deploymentTarget:
-      iOS: "18.0"
-      macOS: "15.0"
+    supportedDestinations: [iOS, macOS]
     sources:
       - path: App
-        excludes:
-          - "Info.plist"
-          - "*.entitlements"
-      - path: App/Info.plist
-        buildPhase: none
-      - path: App/Buddies.entitlements
-        buildPhase: none
     dependencies:
       - package: BuddiesMobile
         product: BuddiesWire
@@ -43,43 +43,31 @@ targets:
     settings:
       base:
         PRODUCT_NAME: Buddies
-        PRODUCT_BUNDLE_IDENTIFIER: sh.buddies.mobile
-        SWIFT_VERSION: "6.0"
-        SWIFT_STRICT_CONCURRENCY: complete
-        GENERATE_INFOPLIST_FILE: "NO"
+        PRODUCT_BUNDLE_IDENTIFIER: com.bardy.buddies
+        SDKROOT: auto
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator macosx"
+        SUPPORTS_MACCATALYST: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/Buddies.entitlements
         CODE_SIGN_STYLE: Automatic
-        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
-        MACOSX_DEPLOYMENT_TARGET: "15.0"
-        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator macosx"
-        SDKROOT: auto
-        SUPPORTS_MACCATALYST: "NO"
-        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "NO"
-        TARGETED_DEVICE_FAMILY: "1,2"
-        ENABLE_USER_SCRIPT_SANDBOXING: "YES"
-        DEAD_CODE_STRIPPING: "YES"
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
-        ENABLE_PREVIEWS: "YES"
-        LD_RUNPATH_SEARCH_PATHS:
-          - "$(inherited)"
-          - "@executable_path/Frameworks"
-        "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]":
-          - "$(inherited)"
-          - "@executable_path/../Frameworks"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_PREVIEWS: YES
       configs:
         Debug:
-          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG $(inherited)"
-          ONLY_ACTIVE_ARCH: "YES"
-          DEBUG_INFORMATION_FORMAT: dwarf
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
         Release:
-          SWIFT_OPTIMIZATION_LEVEL: "-O"
           SWIFT_COMPILATION_MODE: wholemodule
-          DEBUG_INFORMATION_FORMAT: "dwarf-with-dsym"
-          ENABLE_NS_ASSERTIONS: "NO"
-          VALIDATE_PRODUCT: "YES"
-    scheme:
-      testTargets: []
-      gatherCoverageData: false
+
+schemes:
+  Buddies:
+    build:
+      targets:
+        Buddies: all
+    run:
+      config: Debug
+    archive:
+      config: Release
