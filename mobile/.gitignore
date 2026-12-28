@@ -1,0 +1,13 @@
+# SwiftPM & Xcode local build artifacts
+.build/
+.derived-data/
+.swiftpm/
+
+# Xcode per-user state
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# OS metadata
+.DS_Store

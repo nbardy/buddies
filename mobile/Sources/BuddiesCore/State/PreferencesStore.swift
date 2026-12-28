@@ -1,0 +1,116 @@
+import Foundation
+import Observation
+
+/// User preference for light/dark appearance.
+public enum AppColorSchemePreference: String, CaseIterable, Sendable, Codable, Identifiable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+}
+
+/// `UserDefaults`-backed voice and UI preferences.
+@MainActor
+@Observable
+public final class PreferencesStore {
+    public static let defaultKokoroVoiceId = "af_heart"
+    public static let defaultKokoroSpeed: Float = 1.0
+    public static let defaultAutoReadReplies = false
+    public static let defaultParakeetModelVersion = "v3"
+    public static let defaultUseOnDeviceSTT = true
+    public static let defaultColorScheme: AppColorSchemePreference = .system
+    public static let defaultHapticsEnabled = true
+
+    private enum Keys {
+        static let kokoroVoiceId = "buddies.preferences.kokoroVoiceId"
+        static let kokoroSpeed = "buddies.preferences.kokoroSpeed"
+        static let autoReadReplies = "buddies.preferences.autoReadReplies"
+        static let parakeetModelVersion = "buddies.preferences.parakeetModelVersion"
+        static let useOnDeviceSTT = "buddies.preferences.useOnDeviceSTT"
+        static let colorScheme = "buddies.preferences.colorScheme"
+        static let hapticsEnabled = "buddies.preferences.hapticsEnabled"
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+
+    public var kokoroVoiceId: String {
+        didSet {
+            defaults.set(kokoroVoiceId, forKey: Keys.kokoroVoiceId)
+        }
+    }
+
+    public var kokoroSpeed: Float {
+        didSet {
+            defaults.set(kokoroSpeed, forKey: Keys.kokoroSpeed)
+        }
+    }
+
+    public var autoReadReplies: Bool {
+        didSet {
+            defaults.set(autoReadReplies, forKey: Keys.autoReadReplies)
+        }
+    }
+
+    public var parakeetModelVersion: String {
+        didSet {
+            defaults.set(parakeetModelVersion, forKey: Keys.parakeetModelVersion)
+        }
+    }
+
+    public var useOnDeviceSTT: Bool {
+        didSet {
+            defaults.set(useOnDeviceSTT, forKey: Keys.useOnDeviceSTT)
+        }
+    }
+
+    public var colorScheme: AppColorSchemePreference {
+        didSet {
+            defaults.set(colorScheme.rawValue, forKey: Keys.colorScheme)
+        }
+    }
+
+    public var hapticsEnabled: Bool {
+        didSet {
+            defaults.set(hapticsEnabled, forKey: Keys.hapticsEnabled)
+        }
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.kokoroVoiceId = defaults.string(forKey: Keys.kokoroVoiceId) ?? Self.defaultKokoroVoiceId
+        self.kokoroSpeed = defaults.object(forKey: Keys.kokoroSpeed) != nil
+            ? defaults.float(forKey: Keys.kokoroSpeed)
+            : Self.defaultKokoroSpeed
+        self.autoReadReplies = defaults.object(forKey: Keys.autoReadReplies) != nil
+            ? defaults.bool(forKey: Keys.autoReadReplies)
+            : Self.defaultAutoReadReplies
+        self.parakeetModelVersion = defaults.string(forKey: Keys.parakeetModelVersion) ?? Self.defaultParakeetModelVersion
+        self.useOnDeviceSTT = defaults.object(forKey: Keys.useOnDeviceSTT) != nil
+            ? defaults.bool(forKey: Keys.useOnDeviceSTT)
+            : Self.defaultUseOnDeviceSTT
+        self.colorScheme = defaults.string(forKey: Keys.colorScheme)
+            .flatMap(AppColorSchemePreference.init(rawValue:)) ?? Self.defaultColorScheme
+        self.hapticsEnabled = defaults.object(forKey: Keys.hapticsEnabled) != nil
+            ? defaults.bool(forKey: Keys.hapticsEnabled)
+            : Self.defaultHapticsEnabled
+    }
+
+    public func resetToDefaults() {
+        kokoroVoiceId = Self.defaultKokoroVoiceId
+        kokoroSpeed = Self.defaultKokoroSpeed
+        autoReadReplies = Self.defaultAutoReadReplies
+        parakeetModelVersion = Self.defaultParakeetModelVersion
+        useOnDeviceSTT = Self.defaultUseOnDeviceSTT
+        colorScheme = Self.defaultColorScheme
+        hapticsEnabled = Self.defaultHapticsEnabled
+    }
+}
