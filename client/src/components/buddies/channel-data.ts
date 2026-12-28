@@ -625,11 +625,21 @@ const verbOf = (row: ChannelResponse) =>
       ? WAIT_VERB[row.waiting.kind](row.waiting as never, row)
       : 'queued…';
 
+/** What a thread's reply row says, and the conversation to open when a provider has gone quiet. */
+export interface ReplyingNote {
+  readonly text: string;
+  readonly silence?: { readonly text: string; readonly conversationId: string };
+}
+
+/** "no output for 20 min — waiting on `find ~/Downloads`" (task_01a2bcd8). */
+const silenceText = ({ minutes, waitingOn }: NonNullable<ChannelResponse['silence']>) =>
+  `no output for ${minutes} min${waitingOn ? ` — waiting on \`${waitingOn}\`` : ''}`;
+
 /** "Ada is replying…", "Ada is queued at the run limit…", or several, per thread root. */
 export function respondingText(
   rows: readonly ChannelResponse[],
   buddyNames: Names
-): ReadonlyMap<string, string> {
+): ReadonlyMap<string, ReplyingNote> {
   // root → verb → Buddy name → how many of its rows say that verb.
   const byRoot = new Map<string, Map<string, Map<string, number>>>();
   for (const row of rows) {
@@ -647,7 +657,23 @@ export function respondingText(
     posts === 1 ? name : `${name} (${posts} posts)`;
   const line = ([verb, counts]: [string, Map<string, number>]) =>
     `${joinNames([...counts].map(named))} ${counts.size === 1 ? 'is' : 'are'} ${verb}`;
-  return new Map([...byRoot].map(([root, groups]) => [root, [...groups].map(line).join(' · ')]));
+  const quiet = new Map<string, NonNullable<ChannelResponse['silence']>>();
+  for (const row of rows) if (row.silence) quiet.set(row.threadRootId, row.silence);
+  return new Map(
+    [...byRoot].map(([root, groups]) => {
+      const silence = quiet.get(root);
+      return [
+        root,
+        {
+          text: [...groups].map(line).join(' · '),
+          silence: silence && {
+            text: silenceText(silence),
+            conversationId: silence.conversationId,
+          },
+        },
+      ];
+    })
+  );
 }
 
 /** Who is composing a reply, as display text by thread root. */

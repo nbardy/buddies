@@ -7,11 +7,13 @@
 //!   live attempt shows "silence", one error-journal entry is written, and the turn ends as
 //!   `provider_idle_timeout` (never `user_stop`).
 //! - A CLI waiting on a child process (a long build, `agent-build`) is noticed and NEVER ended.
+//! - The channel thread's "replying" row carries that silence and the child's command line
+//!   (task_01a2bcd8: a turn blocked on a macOS privacy prompt sat silent 2 h behind "replying").
 
 mod common;
 
 use common::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Writes its init line, then waits: with `exec sleep` the CLI IS the sleeper (no child process).
@@ -97,4 +99,48 @@ async fn a_provider_waiting_on_a_child_process_is_noticed_and_never_ended() {
     assert!(noticed, "silence is still shown");
     assert_eq!(ended["terminalCause"], "process_exit", "{ended}");
     ws.close().await;
+}
+
+/// A reply that went quiet under a sleeping child (as `find ~/Downloads` did under a TCC prompt).
+const BLOCKED_CLAUDE: &str = r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"fake-blocked"}'
+sleep 31337 &
+wait
+"#;
+
+#[test]
+fn a_silent_thread_reply_says_what_it_waits_on() {
+    let stores = Stores::new();
+    stores.write_bin("claude", BLOCKED_CLAUDE);
+    let backend = Backend::start(&stores, &options().env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"));
+    let workspace = create_workspace(&backend, &stores, "quiet");
+    let buddy = hire(&backend, &workspace, "waiter");
+    let (status, channel) = backend.api(
+        "POST",
+        &format!("/api/buddies/workspaces/{workspace}/channels"),
+        Some(json!({ "name": "quiet", "purpose": "p", "key": "ch" })),
+    );
+    assert_eq!(status, 201, "{channel}");
+    let channel = channel["id"].as_str().unwrap().to_string();
+    let (status, root) = backend.api(
+        "POST",
+        &format!("/api/buddies/channels/{channel}/posts"),
+        Some(json!({ "body": format!("[@waiter](buddy:{buddy}) go"), "key": "p1" })),
+    );
+    assert_eq!(status, 201, "{root}");
+    let rows = eventually(
+        "a replying row with a silence",
+        Duration::from_secs(30),
+        || backend.api("GET", &format!("/api/buddies/channels/{channel}/responding"), None).1,
+        |rows| rows.as_array().is_some_and(|r| r.iter().any(|row| row["silence"].is_object())),
+    );
+    let row = rows.as_array().unwrap().iter().find(|row| row["silence"].is_object()).unwrap();
+    assert_eq!(row["state"], "replying", "{rows}");
+    assert!(row["silence"]["waitingOn"].as_str().is_some_and(|c| c.contains("sleep 31337")), "{rows}");
+    assert!(row["silence"]["conversationId"].is_string(), "{rows}");
+    // The existing guard: a live child is noticed, never ended. The row is still replying later.
+    std::thread::sleep(Duration::from_millis(3000));
+    let (_, later) = backend.api("GET", &format!("/api/buddies/channels/{channel}/responding"), None);
+    assert!(later.as_array().is_some_and(|r| r.iter().any(|row| row["state"] == "replying")), "ended: {later}");
 }

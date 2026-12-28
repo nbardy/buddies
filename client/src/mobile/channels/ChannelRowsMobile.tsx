@@ -7,6 +7,7 @@ import { ConversationEye } from '../../components/buddies/ConversationEye';
 import { CopyLinkButton } from '../../components/buddies/CopyLinkButton';
 import {
   type ChannelRow,
+  type ReplyingNote,
   type WorkspaceDirectory,
   clockTime,
 } from '../../components/buddies/channel-data';
@@ -36,7 +37,7 @@ export type RowContext = {
     | {
         kind: 'channel';
         threadHref(rootId: string): string;
-        responding: ReadonlyMap<string, string>;
+        responding: ReadonlyMap<string, ReplyingNote>;
         threads: ReadonlyMap<string, ThreadStat>;
       }
     | { kind: 'thread' }
@@ -66,7 +67,7 @@ function PostFooter({ post, place }: { post: Post; place: RowContext['place'] })
           </>
         )}
       </Link>
-      {replying !== undefined && <Replying text={replying} />}
+      {replying !== undefined && <Replying note={replying} />}
     </div>
   );
 }

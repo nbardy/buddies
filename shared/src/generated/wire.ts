@@ -667,6 +667,20 @@ export const LiveReachSchema: z.ZodType<LiveReach> = z.discriminatedUnion('kind'
   z.object({ kind: z.literal('turn_not_live') }),
 ]);
 
+/** Why a "replying" row has gone quiet: how long, on what, and where to look. */
+export interface ResponseSilence {
+  minutes: number;
+  /** Command line of the newest live child of the provider, when it has one. */
+  waitingOn?: string;
+  /** The delivery's conversation, which the row links to. */
+  conversationId: string;
+}
+export const ResponseSilenceSchema: z.ZodType<ResponseSilence> = z.object({
+  minutes: z.number().int().nonnegative(),
+  waitingOn: z.string().optional(),
+  conversationId: z.string(),
+});
+
 /**
  * The Node host also reported `background` (the model idle while its own jobs ran); this host has
  * no activity hooks, so that state was deleted from the wire (2026-12-14).
@@ -708,6 +722,12 @@ export interface ChannelResponse {
    * that turn. Absent otherwise.
    */
   reach?: LiveReach;
+  /**
+   * A running delivery whose provider has written nothing for the silence notice's length
+   * (`silence.rs`, the same sample as the conversation's "No output for N min"). Absent
+   * otherwise, and from backends before 2026-12-28.
+   */
+  silence?: ResponseSilence;
 }
 export const ChannelResponseSchema: z.ZodType<ChannelResponse> = z.object({
   channelId: z.string(),
@@ -717,6 +737,7 @@ export const ChannelResponseSchema: z.ZodType<ChannelResponse> = z.object({
   state: ResponseStateSchema,
   waiting: RunWaitingSchema.optional(),
   reach: LiveReachSchema.optional(),
+  silence: ResponseSilenceSchema.optional(),
 });
 
 export interface ChannelUnread {

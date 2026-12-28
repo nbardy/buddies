@@ -170,6 +170,23 @@ pub struct ChannelResponse {
     /// that turn. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<LiveReach>,
+    /// A running delivery whose provider has written nothing for the silence notice's length
+    /// (`silence.rs`, the same sample as the conversation's "No output for N min"). Absent
+    /// otherwise, and from backends before 2026-12-28.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence: Option<ResponseSilence>,
+}
+
+/// Why a "replying" row has gone quiet: how long, on what, and where to look.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseSilence {
+    pub minutes: u32,
+    /// Command line of the newest live child of the provider, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    /// The delivery's conversation, which the row links to.
+    pub conversation_id: String,
 }
 
 /// The Node host also reported `background` (the model idle while its own jobs ran); this host has
@@ -1089,9 +1106,22 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
             state: if r.running { ResponseState::Replying } else { ResponseState::Queued },
             waiting: r.waiting.clone(),
             reach,
+            // Fix-guard (task_01a2bcd8): a turn blocked on a macOS privacy prompt sat silent 2 h
+            // while this row said only "replying". Guard: tests/silence.rs `a_silent_thread_reply_says_what_it_waits_on`.
+            silence: r.running.then(|| silence_of(r)).flatten(),
         });
     }
     ok(out)
+}
+
+fn silence_of(r: &Responding) -> Option<ResponseSilence> {
+    let id = r.conversation_id.as_ref()?;
+    let standing = crate::silence::standing_of(id)?;
+    Some(ResponseSilence {
+        minutes: (standing.silent.as_secs() / 60) as u32,
+        waiting_on: standing.waiting_on,
+        conversation_id: id.clone(),
+    })
 }
 
 /// What reaches the live turn a post queued behind (`conversation_busy`) waits on (LiveReach).

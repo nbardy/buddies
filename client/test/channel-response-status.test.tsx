@@ -3,6 +3,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { ChannelResponse, LiveReach } from '@unleashd/shared';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router-dom';
 
 register(
   `data:text/javascript,${encodeURIComponent(`
@@ -30,7 +31,7 @@ test('a busy thread names its delivery boundary; only capacity names the run lim
   };
   const render = (response: ChannelResponse) =>
     renderToStaticMarkup(
-      <Replying text={respondingText([response], { buddy: 'Ada' }).get('root')!} />
+      <Replying note={respondingText([response], { buddy: 'Ada' }).get('root')!} />
     );
   const cases: Array<[LiveReach | undefined, RegExp]> = [
     [{ kind: 'buddy_tool_only', harness: 'gemini' }, /gemini.*next Buddy tool call/],
@@ -75,7 +76,34 @@ test('a Buddy with many waiting posts is named once, with the count', () => {
     'root'
   );
   assert.equal(
-    text,
+    text?.text,
     'Game Designer and Eng are replying… · Game Designer (15 posts) and CEO are answering after its current turn ends…'
+  );
+});
+
+// task_01a2bcd8: a reply blocked 2 h on a macOS privacy prompt said only "replying…".
+test('a silent reply says what it waits on and links to its conversation', () => {
+  const note = respondingText(
+    [
+      {
+        channelId: 'channel',
+        threadRootId: 'root',
+        buddyId: 'buddy',
+        startedAt: '',
+        state: 'replying',
+        silence: { minutes: 20, waitingOn: 'find ~/Downloads', conversationId: 'conv 1' },
+      },
+    ],
+    { buddy: 'Ada' }
+  ).get('root')!;
+  const html = renderToStaticMarkup(
+    <MemoryRouter>
+      <Replying note={note} />
+    </MemoryRouter>
+  );
+  assert.match(html, /Ada is replying…/);
+  assert.match(
+    html,
+    /href="\/chat\/conv%201"[^>]*>[^<]*no output for 20 min — waiting on `find ~\/Downloads`/
   );
 });

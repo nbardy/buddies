@@ -551,7 +551,7 @@ function ThreadScreen(props: {
           ))}
         </ol>
         {replying !== undefined && (
-          <Replying className="mobile-channel__replying" text={replying} />
+          <Replying className="mobile-channel__replying" note={replying} />
         )}
       </div>
       <ChannelCompose channel={entry?.channel}>

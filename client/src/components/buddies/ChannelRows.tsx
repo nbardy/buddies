@@ -16,6 +16,7 @@ import { ConversationEye } from './ConversationEye';
 import { CopyLinkButton } from './CopyLinkButton';
 import {
   type ChannelRow,
+  type ReplyingNote,
   type WorkspaceDirectory,
   authorName,
   clockTime,
@@ -121,7 +122,7 @@ export type RowPlace =
   | {
       kind: 'channel';
       openThread(rootId: string): void;
-      responding: ReadonlyMap<string, string>;
+      responding: ReadonlyMap<string, ReplyingNote>;
       threads: ReadonlyMap<string, ThreadStat>;
       unreadThreads: ReadonlySet<string>;
     }
@@ -228,14 +229,20 @@ function PostMeta({ post, context }: { post: Post; context: RowContext }) {
   );
 }
 
-export function Replying({ text, className = '' }: { text: string; className?: string }) {
+export function Replying({ note, className = '' }: { note: ReplyingNote; className?: string }) {
   return (
     <span
       className={`channel-browser-replying ui-inline-row ui-muted ${className}`}
       aria-live="polite"
     >
       <TypingDots />
-      {text}
+      {note.text}
+      {note.silence && (
+        <Link to={`/chat/${encodeURIComponent(note.silence.conversationId)}`}>
+          {' · '}
+          {note.silence.text}
+        </Link>
+      )}
     </span>
   );
 }
@@ -269,7 +276,7 @@ function ThreadSummary({ post, context: { place } }: { post: Post; context: RowC
           <span>Last reply {clockTime(stat.lastReplyAt)}</span>
         </button>
       )}
-      {replying !== undefined && <Replying text={replying} />}
+      {replying !== undefined && <Replying note={replying} />}
     </div>
   );
 }
