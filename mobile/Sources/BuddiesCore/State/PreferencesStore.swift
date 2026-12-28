@@ -26,7 +26,7 @@ public final class PreferencesStore {
     public static let defaultKokoroVoiceId = "af_heart"
     public static let defaultKokoroSpeed: Float = 1.0
     public static let defaultAutoReadReplies = false
-    public static let defaultParakeetModelVersion = "v3"
+    public static let defaultParakeetModelVersion = "ultra"
     public static let defaultUseOnDeviceSTT = true
     public static let defaultColorScheme: AppColorSchemePreference = .system
     public static let defaultHapticsEnabled = true

@@ -11,6 +11,7 @@ public struct BuddiesApp: App {
     @State private var voice = VoiceCoordinator()
 
     public init() {
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded()
         #if DEBUG
         if DebugGalleryLaunchConfig.parse() != nil {
             _connection = State(initialValue: AppConnectionStore(credentials: PreviewCredentialStore()))

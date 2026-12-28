@@ -17,6 +17,7 @@ public actor FluidKokoroTTSEngine: TTSSynthesizing {
     private var prepareTask: Task<Void, Error>?
 
     public init(defaultVoice: String = KokoroAneConstants.defaultVoice) {
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded()
         self.currentDefaultVoice = defaultVoice
     }
 
@@ -144,6 +145,7 @@ public actor FluidKokoroTTSEngine: TTSSynthesizing {
     }
 
     private nonisolated func loadWithFallback(defaultVoice: String) async throws -> KokoroAneManager {
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded()
         let v3Manager = KokoroAneManager(
             variant: .english,
             defaultVoice: defaultVoice,

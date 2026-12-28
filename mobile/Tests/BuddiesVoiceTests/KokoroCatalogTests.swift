@@ -1,4 +1,5 @@
 import BuddiesVoice
+import FluidAudio
 import Foundation
 import Testing
 
@@ -102,5 +103,51 @@ struct KokoroCatalogTests {
 
         let explicit = SpeechQueueItem(text: "Raw", sanitizedText: "Custom")
         #expect(explicit.sanitizedText == "Custom")
+    }
+
+    @Test("ParakeetModelChoice exposes ultra, redux, v3, and v2 with matching ASR versions")
+    func parakeetModelChoices() {
+        #expect(ParakeetModelChoice.allCases == [.ultra, .redux, .v3, .v2])
+        #expect(ParakeetModelChoice.ultra.asrModelVersion == .ultra)
+        #expect(ParakeetModelChoice.redux.asrModelVersion == .redux)
+        #expect(ParakeetModelChoice.v3.asrModelVersion == .v3)
+        #expect(ParakeetModelChoice.v2.asrModelVersion == .v2)
+    }
+
+    @Test("Normalized download progress rescales FluidAudio 0..0.5 download phase to 0..0.99 and compile to 1.0")
+    func normalizedDownloadProgressScaling() {
+        let listing = DownloadProgress(fractionCompleted: 0.0, phase: .listing)
+        #expect(FluidParakeetSTTEngine.normalizedDownloadProgress(for: listing) == 0.0)
+
+        let tenPercentBytes = DownloadProgress(
+            fractionCompleted: 0.05,
+            phase: .downloading(completedFiles: 0, totalFiles: 20)
+        )
+        #expect(abs(FluidParakeetSTTEngine.normalizedDownloadProgress(for: tenPercentBytes) - 0.10) < 0.0001)
+
+        let fullDownload = DownloadProgress(
+            fractionCompleted: 0.5,
+            phase: .downloading(completedFiles: 20, totalFiles: 20)
+        )
+        #expect(FluidParakeetSTTEngine.normalizedDownloadProgress(for: fullDownload) == 0.99)
+
+        let compiling = DownloadProgress(
+            fractionCompleted: 0.75,
+            phase: .compiling(modelName: "Encoder.mlmodelc")
+        )
+        #expect(FluidParakeetSTTEngine.normalizedDownloadProgress(for: compiling) == 1.0)
+    }
+
+    @Test("VoiceModelRegistry configures default R2 mirror and respects explicit env overrides")
+    func voiceModelRegistryConfiguration() {
+        let original = ModelRegistry.baseURL
+        defer { ModelRegistry.baseURL = original }
+
+        ModelRegistry.baseURL = "https://huggingface.co"
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded(environment: ["REGISTRY_URL": "https://custom.local"])
+        #expect(ModelRegistry.baseURL == "https://huggingface.co")
+
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded(environment: [:])
+        #expect(ModelRegistry.baseURL == VoiceModelRegistry.defaultMirrorBaseURL)
     }
 }

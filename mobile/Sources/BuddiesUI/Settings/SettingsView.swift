@@ -551,7 +551,7 @@ public struct SettingsView: View {
         } header: {
             Text("Parakeet CoreML STT")
         } footer: {
-            Text("Parakeet TDT 0.6B runs locally on Apple Silicon / Neural Engine for private, low-latency dictation.")
+            Text("Parakeet Ultra & Redux run locally on Apple Silicon / Neural Engine for private, low-latency dictation (fast Cloudflare R2 model CDN).")
         }
     }
 

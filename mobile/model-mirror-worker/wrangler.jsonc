@@ -1,0 +1,19 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/schema.json",
+  "name": "buddies-voice-models",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "MODELS_BUCKET",
+      "bucket_name": "buddies-voice-models"
+    }
+  ]
+}

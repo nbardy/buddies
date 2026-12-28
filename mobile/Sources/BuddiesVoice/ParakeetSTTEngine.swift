@@ -30,6 +30,10 @@ public struct TranscriptionUpdate: Sendable, Equatable {
 
 /// Selectable Parakeet TDT CoreML model versions.
 public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identifiable {
+    /// Parakeet Ultra (moondream post-training of v3, int8 encoder — best accuracy across English & 24 languages).
+    case ultra
+    /// Parakeet Redux (moondream 2-bit ternary re-training of v3 — compact ~220 MB download).
+    case redux
     /// Parakeet TDT 0.6B v3 (multilingual).
     case v3
     /// Parakeet TDT 0.6B v2 (English-only).
@@ -39,6 +43,10 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var displayName: String {
         switch self {
+        case .ultra:
+            return "Parakeet Ultra (Best · 25 langs)"
+        case .redux:
+            return "Parakeet Redux (Compact · 220 MB)"
         case .v3:
             return "Parakeet v3 (Multilingual)"
         case .v2:
@@ -48,6 +56,10 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var detail: String {
         switch self {
+        case .ultra:
+            return "Highest-accuracy multilingual CoreML TDT 0.6B (int8)"
+        case .redux:
+            return "Compact 2-bit ternary multilingual TDT 0.6B"
         case .v3:
             return "Multilingual CoreML TDT 0.6B"
         case .v2:
@@ -57,6 +69,10 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var asrModelVersion: AsrModelVersion {
         switch self {
+        case .ultra:
+            return .ultra
+        case .redux:
+            return .redux
         case .v3:
             return .v3
         case .v2:
@@ -111,6 +127,7 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
     private var prepareGeneration: UInt64 = 0
 
     public init(config: SlidingWindowAsrConfig = .default) {
+        VoiceModelRegistry.configureDefaultMirrorIfNeeded()
         self.baseConfig = config
     }
 
@@ -136,17 +153,17 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
         currentStatus = .downloading(progress: 0)
 
         let progressHandler: ProgressHandler = { [weak self] progress in
-            let clamped = min(max(progress.fractionCompleted, 0), 1)
-            onProgress?(clamped)
+            let normalized = Self.normalizedDownloadProgress(for: progress)
+            onProgress?(normalized)
             Task { [weak self] in
                 await self?.applyProgress(progress, generation: generation)
             }
         }
 
         do {
+            VoiceModelRegistry.configureDefaultMirrorIfNeeded()
             let models = try await AsrModels.downloadAndLoad(
                 version: version.asrModelVersion,
-                encoderPrecision: .int8,
                 progressHandler: progressHandler
             )
 
@@ -280,6 +297,21 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
 
     // MARK: - Private
 
+    /// FluidAudio's `ProgressReporter` assigns `[0.0, 0.5]` to downloading and `[0.5, 1.0]`
+    /// to CoreML compilation. Rescale the download phase to `[0.0, 0.99]` so UI percentages
+    /// reflect real download completion, and emit `1.0` once CoreML compilation starts.
+    public static func normalizedDownloadProgress(for progress: DownloadProgress) -> Double {
+        switch progress.phase {
+        case .listing:
+            return 0.0
+        case .downloading:
+            let downloadRatio = min(max(progress.fractionCompleted * 2.0, 0.0), 0.99)
+            return downloadRatio
+        case .compiling:
+            return 1.0
+        }
+    }
+
     private func applyProgress(_ progress: DownloadProgress, generation: UInt64) {
         guard prepareGeneration == generation else { return }
         switch currentStatus {
@@ -291,7 +323,7 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
 
         switch progress.phase {
         case .listing, .downloading:
-            currentStatus = .downloading(progress: min(max(progress.fractionCompleted, 0), 1))
+            currentStatus = .downloading(progress: Self.normalizedDownloadProgress(for: progress))
         case .compiling:
             currentStatus = .loading
         }

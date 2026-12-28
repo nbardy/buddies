@@ -13,7 +13,7 @@ public final class VoiceCoordinator {
     public var sttStatus: VoiceEngineStatus = .unloaded
     public var selectedVoiceId: String = "af_heart"
     public var playbackSpeed: Float = 1.0
-    public var parakeetVersion: ParakeetModelChoice = .v3
+    public var parakeetVersion: ParakeetModelChoice = .ultra
 
     public private(set) var queue: [SpeechQueueItem] = []
     public private(set) var currentItem: SpeechQueueItem?
@@ -90,7 +90,11 @@ public final class VoiceCoordinator {
                 let clamped = min(max(progress, 0), 1)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if case .downloading = self.sttStatus {
+                    if clamped >= 1.0 {
+                        if case .downloading = self.sttStatus {
+                            self.sttStatus = .loading
+                        }
+                    } else if case .downloading = self.sttStatus {
                         self.sttStatus = .downloading(progress: clamped)
                     }
                 }
