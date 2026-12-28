@@ -39,9 +39,12 @@ public enum ComposerMode: Sendable, Equatable {
     case conversation(isRunning: Bool, queueCount: Int)
 }
 
-/// Native SwiftUI composer bar combining `@mention` autocomplete, live Parakeet
-/// CoreML dictation, attachment chips, and an expanding native text input.
+/// Desktop-unified Material 3 elevated composer bar (`--elev-surface-2` at rest,
+/// lifting to `--elev-surface-3` on focus, top specular edge, crisp hairline,
+/// `@mention` autocomplete, live Parakeet dictation, and attachments).
 public struct NativeComposerBar: View {
+    @Environment(\.buddiesTheme) private var theme
+
     @Binding public var text: String
     public let mode: ComposerMode
     public let buddies: [Buddy]
@@ -120,59 +123,63 @@ public struct NativeComposerBar: View {
         }
     }
 
+    private var containerBackground: Color {
+        switch mode {
+        case .thread: theme.paneRaised
+        case .channel, .conversation: theme.paneCenter
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            Divider()
-                .opacity(0.65)
-
-            VStack(spacing: 0) {
-                // 1. Mention autocomplete bar
-                if let activeMention {
-                    MentionAutocompleteBar(
-                        query: activeMention.query,
-                        buddies: buddies,
-                        onSelect: { buddy in
-                            text = MentionParser.insertMention(buddy: buddy, into: text)
-                        }
-                    )
-                    .padding(.top, 4)
-                }
-
-                // 2. Parakeet live voice dictation bar
-                VoiceInputBar(voice: voice) { dictated in
-                    appendDictatedText(dictated)
-                }
-
-                // 3. Staged attachments strip
-                if !attachments.isEmpty {
-                    attachmentStrip
-                        .padding(.top, 8)
-                }
-
-                // Optional subtle queue badge
-                if queueCount > 0 {
-                    HStack(spacing: 5) {
-                        Image(systemName: "clock")
-                            .font(.caption2)
-                        Text("\(queueCount) queued")
-                            .font(.caption2.weight(.medium))
-                        Spacer()
+            // 1. Mention autocomplete bar
+            if let activeMention {
+                MentionAutocompleteBar(
+                    query: activeMention.query,
+                    buddies: buddies,
+                    onSelect: { buddy in
+                        text = MentionParser.insertMention(buddy: buddy, into: text)
                     }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 6)
-                }
-
-                // 4. Rounded composer capsule row
-                composerRow
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                )
+                .padding(.top, 4)
             }
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: activeMention?.query)
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: voice.dictationState)
-            .animation(.easeInOut(duration: 0.2), value: attachments.count)
+
+            // 2. Parakeet live voice dictation bar
+            VoiceInputBar(voice: voice) { dictated in
+                appendDictatedText(dictated)
+            }
+
+            // 3. Staged attachments strip
+            if !attachments.isEmpty {
+                attachmentStrip
+                    .padding(.top, 6)
+            }
+
+            // Optional subtle queue badge
+            if queueCount > 0 {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .font(.caption2)
+                    Text("\(queueCount) queued")
+                        .font(.caption2.weight(.medium))
+                    Spacer()
+                }
+                .foregroundStyle(theme.queue)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+            }
+
+            // 4. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
+            composerCard
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
         }
-        .background(.bar)
+        .background(containerBackground)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: voice.dictationState)
+        .animation(.easeInOut(duration: 0.18), value: attachments.count)
+        .animation(.easeOut(duration: 0.16), value: isFocused)
     }
 
     private var attachmentStrip: some View {
@@ -180,62 +187,87 @@ public struct NativeComposerBar: View {
             LazyHStack(spacing: 8) {
                 ForEach(attachments) { attachment in
                     AttachmentChip(attachment: attachment) {
-                        #if os(iOS)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        #endif
+                        Haptics.impact(.light)
                         attachments.removeAll { $0.id == attachment.id }
                     }
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
         }
         .frame(height: 60)
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
-    private var composerRow: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            if let onPickAttachment {
-                Button {
-                    #if os(iOS)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    #endif
-                    onPickAttachment()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
-                        .background(Self.subtleFill, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 2)
-                .accessibilityLabel("Attach file")
-            }
+    private var composerCard: some View {
+        let isElevated = isFocused || voice.dictationState == .listening
 
+        return VStack(spacing: 4) {
             ExpandingTextView(
                 text: $text,
                 placeholder: placeholderText,
                 minHeight: 36,
-                maxHeight: 160,
+                maxHeight: 152,
                 isFocused: $isFocused,
                 onSubmit: handleSubmit
             )
-            .padding(.leading, onPickAttachment == nil ? 8 : 2)
-            .padding(.trailing, 2)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
 
-            HStack(alignment: .center, spacing: 4) {
+            HStack(spacing: 8) {
+                if let onPickAttachment {
+                    Button {
+                        Haptics.impact(.light)
+                        onPickAttachment()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 28, height: 28)
+                            .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Attach file")
+                }
+
+                if allowsMentions && !buddies.isEmpty {
+                    Button {
+                        Haptics.selection()
+                        if text.isEmpty || text.last?.isWhitespace == true {
+                            text += "@"
+                        } else {
+                            text += " @"
+                        }
+                        isFocused = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("@")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(theme.rawTextBright.withAlpha(0.07).color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            Text("Mention")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mention a Buddy")
+                }
+
+                Spacer(minLength: 4)
+
                 micButton
                 trailingActionButtons
             }
-            .padding(.bottom, 2)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Self.cardFill, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(composerBorderColor, lineWidth: isFocused || voice.dictationState == .listening ? 1.1 : 0.75)
+        .buddiesElevation(
+            isElevated ? .level3 : .level2,
+            cornerRadius: 12,
+            showBorder: true,
+            borderColor: composerBorderColor,
+            specularTop: true
         )
     }
 
@@ -249,27 +281,28 @@ public struct NativeComposerBar: View {
                     case .preparing, .finalizing:
                         ProgressView()
                             .controlSize(.small)
+                            .tint(theme.primary)
                     case .listening:
                         Image(systemName: "waveform")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.red)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.danger)
                     case .idle, .error:
                         Image(systemName: "mic")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
-                .frame(width: 32, height: 32)
+                .frame(width: 30, height: 30)
                 .background(
-                    voice.dictationState == .listening ? Color.red.opacity(0.14) : Color.clear,
+                    voice.dictationState == .listening ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.06).color,
                     in: Circle()
                 )
 
                 if voice.dictationState == .listening {
                     Circle()
-                        .fill(Color.red)
+                        .fill(theme.danger)
                         .frame(width: 7, height: 7)
-                        .offset(x: -2, y: 2)
+                        .offset(x: -1, y: 1)
                 }
             }
         }
@@ -284,99 +317,77 @@ public struct NativeComposerBar: View {
             if hasDraftContent {
                 if let onInterruptAndSend {
                     Button {
-                        #if os(iOS)
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        #endif
+                        Haptics.impact(.medium)
                         onInterruptAndSend()
                     } label: {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.orange)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.warning)
                             .frame(width: 30, height: 30)
-                            .background(Color.orange.opacity(0.15), in: Circle())
+                            .background(theme.warningSoft, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isSending)
                     .accessibilityLabel("Interrupt and send immediately")
                 }
 
-                Button {
-                    handleSubmit()
-                } label: {
-                    Group {
-                        if isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .frame(width: 32, height: 32)
-                    .background(Color.accentColor, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSending)
-                .accessibilityLabel("Queue message")
+                sendButton(accessibilityLabel: "Queue message")
             }
 
             if let onStop {
                 Button {
-                    #if os(iOS)
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    #endif
+                    Haptics.impact(.medium)
                     onStop()
                 } label: {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(Color.red.opacity(0.9), in: Circle())
+                        .frame(width: 30, height: 30)
+                        .background(theme.danger, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop running turn")
             }
         } else {
-            Button {
-                handleSubmit()
-            } label: {
-                Group {
-                    if isSending {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(hasDraftContent ? Color.white : Color.secondary.opacity(0.7))
-                    }
-                }
-                .frame(width: 32, height: 32)
-                .background(
-                    hasDraftContent ? Color.accentColor : Self.subtleFill,
-                    in: Circle()
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(!hasDraftContent || isSending)
-            .accessibilityLabel("Send message")
+            sendButton(accessibilityLabel: "Send message")
         }
+    }
+
+    private func sendButton(accessibilityLabel: String) -> some View {
+        Button {
+            handleSubmit()
+        } label: {
+            Group {
+                if isSending {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(theme.textOnAccent)
+                } else {
+                    Text("Send")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(hasDraftContent ? theme.textOnAccent : theme.textMuted)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+            .background(
+                hasDraftContent ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasDraftContent || isSending)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     private func handleSubmit() {
         guard hasDraftContent, !isSending else { return }
-        #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
+        Haptics.impact(.light)
         onSend()
     }
 
     private func handleMicTap() {
-        #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
+        Haptics.impact(.light)
         Task {
             switch voice.dictationState {
             case .listening:
@@ -413,46 +424,17 @@ public struct NativeComposerBar: View {
 
     private var composerBorderColor: Color {
         if voice.dictationState == .listening {
-            return Color.red.opacity(0.5)
+            return theme.danger.opacity(0.6)
         }
         if isFocused {
-            return Color.accentColor.opacity(0.55)
+            return theme.borderEmphasis
         }
-        return Self.borderColor
-    }
-
-    private static var cardFill: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.1)
-        #endif
-    }
-
-    private static var subtleFill: Color {
-        #if os(iOS)
-        Color(uiColor: .tertiarySystemFill)
-        #elseif os(macOS)
-        Color(nsColor: .controlColor)
-        #else
-        Color.secondary.opacity(0.18)
-        #endif
-    }
-
-    private static var borderColor: Color {
-        #if os(iOS)
-        Color(uiColor: .separator).opacity(0.45)
-        #elseif os(macOS)
-        Color(nsColor: .separatorColor).opacity(0.55)
-        #else
-        Color.secondary.opacity(0.3)
-        #endif
+        return theme.borderSubtle
     }
 }
 
 private struct AttachmentChip: View {
+    @Environment(\.buddiesTheme) private var theme
     let attachment: ComposerAttachment
     let onRemove: () -> Void
 
@@ -462,37 +444,33 @@ private struct AttachmentChip: View {
                 thumbnail
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Self.chipBorder, lineWidth: 0.75)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(theme.borderDefault, lineWidth: 1)
                     )
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: attachment.isImage ? "photo" : "doc.fill")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                     Text(attachment.filename)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                         .frame(maxWidth: 120, alignment: .leading)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 12)
-                .background(Self.chipFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Self.chipBorder, lineWidth: 0.75)
-                )
+                .buddiesElevation(.level2, cornerRadius: 10)
             }
 
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.black.opacity(0.65))
+                    .foregroundStyle(.white, Color.black.opacity(0.7))
             }
             .buttonStyle(.plain)
             .offset(x: 5, y: -5)
@@ -509,26 +487,6 @@ private struct AttachmentChip: View {
         NSImage(data: data).map(Image.init(nsImage:))
         #else
         nil
-        #endif
-    }
-
-    private static var chipFill: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.12)
-        #endif
-    }
-
-    private static var chipBorder: Color {
-        #if os(iOS)
-        Color(uiColor: .separator).opacity(0.45)
-        #elseif os(macOS)
-        Color(nsColor: .separatorColor).opacity(0.55)
-        #else
-        Color.secondary.opacity(0.3)
         #endif
     }
 }

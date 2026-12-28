@@ -229,6 +229,10 @@ public enum MarkdownBlockParser {
     }
 
     public static func renderInline(_ text: String) -> AttributedString {
+        renderInline(text, theme: nil)
+    }
+
+    public static func renderInline(_ text: String, theme: ResolvedTheme?) -> AttributedString {
         guard !text.isEmpty else { return AttributedString() }
 
         let options = AttributedString.MarkdownParsingOptions(
@@ -261,16 +265,25 @@ public enum MarkdownBlockParser {
             }
         }
 
+        let codeBg = theme?.rawTextBright.withAlpha(0.11).color ?? Color.primary.opacity(0.08)
+        let linkFg = theme?.user ?? Color.accentColor
+        let mentionFg = theme?.textBright ?? Color.accentColor
+        let mentionBg = theme?.userSoft ?? Color.accentColor.opacity(0.18)
+
         for range in codeRanges {
-            attributed[range].backgroundColor = Color.primary.opacity(0.08)
+            attributed[range].backgroundColor = codeBg
+            if let theme {
+                attributed[range].foregroundColor = theme.textEmphasis
+            }
         }
 
         for range in linkRanges {
-            attributed[range].foregroundColor = .accentColor
+            attributed[range].foregroundColor = linkFg
         }
 
         for (range, intent) in mentionUpdates {
-            attributed[range].foregroundColor = .accentColor
+            attributed[range].foregroundColor = mentionFg
+            attributed[range].backgroundColor = mentionBg
             attributed[range].inlinePresentationIntent = intent
         }
 
@@ -597,6 +610,8 @@ public enum MarkdownBlockParser {
 // MARK: - SwiftUI Renderer
 
 public struct MarkdownContentView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     private let markdown: String
     private let collapsible: Bool
     private let resolveMediaURL: ((String) -> URL?)?
@@ -646,7 +661,7 @@ public struct MarkdownContentView: View {
                             .font(.caption2.weight(.semibold))
                     }
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(theme.primary)
                     .padding(.top, 2)
                     .contentShape(Rectangle())
                 }
@@ -660,16 +675,18 @@ public struct MarkdownContentView: View {
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
-            Text(MarkdownBlockParser.renderInline(text))
+            Text(MarkdownBlockParser.renderInline(text, theme: theme))
                 .font(headingFont(for: level))
-                .foregroundStyle(level >= 5 ? .secondary : .primary)
+                .foregroundStyle(level >= 5 ? theme.textSecondary : theme.textBright)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 4 : 2)
 
         case .paragraph(_, let text):
-            Text(MarkdownBlockParser.renderInline(text))
-                .lineSpacing(2)
+            Text(MarkdownBlockParser.renderInline(text, theme: theme))
+                .font(BuddiesTheme.postBodyFont)
+                .foregroundStyle(theme.textPrimary)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
 
@@ -679,12 +696,13 @@ public struct MarkdownContentView: View {
         case .quote(_, let text):
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.65))
+                    .fill(theme.borderEmphasis)
                     .frame(width: 3)
 
-                Text(MarkdownBlockParser.renderInline(text))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(2)
+                Text(MarkdownBlockParser.renderInline(text, theme: theme))
+                    .font(BuddiesTheme.postBodyFont)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineSpacing(2.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
@@ -695,11 +713,13 @@ public struct MarkdownContentView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textMuted)
                             .frame(width: 12, alignment: .center)
 
-                        Text(MarkdownBlockParser.renderInline(item))
-                            .lineSpacing(2)
+                        Text(MarkdownBlockParser.renderInline(item, theme: theme))
+                            .font(BuddiesTheme.postBodyFont)
+                            .foregroundStyle(theme.textPrimary)
+                            .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
@@ -711,12 +731,14 @@ public struct MarkdownContentView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(item.number).")
-                            .font(.body.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(theme.textMuted)
                             .frame(minWidth: 20, alignment: .trailing)
 
-                        Text(MarkdownBlockParser.renderInline(item.text))
-                            .lineSpacing(2)
+                        Text(MarkdownBlockParser.renderInline(item.text, theme: theme))
+                            .font(BuddiesTheme.postBodyFont)
+                            .foregroundStyle(theme.textPrimary)
+                            .lineSpacing(2.5)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
@@ -732,17 +754,19 @@ public struct MarkdownContentView: View {
             )
 
         case .divider:
-            Divider()
-                .padding(.vertical, 2)
+            Rectangle()
+                .fill(theme.borderSubtle)
+                .frame(height: 1)
+                .padding(.vertical, 4)
         }
     }
 
     private func headingFont(for level: Int) -> Font {
         switch level {
-        case 1: return .title2.weight(.bold)
-        case 2: return .title3.weight(.semibold)
-        case 3: return .headline.weight(.semibold)
-        default: return .subheadline.weight(.semibold)
+        case 1: return .system(size: 19, weight: .bold)
+        case 2: return .system(size: 17, weight: .bold)
+        case 3: return .system(size: 15.5, weight: .bold)
+        default: return .system(size: 15, weight: .semibold)
         }
     }
 }
@@ -750,6 +774,8 @@ public struct MarkdownContentView: View {
 // MARK: - Code Block View
 
 private struct MarkdownCodeBlockView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let language: String?
     let code: String
 
@@ -761,7 +787,7 @@ private struct MarkdownCodeBlockView: View {
             HStack(spacing: 8) {
                 Text(headerTitle)
                     .font(.caption.weight(.medium).monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textMuted)
                     .lineLimit(1)
 
                 Spacer(minLength: 8)
@@ -773,7 +799,7 @@ private struct MarkdownCodeBlockView: View {
                         Text(copied ? "Copied" : "Copy")
                             .font(.caption.weight(.medium))
                     }
-                    .foregroundStyle(copied ? Color.green : Color.secondary)
+                    .foregroundStyle(copied ? theme.success : theme.textSecondary)
                     .padding(.vertical, 3)
                     .padding(.horizontal, 6)
                     .contentShape(Rectangle())
@@ -781,29 +807,29 @@ private struct MarkdownCodeBlockView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Copied" : "Copy code")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.035))
+            .background(theme.elevSurface2.opacity(0.65))
 
             Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(height: 0.5)
+                .fill(theme.borderSubtle)
+                .frame(height: 1)
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code.isEmpty ? " " : code)
-                    .font(.system(.callout, design: .monospaced))
-                    .lineSpacing(1.5)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(theme.textEmphasis)
+                    .lineSpacing(2)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
             }
         }
-        .background(Color.primary.opacity(0.045))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(theme.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.borderSubtle, lineWidth: 1)
         )
         .onDisappear {
             resetTask?.cancel()

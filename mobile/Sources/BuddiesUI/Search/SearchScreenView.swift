@@ -5,6 +5,8 @@ import SwiftUI
 
 /// Global search across workspace channels/posts and all conversations with scoped filtering.
 public struct SearchScreenView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public enum Scope: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
         case channelsAndPosts = "Channels & Posts"
@@ -88,7 +90,7 @@ public struct SearchScreenView: View {
             scopeHeader
             resultsArea
         }
-        .background(BuddiesTheme.canvas)
+        .buddiesPane(.center)
         .navigationTitle("Search")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -141,7 +143,7 @@ public struct SearchScreenView: View {
         .padding(.horizontal, BuddiesTheme.Spacing.lg)
         .padding(.top, BuddiesTheme.Spacing.sm)
         .padding(.bottom, BuddiesTheme.Spacing.md)
-        .background(BuddiesTheme.canvas)
+        .background(theme.paneCenter)
     }
 
     // MARK: - Results Content

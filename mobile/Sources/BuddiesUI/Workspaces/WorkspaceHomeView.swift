@@ -3,9 +3,10 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Workspace overview home screen: workspace switcher, connection banner, voice engine
-/// readiness pill, unread summary strip, followed threads, channels, active Buddies roster,
-/// and recent conversations.
+/// Desktop-unified Workspace Home (`ChannelLanding.css` / `landing@phone.png`):
+/// drifting aurora hero, bold display headline, elevated Material 3 quick-start composer,
+/// translucent glass cards for Waiting on you / followed threads, channels, glowing Buddy
+/// sigils, and recent conversations.
 public struct WorkspaceHomeView: View {
     private enum BuddyWebTab: String, Identifiable {
         case overview
@@ -39,6 +40,8 @@ public struct WorkspaceHomeView: View {
         let url: URL
     }
 
+    @Environment(\.buddiesTheme) private var theme
+
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
     private let onOpenChannel: (Channel) -> Void
@@ -46,6 +49,9 @@ public struct WorkspaceHomeView: View {
     private let onOpenConversation: (String) -> Void
     private let onOpenSettings: () -> Void
 
+    @State private var heroDraftText = ""
+    @State private var heroFocused = false
+    @State private var isSendingHero = false
     @State private var isInitialLoading = false
     @State private var openingBuddyId: String?
     @State private var actionError: String?
@@ -84,6 +90,16 @@ public struct WorkspaceHomeView: View {
         }
     }
 
+    /// Preferred channel for the Home hero composer (`#general`, or first public channel).
+    private var defaultPostChannel: Channel? {
+        publicChannels.first { channel in
+            if case let .public(name, _) = channel.kind {
+                return name.lowercased() == "general"
+            }
+            return false
+        } ?? publicChannels.first
+    }
+
     private var followedThreads: [FollowedThread] {
         guard let workspaceId = activeWorkspaceId else { return [] }
         return connection.channelsStore.followedThreads(for: workspaceId)
@@ -119,16 +135,13 @@ public struct WorkspaceHomeView: View {
         Array(connection.conversationsStore.rows.prefix(5))
     }
 
-    private var workspaceUnread: OwnerUnread? {
-        guard let unread = connection.unread else { return nil }
-        if let workspaceId = activeWorkspaceId, unread.workspaceId == workspaceId {
-            return unread
-        }
-        return unread
+    private var activeMention: (query: String, range: Range<String.Index>)? {
+        guard !activeBuddies.isEmpty else { return nil }
+        return MentionParser.activeMentionQuery(in: heroDraftText)
     }
 
     private var unreadThreadsCount: Int {
-        if let unread = workspaceUnread,
+        if let unread = connection.unread,
            let workspaceId = activeWorkspaceId,
            unread.workspaceId == workspaceId {
             return unread.unreadThreads
@@ -141,22 +154,17 @@ public struct WorkspaceHomeView: View {
         }
     }
 
-    private var unreadChannelsCount: Int {
-        if let unread = workspaceUnread,
-           let workspaceId = activeWorkspaceId,
-           unread.workspaceId == workspaceId {
-            return unread.unreadChannels
-        }
-        return unreadThreadChannelIds.count
-    }
-
     private var pendingRequestsCount: Int {
-        guard let unread = workspaceUnread,
+        guard let unread = connection.unread,
               let workspaceId = activeWorkspaceId,
               unread.workspaceId == workspaceId else {
             return 0
         }
         return unread.requests
+    }
+
+    private var waitingCount: Int {
+        max(pendingRequestsCount, unreadThreadsCount)
     }
 
     public var body: some View {
@@ -166,37 +174,41 @@ public struct WorkspaceHomeView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.lg) {
-                    voiceStatusPill
+                ZStack(alignment: .top) {
+                    // Desktop signature drifting aurora behind hero
+                    AuroraBackgroundView(height: 360)
+                        .offset(y: -48)
 
-                    if let errorText = actionError ?? connection.lastError {
-                        InlineErrorCard(message: errorText) {
-                            actionError = nil
-                            Task { await refreshAll() }
+                    LazyVStack(alignment: .leading, spacing: 26) {
+                        if let errorText = actionError ?? connection.lastError {
+                            InlineErrorCard(message: errorText) {
+                                actionError = nil
+                                Task { await refreshAll() }
+                            }
+                        }
+
+                        if activeWorkspace == nil {
+                            missingWorkspaceContent
+                        } else {
+                            heroSection
+                            waitingSection
+                            buddiesCarouselSection
+                            channelsSection
+                            recentConversationsSection
                         }
                     }
-
-                    if activeWorkspace == nil {
-                        missingWorkspaceContent
-                    } else {
-                        unreadSummaryStrip
-                        threadsSection
-                        channelsSection
-                        buddiesSection
-                        recentConversationsSection
-                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 16)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                .padding(.top, BuddiesTheme.Spacing.md)
-                .padding(.bottom, BuddiesTheme.Spacing.xl)
             }
-            .background(BuddiesTheme.canvas)
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 await refreshAll()
             }
         }
-        .background(BuddiesTheme.canvas)
-        .navigationTitle(activeWorkspace?.name ?? "Home")
+        .buddiesPane(.center)
+        .navigationTitle("")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -204,7 +216,10 @@ public struct WorkspaceHomeView: View {
                 workspaceSwitcherMenu
             }
             ToolbarItem(placement: .topBarTrailing) {
-                settingsButton
+                HStack(spacing: 12) {
+                    voiceIndicatorButton
+                    settingsButton
+                }
             }
         }
         #else
@@ -213,7 +228,10 @@ public struct WorkspaceHomeView: View {
                 workspaceSwitcherMenu
             }
             ToolbarItem(placement: .primaryAction) {
-                settingsButton
+                HStack(spacing: 10) {
+                    voiceIndicatorButton
+                    settingsButton
+                }
             }
         }
         #endif
@@ -230,7 +248,7 @@ public struct WorkspaceHomeView: View {
         }
     }
 
-    // MARK: - Toolbar
+    // MARK: - Toolbar Chrome (Matches desktop rail workspace header)
 
     private var workspaceSwitcherMenu: some View {
         Menu {
@@ -251,26 +269,48 @@ public struct WorkspaceHomeView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
+            HStack(spacing: 8) {
+                WorkspaceEmblemView(name: activeWorkspace?.name ?? "Buddies", size: 24)
+
                 Text(activeWorkspace?.name ?? "Workspace")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textPrimary)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(theme.textBright)
                     .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(BuddiesTheme.surface, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(BuddiesTheme.hairline, lineWidth: 1)
+
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
             }
         }
         .accessibilityLabel("Switch workspace")
+    }
+
+    private var voiceIndicatorButton: some View {
+        Button {
+            Haptics.impact(.light)
+            onOpenSettings()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: voice.isSpeaking ? "waveform" : "waveform.circle")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(voiceReadyDotColor)
+                    .symbolEffect(.variableColor, isActive: voice.isSpeaking)
+
+                if voice.ttsStatus.isReady || voice.sttStatus.isReady {
+                    Circle()
+                        .fill(theme.success)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 2, y: -1)
+                }
+            }
+        }
+        .accessibilityLabel("Voice engines status")
+    }
+
+    private var voiceReadyDotColor: Color {
+        if voice.isSpeaking { return theme.primary }
+        if voice.ttsStatus.isReady || voice.sttStatus.isReady { return theme.textEmphasis }
+        return theme.textSecondary
     }
 
     private var settingsButton: some View {
@@ -279,303 +319,438 @@ public struct WorkspaceHomeView: View {
             onOpenSettings()
         } label: {
             Image(systemName: "gearshape")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textPrimary)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
         }
         .accessibilityLabel("Settings")
     }
 
-    // MARK: - Voice Engine Status Pill
+    // MARK: - Hero Section (Aurora + Headline + Elevated Material 3 Composer)
 
-    private var voiceStatusPill: some View {
-        Button {
-            Haptics.impact(.light)
-            onOpenSettings()
-        } label: {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                Image(systemName: voice.isSpeaking ? "waveform" : "waveform.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(voiceAccentColor)
-                    .symbolEffect(.variableColor, isActive: voice.isSpeaking)
-
-                HStack(spacing: 6) {
-                    voiceMiniStatus(label: "Kokoro", status: voice.ttsStatus)
-                    Text("·")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(BuddiesTheme.textTertiary)
-                    voiceMiniStatus(label: "Parakeet", status: voice.sttStatus)
-                }
-
-                Spacer(minLength: BuddiesTheme.Spacing.xs)
-
-                Text(voice.ttsStatus.isReady && voice.sttStatus.isReady ? "On-device" : "Configure")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textSecondary)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
-            }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 10)
-            .buddiesSurface(cornerRadius: BuddiesTheme.Radius.pill)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Voice engines: Kokoro \(voice.ttsStatus.statusLabel), Parakeet \(voice.sttStatus.statusLabel). Open settings.")
-    }
-
-    private func voiceMiniStatus(label: String, status: VoiceEngineStatus) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(Self.statusColor(for: status))
-                .frame(width: 7, height: 7)
-            Text(label)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textPrimary)
-            Text(Self.shortStatusText(for: status))
-                .font(.caption)
-                .foregroundStyle(BuddiesTheme.textSecondary)
-                .lineLimit(1)
-        }
-    }
-
-    private var voiceAccentColor: Color {
-        if voice.isSpeaking {
-            return BuddiesTheme.accent
-        }
-        if voice.ttsStatus.isReady || voice.sttStatus.isReady {
-            return BuddiesTheme.success
-        }
-        if case .error = voice.ttsStatus { return BuddiesTheme.danger }
-        if case .error = voice.sttStatus { return BuddiesTheme.danger }
-        return BuddiesTheme.textSecondary
-    }
-
-    private static func statusColor(for status: VoiceEngineStatus) -> Color {
-        switch status {
-        case .ready: return BuddiesTheme.success
-        case .loading, .downloading: return BuddiesTheme.warning
-        case .error: return BuddiesTheme.danger
-        case .unloaded: return BuddiesTheme.textTertiary
-        }
-    }
-
-    private static func shortStatusText(for status: VoiceEngineStatus) -> String {
-        switch status {
-        case .ready: return "Ready"
-        case .loading: return "Loading"
-        case .downloading(let progress):
-            let percent = Int((max(0, min(1, progress)) * 100).rounded())
-            return "\(percent)%"
-        case .error: return "Error"
-        case .unloaded: return "Off"
-        }
-    }
-
-    // MARK: - Unread Summary Strip
-
-    private var unreadSummaryStrip: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            summaryMetricTile(
-                icon: "bubble.left.and.text.bubble.right.fill",
-                title: "Threads",
-                count: unreadThreadsCount,
-                tint: unreadThreadsCount > 0 ? BuddiesTheme.accent : BuddiesTheme.textTertiary
-            ) {
-                if let firstUnread = followedThreads.first(where: {
-                    if case .unread = $0.tail { return true }
-                    return false
-                }) ?? followedThreads.first {
-                    onOpenThread(firstUnread.channel.id, firstUnread.root.id)
-                }
+    private var heroSection: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Text("What should the team build next?")
+                    .font(.system(size: 31, weight: .heavy, design: .default))
+                    .tracking(-0.8)
+                    .foregroundStyle(theme.textBright)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
             }
 
-            summaryMetricTile(
-                icon: "number",
-                title: "Channels",
-                count: unreadChannelsCount,
-                tint: unreadChannelsCount > 0 ? BuddiesTheme.accent : BuddiesTheme.textTertiary
-            ) {
-                if let target = publicChannels.first(where: { unreadThreadChannelIds.contains($0.id) })
-                    ?? publicChannels.first {
-                    onOpenChannel(target)
+            VStack(spacing: 8) {
+                if let activeMention {
+                    MentionAutocompleteBar(
+                        query: activeMention.query,
+                        buddies: activeBuddies,
+                        onSelect: { buddy in
+                            heroDraftText = MentionParser.insertMention(buddy: buddy, into: heroDraftText)
+                        }
+                    )
                 }
+
+                VoiceInputBar(voice: voice) { dictated in
+                    let trimmed = dictated.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
+                }
+
+                heroComposerCard
             }
 
-            summaryMetricTile(
-                icon: "bell.badge.fill",
-                title: "Requests",
-                count: pendingRequestsCount,
-                tint: pendingRequestsCount > 0 ? BuddiesTheme.warning : BuddiesTheme.textTertiary
-            ) {
-                if let firstUnread = followedThreads.first {
-                    onOpenThread(firstUnread.channel.id, firstUnread.root.id)
+            // Quiet "Working now" live chip strip (matches desktop .landing-working)
+            let runningChats = connection.conversationsStore.rows.filter {
+                $0.run == .running || $0.run == .streaming
+            }
+            if !runningChats.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(theme.success)
+                                .frame(width: 7, height: 7)
+                            Text("Working now")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(theme.textMuted)
+                        }
+
+                        ForEach(runningChats.prefix(4)) { row in
+                            Button {
+                                Haptics.selection()
+                                onOpenConversation(row.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    AvatarView(
+                                        id: row.id,
+                                        name: Self.conversationTitle(for: row, connection: connection),
+                                        size: 18
+                                    )
+                                    Text(Self.conversationTitle(for: row, connection: connection))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, 4)
+                                .padding(.trailing, 10)
+                                .padding(.vertical, 4)
+                                .background(theme.landingCard, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(theme.landingLine, lineWidth: 1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 2)
                 }
             }
         }
     }
 
-    private func summaryMetricTile(
-        icon: String,
-        title: String,
-        count: Int,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            Haptics.selection()
-            action()
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: icon)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tint)
-                    Spacer(minLength: 0)
-                    Text("\(count)")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(count > 0 ? BuddiesTheme.textPrimary : BuddiesTheme.textSecondary)
-                        .monospacedDigit()
-                }
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(BuddiesTheme.textSecondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
-        }
-        .buttonStyle(.plain)
-    }
+    private var heroComposerCard: some View {
+        let hasText = !heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canSend = hasText && !isSendingHero && defaultPostChannel != nil
 
-    // MARK: - Threads Section
-
-    private var threadsSection: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            sectionHeader(
-                title: "Threads",
-                icon: "bubble.left.and.text.bubble.right",
-                badgeCount: unreadThreadsCount
+        return VStack(alignment: .leading, spacing: 6) {
+            ExpandingTextView(
+                text: $heroDraftText,
+                placeholder: "Describe the work — @mention a Buddy to start it",
+                minHeight: 54,
+                maxHeight: 140,
+                isFocused: $heroFocused,
+                onSubmit: sendFromHero
             )
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.selection()
+                    if heroDraftText.isEmpty || heroDraftText.last?.isWhitespace == true {
+                        heroDraftText += "@"
+                    } else {
+                        heroDraftText += " @"
+                    }
+                    heroFocused = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("@")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(theme.rawTextBright.withAlpha(0.08).color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        Text("Mention")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+
+                if let targetChannel = defaultPostChannel {
+                    let info = Self.publicChannelInfo(targetChannel)
+                    Text("· #\(info.name)")
+                        .font(.caption)
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Haptics.impact(.light)
+                    Task {
+                        if voice.dictationState == .listening {
+                            let spoken = await voice.stopDictation()
+                            let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
+                            }
+                        } else {
+                            await voice.startDictation()
+                        }
+                    }
+                } label: {
+                    Image(systemName: voice.dictationState == .listening ? "waveform" : "mic")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(voice.dictationState == .listening ? theme.danger : theme.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            voice.dictationState == .listening
+                                ? theme.dangerSoft
+                                : theme.rawTextBright.withAlpha(0.07).color,
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dictate prompt")
+
+                Button {
+                    sendFromHero()
+                } label: {
+                    Group {
+                        if isSendingHero {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(theme.textOnAccent)
+                        } else {
+                            Text("Send")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(canSend ? theme.textOnAccent : theme.textMuted)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 32)
+                    .background(
+                        canSend ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
+        .buddiesElevation(
+            heroFocused ? .level3 : .level2,
+            cornerRadius: BuddiesTheme.Radius.lg,
+            showBorder: true,
+            borderColor: heroFocused ? theme.borderEmphasis : theme.landingLine,
+            specularTop: true
+        )
+        .animation(.easeOut(duration: 0.16), value: heroFocused)
+    }
+
+    // MARK: - Waiting On You / Followed Threads (Matches desktop .landing-requests)
+
+    private var waitingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            landingSectionHeader(
+                title: "Waiting on you",
+                count: waitingCount > 0 ? waitingCount : nil,
+                trailingTitle: followedThreads.count > 4 ? "All (\(followedThreads.count))" : nil
+            ) {
+                if let first = followedThreads.first {
+                    onOpenThread(first.channel.id, first.root.id)
+                }
+            }
 
             if isInitialLoading && followedThreads.isEmpty {
                 VStack(spacing: 0) {
                     SkeletonRowView(showsAvatar: false, lineCount: 2)
-                        .padding(.horizontal, BuddiesTheme.Spacing.md)
-                    Divider().padding(.leading, BuddiesTheme.Spacing.md)
+                        .padding(.horizontal, 16)
+                    Rectangle().fill(theme.landingLine).frame(height: 1)
                     SkeletonRowView(showsAvatar: false, lineCount: 2)
-                        .padding(.horizontal, BuddiesTheme.Spacing.md)
+                        .padding(.horizontal, 16)
                 }
-                .buddiesSurface()
+                .buddiesGlassCard()
             } else if followedThreads.isEmpty {
-                compactEmptyRow(icon: "text.bubble", message: "No followed threads yet.")
+                quietEmptyCard("You’re caught up — followed threads and Buddy requests show up here.")
             } else {
                 VStack(spacing: 0) {
                     let preview = Array(followedThreads.prefix(4))
                     ForEach(Array(preview.enumerated()), id: \.element.root.id) { index, thread in
                         if index > 0 {
-                            Divider()
-                                .overlay(BuddiesTheme.hairline)
-                                .padding(.leading, BuddiesTheme.Spacing.md)
+                            Rectangle()
+                                .fill(theme.landingLine)
+                                .frame(height: 1)
                         }
-                        followedThreadRow(thread)
+                        waitingRow(thread)
                     }
                 }
-                .buddiesSurface()
+                .buddiesGlassCard()
             }
         }
     }
 
-    private func followedThreadRow(_ thread: FollowedThread) -> some View {
+    private func waitingRow(_ thread: FollowedThread) -> some View {
         let unreadInfo = Self.unreadState(for: thread.tail)
         let channelLabel = Self.channelDisplayName(thread.channel)
-        let snippet = thread.root.body
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorName = ChannelFeedHelpers.authorName(for: thread.root.author, connection: connection)
+        let snippet = ChannelFeedHelpers.plainSnippet(from: thread.root.body, maxLength: 130)
 
         return Button {
             Haptics.selection()
             onOpenThread(thread.channel.id, thread.root.id)
         } label: {
-            HStack(alignment: .top, spacing: BuddiesTheme.Spacing.md) {
-                Circle()
-                    .fill(unreadInfo.isUnread ? BuddiesTheme.accent : BuddiesTheme.hairline)
-                    .frame(width: 8, height: 8)
-                    .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(unreadInfo.isUnread ? theme.primary : theme.textMuted.opacity(0.45))
+                        .frame(width: 7, height: 7)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(channelLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(unreadInfo.isUnread ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        RelativeTimestampText(isoString: thread.root.createdAt)
+                    Text(authorName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
+                        .lineLimit(1)
+
+                    Text(channelLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if unreadInfo.newCount > 0 {
+                        Text("\(unreadInfo.newCount) new")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.textOnAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(theme.primary, in: Capsule())
                     }
 
-                    Text(snippet.isEmpty ? "Thread" : snippet)
-                        .font(.subheadline.weight(unreadInfo.isUnread ? .semibold : .regular))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    HStack(spacing: 8) {
-                        Text(thread.replies == 1 ? "1 reply" : "\(thread.replies) replies")
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textTertiary)
-                        if unreadInfo.newCount > 0 {
-                            Text("\(unreadInfo.newCount) new")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(BuddiesTheme.accent, in: Capsule())
-                        }
-                    }
+                    RelativeTimestampText(isoString: thread.root.createdAt)
                 }
+
+                Text(snippet.isEmpty ? "Thread" : snippet)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
+    // MARK: - Buddies Team Cards (Horizontal glass cards with glowing sigils)
+
+    private var buddiesCarouselSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            landingSectionHeader(
+                title: "Team",
+                count: activeBuddies.isEmpty ? nil : activeBuddies.count
+            )
+
+            if activeBuddies.isEmpty {
+                quietEmptyCard("No active Buddies in this workspace yet.")
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(activeBuddies) { buddy in
+                            buddyTile(buddy)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func buddyTile(_ buddy: Buddy) -> some View {
+        let counts = taskCountByBuddyId[buddy.id]
+        let isOpening = openingBuddyId == buddy.id
+
+        return Button {
+            openBuddyDirect(buddy)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    AvatarView(buddy: buddy, size: 38)
+
+                    Spacer(minLength: 8)
+
+                    if isOpening {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(theme.primary)
+                    } else if let counts, counts.blocked > 0 {
+                        Text("\(counts.blocked) blocked")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.danger)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(theme.dangerSoft, in: Capsule())
+                    } else if let counts, counts.open > 0 {
+                        Text("\(counts.open) open")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(theme.rawTextBright.withAlpha(0.07).color, in: Capsule())
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(buddy.name)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(theme.textBright)
+                        .lineLimit(1)
+
+                    Text(buddy.role.isEmpty ? buddy.slug : buddy.role)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(14)
+            .frame(width: 196, alignment: .leading)
+            .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpening)
+        .contextMenu {
+            Button {
+                openBuddyDirect(buddy)
+            } label: {
+                Label("Direct Message", systemImage: "bubble.left")
+            }
+            Button {
+                openWebSheet(for: buddy, tab: .memory)
+            } label: {
+                Label("Memory", systemImage: "brain")
+            }
+            Button {
+                openWebSheet(for: buddy, tab: .schedules)
+            } label: {
+                Label("Schedules", systemImage: "calendar.badge.clock")
+            }
+            Button {
+                openWebSheet(for: buddy, tab: .overview)
+            } label: {
+                Label("Buddy Details", systemImage: "info.circle")
+            }
+        }
+    }
+
     // MARK: - Channels Section
 
     private var channelsSection: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            sectionHeader(
+        VStack(alignment: .leading, spacing: 12) {
+            landingSectionHeader(
                 title: "Channels",
-                icon: "number",
-                badgeCount: unreadChannelsCount
+                count: publicChannels.isEmpty ? nil : publicChannels.count
             )
 
             if isInitialLoading && publicChannels.isEmpty {
                 VStack(spacing: 0) {
                     SkeletonRowView(showsAvatar: false, lineCount: 1)
-                        .padding(.horizontal, BuddiesTheme.Spacing.md)
-                    Divider().padding(.leading, BuddiesTheme.Spacing.md)
+                        .padding(.horizontal, 16)
+                    Rectangle().fill(theme.landingLine).frame(height: 1)
                     SkeletonRowView(showsAvatar: false, lineCount: 1)
-                        .padding(.horizontal, BuddiesTheme.Spacing.md)
+                        .padding(.horizontal, 16)
                 }
-                .buddiesSurface()
+                .buddiesGlassCard()
             } else if publicChannels.isEmpty {
-                compactEmptyRow(icon: "number.square", message: "No channels in this workspace yet.")
+                quietEmptyCard("No channels in this workspace yet.")
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(publicChannels.enumerated()), id: \.element.id) { index, channel in
+                    ForEach(Array(publicChannels.prefix(6).enumerated()), id: \.element.id) { index, channel in
                         if index > 0 {
-                            Divider()
-                                .overlay(BuddiesTheme.hairline)
-                                .padding(.leading, 44)
+                            Rectangle()
+                                .fill(theme.landingLine)
+                                .frame(height: 1)
                         }
                         channelRow(channel)
                     }
                 }
-                .buddiesSurface()
+                .buddiesGlassCard()
             }
         }
     }
@@ -588,26 +763,22 @@ public struct WorkspaceHomeView: View {
             Haptics.selection()
             onOpenChannel(channel)
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.md) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(hasUnread ? BuddiesTheme.accentSoft : BuddiesTheme.codeBackground)
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "number")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(hasUnread ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
-                }
+            HStack(spacing: 10) {
+                Text("#")
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(hasUnread ? theme.primary : theme.textMuted)
+                    .frame(width: 18)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(info.name)
-                        .font(.subheadline.weight(hasUnread ? .bold : .medium))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                        .font(.system(size: 15, weight: hasUnread ? .bold : .medium))
+                        .foregroundStyle(hasUnread ? theme.textBright : theme.textPrimary)
                         .lineLimit(1)
 
                     if !info.purpose.isEmpty {
                         Text(info.purpose)
                             .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
+                            .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
                     }
                 }
@@ -616,316 +787,219 @@ public struct WorkspaceHomeView: View {
 
                 if hasUnread {
                     Circle()
-                        .fill(BuddiesTheme.accent)
-                        .frame(width: 8, height: 8)
+                        .fill(theme.primary)
+                        .frame(width: 7, height: 7)
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
             }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Buddies Roster Section
-
-    private var buddiesSection: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            sectionHeader(
-                title: "Buddies",
-                icon: "person.2.fill",
-                badgeCount: 0,
-                trailingText: activeBuddies.isEmpty ? nil : "\(activeBuddies.count)"
-            )
-
-            if activeBuddies.isEmpty {
-                compactEmptyRow(icon: "person.2", message: "No active Buddies in this workspace.")
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(activeBuddies.enumerated()), id: \.element.id) { index, buddy in
-                        if index > 0 {
-                            Divider()
-                                .overlay(BuddiesTheme.hairline)
-                                .padding(.leading, 60)
-                        }
-                        buddyRow(buddy)
-                    }
-                }
-                .buddiesSurface()
-            }
-        }
-    }
-
-    private func buddyRow(_ buddy: Buddy) -> some View {
-        let counts = taskCountByBuddyId[buddy.id]
-        let isOpening = openingBuddyId == buddy.id
-
-        return HStack(spacing: BuddiesTheme.Spacing.md) {
-            Button {
-                openBuddyDirect(buddy)
-            } label: {
-                HStack(spacing: BuddiesTheme.Spacing.md) {
-                    AvatarView(buddy: buddy, size: 36)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(buddy.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(BuddiesTheme.textPrimary)
-                                .lineLimit(1)
-
-                            if let counts, counts.blocked > 0 {
-                                Text("\(counts.blocked) blocked")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(BuddiesTheme.danger)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(BuddiesTheme.danger.opacity(0.12), in: Capsule())
-                            } else if let counts, counts.open > 0 {
-                                Text("\(counts.open) open")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(BuddiesTheme.textSecondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(BuddiesTheme.codeBackground, in: Capsule())
-                            }
-                        }
-
-                        Text(buddy.role.isEmpty ? buddy.slug : buddy.role)
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if isOpening {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isOpening)
-
-            Menu {
-                Button {
-                    openBuddyDirect(buddy)
-                } label: {
-                    Label("Open DM", systemImage: "bubble.left")
-                }
-
-                Divider()
-
-                Button {
-                    openWebSheet(for: buddy, tab: .memory)
-                } label: {
-                    Label("Memory", systemImage: "brain")
-                }
-
-                Button {
-                    openWebSheet(for: buddy, tab: .schedules)
-                } label: {
-                    Label("Schedules", systemImage: "calendar.badge.clock")
-                }
-
-                Button {
-                    openWebSheet(for: buddy, tab: .overview)
-                } label: {
-                    Label("Buddy Details", systemImage: "info.circle")
-                }
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.body)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("\(buddy.name) info, memory and schedules")
-        }
-        .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, 9)
-        .contextMenu {
-            Button {
-                openBuddyDirect(buddy)
-            } label: {
-                Label("Message \(buddy.name)", systemImage: "bubble.left")
-            }
-            Button {
-                openWebSheet(for: buddy, tab: .memory)
-            } label: {
-                Label("Memory", systemImage: "brain")
-            }
-            Button {
-                openWebSheet(for: buddy, tab: .schedules)
-            } label: {
-                Label("Schedules", systemImage: "calendar.badge.clock")
-            }
-        }
-    }
-
     // MARK: - Recent Conversations Section
 
     private var recentConversationsSection: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            sectionHeader(
-                title: "Recent Conversations",
-                icon: "clock.arrow.circlepath",
-                badgeCount: 0
-            )
+        VStack(alignment: .leading, spacing: 12) {
+            landingSectionHeader(title: "Recent Chats")
 
             if recentConversations.isEmpty {
-                compactEmptyRow(icon: "bubble.left.and.bubble.right", message: "No recent conversations.")
+                quietEmptyCard("No recent conversations yet.")
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(recentConversations.enumerated()), id: \.element.id) { index, row in
                         if index > 0 {
-                            Divider()
-                                .overlay(BuddiesTheme.hairline)
-                                .padding(.leading, BuddiesTheme.Spacing.md)
+                            Rectangle()
+                                .fill(theme.landingLine)
+                                .frame(height: 1)
                         }
                         conversationRow(row)
                     }
                 }
-                .buddiesSurface()
+                .buddiesGlassCard()
             }
         }
     }
 
     private func conversationRow(_ row: ConversationRow) -> some View {
-        let status = AvatarStatus.from(row.run)
-        let title = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = Self.conversationTitle(for: row, connection: connection)
+        let providerTint = theme.providerColor(for: row.provider)
+        let isLive = row.run == .running || row.run == .streaming
 
         return Button {
             Haptics.selection()
             onOpenConversation(row.id)
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.md) {
-                Circle()
-                    .fill(status.color)
-                    .frame(width: 8, height: 8)
-                    .accessibilityLabel(status.accessibilityLabel)
+            HStack(spacing: 12) {
+                AvatarView(
+                    id: row.id,
+                    name: title,
+                    size: 32,
+                    status: isLive ? AvatarStatus.from(row.run) : nil,
+                    isActive: isLive
+                )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title.isEmpty ? "Untitled conversation" : title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(theme.textBright)
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
-                        Text(row.provider)
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textTertiary)
-                        Text(row.messageCount == 1 ? "1 message" : "\(row.messageCount) messages")
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textTertiary)
+                        Text(row.provider.uppercased())
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(providerTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(providerTint.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                        if isLive {
+                            Text(row.run == .streaming ? "Streaming" : "Running")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
+                        } else {
+                            Text("\(row.messageCount) msgs")
+                                .font(.caption2)
+                                .foregroundStyle(theme.textMuted)
+                                .monospacedDigit()
+                        }
                     }
                 }
 
                 Spacer(minLength: 4)
 
                 RelativeTimestampText(epochMillis: row.activityAt)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
             }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Helpers & Empty States
+    // MARK: - Missing Workspace
 
     private var missingWorkspaceContent: some View {
-        Group {
-            if connection.isConnecting {
-                VStack(spacing: BuddiesTheme.Spacing.md) {
-                    SkeletonRowView(showsAvatar: true, lineCount: 2)
-                    SkeletonRowView(showsAvatar: true, lineCount: 2)
-                    SkeletonRowView(showsAvatar: true, lineCount: 2)
-                }
-                .padding(BuddiesTheme.Spacing.md)
-                .buddiesSurface()
-            } else {
-                EmptyStateView(
-                    icon: "square.stack.3d.up",
-                    title: "No Workspace Selected",
-                    message: "Connect to a Buddies server or refresh to load your workspaces.",
-                    actionTitle: "Refresh"
-                ) {
-                    Task { await refreshAll() }
-                }
-            }
+        EmptyStateView(
+            icon: "square.stack.3d.up",
+            title: connection.isConnecting ? "Loading Workspaces…" : "No Workspace Selected",
+            message: connection.isConnecting
+                ? "Connecting to your Buddies server."
+                : "Pull to refresh or check your server connection in Settings.",
+            actionTitle: connection.isConnecting ? nil : "Refresh"
+        ) {
+            Task { await refreshAll() }
         }
+        .padding(.top, 24)
     }
 
-    private func sectionHeader(
+    // MARK: - Section Primitives
+
+    private func landingSectionHeader(
         title: String,
-        icon: String,
-        badgeCount: Int,
-        trailingText: String? = nil
+        count: Int? = nil,
+        trailingTitle: String? = nil,
+        trailingAction: (() -> Void)? = nil
     ) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textTertiary)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(BuddiesTheme.textSecondary)
+                .font(.system(size: 17, weight: .bold))
+                .tracking(-0.2)
+                .foregroundStyle(theme.textBright)
 
-            if badgeCount > 0 {
-                Text("\(badgeCount)")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(BuddiesTheme.accent, in: Capsule())
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textBright)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(theme.primary.opacity(0.26), in: Capsule())
                     .monospacedDigit()
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
 
-            if let trailingText {
-                Text(trailingText)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
-                    .monospacedDigit()
+            if let trailingTitle, let trailingAction {
+                Button(action: trailingAction) {
+                    Text(trailingTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 2)
     }
 
-    private func compactEmptyRow(icon: String, message: String) -> some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            Image(systemName: icon)
-                .font(.subheadline)
-                .foregroundStyle(BuddiesTheme.textTertiary)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(BuddiesTheme.textSecondary)
-            Spacer(minLength: 0)
-        }
-        .padding(BuddiesTheme.Spacing.md)
-        .buddiesSurface()
+    private func quietEmptyCard(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 13))
+            .foregroundStyle(theme.textMuted)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .buddiesGlassCard()
     }
 
     // MARK: - Actions
+
+    private func sendFromHero() {
+        let body = heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, !isSendingHero, let targetChannel = defaultPostChannel else { return }
+
+        isSendingHero = true
+        actionError = nil
+        Haptics.impact(.light)
+
+        Task {
+            defer { isSendingHero = false }
+            do {
+                _ = try await connection.channelsStore.sendPost(
+                    channelId: targetChannel.id,
+                    body: body,
+                    replyToId: nil,
+                    kind: .inform
+                )
+                heroDraftText = ""
+                heroFocused = false
+                Haptics.notification(.success)
+                onOpenChannel(targetChannel)
+            } catch {
+                actionError = error.localizedDescription
+                Haptics.notification(.error)
+            }
+        }
+    }
 
     private func switchWorkspace(to workspaceId: String) {
         guard workspaceId != activeWorkspaceId else { return }
         Haptics.selection()
         connection.selectWorkspace(workspaceId)
+    }
+
+    private func openBuddyDirect(_ buddy: Buddy) {
+        guard openingBuddyId == nil else { return }
+        openingBuddyId = buddy.id
+        actionError = nil
+        Haptics.impact(.light)
+
+        Task {
+            defer { openingBuddyId = nil }
+            do {
+                let opened = try await connection.channelsStore.openBuddyDirect(buddyId: buddy.id)
+                onOpenConversation(opened.conversationId)
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func openWebSheet(for buddy: Buddy, tab: BuddyWebTab) {
+        guard let url = connection.authenticatedWebURL(forPath: tab.path(for: buddy.id)) else {
+            actionError = "Could not build web URL for \(buddy.name)."
+            return
+        }
+        activeWebSheet = BuddyWebSheet(buddyName: buddy.name, tab: tab, url: url)
     }
 
     private func loadWorkspaceContent() async {
@@ -938,41 +1012,15 @@ public struct WorkspaceHomeView: View {
     }
 
     private func refreshAll() async {
-        actionError = nil
         async let overview: Void = connection.refreshOverview()
         async let unread: Void = connection.refreshUnread()
-        _ = await (overview, unread)
+        async let themeSync: Void = connection.refreshThemeSettings()
+        _ = await (overview, unread, themeSync)
         if let workspaceId = activeWorkspaceId {
             async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
             async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
             _ = await (channels, threads)
         }
-    }
-
-    private func openBuddyDirect(_ buddy: Buddy) {
-        guard openingBuddyId == nil else { return }
-        Haptics.impact(.light)
-        openingBuddyId = buddy.id
-        actionError = nil
-        Task {
-            defer { openingBuddyId = nil }
-            do {
-                let response = try await connection.channelsStore.openBuddyDirect(buddyId: buddy.id)
-                onOpenConversation(response.conversationId)
-            } catch {
-                actionError = error.localizedDescription
-            }
-        }
-    }
-
-    private func openWebSheet(for buddy: Buddy, tab: BuddyWebTab) {
-        let path = tab.path(for: buddy.id)
-        guard let baseURL = connection.activeProfile?.baseURL,
-              let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
-            actionError = "Connect to a server to open \(buddy.name)'s \(tab.titleSuffix.lowercased())."
-            return
-        }
-        activeWebSheet = BuddyWebSheet(buddyName: buddy.name, tab: tab, url: url)
     }
 
     // MARK: - Formatting Helpers
@@ -986,23 +1034,34 @@ public struct WorkspaceHomeView: View {
 
     private static func channelDisplayName(_ channel: Channel) -> String {
         switch channel.kind {
-        case .public(let name, _):
+        case let .public(name, _):
             return "#\(name)"
         case .direct:
             return "Direct Message"
-        case .task(let taskId):
-            return "Task \(taskId)"
-        case .unknown(let raw):
-            return raw
+        case let .task(taskId):
+            return "Task \(taskId.prefix(6))"
+        case let .unknown(raw):
+            return "#\(raw)"
         }
     }
 
-    private static func unreadState(for tail: ThreadTail) -> (isUnread: Bool, newCount: Int) {
+    private static func unreadState(for tail: FollowedThreadTail) -> (isUnread: Bool, newCount: Int) {
         switch tail {
         case let .unread(hidden, posts):
-            return (true, max(1, hidden + posts.count))
+            return (true, hidden + posts.count)
         case .caughtUp, .unknown:
             return (false, 0)
         }
+    }
+
+    private static func conversationTitle(for row: ConversationRow, connection: AppConnectionStore) -> String {
+        let trimmed = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if case let .buddy(buddyId, _, _) = row.kind,
+           let buddy = connection.buddy(for: buddyId) {
+            return buddy.name
+        }
+        let lastPath = URL(fileURLWithPath: row.cwd).lastPathComponent
+        return lastPath.isEmpty ? "Conversation" : lastPath
     }
 }

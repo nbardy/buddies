@@ -16,6 +16,8 @@ public final class AppConnectionStore {
     public var selectedWorkspaceId: String?
     public private(set) var unread: OwnerUnread?
     public private(set) var providerCatalog: ProviderCatalog?
+    public private(set) var serverColorPaletteKey: String?
+    public private(set) var customPalettes: [String: Palette16] = [:]
     public private(set) var archivedBuddyIds: Set<String> = []
     public private(set) var defaultCwd: String = ""
     public var lastError: String?
@@ -143,7 +145,8 @@ public final class AppConnectionStore {
         async let overview: Void = refreshOverview()
         async let unreadFetch: Void = refreshUnread()
         async let catalog: Void = refreshCatalog()
-        _ = await (overview, unreadFetch, catalog)
+        async let themeSettings: Void = refreshThemeSettings()
+        _ = await (overview, unreadFetch, catalog, themeSettings)
 
         if connectionGeneration == generation {
             isConnecting = false
@@ -313,6 +316,35 @@ public final class AppConnectionStore {
         }
     }
 
+    /// Loads active `colorPalette` from `/api/settings` and custom palettes from `/api/custom-palettes`.
+    public func refreshThemeSettings() async {
+        guard let httpClient else { return }
+        let generation = connectionGeneration
+        async let settingsResult: ServerSettings? = try? httpClient.fetchSettings()
+        async let palettesResult: [String: Palette16]? = try? httpClient.fetchCustomPalettes()
+        let (settings, palettes) = await (settingsResult, palettesResult)
+        guard connectionGeneration == generation else { return }
+        if let palettes {
+            customPalettes = palettes
+        }
+        if let key = settings?.colorPalette?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !key.isEmpty {
+            serverColorPaletteKey = key
+        }
+    }
+
+    /// Persists a selected desktop palette key back to `/api/settings` so desktop and native stay unified.
+    public func setColorPalette(_ key: String) async {
+        serverColorPaletteKey = key
+        guard let httpClient else { return }
+        _ = try? await httpClient.saveSettings(ServerSettings(colorPalette: key))
+    }
+
+    /// All available palettes (desktop built-ins merged with server custom palettes).
+    public var allPalettes: [String: Palette16] {
+        Palette16.builtIn.merging(customPalettes) { _, custom in custom }
+    }
+
     public func selectWorkspace(_ id: String) {
         selectedWorkspaceId = id
     }
@@ -436,6 +468,8 @@ public final class AppConnectionStore {
         selectedWorkspaceId = nil
         unread = nil
         providerCatalog = nil
+        serverColorPaletteKey = nil
+        customPalettes = [:]
         archivedBuddyIds = []
         defaultCwd = ""
         channelsStore.clearAll()

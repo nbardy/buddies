@@ -164,29 +164,23 @@ public struct MentionAutocompleteBar: View {
 }
 
 private struct MentionPill: View {
+    @Environment(\.buddiesTheme) private var theme
     let buddy: Buddy
 
     var body: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(Self.badgeColor(for: buddy.id))
-                .frame(width: 28, height: 28)
-                .overlay {
-                    Text(Self.initials(for: buddy.name))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                }
+            AvatarView(buddy: buddy, size: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(buddy.name)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.textBright)
                     .lineLimit(1)
 
                 if !buddy.role.isEmpty {
                     Text(buddy.role)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                 }
             }
@@ -194,60 +188,6 @@ private struct MentionPill: View {
         .padding(.leading, 6)
         .padding(.trailing, 12)
         .padding(.vertical, 5)
-        .background(Self.pillBackground, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(Self.pillBorder, lineWidth: 0.75)
-        )
-    }
-
-    private static var pillBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.12)
-        #endif
-    }
-
-    private static var pillBorder: Color {
-        #if os(iOS)
-        Color(uiColor: .separator).opacity(0.5)
-        #elseif os(macOS)
-        Color(nsColor: .separatorColor).opacity(0.55)
-        #else
-        Color.secondary.opacity(0.3)
-        #endif
-    }
-
-    private static func initials(for name: String) -> String {
-        let parts = name
-            .split(whereSeparator: { $0.isWhitespace || $0 == "_" || $0 == "-" })
-            .prefix(2)
-        let letters = parts.compactMap { $0.first.map(String.init) }.joined()
-        if !letters.isEmpty {
-            return letters.uppercased()
-        }
-        return String(name.prefix(2)).uppercased()
-    }
-
-    private static let palette: [Color] = [
-        Color(red: 0.23, green: 0.45, blue: 0.78),
-        Color(red: 0.16, green: 0.56, blue: 0.53),
-        Color(red: 0.56, green: 0.36, blue: 0.72),
-        Color(red: 0.74, green: 0.42, blue: 0.22),
-        Color(red: 0.26, green: 0.55, blue: 0.36),
-        Color(red: 0.72, green: 0.30, blue: 0.46),
-        Color(red: 0.35, green: 0.42, blue: 0.74),
-        Color(red: 0.62, green: 0.49, blue: 0.19),
-    ]
-
-    private static func badgeColor(for seed: String) -> Color {
-        var hash: UInt64 = 5381
-        for byte in seed.utf8 {
-            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
-        }
-        return palette[Int(hash % UInt64(palette.count))]
+        .buddiesElevation(.level3, cornerRadius: 10, specularTop: true)
     }
 }

@@ -1,5 +1,6 @@
 import BuddiesCore
 import BuddiesVoice
+import BuddiesWire
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -40,6 +41,8 @@ public struct SettingsView: View {
         ),
     ]
 
+    @Environment(\.buddiesTheme) private var theme
+
     private let connection: AppConnectionStore
     private let preferences: PreferencesStore
     private let voice: VoiceCoordinator
@@ -66,12 +69,20 @@ public struct SettingsView: View {
 
         Form {
             serverConnectionSection
+                .listRowBackground(theme.elevSurface1)
+            paletteSection
             kokoroTTSSection(prefs: prefs)
+                .listRowBackground(theme.elevSurface1)
             parakeetSTTSection(prefs: prefs)
+                .listRowBackground(theme.elevSurface1)
             appearanceSection(prefs: prefs)
+                .listRowBackground(theme.elevSurface1)
             webAdminSection
+                .listRowBackground(theme.elevSurface1)
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .buddiesPane(.base)
         .navigationTitle("Settings")
         .sheet(isPresented: $showServerSwitcher) {
             NavigationStack {
@@ -222,6 +233,97 @@ public struct SettingsView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(meta.color.opacity(0.14), in: Capsule())
+    }
+
+    // MARK: - Section 1.5: Desktop-Synced Color Palette
+
+    private var paletteSection: some View {
+        let allPalettes = mergedPalettes
+        let activeKey = connection.serverColorPaletteKey ?? preferences.paletteKey
+
+        return Section {
+            ForEach(orderedPaletteKeys(from: allPalettes), id: \.self) { key in
+                if let palette = allPalettes[key] {
+                    let isSelected = key == activeKey
+                    Button {
+                        triggerHaptic()
+                        preferences.paletteKey = key
+                        BuddiesTheme.apply(key: key, palette: palette)
+                        Task {
+                            await connection.setColorPalette(key)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            paletteSwatches(palette)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(palette.name)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(theme.textBright)
+                                if key.hasPrefix("custom_") {
+                                    Text("Custom palette")
+                                        .font(.caption2)
+                                        .foregroundStyle(theme.textMuted)
+                                }
+                            }
+
+                            Spacer()
+
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(theme.primary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(theme.elevSurface1)
+                }
+            }
+        } header: {
+            Text("Color Palette")
+        } footer: {
+            Text("Synced with your desktop Unleashd settings (/api/settings).")
+        }
+    }
+
+    private var mergedPalettes: [String: Palette16] {
+        var result = Palette16.builtIn
+        for (k, v) in preferences.cachedCustomPalettes {
+            result[k] = v
+        }
+        for (k, v) in connection.customPalettes {
+            result[k] = v
+        }
+        return result
+    }
+
+    private func orderedPaletteKeys(from map: [String: Palette16]) -> [String] {
+        var keys = Palette16.builtInOrder.filter { map[$0] != nil }
+        let customKeys = map.keys.filter { !Palette16.builtInOrder.contains($0) }.sorted()
+        keys.append(contentsOf: customKeys)
+        return keys
+    }
+
+    private func paletteSwatches(_ palette: Palette16) -> some View {
+        let colors: [Color] = [
+            (OKLCHColor(hexString: palette.bgCanvas) ?? .black).color,
+            (OKLCHColor(hexString: palette.bgSurface) ?? .black).color,
+            (OKLCHColor(hexString: palette.primary) ?? .white).color,
+            (OKLCHColor(hexString: palette.user) ?? .white).color,
+            (OKLCHColor(hexString: palette.ai) ?? .white).color,
+        ]
+        return HStack(spacing: 0) {
+            ForEach(Array(colors.enumerated()), id: \.offset) { _, swatch in
+                swatch.frame(width: 11, height: 22)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(theme.borderDefault, lineWidth: 1)
+        }
     }
 
     // MARK: - Section 2: Kokoro-82M CoreML TTS
@@ -389,7 +491,7 @@ public struct SettingsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: destination.symbol)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(theme.primary)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(destination.title)
@@ -638,7 +740,7 @@ private struct VoicePickerSheet: View {
                     if isSelected {
                         Image(systemName: "checkmark")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(BuddiesTheme.accent)
                     }
                 }
                 .contentShape(Rectangle())
@@ -655,7 +757,7 @@ private struct VoicePickerSheet: View {
             } label: {
                 Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(BuddiesTheme.accent)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPreviewing ? "Stop preview" : "Preview \(option.displayName)")
@@ -693,7 +795,7 @@ private struct DictationTestSheet: View {
                 VStack(spacing: 8) {
                     Image(systemName: isActive ? "waveform.circle.fill" : "mic.circle.fill")
                         .font(.system(size: 56))
-                        .foregroundStyle(isActive ? Color.red : Color.accentColor)
+                        .foregroundStyle(isActive ? BuddiesTheme.danger : BuddiesTheme.accent)
                         .symbolEffect(.pulse, isActive: voice.dictationState == .listening)
 
                     Text(statusTitle)
@@ -711,7 +813,7 @@ private struct DictationTestSheet: View {
                         Capsule()
                             .fill(Color.secondary.opacity(0.18))
                         Capsule()
-                            .fill(voice.dictationState == .listening ? Color.red : Color.accentColor)
+                            .fill(voice.dictationState == .listening ? BuddiesTheme.danger : BuddiesTheme.accent)
                             .frame(width: proxy.size.width * CGFloat(min(max(voice.audioLevel, 0), 1)))
                             .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
                     }
@@ -860,12 +962,6 @@ private struct DictationTestSheet: View {
     }
 
     private var transcriptBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.08)
-        #endif
+        BuddiesTheme.surface
     }
 }

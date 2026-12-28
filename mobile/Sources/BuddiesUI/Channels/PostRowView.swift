@@ -1,9 +1,12 @@
 import BuddiesWire
 import SwiftUI
 
-/// Slack/iOS-native channel or thread post row with avatar, markdown body, emoji reactions,
-/// always-visible compact action row (including 1-tap Kokoro Speak), and thread footer
-/// rendered strictly outside any message fold.
+/// Desktop-unified Slack/Channels post row (`ChannelBrowser.css`):
+/// - Glowing rounded-square Buddy sigil (collapsed on continuation posts)
+/// - Crisp `15pt` reading typography with zero divider clutter
+/// - Reactions strip rendered only when reactions exist
+/// - Thread footer rendered strictly outside any message fold
+/// - Quiet compact speak/reply affordance (full react/edit/copy/retry in context menu)
 public struct PostRowView: View {
     private static let quickReactions = ["👍", "👀", "🔥", "✅", "❤️", "🎉"]
 
@@ -15,10 +18,13 @@ public struct PostRowView: View {
         var id: String { emoji }
     }
 
+    @Environment(\.buddiesTheme) private var theme
+
     private let post: Post
     private let authorName: String
     private let authorBuddy: Buddy?
     private let isOwner: Bool
+    private let isContinuation: Bool
     private let threadStat: ThreadStat?
     private let isInThread: Bool
     private let resolveMediaURL: ((String) -> URL?)?
@@ -39,6 +45,7 @@ public struct PostRowView: View {
         authorName: String,
         authorBuddy: Buddy?,
         isOwner: Bool,
+        isContinuation: Bool = false,
         threadStat: ThreadStat? = nil,
         isInThread: Bool = false,
         resolveMediaURL: ((String) -> URL?)? = nil,
@@ -55,6 +62,7 @@ public struct PostRowView: View {
         self.authorName = authorName
         self.authorBuddy = authorBuddy
         self.isOwner = isOwner
+        self.isContinuation = isContinuation
         self.threadStat = threadStat
         self.isInThread = isInThread
         self.resolveMediaURL = resolveMediaURL
@@ -104,11 +112,19 @@ public struct PostRowView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: BuddiesTheme.Spacing.md) {
-            avatarView
+        HStack(alignment: .top, spacing: 12) {
+            if isContinuation {
+                Color.clear
+                    .frame(width: 36, height: 1)
+            } else {
+                avatarView
+                    .padding(.top, 2)
+            }
 
-            VStack(alignment: .leading, spacing: 6) {
-                headerRow
+            VStack(alignment: .leading, spacing: 5) {
+                if !isContinuation {
+                    headerRow
+                }
 
                 // Message body (collapsible only in channel feeds, never hiding actions or thread footer)
                 MarkdownContentView(
@@ -118,23 +134,26 @@ public struct PostRowView: View {
                     onOpenImage: onOpenImage
                 )
 
-                // Interactive emoji reactions strip
-                if !reactionGroups.isEmpty || onReact != nil {
+                // Existing reactions strip (shown only when reactions exist — zero empty chrome)
+                if !reactionGroups.isEmpty {
                     reactionsStrip
                 }
-
-                // Always-visible compact action row (outside any message fold)
-                actionRow
 
                 // Thread footer strictly outside any message fold (AGENTS.md / c262968)
                 if !isInThread, let stat = threadStat, stat.replies > 0 {
                     threadFooter(stat: stat)
                 }
+
+                // Quiet, slim utility footer (Speak / Reply / Retry if failed)
+                if shouldShowQuietFooter {
+                    quietActionFooter
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, BuddiesTheme.Spacing.lg)
-        .padding(.vertical, BuddiesTheme.Spacing.md)
+        .padding(.horizontal, 16)
+        .padding(.top, isContinuation ? 3 : 12)
+        .padding(.bottom, 5)
         .contentShape(Rectangle())
         .contextMenu {
             contextMenuItems
@@ -143,6 +162,10 @@ public struct PostRowView: View {
             copyResetTask?.cancel()
             copyResetTask = nil
         }
+    }
+
+    private var shouldShowQuietFooter: Bool {
+        isSpeaking || isRequestFailed || (!isInThread && (threadStat?.replies ?? 0) == 0 && onReply != nil) || onSpeak != nil
     }
 
     // MARK: - Avatar & Header
@@ -163,27 +186,36 @@ public struct PostRowView: View {
     }
 
     private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
             Text(authorName)
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(BuddiesTheme.textPrimary)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(theme.textBright)
                 .lineLimit(1)
+
+            if let purpose = post.purpose, !purpose.isEmpty {
+                Text(purpose)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.aiBright)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(theme.ai.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
 
             RelativeTimestampText(isoString: post.createdAt)
 
             if isEdited {
                 Text("(edited)")
                     .font(.caption2)
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .foregroundStyle(theme.textMuted)
             }
 
-            if let badge = Self.requestBadge(for: post.request) {
+            if let badge = requestBadge(for: post.request) {
                 Text(badge.label)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(badge.tint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(badge.tint.opacity(0.13), in: Capsule())
+                    .background(badge.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             }
 
             Spacer(minLength: 0)
@@ -206,19 +238,19 @@ public struct PostRowView: View {
                                 .font(.caption)
                             Text("\(group.count)")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(group.isOwnerActive ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
+                                .foregroundStyle(group.isOwnerActive ? theme.textBright : theme.textSecondary)
                                 .monospacedDigit()
                         }
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3.5)
                         .background(
-                            group.isOwnerActive ? BuddiesTheme.accentSoft : BuddiesTheme.codeBackground,
-                            in: Capsule()
+                            group.isOwnerActive ? theme.bgHover : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                         .overlay {
-                            Capsule()
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(
-                                    group.isOwnerActive ? BuddiesTheme.accent.opacity(0.45) : BuddiesTheme.hairline,
+                                    group.isOwnerActive ? theme.borderEmphasis : theme.borderSubtle,
                                     lineWidth: 1
                                 )
                         }
@@ -227,44 +259,14 @@ public struct PostRowView: View {
                     .disabled(onReact == nil)
                     .accessibilityLabel("\(group.emoji) reaction, \(group.count)")
                 }
-
-                if let onReact {
-                    Menu {
-                        ForEach(Self.quickReactions, id: \.self) { emoji in
-                            let currentlyActive = isOwnerReacted(emoji)
-                            Button {
-                                Haptics.selection()
-                                onReact(emoji, currentlyActive)
-                            } label: {
-                                HStack {
-                                    Text(emoji)
-                                    if currentlyActive {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "face.smiling")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(BuddiesTheme.textSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(BuddiesTheme.codeBackground, in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(BuddiesTheme.hairline, lineWidth: 1)
-                            }
-                    }
-                    .accessibilityLabel("Add reaction")
-                }
             }
-            .padding(.vertical, 1)
+            .padding(.top, 2)
         }
     }
 
-    // MARK: - Action Row
+    // MARK: - Quiet Action Footer (Matches mobile-channels.css slim footer)
 
-    private var actionRow: some View {
+    private var quietActionFooter: some View {
         HStack(spacing: 14) {
             if let onSpeak {
                 Button {
@@ -279,88 +281,60 @@ public struct PostRowView: View {
                                 .font(.caption2.weight(.semibold))
                         }
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(isSpeaking ? BuddiesTheme.accent : BuddiesTheme.textTertiary)
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, isSpeaking ? 7 : 2)
-                    .background(isSpeaking ? BuddiesTheme.accentSoft : Color.clear, in: Capsule())
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isSpeaking ? theme.primary : theme.textMuted.opacity(0.85))
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, isSpeaking ? 7 : 0)
+                    .background(isSpeaking ? theme.primarySoft : Color.clear, in: Capsule())
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isSpeaking ? "Stop reading aloud" : "Read aloud with Kokoro")
             }
 
-            if let onReply {
-                actionButton(icon: "arrowshape.turn.up.left", label: "Reply") {
+            if !isInThread, (threadStat?.replies ?? 0) == 0, let onReply {
+                Button {
+                    Haptics.impact(.light)
                     onReply()
+                } label: {
+                    Text("Reply")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textMuted.opacity(0.85))
+                        .padding(.vertical, 2)
                 }
+                .buttonStyle(.plain)
             }
-
-            if !isInThread, let onOpenThread, (threadStat?.replies ?? 0) == 0 {
-                actionButton(icon: "bubble.left.and.text.bubble.right", label: "Thread") {
-                    onOpenThread()
-                }
-            }
-
-            Button(action: copyPostBody) {
-                HStack(spacing: 3) {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                    if didCopy {
-                        Text("Copied")
-                            .font(.caption2.weight(.medium))
-                    }
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(didCopy ? BuddiesTheme.success : BuddiesTheme.textTertiary)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(didCopy ? "Copied" : "Copy message")
 
             if isRequestFailed, let onRetry {
-                actionButton(
-                    icon: "arrow.clockwise",
-                    label: "Retry",
-                    tint: BuddiesTheme.danger
-                ) {
+                Button {
+                    Haptics.impact(.light)
                     onRetry()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("Retry")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.danger)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(theme.dangerSoft, in: Capsule())
                 }
+                .buttonStyle(.plain)
             }
 
-            if isOwner, let onEdit {
-                actionButton(icon: "pencil", label: "Edit") {
-                    onEdit()
+            if didCopy {
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark")
+                    Text("Copied")
                 }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(theme.success)
             }
 
             Spacer(minLength: 0)
         }
-        .padding(.top, 2)
-    }
-
-    private func actionButton(
-        icon: String,
-        label: String,
-        tint: Color = BuddiesTheme.textTertiary,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            Haptics.impact(.light)
-            action()
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: icon)
-                Text(label)
-                    .font(.caption2.weight(.medium))
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(tint)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .padding(.top, 1)
     }
 
     // MARK: - Thread Footer
@@ -370,39 +344,28 @@ public struct PostRowView: View {
             Haptics.selection()
             onOpenThread?()
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
-
+            HStack(spacing: 7) {
                 Text(stat.replies == 1 ? "1 reply" : "\(stat.replies) replies")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.user)
 
-                Text("· Last reply")
-                    .font(.caption)
-                    .foregroundStyle(BuddiesTheme.textSecondary)
+                Text("·")
+                    .foregroundStyle(theme.textMuted)
 
                 RelativeTimestampText(isoString: stat.lastReplyAt)
 
-                Spacer(minLength: 4)
-
                 Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(BuddiesTheme.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                    .strokeBorder(BuddiesTheme.accent.opacity(0.2), lineWidth: 1)
-            }
+            .padding(.vertical, 5)
+            .buddiesElevation(.level1, cornerRadius: 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)
-        .padding(.top, 2)
+        .padding(.top, 3)
     }
 
     // MARK: - Context Menu
@@ -494,20 +457,59 @@ public struct PostRowView: View {
         }
     }
 
-    private static func requestBadge(for state: RequestState) -> (label: String, tint: Color)? {
+    private func requestBadge(for state: RequestState) -> (label: String, tint: Color)? {
         switch state {
         case .none:
             return nil
         case .awaiting:
-            return ("Request", BuddiesTheme.warning)
+            return ("Request", theme.warning)
         case .answered:
-            return ("Answered", BuddiesTheme.success)
+            return ("Answered", theme.success)
         case .failed:
-            return ("Failed", BuddiesTheme.danger)
+            return ("Failed", theme.danger)
         case .cancelled:
-            return ("Cancelled", BuddiesTheme.textTertiary)
+            return ("Cancelled", theme.textMuted)
         case .unknown(let raw):
-            return (raw.capitalized, BuddiesTheme.textSecondary)
+            return (raw.capitalized, theme.textSecondary)
         }
+    }
+}
+
+// MARK: - Elevated Day Separator Pill (Matches desktop .channel-browser-day)
+
+/// Centered elevated date pill over a subtle hairline rule (`--elev-surface-1` + `--elev-1`),
+/// matching desktop's `.channel-browser-day` in `ChannelBrowser.css`.
+struct ChannelDaySeparator: View {
+    @Environment(\.buddiesTheme) private var theme
+    let date: Date
+
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE, MMMM d"
+        return f
+    }()
+
+    private var label: String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        return Self.formatter.string(from: date)
+    }
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(theme.borderSubtle)
+                .frame(height: 1)
+
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.pill)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }

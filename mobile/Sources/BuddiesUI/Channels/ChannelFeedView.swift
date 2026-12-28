@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
 /// bottom-following pagination, `@mention` composer, attachments, dictation,
 /// inline editing, image lightbox, and Kokoro read-aloud.
 public struct ChannelFeedView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let channel: Channel
     public let workspaceId: String
     public let connection: AppConnectionStore
@@ -118,18 +120,18 @@ public struct ChannelFeedView: View {
                             Text(unreadBelowCount == 1 ? "1 new message" : "\(unreadBelowCount) new messages")
                                 .font(.caption.weight(.semibold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.textOnAccent)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(BuddiesTheme.accent, in: Capsule())
-                        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
+                        .background(theme.primary, in: Capsule())
+                        .shadow(color: Color.black.opacity(theme.keyShadowOpacity), radius: 8, x: 0, y: 3)
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, BuddiesTheme.Spacing.md)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .background(BuddiesTheme.canvas)
+            .buddiesPane(.center)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomChrome
             }
@@ -144,13 +146,13 @@ public struct ChannelFeedView: View {
                         VStack(spacing: 1) {
                             Text(channelTitle)
                                 .font(BuddiesTheme.headlineFont)
-                                .foregroundStyle(BuddiesTheme.textPrimary)
+                                .foregroundStyle(theme.textBright)
                                 .lineLimit(1)
 
                             if let subtitle = channelSubtitle {
                                 Text(subtitle)
                                     .font(.caption2)
-                                    .foregroundStyle(BuddiesTheme.textSecondary)
+                                    .foregroundStyle(theme.textSecondary)
                                     .lineLimit(1)
                             }
                         }
@@ -164,7 +166,7 @@ public struct ChannelFeedView: View {
                         toggleSpeakLatestPost()
                     } label: {
                         Image(systemName: isSpeakingLatestPost ? "stop.circle.fill" : "speaker.wave.2")
-                            .foregroundStyle(isSpeakingLatestPost ? BuddiesTheme.accent : BuddiesTheme.textPrimary)
+                            .foregroundStyle(isSpeakingLatestPost ? theme.primary : theme.textSecondary)
                     }
                     .disabled(latestSpeakablePost == nil && !isSpeakingLatestPost)
                     .accessibilityLabel(isSpeakingLatestPost ? "Stop reading" : "Read latest post aloud")
@@ -237,16 +239,30 @@ public struct ChannelFeedView: View {
                     )
                     .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
                 } else {
-                    ForEach(posts) { post in
+                    ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
+                        let previous = index > 0 ? posts[index - 1] : nil
+                        let needsDayDivider = ChannelFeedHelpers.shouldShowDaySeparator(
+                            previous: previous,
+                            current: post
+                        )
+                        let isContinuation = !needsDayDivider && ChannelFeedHelpers.isContinuation(
+                            previous: previous,
+                            current: post
+                        )
                         let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
                         let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
                         let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
+
+                        if needsDayDivider, let date = post.createdDate {
+                            ChannelDaySeparator(date: date)
+                        }
 
                         PostRowView(
                             post: post,
                             authorName: authorName,
                             authorBuddy: authorBuddy,
                             isOwner: post.author.isOwner,
+                            isContinuation: isContinuation,
                             threadStat: threadStats[post.id],
                             isInThread: false,
                             resolveMediaURL: { connection.mediaURL(for: $0) },
@@ -281,10 +297,6 @@ public struct ChannelFeedView: View {
                             }
                         )
                         .id(post.id)
-
-                        Divider()
-                            .overlay(BuddiesTheme.hairline)
-                            .padding(.leading, 60)
                     }
                 }
 
@@ -601,6 +613,21 @@ enum ChannelFeedHelpers {
         } else {
             voice.speak(text: post.body, sourceId: post.id, authorName: authorName)
         }
+    }
+
+    static func shouldShowDaySeparator(previous: Post?, current: Post) -> Bool {
+        guard let currentDate = current.createdDate else { return false }
+        guard let prevDate = previous?.createdDate else { return true }
+        return !Calendar.current.isDate(prevDate, inSameDayAs: currentDate)
+    }
+
+    static func isContinuation(previous: Post?, current: Post) -> Bool {
+        guard let previous else { return false }
+        guard previous.author == current.author else { return false }
+        guard let prevDate = previous.createdDate, let currDate = current.createdDate else {
+            return false
+        }
+        return currDate.timeIntervalSince(prevDate) < 300
     }
 
     static func plainSnippet(from markdown: String, maxLength: Int = 140) -> String {

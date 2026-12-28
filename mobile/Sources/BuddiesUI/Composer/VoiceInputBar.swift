@@ -10,6 +10,8 @@ import AppKit
 /// Live Parakeet CoreML dictation strip displayed above the composer while
 /// `voice.dictationState != .idle`.
 public struct VoiceInputBar: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let voice: VoiceCoordinator
     public let onInsert: (String) -> Void
 
@@ -29,10 +31,12 @@ public struct VoiceInputBar: View {
                 content
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(Self.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(borderColor, lineWidth: 1)
+                    .buddiesElevation(
+                        .level3,
+                        cornerRadius: 12,
+                        showBorder: true,
+                        borderColor: borderColor,
+                        specularTop: true
                     )
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
@@ -130,17 +134,15 @@ public struct VoiceInputBar: View {
     private var actionButtons: some View {
         HStack(spacing: 6) {
             Button {
-                #if os(iOS)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                #endif
+                Haptics.impact(.light)
                 Task { await voice.cancelDictation() }
             } label: {
                 Text("Cancel")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Self.secondaryChipFill, in: Capsule())
+                    .background(theme.rawTextBright.withAlpha(0.08).color, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Cancel dictation")
@@ -151,18 +153,16 @@ public struct VoiceInputBar: View {
                 } label: {
                     Text("Retry")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.textOnAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color.accentColor, in: Capsule())
+                        .background(theme.primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Retry dictation")
             } else {
                 Button {
-                    #if os(iOS)
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    #endif
+                    Haptics.impact(.medium)
                     Task {
                         let result = await voice.stopDictation()
                         let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -175,7 +175,7 @@ public struct VoiceInputBar: View {
                         if voice.dictationState == .finalizing {
                             ProgressView()
                                 .controlSize(.mini)
-                                .tint(.white)
+                                .tint(theme.textOnAccent)
                         } else {
                             Image(systemName: "arrow.down.doc")
                                 .font(.caption2.weight(.semibold))
@@ -183,10 +183,10 @@ public struct VoiceInputBar: View {
                         Text("Insert")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.textOnAccent)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(theme.primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(voice.dictationState == .preparing || voice.dictationState == .finalizing)
@@ -262,42 +262,12 @@ public struct VoiceInputBar: View {
     private var borderColor: Color {
         switch voice.dictationState {
         case .listening:
-            Color.red.opacity(0.45)
+            theme.danger.opacity(0.55)
         case .error:
-            Color.orange.opacity(0.5)
+            theme.warning.opacity(0.55)
         default:
-            Self.defaultBorder
+            theme.borderDefault
         }
-    }
-
-    private static var cardBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.1)
-        #endif
-    }
-
-    private static var secondaryChipFill: Color {
-        #if os(iOS)
-        Color(uiColor: .tertiarySystemFill)
-        #elseif os(macOS)
-        Color(nsColor: .controlColor)
-        #else
-        Color.secondary.opacity(0.18)
-        #endif
-    }
-
-    private static var defaultBorder: Color {
-        #if os(iOS)
-        Color(uiColor: .separator).opacity(0.45)
-        #elseif os(macOS)
-        Color(nsColor: .separatorColor).opacity(0.55)
-        #else
-        Color.secondary.opacity(0.3)
-        #endif
     }
 
     private static func formatDuration(_ totalSeconds: Int) -> String {

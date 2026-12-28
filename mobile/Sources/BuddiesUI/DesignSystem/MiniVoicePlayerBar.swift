@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Floating compact player bar shown whenever Kokoro TTS is speaking or has an active utterance.
 public struct MiniVoicePlayerBar: View {
+    @Environment(\.buddiesTheme) private var theme
     @Bindable public var voice: VoiceCoordinator
 
     private static let speedSteps: [Float] = [1.0, 1.25, 1.5, 0.85]

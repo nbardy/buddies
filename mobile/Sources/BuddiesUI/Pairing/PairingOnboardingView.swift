@@ -20,6 +20,7 @@ public struct PairingOnboardingView: View {
     private let connection: AppConnectionStore
     private let onPaired: (() -> Void)?
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: ConnectMode = .pairingLink
@@ -45,19 +46,24 @@ public struct PairingOnboardingView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(spacing: 20) {
-                headerSection
-                onboardingCard
-                if !connection.profiles.isEmpty {
-                    savedServersSection
+            ZStack(alignment: .top) {
+                AuroraBackgroundView(height: 360)
+                    .offset(y: -60)
+
+                VStack(spacing: 22) {
+                    headerSection
+                    onboardingCard
+                    if !connection.profiles.isEmpty {
+                        savedServersSection
+                    }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 28)
+                .frame(maxWidth: 520)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 24)
-            .frame(maxWidth: 520)
-            .frame(maxWidth: .infinity)
         }
-        .background(screenBackground)
+        .buddiesPane(.center)
         .navigationTitle("Connect Server")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -98,34 +104,22 @@ public struct PairingOnboardingView: View {
     // MARK: - Subviews
 
     private var headerSection: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [.accentColor, .accentColor.opacity(0.72)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 64, height: 64)
-                    .shadow(color: .accentColor.opacity(0.25), radius: 10, y: 4)
-
-                Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+        VStack(spacing: 12) {
+            WorkspaceEmblemView(name: "Buddies", size: 64)
+                .shadow(color: theme.primary.opacity(0.32), radius: 18, x: 0, y: 8)
 
             Text("Connect to Buddies")
-                .font(.title2.bold())
+                .font(.system(size: 28, weight: .heavy))
+                .tracking(-0.6)
+                .foregroundStyle(theme.textBright)
 
             Text("Pair securely with your Mac or server using a QR code, pairing link, or Tailscale / LAN address.")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                .frame(maxWidth: 360)
         }
-        .padding(.top, 8)
+        .padding(.top, 12)
     }
 
     private var onboardingCard: some View {
@@ -153,12 +147,7 @@ public struct PairingOnboardingView: View {
             }
         }
         .padding(20)
-        .background(cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .buddiesElevation(.level3, cornerRadius: 16, showBorder: true, borderColor: theme.landingLine, specularTop: true)
     }
 
     private var pairingLinkSection: some View {
@@ -391,36 +380,33 @@ public struct PairingOnboardingView: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .background(Color.red.opacity(0.1))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(theme.dangerSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
+                .strokeBorder(theme.danger.opacity(0.32), lineWidth: 1)
         )
     }
 
     private var savedServersSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Saved Servers")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+            Text("SAVED SERVERS")
+                .font(BuddiesTheme.sectionLabelFont)
+                .tracking(0.8)
+                .foregroundStyle(theme.textMuted)
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
                 ForEach(Array(connection.profiles.enumerated()), id: \.element.id) { index, profile in
                     savedServerRow(profile)
                     if index < connection.profiles.count - 1 {
-                        Divider()
+                        Rectangle()
+                            .fill(theme.landingLine)
+                            .frame(height: 1)
                             .padding(.leading, 48)
                     }
                 }
             }
-            .background(cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
+            .buddiesGlassCard(cornerRadius: 14)
         }
     }
 
@@ -436,28 +422,27 @@ public struct PairingOnboardingView: View {
             HStack(spacing: 12) {
                 Image(systemName: isActive ? "checkmark.circle.fill" : "server.rack")
                     .font(.title3)
-                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(isActive ? theme.primary : theme.textSecondary)
                     .frame(width: 28)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(profile.name)
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(theme.textBright)
                         if isActive {
                             Text("Active")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14))
-                                .foregroundStyle(Color.accentColor)
-                                .clipShape(Capsule())
+                                .background(theme.primarySoft, in: Capsule())
+                                .foregroundStyle(theme.primary)
                         }
                     }
 
                     Text(profile.displayHost)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                 }
 
                 Spacer()
@@ -705,33 +690,15 @@ public struct PairingOnboardingView: View {
     }
 
     private var screenBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .systemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .windowBackgroundColor)
-        #else
-        Color.clear
-        #endif
+        theme.paneCenter
     }
 
     private var cardBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .secondarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .controlBackgroundColor)
-        #else
-        Color.secondary.opacity(0.08)
-        #endif
+        theme.elevSurface2
     }
 
     private var fieldBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .tertiarySystemGroupedBackground)
-        #elseif os(macOS)
-        Color(nsColor: .textBackgroundColor)
-        #else
-        Color.secondary.opacity(0.12)
-        #endif
+        theme.paneBase
     }
 }
 
@@ -741,6 +708,7 @@ public struct PairingOnboardingView: View {
 private struct QRCodeScannerSheet: View {
     let onCodeScanned: (String) -> Void
 
+    @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @State private var permissionDenied = false
     @State private var cameraUnavailable = false

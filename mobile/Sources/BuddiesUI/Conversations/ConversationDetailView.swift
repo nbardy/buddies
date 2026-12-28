@@ -7,6 +7,8 @@ import SwiftUI
 /// AskUserQuestion cards, expedition receipts, Kokoro read-aloud, sub-agent strip,
 /// token usage pill, queue controls, model config sheet, and pinned composer bar.
 public struct ConversationDetailView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let conversationId: String
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
@@ -140,7 +142,7 @@ public struct ConversationDetailView: View {
                     .padding(.horizontal, BuddiesTheme.Spacing.lg)
                     .padding(.vertical, BuddiesTheme.Spacing.md)
                 }
-                .background(BuddiesTheme.canvas)
+                .background(theme.paneCenter)
                 .onChange(of: messages.count) { _, _ in
                     scrollToBottom(proxy: proxy, animated: true)
                 }
@@ -155,7 +157,7 @@ public struct ConversationDetailView: View {
                 }
             }
         }
-        .background(BuddiesTheme.canvas)
+        .buddiesPane(.center)
         .navigationTitle(displayTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -291,10 +293,10 @@ public struct ConversationDetailView: View {
             }
             .padding(.horizontal, BuddiesTheme.Spacing.lg)
             .padding(.vertical, BuddiesTheme.Spacing.sm)
-            .background(BuddiesTheme.surface)
+            .background(theme.paneRaised)
             .overlay(alignment: .bottom) {
                 Rectangle()
-                    .fill(BuddiesTheme.hairline)
+                    .fill(theme.borderSubtle)
                     .frame(height: 1)
             }
         }
@@ -430,6 +432,8 @@ public struct ConversationDetailView: View {
 // MARK: - Message Row
 
 private struct ConversationMessageRow: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let message: ConversationMessage
     let messageKey: String
     let authorLabel: String
@@ -448,17 +452,27 @@ private struct ConversationMessageRow: View {
 
     private var userRow: some View {
         HStack {
-            Spacer(minLength: 48)
+            Spacer(minLength: 36)
             VStack(alignment: .trailing, spacing: 4) {
                 Text(message.body.plainText)
-                    .font(BuddiesTheme.bodyFont)
-                    .foregroundStyle(.white)
+                    .font(BuddiesTheme.postBodyFont)
+                    .foregroundStyle(theme.textBright)
                     .textSelection(.enabled)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
-                        BuddiesTheme.accent,
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        theme.bgUserMessage,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(theme.user.opacity(0.28), lineWidth: 1)
+                    }
+                    .shadow(
+                        color: Color.black.opacity(theme.ambientShadowOpacity * 0.6),
+                        radius: 4,
+                        x: 0,
+                        y: 1.5
                     )
 
                 RelativeTimestampText(date: message.timestamp.date, style: .compact)
@@ -473,15 +487,11 @@ private struct ConversationMessageRow: View {
 
         return VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
             HStack(spacing: BuddiesTheme.Spacing.sm) {
-                Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.accent)
-                    .frame(width: 22, height: 22)
-                    .background(BuddiesTheme.accentSoft, in: Circle())
+                AvatarView(id: authorLabel, name: authorLabel, size: 22)
 
                 Text(authorLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textPrimary)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(theme.textBright)
                     .lineLimit(1)
 
                 if let reason = message.completionReason, reason != .success {
@@ -503,10 +513,10 @@ private struct ConversationMessageRow: View {
                     } label: {
                         Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(isSpeakingThis ? BuddiesTheme.danger : BuddiesTheme.textSecondary)
+                            .foregroundStyle(isSpeakingThis ? theme.danger : theme.textSecondary)
                             .frame(width: 28, height: 24)
                             .background(
-                                isSpeakingThis ? BuddiesTheme.danger.opacity(0.12) : BuddiesTheme.codeBackground,
+                                isSpeakingThis ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.07).color,
                                 in: Capsule()
                             )
                     }
@@ -517,8 +527,8 @@ private struct ConversationMessageRow: View {
 
             assistantBodyContent
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
+        .padding(14)
+        .buddiesElevation(.level1, cornerRadius: 12)
     }
 
     @ViewBuilder

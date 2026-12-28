@@ -7,6 +7,7 @@ import SwiftUI
 /// Compact top status banner displaying WebSocket connectivity issues.
 /// Hidden automatically when `state == .connected`.
 public struct ConnectionBannerView: View {
+    @Environment(\.buddiesTheme) private var theme
     public let state: WebSocketConnectionState
     public let onReconnect: () -> Void
 
@@ -133,6 +134,7 @@ public struct ConnectionBannerView: View {
 
 /// Clean centered empty-state view with optional primary action button.
 public struct EmptyStateView: View {
+    @Environment(\.buddiesTheme) private var theme
     public let icon: String
     public let title: String
     public let message: String
@@ -186,10 +188,10 @@ public struct EmptyStateView: View {
                 } label: {
                     Text(actionTitle)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.textOnAccent)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .background(BuddiesTheme.accent, in: Capsule())
+                        .background(theme.primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, BuddiesTheme.Spacing.xs)
@@ -204,6 +206,7 @@ public struct EmptyStateView: View {
 
 /// Compact inline error message card with an optional retry action.
 public struct InlineErrorCard: View {
+    @Environment(\.buddiesTheme) private var theme
     public let message: String
     public let retryTitle: String
     public let onRetry: (() -> Void)?
@@ -258,6 +261,7 @@ public struct InlineErrorCard: View {
 
 /// Shimmering placeholder row shown while channel or conversation feeds load.
 public struct SkeletonRowView: View {
+    @Environment(\.buddiesTheme) private var theme
     public let showsAvatar: Bool
     public let lineCount: Int
 
@@ -372,6 +376,7 @@ public struct SkeletonRowView: View {
 
 /// Compact self-updating timestamp label accepting `Date`, ISO-8601 strings, or epoch millis.
 public struct RelativeTimestampText: View {
+    @Environment(\.buddiesTheme) private var theme
     public enum Style: Sendable, Equatable {
         case compact
         case relative

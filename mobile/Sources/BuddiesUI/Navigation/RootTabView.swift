@@ -164,20 +164,60 @@ public struct RootTabView: View {
         self.voice = voice
     }
 
+    private var activePaletteKey: String {
+        if let serverKey = connection.serverColorPaletteKey, !serverKey.isEmpty {
+            return serverKey
+        }
+        return preferences.paletteKey
+    }
+
+    private var activePalette: Palette16 {
+        let key = activePaletteKey
+        return connection.customPalettes[key]
+            ?? preferences.cachedCustomPalettes[key]
+            ?? Palette16.builtIn[key]
+            ?? .dracula
+    }
+
+    private var resolvedTheme: ResolvedTheme {
+        ResolvedTheme(key: activePaletteKey, palette: activePalette)
+    }
+
     public var body: some View {
+        let theme = resolvedTheme
         Group {
             if connection.isAuthenticated {
-                authenticatedTabView
+                authenticatedTabView(theme: theme)
             } else {
                 NavigationStack {
                     PairingOnboardingView(connection: connection)
                 }
             }
         }
-        .preferredColorScheme(preferredColorScheme)
-        .tint(BuddiesTheme.accent)
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(effectiveColorScheme(for: theme))
+        .tint(theme.primary)
         .onAppear {
+            BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
             syncPreferencesToVoice()
+        }
+        .onChange(of: activePaletteKey) { _, newKey in
+            BuddiesTheme.apply(key: newKey, palette: activePalette)
+        }
+        .onChange(of: connection.serverColorPaletteKey) { _, newKey in
+            if let newKey, !newKey.isEmpty, preferences.paletteKey != newKey {
+                preferences.paletteKey = newKey
+            }
+            BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
+        }
+        .onChange(of: connection.customPalettes) { _, newCustom in
+            if !newCustom.isEmpty {
+                preferences.cachedCustomPalettes = newCustom
+            }
+            BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
+        }
+        .onChange(of: preferences.paletteKey) { _, _ in
+            BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
         }
         .onChange(of: preferences.kokoroVoiceId) { _, _ in
             syncPreferencesToVoice()
@@ -207,6 +247,7 @@ public struct RootTabView: View {
                         Button("Done") {
                             showSettings = false
                         }
+                        .fontWeight(.semibold)
                     }
                     #else
                     ToolbarItem(placement: .confirmationAction) {
@@ -217,6 +258,9 @@ public struct RootTabView: View {
                     #endif
                 }
             }
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(effectiveColorScheme(for: theme))
+            .tint(theme.primary)
             #if os(macOS)
             .frame(minWidth: 520, minHeight: 560)
             #endif
@@ -225,37 +269,42 @@ public struct RootTabView: View {
 
     // MARK: - Authenticated Shell
 
-    private var authenticatedTabView: some View {
+    private func authenticatedTabView(theme: ResolvedTheme) -> some View {
         TabView(selection: $selectedTab) {
-            homeTab
+            homeTab(theme: theme)
                 .tag(AppTab.home)
                 .tabItem {
                     Label(AppTab.home.title, systemImage: AppTab.home.systemImage)
                 }
 
-            channelsTab
+            channelsTab(theme: theme)
                 .tag(AppTab.channels)
                 .badge(totalUnreadCount)
                 .tabItem {
                     Label(AppTab.channels.title, systemImage: AppTab.channels.systemImage)
                 }
 
-            chatsTab
+            chatsTab(theme: theme)
                 .tag(AppTab.chats)
                 .tabItem {
                     Label(AppTab.chats.title, systemImage: AppTab.chats.systemImage)
                 }
 
-            searchTab
+            searchTab(theme: theme)
                 .tag(AppTab.search)
                 .tabItem {
                     Label(AppTab.search.title, systemImage: AppTab.search.systemImage)
                 }
         }
+        #if os(iOS)
+        .toolbarBackground(theme.paneBase, for: .tabBar)
+        .toolbarBackground(.visible, for: .tabBar)
+        .toolbarColorScheme(theme.colorScheme, for: .tabBar)
+        #endif
     }
 
-    private var homeTab: some View {
-        tabNavigationStack(path: $homePath, tab: .home) {
+    private func homeTab(theme: ResolvedTheme) -> some View {
+        tabNavigationStack(path: $homePath, tab: .home, theme: theme) {
             WorkspaceHomeView(
                 connection: connection,
                 voice: voice,
@@ -280,14 +329,11 @@ public struct RootTabView: View {
                     showSettings = true
                 }
             )
-            .toolbar {
-                settingsToolbarItem
-            }
         }
     }
 
-    private var channelsTab: some View {
-        tabNavigationStack(path: $channelsPath, tab: .channels) {
+    private func channelsTab(theme: ResolvedTheme) -> some View {
+        tabNavigationStack(path: $channelsPath, tab: .channels, theme: theme) {
             ChannelListView(
                 connection: connection,
                 voice: voice,
@@ -308,8 +354,8 @@ public struct RootTabView: View {
         }
     }
 
-    private var chatsTab: some View {
-        tabNavigationStack(path: $chatsPath, tab: .chats) {
+    private func chatsTab(theme: ResolvedTheme) -> some View {
+        tabNavigationStack(path: $chatsPath, tab: .chats, theme: theme) {
             ConversationListView(
                 connection: connection,
                 voice: voice,
@@ -323,8 +369,8 @@ public struct RootTabView: View {
         }
     }
 
-    private var searchTab: some View {
-        tabNavigationStack(path: $searchPath, tab: .search) {
+    private func searchTab(theme: ResolvedTheme) -> some View {
+        tabNavigationStack(path: $searchPath, tab: .search, theme: theme) {
             SearchScreenView(
                 connection: connection,
                 voice: voice,
@@ -355,6 +401,7 @@ public struct RootTabView: View {
     private func tabNavigationStack<Content: View>(
         path: Binding<NavigationPath>,
         tab: AppTab,
+        theme: ResolvedTheme,
         @ViewBuilder root: () -> Content
     ) -> some View {
         NavigationStack(path: path) {
@@ -363,6 +410,10 @@ public struct RootTabView: View {
                     destinationView(for: route, tab: tab)
                 }
         }
+        #if os(iOS)
+        .toolbarBackground(theme.paneBase, for: .tabBar)
+        .toolbarBackground(.visible, for: .tabBar)
+        #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             MiniVoicePlayerBar(voice: voice)
         }
@@ -458,9 +509,9 @@ public struct RootTabView: View {
         return max(0, unread.requests + unread.unreadChannels + unread.unreadThreads)
     }
 
-    private var preferredColorScheme: ColorScheme? {
+    private func effectiveColorScheme(for theme: ResolvedTheme) -> ColorScheme? {
         switch preferences.colorScheme {
-        case .system: nil
+        case .system: theme.colorScheme
         case .light: .light
         case .dark: .dark
         }

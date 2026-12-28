@@ -7,6 +7,8 @@ import SwiftUI
 /// Thread detail view showing the root post, chronological replies, thread-filtered
 /// responding strip, Kokoro queue playback, and a pinned `.thread` composer bar.
 public struct ThreadView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public let channelId: String
     public let rootPostId: String
     public let workspaceId: String
@@ -125,12 +127,20 @@ public struct ThreadView: View {
                             loadOlderRepliesButton(proxy: proxy)
                         }
 
-                        ForEach(replies) { reply in
-                            postRow(for: reply)
-
-                            Divider()
-                                .overlay(BuddiesTheme.hairline)
-                                .padding(.leading, 60)
+                        ForEach(Array(replies.enumerated()), id: \.element.id) { index, reply in
+                            let previous = index > 0 ? replies[index - 1] : nil
+                            let needsDay = ChannelFeedHelpers.shouldShowDaySeparator(
+                                previous: previous,
+                                current: reply
+                            )
+                            let isCont = !needsDay && ChannelFeedHelpers.isContinuation(
+                                previous: previous,
+                                current: reply
+                            )
+                            if needsDay, let date = reply.createdDate {
+                                ChannelDaySeparator(date: date)
+                            }
+                            postRow(for: reply, isContinuation: isCont)
                         }
                     } else if isLoading {
                         loadingSkeleton
@@ -154,7 +164,7 @@ public struct ThreadView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(BuddiesTheme.canvas)
+            .buddiesPane(.raised)
             .onScrollGeometryChange(for: Bool.self) { geo in
                 let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
                 return distanceFromBottom < 120
@@ -175,12 +185,12 @@ public struct ThreadView: View {
                         VStack(spacing: 1) {
                             Text("Thread")
                                 .font(BuddiesTheme.headlineFont)
-                                .foregroundStyle(BuddiesTheme.textPrimary)
+                                .foregroundStyle(theme.textBright)
 
                             if let channelBadgeTitle {
                                 Text(channelBadgeTitle)
                                     .font(.caption2)
-                                    .foregroundStyle(BuddiesTheme.textSecondary)
+                                    .foregroundStyle(theme.textSecondary)
                                     .lineLimit(1)
                             }
                         }
@@ -194,7 +204,7 @@ public struct ThreadView: View {
                         toggleSpeakThread()
                     } label: {
                         Image(systemName: isSpeakingThisThread ? "stop.circle.fill" : "speaker.wave.2")
-                            .foregroundStyle(isSpeakingThisThread ? BuddiesTheme.accent : BuddiesTheme.textPrimary)
+                            .foregroundStyle(isSpeakingThisThread ? theme.primary : theme.textSecondary)
                     }
                     .disabled(rootPost == nil && replies.isEmpty && !isSpeakingThisThread)
                     .accessibilityLabel(isSpeakingThisThread ? "Stop reading thread" : "Read thread aloud")
@@ -240,7 +250,7 @@ public struct ThreadView: View {
 
     // MARK: - Subviews
 
-    private func postRow(for post: Post) -> some View {
+    private func postRow(for post: Post, isContinuation: Bool = false) -> some View {
         let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
         let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
         let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
@@ -250,6 +260,7 @@ public struct ThreadView: View {
             authorName: authorName,
             authorBuddy: authorBuddy,
             isOwner: post.author.isOwner,
+            isContinuation: isContinuation,
             threadStat: nil,
             isInThread: true,
             resolveMediaURL: { connection.mediaURL(for: $0) },

@@ -3,9 +3,13 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Channel browser listing Followed Threads, public channels, and active workspace Buddies
-/// with a workspace switcher menu and Create Channel sheet.
+/// Desktop-unified Channels rail (`ChannelBrowser.css` / `channels@phone.png`):
+/// deep `--pane-base` canvas, clean Slack-like rows without heavy grouped-list boxes,
+/// glowing Workspace emblem switcher, bold-bright unread vs muted-read channels,
+/// and glowing bioluminescent Buddy sigils.
 public struct ChannelListView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
     private let onSelectChannel: (Channel) -> Void
@@ -109,14 +113,13 @@ public struct ChannelListView: View {
                         Task { await refreshAll() }
                     }
                     .frame(maxHeight: .infinity)
-                    .background(BuddiesTheme.canvas)
                 } else {
-                    channelListContent
+                    railScrollContent
                 }
             }
         }
-        .background(BuddiesTheme.canvas)
-        .navigationTitle("Channels")
+        .buddiesPane(.base)
+        .navigationTitle("")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -145,92 +148,108 @@ public struct ChannelListView: View {
         }
     }
 
-    // MARK: - List Content
+    // MARK: - Desktop-Unified Rail Content (No heavy grouped boxes)
 
-    private var channelListContent: some View {
-        List {
-            if let error = connection.channelsStore.lastError {
-                Section {
+    private var railScrollContent: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if let error = connection.channelsStore.lastError {
                     InlineErrorCard(message: error) {
                         connection.channelsStore.lastError = nil
                         Task { await refreshAll() }
                     }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .listRowSeparator(.hidden)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
                 }
-            }
 
-            // Threads shortcut at top
-            Section {
+                // Threads shortcut row (matches desktop rail top items)
                 threadsRow
-                    .listRowBackground(BuddiesTheme.surface)
-            }
+                    .padding(.top, 10)
+                    .padding(.bottom, 14)
 
-            // Public channels
-            Section {
+                // CHANNELS section
+                railSectionHeader("CHANNELS", showsAdd: true)
+
                 if isLoading && publicChannels.isEmpty {
-                    ForEach(0..<3, id: \.self) { _ in
-                        SkeletonRowView(showsAvatar: false, lineCount: 2)
-                            .listRowBackground(BuddiesTheme.surface)
+                    VStack(spacing: 4) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            SkeletonRowView(showsAvatar: false, lineCount: 1)
+                                .padding(.horizontal, 18)
+                        }
                     }
                 } else if publicChannels.isEmpty {
-                    EmptyStateView(
-                        icon: "number",
-                        title: "No Channels Yet",
-                        message: "Create a channel to coordinate work with your Buddies.",
-                        actionTitle: "New Channel"
-                    ) {
-                        prepareAndOpenCreateSheet()
-                    }
-                    .listRowBackground(BuddiesTheme.surface)
+                    Text("No channels yet")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
                 } else {
-                    ForEach(publicChannels) { channel in
-                        channelRow(channel)
-                            .listRowBackground(BuddiesTheme.surface)
+                    VStack(spacing: 1) {
+                        ForEach(publicChannels) { channel in
+                            channelRow(channel)
+                        }
                     }
                 }
-            } header: {
-                sectionLabel("Channels")
-            }
 
-            // Workspace Buddies
-            Section {
+                // BUDDIES section
+                railSectionHeader("BUDDIES", showsAdd: false)
+                    .padding(.top, 22)
+
                 if isLoading && activeBuddies.isEmpty {
-                    ForEach(0..<2, id: \.self) { _ in
-                        SkeletonRowView(showsAvatar: true, lineCount: 1)
-                            .listRowBackground(BuddiesTheme.surface)
+                    VStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            SkeletonRowView(showsAvatar: true, lineCount: 1)
+                                .padding(.horizontal, 18)
+                        }
                     }
                 } else if activeBuddies.isEmpty {
-                    HStack(spacing: BuddiesTheme.Spacing.sm) {
-                        Image(systemName: "person.2")
-                            .foregroundStyle(BuddiesTheme.textTertiary)
-                        Text("No active Buddies in this workspace.")
-                            .font(.subheadline)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
-                    }
-                    .padding(.vertical, 4)
-                    .listRowBackground(BuddiesTheme.surface)
+                    Text("No active Buddies in this workspace.")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
                 } else {
-                    ForEach(activeBuddies) { buddy in
-                        buddyRow(buddy)
-                            .listRowBackground(BuddiesTheme.surface)
+                    VStack(spacing: 2) {
+                        ForEach(activeBuddies) { buddy in
+                            buddyRow(buddy)
+                        }
                     }
                 }
-            } header: {
-                sectionLabel("Buddies")
             }
+            .padding(.bottom, 28)
         }
-        #if os(iOS)
-        .listStyle(.insetGrouped)
-        #else
-        .listStyle(.inset)
-        #endif
-        .scrollContentBackground(.hidden)
-        .background(BuddiesTheme.canvas)
         .refreshable {
             await refreshAll()
         }
+    }
+
+    private func railSectionHeader(_ title: String, showsAdd: Bool) -> some View {
+        HStack {
+            Text(title)
+                .font(BuddiesTheme.sectionLabelFont)
+                .tracking(0.9)
+                .foregroundStyle(theme.textMuted)
+
+            Spacer()
+
+            if showsAdd {
+                Button {
+                    prepareAndOpenCreateSheet()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(activeWorkspaceId == nil)
+                .accessibilityLabel("New channel")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 6)
     }
 
     private var threadsRow: some View {
@@ -238,45 +257,33 @@ public struct ChannelListView: View {
             Haptics.selection()
             onSelectThreads()
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.md) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(totalUnreadThreads > 0 ? BuddiesTheme.accentSoft : BuddiesTheme.codeBackground)
-                        .frame(width: 30, height: 30)
-                    Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(totalUnreadThreads > 0 ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
-                }
+            HStack(spacing: 12) {
+                Image(systemName: "text.alignleft")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(totalUnreadThreads > 0 ? theme.textBright : theme.textMuted)
+                    .frame(width: 24)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Threads")
-                        .font(.body.weight(totalUnreadThreads > 0 ? .semibold : .medium))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
-                    Text(totalUnreadThreads > 0 ? "Unread replies waiting" : "Followed conversations")
-                        .font(.caption)
-                        .foregroundStyle(BuddiesTheme.textSecondary)
-                }
+                Text("Threads")
+                    .font(.system(size: 16, weight: totalUnreadThreads > 0 ? .bold : .medium))
+                    .foregroundStyle(totalUnreadThreads > 0 ? theme.textBright : theme.textSecondary)
 
                 Spacer(minLength: 4)
 
                 if totalUnreadThreads > 0 {
                     Text("\(totalUnreadThreads)")
-                        .font(.caption2.weight(.bold))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(BuddiesTheme.accent, in: Capsule())
+                        .padding(.vertical, 2)
+                        .background(theme.danger, in: Capsule())
                         .monospacedDigit()
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
     }
 
     private func channelRow(_ channel: Channel) -> some View {
@@ -287,47 +294,31 @@ public struct ChannelListView: View {
             Haptics.selection()
             onSelectChannel(channel)
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.md) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(hasUnread ? BuddiesTheme.accentSoft : BuddiesTheme.codeBackground)
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "number")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(hasUnread ? BuddiesTheme.accent : BuddiesTheme.textSecondary)
-                }
+            HStack(spacing: 12) {
+                Text("#")
+                    .font(.system(size: 16, weight: .medium, design: .monospaced))
+                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted)
+                    .frame(width: 24)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(info.name)
-                        .font(.body.weight(hasUnread ? .semibold : .regular))
-                        .foregroundStyle(BuddiesTheme.textPrimary)
-                        .lineLimit(1)
-
-                    if !info.purpose.isEmpty {
-                        Text(info.purpose)
-                            .font(.caption)
-                            .foregroundStyle(BuddiesTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-                }
+                Text(info.name)
+                    .font(.system(size: 16, weight: hasUnread ? .bold : .regular))
+                    .foregroundStyle(hasUnread ? theme.textBright : theme.textSecondary)
+                    .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if hasUnread {
                     Circle()
-                        .fill(BuddiesTheme.accent)
-                        .frame(width: 8, height: 8)
+                        .fill(theme.primary)
+                        .frame(width: 7, height: 7)
                         .accessibilityLabel("Unread activity")
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
     }
 
     private func buddyRow(_ buddy: Buddy) -> some View {
@@ -337,65 +328,48 @@ public struct ChannelListView: View {
             Haptics.selection()
             onOpenBuddyDM(buddy)
         } label: {
-            HStack(spacing: BuddiesTheme.Spacing.md) {
-                AvatarView(buddy: buddy, size: 32)
+            HStack(spacing: 12) {
+                AvatarView(buddy: buddy, size: 28)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(buddy.name)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(BuddiesTheme.textPrimary)
-                            .lineLimit(1)
-
-                        if let counts, counts.blocked > 0 {
-                            Text("\(counts.blocked)")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(BuddiesTheme.danger)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(BuddiesTheme.danger.opacity(0.12), in: Capsule())
-                                .monospacedDigit()
-                        } else if let counts, counts.open > 0 {
-                            Text("\(counts.open)")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(BuddiesTheme.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(BuddiesTheme.codeBackground, in: Capsule())
-                                .monospacedDigit()
-                        }
-                    }
-
-                    Text(buddy.role.isEmpty ? buddy.slug : buddy.role)
-                        .font(.caption)
-                        .foregroundStyle(BuddiesTheme.textSecondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(buddy.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
+
+                    if !buddy.role.isEmpty {
+                        Text(buddy.role)
+                            .font(.caption)
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 4)
 
-                if voice.isSpeaking {
-                    Image(systemName: "waveform")
-                        .font(.caption)
-                        .foregroundStyle(BuddiesTheme.accent)
-                        .symbolEffect(.variableColor, isActive: true)
+                if let counts, counts.blocked > 0 {
+                    Text("\(counts.blocked)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(theme.danger)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(theme.dangerSoft, in: Capsule())
+                        .monospacedDigit()
+                } else if let counts, counts.open > 0 {
+                    Text("\(counts.open)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.textMuted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
+                        .monospacedDigit()
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-    }
-
-    private func sectionLabel(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(BuddiesTheme.textTertiary)
-            .textCase(.uppercase)
+        .buttonStyle(RailRowButtonStyle(highlight: theme.rawTextBright.withAlpha(0.07).color))
     }
 
     // MARK: - Toolbar Controls
@@ -421,14 +395,15 @@ public struct ChannelListView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 8) {
+                WorkspaceEmblemView(name: activeWorkspace?.name ?? "Buddies", size: 24)
                 Text(activeWorkspace?.name ?? "Workspace")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(BuddiesTheme.textPrimary)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(theme.textBright)
                     .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
             }
         }
         .accessibilityLabel("Switch workspace")
@@ -440,6 +415,7 @@ public struct ChannelListView: View {
         } label: {
             Image(systemName: "plus")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
         }
         .disabled(activeWorkspaceId == nil)
         .accessibilityLabel("Create channel")
@@ -456,27 +432,34 @@ public struct ChannelListView: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .autocorrectionDisabled()
+                        .listRowBackground(theme.elevSurface1)
 
                     TextField("Purpose (optional)", text: $newChannelPurpose, axis: .vertical)
                         .lineLimit(2...4)
+                        .listRowBackground(theme.elevSurface1)
                 }
 
                 if let createError {
                     Section {
                         InlineErrorCard(message: createError)
+                            .listRowBackground(Color.clear)
                     }
                 }
 
                 Section {
                     Text("Channels live inside \(activeWorkspace?.name ?? "this workspace") and are visible to its Buddies.")
                         .font(.caption)
-                        .foregroundStyle(BuddiesTheme.textSecondary)
+                        .foregroundStyle(theme.textSecondary)
+                        .listRowBackground(Color.clear)
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .buddiesPane(.raised)
             .navigationTitle("New Channel")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -487,20 +470,13 @@ public struct ChannelListView: View {
                     createSubmitButton
                 }
             }
-            #else
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        showCreateChannelSheet = false
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    createSubmitButton
-                }
-            }
+            #if os(macOS)
             .frame(minWidth: 380, minHeight: 280)
             #endif
         }
+        .environment(\.buddiesTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .tint(theme.primary)
     }
 
     private var createSubmitButton: some View {
@@ -579,12 +555,20 @@ public struct ChannelListView: View {
         }
     }
 
-    // MARK: - Helpers
-
     private static func publicChannelInfo(_ channel: Channel) -> (name: String, purpose: String) {
         if case let .public(name, purpose) = channel.kind {
             return (name, purpose)
         }
         return (channel.id, "")
+    }
+}
+
+private struct RailRowButtonStyle: ButtonStyle {
+    let highlight: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? highlight : Color.clear)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

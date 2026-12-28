@@ -216,6 +216,21 @@ public actor BuddiesHTTPClient {
         try await get("/api/provider-catalog", useETag: true)
     }
 
+    // MARK: - Settings & Color Palettes
+
+    public func fetchSettings() async throws -> ServerSettings {
+        try await get("/api/settings")
+    }
+
+    @discardableResult
+    public func saveSettings(_ settings: ServerSettings) async throws -> ServerSettings {
+        try await send(method: "POST", path: "/api/settings", body: settings)
+    }
+
+    public func fetchCustomPalettes() async throws -> [String: Palette16] {
+        try await get("/api/custom-palettes")
+    }
+
     // MARK: - Channels & Posts
 
     public func fetchChannels(

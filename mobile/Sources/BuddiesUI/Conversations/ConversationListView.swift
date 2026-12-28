@@ -6,6 +6,8 @@ import SwiftUI
 /// Filterable list of conversations (Active chats, Buddy threads, and Done archive)
 /// with live status badges, pagination, swipe actions, and new conversation creation.
 public struct ConversationListView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     public enum Filter: String, CaseIterable, Identifiable, Sendable {
         case active = "Active"
         case buddies = "Buddies"
@@ -55,7 +57,7 @@ public struct ConversationListView: View {
             filterHeader
             contentArea
         }
-        .background(BuddiesTheme.canvas)
+        .buddiesPane(.base)
         .navigationTitle("Chats")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -131,7 +133,7 @@ public struct ConversationListView: View {
         .padding(.horizontal, BuddiesTheme.Spacing.lg)
         .padding(.top, BuddiesTheme.Spacing.sm)
         .padding(.bottom, BuddiesTheme.Spacing.md)
-        .background(BuddiesTheme.canvas)
+        .background(theme.paneBase)
     }
 
     // MARK: - List & Empty States
@@ -252,7 +254,7 @@ public struct ConversationListView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(BuddiesTheme.canvas)
+            .background(theme.paneBase)
         }
     }
 
@@ -400,6 +402,8 @@ public struct ConversationListView: View {
 // MARK: - Row Card
 
 private struct ConversationRowCard: View {
+    @Environment(\.buddiesTheme) private var theme
+
     let row: ConversationRow
     let title: String
     let avatarName: String
@@ -421,17 +425,17 @@ private struct ConversationRowCard: View {
             AvatarView(
                 id: avatarIdentity,
                 name: avatarName,
-                size: 40,
-                shape: isBuddy ? .circle : .squircle,
-                status: avatarStatus,
+                size: 38,
+                shape: .squircle,
+                status: isLive || row.run == .queued ? avatarStatus : nil,
                 isActive: isLive
             )
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: BuddiesTheme.Spacing.sm) {
                     Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(row.done ? BuddiesTheme.textSecondary : BuddiesTheme.textPrimary)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(row.done ? theme.textSecondary : theme.textBright)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -449,29 +453,29 @@ private struct ConversationRowCard: View {
                                 .lineLimit(1)
                         }
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(BuddiesTheme.textTertiary)
+                        .foregroundStyle(theme.textMuted)
                     }
 
                     Spacer(minLength: 4)
 
                     if isLive {
                         Text(row.run == .streaming ? "Streaming" : "Running")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(row.run == .streaming ? BuddiesTheme.success : BuddiesTheme.accent)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
-                                (row.run == .streaming ? BuddiesTheme.success : BuddiesTheme.accent)
-                                    .opacity(0.14),
-                                in: Capsule()
+                                (row.run == .streaming ? theme.success : theme.primary)
+                                    .opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                             )
                     } else if row.run == .queued {
                         Text("Queued")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(BuddiesTheme.warning)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.queue)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(BuddiesTheme.warning.opacity(0.14), in: Capsule())
+                            .background(theme.queueSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
 
                     HStack(spacing: 2) {
@@ -481,13 +485,13 @@ private struct ConversationRowCard: View {
                             .monospacedDigit()
                     }
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(BuddiesTheme.textTertiary)
+                    .foregroundStyle(theme.textMuted)
                 }
             }
         }
         .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, 11)
-        .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
+        .padding(.vertical, 12)
+        .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.md)
         .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
     }
 
@@ -499,9 +503,10 @@ private struct ConversationRowCard: View {
     }
 
     private var providerPill: some View {
-        HStack(spacing: 4) {
-            Text(providerLabel)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
+        let tint = theme.providerColor(for: row.provider)
+        return HStack(spacing: 4) {
+            Text(providerLabel.uppercased())
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             if let modelLabel, !modelLabel.isEmpty {
                 Text("·")
                     .opacity(0.6)
@@ -510,10 +515,10 @@ private struct ConversationRowCard: View {
                     .lineLimit(1)
             }
         }
-        .foregroundStyle(BuddiesTheme.accent)
+        .foregroundStyle(tint)
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
-        .background(BuddiesTheme.accentSoft, in: Capsule())
+        .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .lineLimit(1)
     }
 }

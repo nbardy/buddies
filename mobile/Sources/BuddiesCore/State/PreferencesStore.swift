@@ -1,7 +1,8 @@
+import BuddiesWire
 import Foundation
 import Observation
 
-/// User preference for light/dark appearance.
+/// User preference for light/dark appearance (used when overriding or complementing palette polarity).
 public enum AppColorSchemePreference: String, CaseIterable, Sendable, Codable, Identifiable {
     case system
     case light
@@ -11,14 +12,14 @@ public enum AppColorSchemePreference: String, CaseIterable, Sendable, Codable, I
 
     public var displayName: String {
         switch self {
-        case .system: "System"
+        case .system: "Auto"
         case .light: "Light"
         case .dark: "Dark"
         }
     }
 }
 
-/// `UserDefaults`-backed voice and UI preferences.
+/// `UserDefaults`-backed voice, palette, and UI preferences.
 @MainActor
 @Observable
 public final class PreferencesStore {
@@ -29,6 +30,7 @@ public final class PreferencesStore {
     public static let defaultUseOnDeviceSTT = true
     public static let defaultColorScheme: AppColorSchemePreference = .system
     public static let defaultHapticsEnabled = true
+    public static let defaultPaletteKey = Palette16.defaultKey
 
     private enum Keys {
         static let kokoroVoiceId = "buddies.preferences.kokoroVoiceId"
@@ -38,6 +40,8 @@ public final class PreferencesStore {
         static let useOnDeviceSTT = "buddies.preferences.useOnDeviceSTT"
         static let colorScheme = "buddies.preferences.colorScheme"
         static let hapticsEnabled = "buddies.preferences.hapticsEnabled"
+        static let paletteKey = "buddies.preferences.paletteKey"
+        static let cachedCustomPalettes = "buddies.preferences.cachedCustomPalettes"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -84,6 +88,29 @@ public final class PreferencesStore {
         }
     }
 
+    /// Active desktop-unified `Palette16` key (built-in key or `custom_N`), synced with `/api/settings`.
+    public var paletteKey: String {
+        didSet {
+            defaults.set(paletteKey, forKey: Keys.paletteKey)
+        }
+    }
+
+    /// Cached custom palettes from `/api/custom-palettes` so cold launches preserve custom themes.
+    public var cachedCustomPalettes: [String: Palette16] {
+        didSet {
+            if let data = try? JSONEncoder().encode(cachedCustomPalettes) {
+                defaults.set(data, forKey: Keys.cachedCustomPalettes)
+            }
+        }
+    }
+
+    /// Active resolved `Palette16` (checks custom palettes first, then built-ins, then Dracula).
+    public var resolvedPalette: Palette16 {
+        cachedCustomPalettes[paletteKey]
+            ?? Palette16.builtIn[paletteKey]
+            ?? Palette16.dracula
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.kokoroVoiceId = defaults.string(forKey: Keys.kokoroVoiceId) ?? Self.defaultKokoroVoiceId
@@ -102,6 +129,13 @@ public final class PreferencesStore {
         self.hapticsEnabled = defaults.object(forKey: Keys.hapticsEnabled) != nil
             ? defaults.bool(forKey: Keys.hapticsEnabled)
             : Self.defaultHapticsEnabled
+        self.paletteKey = defaults.string(forKey: Keys.paletteKey) ?? Self.defaultPaletteKey
+        if let data = defaults.data(forKey: Keys.cachedCustomPalettes),
+           let decoded = try? JSONDecoder().decode([String: Palette16].self, from: data) {
+            self.cachedCustomPalettes = decoded
+        } else {
+            self.cachedCustomPalettes = [:]
+        }
     }
 
     public func resetToDefaults() {
@@ -112,5 +146,6 @@ public final class PreferencesStore {
         useOnDeviceSTT = Self.defaultUseOnDeviceSTT
         colorScheme = Self.defaultColorScheme
         hapticsEnabled = Self.defaultHapticsEnabled
+        paletteKey = Self.defaultPaletteKey
     }
 }

@@ -72,7 +72,7 @@ public struct ThreadsInboxView: View {
             .padding(.horizontal, BuddiesTheme.Spacing.lg)
             .padding(.vertical, BuddiesTheme.Spacing.md)
         }
-        .background(BuddiesTheme.canvas)
+        .buddiesPane(.center)
         .navigationTitle("Threads")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -227,13 +227,12 @@ private struct FollowedThreadRow: View {
             }
         }
         .padding(BuddiesTheme.Spacing.md)
-        .background(BuddiesTheme.surface, in: shape)
-        .overlay {
-            shape.strokeBorder(
-                isUnread ? BuddiesTheme.accent.opacity(0.32) : BuddiesTheme.hairline,
-                lineWidth: isUnread ? 1.2 : 1
-            )
-        }
+        .buddiesElevation(
+            .level1,
+            cornerRadius: BuddiesTheme.Radius.md,
+            showBorder: true,
+            borderColor: isUnread ? BuddiesTheme.userAccent.opacity(0.38) : nil
+        )
         .contentShape(shape)
     }
 

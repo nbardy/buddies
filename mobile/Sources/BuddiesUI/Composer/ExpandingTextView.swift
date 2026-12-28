@@ -11,6 +11,8 @@ import AppKit
 /// preserves the caret/selection across external updates (such as Parakeet
 /// dictation or `@mention` token insertion).
 public struct ExpandingTextView: View {
+    @Environment(\.buddiesTheme) private var theme
+
     @Binding public var text: String
     public let placeholder: String
     public let minHeight: CGFloat
@@ -41,6 +43,9 @@ public struct ExpandingTextView: View {
             placeholder: placeholder,
             minHeight: minHeight,
             maxHeight: maxHeight,
+            textColor: UIColor(theme.textPrimary),
+            placeholderColor: UIColor(theme.textMuted),
+            tintColor: UIColor(theme.primary),
             isFocused: $isFocused,
             onSubmit: onSubmit
         )
@@ -49,7 +54,7 @@ public struct ExpandingTextView: View {
             if text.isEmpty {
                 Text(placeholder)
                     .font(.body)
-                    .foregroundStyle(.secondary.opacity(0.75))
+                    .foregroundStyle(theme.textMuted)
                     .padding(.top, 8)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -58,6 +63,7 @@ public struct ExpandingTextView: View {
                 text: $text,
                 minHeight: minHeight,
                 maxHeight: maxHeight,
+                textColor: NSColor(theme.textPrimary),
                 isFocused: $isFocused,
                 onSubmit: onSubmit
             )
@@ -165,6 +171,9 @@ private struct iOSExpandingTextView: UIViewRepresentable {
     let placeholder: String
     let minHeight: CGFloat
     let maxHeight: CGFloat
+    let textColor: UIColor
+    let placeholderColor: UIColor
+    let tintColor: UIColor
     @Binding var isFocused: Bool
     let onSubmit: (() -> Void)?
 
@@ -176,6 +185,7 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         let textView = AutoSizingUITextView()
         textView.delegate = context.coordinator
         textView.configure(placeholder: placeholder, minHeight: minHeight, maxHeight: maxHeight)
+        textView.applyThemeColors(text: textColor, placeholder: placeholderColor, tint: tintColor)
         textView.text = text
         textView.updatePlaceholderVisibility()
         textView.onSubmitCommand = { [weak coordinator = context.coordinator] in
@@ -189,6 +199,7 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         uiView.minHeight = minHeight
         uiView.maxHeight = maxHeight
         uiView.setPlaceholder(placeholder)
+        uiView.applyThemeColors(text: textColor, placeholder: placeholderColor, tint: tintColor)
 
         // Sync external text changes while leaving active IME composition untouched.
         if uiView.markedTextRange == nil && uiView.text != text {
@@ -383,6 +394,12 @@ final class AutoSizingUITextView: UITextView {
         }
     }
 
+    func applyThemeColors(text: UIColor, placeholder: UIColor, tint: UIColor) {
+        textColor = text
+        placeholderLabel.textColor = placeholder
+        tintColor = tint
+    }
+
     func updatePlaceholderVisibility() {
         let shouldHide = !(text?.isEmpty ?? true) || markedTextRange != nil
         if placeholderLabel.isHidden != shouldHide {
@@ -440,6 +457,7 @@ private struct macOSExpandingTextView: NSViewRepresentable {
     @Binding var text: String
     let minHeight: CGFloat
     let maxHeight: CGFloat
+    let textColor: NSColor
     @Binding var isFocused: Bool
     let onSubmit: (() -> Void)?
 
@@ -459,6 +477,8 @@ private struct macOSExpandingTextView: NSViewRepresentable {
         let textView = ComposerNSTextView()
         textView.delegate = context.coordinator
         textView.configure()
+        textView.textColor = textColor
+        textView.insertionPointColor = textColor
         textView.string = text
         textView.onReturnSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.handleReturnSubmit() ?? false
@@ -471,6 +491,8 @@ private struct macOSExpandingTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? ComposerNSTextView else { return }
+        textView.textColor = textColor
+        textView.insertionPointColor = textColor
 
         if !textView.hasMarkedText() && textView.string != text {
             let oldText = textView.string

@@ -39,7 +39,7 @@ public struct WebFallbackSheet: View {
                 if controller.isLoading && controller.progress < 1.0 {
                     ProgressView(value: max(0.05, controller.progress))
                         .progressViewStyle(.linear)
-                        .tint(.accentColor)
+                        .tint(BuddiesTheme.accent)
                 }
 
                 if let errorMessage = controller.errorMessage {
@@ -137,13 +137,7 @@ public struct WebFallbackSheet: View {
     }
 
     private var overlayBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #elseif os(macOS)
-        Color(nsColor: .windowBackgroundColor)
-        #else
-        Color.clear
-        #endif
+        BuddiesTheme.canvas
     }
 }
 
