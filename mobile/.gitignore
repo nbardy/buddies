@@ -8,4 +8,5 @@ Config/TestFlightOwner.local
 *.xcodeproj/xcuserdata/
 *.xcodeproj/project.xcworkspace/xcuserdata/
 DerivedData/
+__pycache__/
 .DS_Store
