@@ -1,0 +1,12 @@
+.build/
+.derived-data/
+.swiftpm/
+dist/
+Config/Signing.xcconfig
+Config/TestFlightKey.local
+Config/TestFlightOwner.local
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+DerivedData/
+__pycache__/
+.DS_Store

@@ -1,0 +1,367 @@
+import BuddiesCore
+import BuddiesWire
+import Foundation
+import os
+import Testing
+
+@Suite("State Stores")
+struct StoresStateTests {
+    private static func makePost(
+        id: String,
+        channelId: String = "ch_1",
+        ord: String,
+        body: String,
+        rootId: String? = nil
+    ) -> Post {
+        Post(
+            id: id,
+            channelId: channelId,
+            author: .owner,
+            rootId: rootId,
+            body: body,
+            createdAt: "2026-12-28T10:00:00Z",
+            ord: ord
+        )
+    }
+
+    // MARK: - ConversationsStore
+
+    @Test("ConversationsStore hello orders newest-first by activityAt and id")
+    @MainActor
+    func conversationsHelloOrdering() async {
+        let store = ConversationsStore()
+        let encoded = EncodedRows(
+            cwds: ["/repo"],
+            buddies: [],
+            rows: [
+                WireRow(id: "c_old", kind: .chat, provider: "claude", cwd: 0, label: "Old", createdAt: 100, activityAt: 100, messageCount: 1),
+                WireRow(id: "c_tie_a", kind: .chat, provider: "claude", cwd: 0, label: "Tie A", createdAt: 200, activityAt: 500, messageCount: 2),
+                WireRow(id: "c_tie_b", kind: .chat, provider: "claude", cwd: 0, label: "Tie B", createdAt: 200, activityAt: 500, messageCount: 2),
+                WireRow(id: "c_newest", kind: .chat, provider: "codex", cwd: 0, label: "Newest", createdAt: 300, activityAt: 900, messageCount: 3),
+            ]
+        )
+        let hello = HelloPayload(
+            defaultCwd: "/repo",
+            loading: true,
+            totalRows: 10,
+            hasMore: true,
+            nextCursor: RowCursor(activityAt: 100, id: "c_old"),
+            encoded: encoded
+        )
+
+        await store.handleServerFrame(.hello(hello))
+
+        #expect(store.rows.map(\.id) == ["c_newest", "c_tie_b", "c_tie_a", "c_old"])
+        #expect(store.totalRows == 10)
+        #expect(store.hasMore == true)
+        #expect(store.isHydratingServer == true)
+    }
+
+    @Test("ConversationsStore chunk isolates streamingText until messageComplete commits it")
+    @MainActor
+    func conversationsStreamingIsolationAndCommit() async throws {
+        let host = "store-conv-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let detailJSON = """
+        {
+          "id": "conv_1",
+          "sessionId": "sess_1",
+          "row": {
+            "id": "conv_1",
+            "kind": { "t": "chat" },
+            "provider": "claude",
+            "cwd": "/repo",
+            "label": "Stream test",
+            "createdAt": 100,
+            "activityAt": 100,
+            "messageCount": 2,
+            "run": "streaming",
+            "done": false
+          },
+          "config": {
+            "config": { "provider": "claude", "model": { "mode": "default" }, "reasoning": { "mode": "default" } },
+            "revision": 1,
+            "resolution": {
+              "status": "resolved",
+              "catalogRevision": "rev1",
+              "value": { "provider": "claude", "modelId": "claude-sonnet-5" }
+            }
+          },
+          "queue": [],
+          "subAgents": [],
+          "latestTurn": {}
+        }
+        """
+        let messagesJSON = """
+        {
+          "epoch": 1,
+          "total": 2,
+          "afterSeq": -1,
+          "messages": [
+            { "role": "user", "body": { "t": "text", "text": "Hi" }, "timestamp": 1000 },
+            { "role": "assistant", "body": { "t": "text", "text": "Hello " }, "timestamp": 2000 }
+          ]
+        }
+        """
+
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if request.url!.path.hasSuffix("/messages") {
+                return (response, Data(messagesJSON.utf8))
+            }
+            return (response, Data(detailJSON.utf8))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        let client = BuddiesHTTPClient(baseURL: baseURL, session: session)
+        let store = ConversationsStore()
+        store.attach(httpClient: client, wsClient: nil)
+
+        await store.openConversation(id: "conv_1")
+        #expect(store.details["conv_1"]?.sessionId == "sess_1")
+        #expect(store.messagesByConversation["conv_1"]?.count == 2)
+
+        // Streaming chunks must NEVER mutate messagesByConversation mid-stream
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "world"))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "!"))
+        #expect(store.streamingText["conv_1"] == "world!")
+        #expect(store.messagesByConversation["conv_1"]?.last?.body.plainText == "Hello ")
+
+        // messageComplete commits buffered text and clears streamingText
+        await store.handleServerFrame(.messageComplete(conversationId: "conv_1", reason: .success))
+        #expect(store.streamingText["conv_1"] == nil)
+        #expect(store.messagesByConversation["conv_1"]?.last?.body.plainText == "Hello world!")
+        #expect(store.messagesByConversation["conv_1"]?.last?.completionReason == .success)
+
+        // Patch updates row & detail; leaving streaming clears buffered stream text
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "temp"))
+        await store.handleServerFrame(.patch(id: "conv_1", patch: .run(.idle)))
+        #expect(store.streamingText["conv_1"] == nil)
+        #expect(store.rowById["conv_1"]?.run == .idle)
+
+        await store.handleServerFrame(.patch(id: "conv_1", patch: .label("Renamed")))
+        #expect(store.rowById["conv_1"]?.label == "Renamed")
+
+        await store.handleServerFrame(.patch(id: "conv_1", patch: .session(sessionId: "sess_2")))
+        #expect(store.details["conv_1"]?.sessionId == "sess_2")
+
+        // removed clears all state for the conversation
+        await store.handleServerFrame(.removed(ids: ["conv_1"]))
+        #expect(store.rows.isEmpty)
+        #expect(store.rowById["conv_1"] == nil)
+        #expect(store.details["conv_1"] == nil)
+        #expect(store.messagesByConversation["conv_1"] == nil)
+        #expect(store.streamingText["conv_1"] == nil)
+    }
+
+    // MARK: - ChannelsStore
+
+    @Test("ChannelsStore deduplicates posts oldest-first and reloads on channel_changed")
+    @MainActor
+    func channelsStoreDedupAndBuddyFrame() async throws {
+        let host = "store-ch-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let postsFetchCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let encoder = BuddiesDateCoding.makeEncoder()
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if request.url!.path.hasSuffix("/responding") {
+                return (response, Data("[]".utf8))
+            }
+            let call = postsFetchCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            let page: ChannelPage
+            if call == 1 {
+                // Intentionally out of order and containing duplicate id "p2"
+                page = ChannelPage(
+                    posts: [
+                        Self.makePost(id: "p3", ord: "0003", body: "Third"),
+                        Self.makePost(id: "p2", ord: "0002", body: "Second stale"),
+                        Self.makePost(id: "p1", ord: "0001", body: "First"),
+                        Self.makePost(id: "p2", ord: "0002", body: "Second updated"),
+                    ],
+                    next: nil,
+                    threads: []
+                )
+            } else {
+                page = ChannelPage(
+                    posts: [
+                        Self.makePost(id: "p1", ord: "0001", body: "First"),
+                        Self.makePost(id: "p2", ord: "0002", body: "Second updated"),
+                        Self.makePost(id: "p3", ord: "0003", body: "Third"),
+                        Self.makePost(id: "p4", ord: "0004", body: "Fourth after invalidation"),
+                    ],
+                    next: nil,
+                    threads: []
+                )
+            }
+            return (response, try encoder.encode(page))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        let client = BuddiesHTTPClient(baseURL: baseURL, session: session)
+        let store = ChannelsStore()
+        store.attach(httpClient: client)
+
+        await store.loadChannelPosts(channelId: "ch_1")
+        let initial = store.posts(for: "ch_1")
+        #expect(initial.map(\.id) == ["p1", "p2", "p3"])
+        #expect(initial[1].body == "Second updated")
+
+        // Trigger debounced channel_changed invalidation
+        await store.handleBuddyFrame(.channelChanged(channelId: "ch_1", threads: .all))
+
+        // Wait bounded time for the 150ms debounce + mock HTTP round-trip
+        var refreshed = false
+        for _ in 0..<40 {
+            if store.posts(for: "ch_1").count == 4 {
+                refreshed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(refreshed == true)
+        #expect(store.posts(for: "ch_1").map(\.id) == ["p1", "p2", "p3", "p4"])
+        #expect(postsFetchCount.withLock { $0 } >= 2)
+    }
+
+    // MARK: - PreferencesStore
+
+    @Test("PreferencesStore persists to isolated UserDefaults and resets to defaults")
+    @MainActor
+    func preferencesPersistenceAndReset() throws {
+        let suiteName = "com.buddies.tests.prefs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PreferencesStore(defaults: defaults)
+        #expect(store.kokoroVoiceId == PreferencesStore.defaultKokoroVoiceId)
+        #expect(store.kokoroSpeed == PreferencesStore.defaultKokoroSpeed)
+        #expect(store.autoReadReplies == PreferencesStore.defaultAutoReadReplies)
+        #expect(store.parakeetModelVersion == PreferencesStore.defaultParakeetModelVersion)
+        #expect(store.useOnDeviceSTT == PreferencesStore.defaultUseOnDeviceSTT)
+        #expect(store.colorScheme == PreferencesStore.defaultColorScheme)
+        #expect(store.hapticsEnabled == PreferencesStore.defaultHapticsEnabled)
+
+        store.kokoroVoiceId = "am_adam"
+        store.kokoroSpeed = 1.25
+        store.autoReadReplies = true
+        store.parakeetModelVersion = "v4"
+        store.useOnDeviceSTT = false
+        store.colorScheme = .dark
+        store.hapticsEnabled = false
+
+        // Re-instantiate against the same suite to verify persistence
+        let reloaded = PreferencesStore(defaults: defaults)
+        #expect(reloaded.kokoroVoiceId == "am_adam")
+        #expect(reloaded.kokoroSpeed == 1.25)
+        #expect(reloaded.autoReadReplies == true)
+        #expect(reloaded.parakeetModelVersion == "v4")
+        #expect(reloaded.useOnDeviceSTT == false)
+        #expect(reloaded.colorScheme == .dark)
+        #expect(reloaded.hapticsEnabled == false)
+
+        reloaded.resetToDefaults()
+        #expect(reloaded.kokoroVoiceId == PreferencesStore.defaultKokoroVoiceId)
+        #expect(reloaded.kokoroSpeed == PreferencesStore.defaultKokoroSpeed)
+        #expect(reloaded.autoReadReplies == PreferencesStore.defaultAutoReadReplies)
+        #expect(reloaded.parakeetModelVersion == PreferencesStore.defaultParakeetModelVersion)
+        #expect(reloaded.useOnDeviceSTT == PreferencesStore.defaultUseOnDeviceSTT)
+        #expect(reloaded.colorScheme == PreferencesStore.defaultColorScheme)
+        #expect(reloaded.hapticsEnabled == PreferencesStore.defaultHapticsEnabled)
+    }
+
+    // MARK: - SearchStore
+
+    @Test("SearchStore debounces rapid queries and clear cancels state")
+    @MainActor
+    func searchStoreDebounceAndClear() async throws {
+        let host = "store-search-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let queries = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let q = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+            queries.withLock { $0.append("\(request.url!.path)?q=\(q)") }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if request.url!.path == "/api/search" {
+                let body = """
+                {
+                  "query": "\(q)",
+                  "results": [
+                    {
+                      "conversationId": "c1",
+                      "messageIndex": 0,
+                      "role": "assistant",
+                      "snippet": "matched \(q)",
+                      "workingDirectory": "/repo",
+                      "timestamp": "2026-12-28T10:00:00Z"
+                    }
+                  ]
+                }
+                """
+                return (response, Data(body.utf8))
+            }
+            return (response, Data(#"{"channels":[],"posts":[]}"#.utf8))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        let client = BuddiesHTTPClient(baseURL: baseURL, session: session)
+        let store = SearchStore(debounceDuration: .milliseconds(40))
+        store.attach(httpClient: client)
+
+        store.search(query: "fi", workspaceId: "ws_1")
+        store.search(query: "fin", workspaceId: "ws_1")
+        store.search(query: "final", workspaceId: "ws_1")
+        #expect(store.isSearching == true)
+
+        for _ in 0..<40 {
+            if !store.isSearching { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(store.isSearching == false)
+        #expect(store.errorMessage == nil)
+        #expect(store.conversationHits.count == 1)
+        #expect(store.conversationHits[0].snippet == "matched final")
+        #expect(store.workspaceResults != nil)
+
+        let recorded = queries.withLock { $0 }
+        #expect(recorded.count == 2)
+        #expect(recorded.allSatisfy { $0.hasSuffix("?q=final") })
+
+        store.clear()
+        #expect(store.query.isEmpty)
+        #expect(store.workspaceResults == nil)
+        #expect(store.conversationHits.isEmpty)
+        #expect(store.isSearching == false)
+    }
+}

@@ -1,0 +1,495 @@
+import BuddiesCore
+import BuddiesVoice
+import BuddiesWire
+import PhotosUI
+import SwiftUI
+
+/// Thread detail view showing the root post, chronological replies, thread-filtered
+/// responding strip, Kokoro queue playback, and a pinned `.thread` composer bar.
+public struct ThreadView: View {
+    public let channelId: String
+    public let rootPostId: String
+    public let workspaceId: String
+    public let connection: AppConnectionStore
+    public let voice: VoiceCoordinator
+
+    private static let topAnchorID = "thread-top"
+    private static let bottomAnchorID = "thread-bottom"
+    private static let maxQueuedReplies = 12
+
+    @State private var draftText = ""
+    @State private var attachments: [ComposerAttachment] = []
+    @State private var isSending = false
+    @State private var composerError: String?
+
+    @State private var showAttachmentMenu = false
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+
+    @State private var editingPost: Post?
+    @State private var lightboxItem: ChannelFeedLightboxItem?
+
+    @State private var isNearBottom = true
+    @State private var hasPerformedInitialScroll = false
+    @State private var lastObservedReplyId: String?
+    @State private var lastMarkedReadPostId: String?
+
+    public init(
+        channelId: String,
+        rootPostId: String,
+        workspaceId: String,
+        connection: AppConnectionStore,
+        voice: VoiceCoordinator
+    ) {
+        self.channelId = channelId
+        self.rootPostId = rootPostId
+        self.workspaceId = workspaceId
+        self.connection = connection
+        self.voice = voice
+    }
+
+    private var channelsStore: ChannelsStore {
+        connection.channelsStore
+    }
+
+    private var rootPost: Post? {
+        channelsStore.threadRoot(for: rootPostId)
+            ?? channelsStore.posts(for: channelId).first(where: { $0.id == rootPostId })
+    }
+
+    private var replies: [Post] {
+        channelsStore.threadReplies(for: rootPostId)
+    }
+
+    private var threadRespondingEntries: [Responding] {
+        channelsStore.responding(for: channelId).filter { $0.threadRootId == rootPostId }
+    }
+
+    private var isLoading: Bool {
+        channelsStore.isLoadingThread(rootPostId)
+    }
+
+    private var hasMoreOlderReplies: Bool {
+        channelsStore.hasMoreThreadReplies(for: rootPostId)
+    }
+
+    private var workspaceBuddies: [Buddy] {
+        ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
+    }
+
+    private var channelBadgeTitle: String? {
+        guard let channel = channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) else {
+            return nil
+        }
+        return ChannelFeedHelpers.channelDisplayTitle(for: channel, connection: connection)
+    }
+
+    private var threadPostIds: Set<String> {
+        var ids = Set(replies.map(\.id))
+        ids.insert(rootPostId)
+        return ids
+    }
+
+    private var isSpeakingThisThread: Bool {
+        guard voice.isSpeaking, let sourceId = voice.currentItem?.sourceId else {
+            return false
+        }
+        return threadPostIds.contains(sourceId)
+    }
+
+    private var replyCountLabel: String {
+        let statCount = channelsStore.threadStats(for: channelId)[rootPostId]?.replies ?? 0
+        let count = max(replies.count, statCount)
+        switch count {
+        case 0: return "No replies yet"
+        case 1: return "1 reply"
+        default: return "\(count) replies"
+        }
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.topAnchorID)
+
+                    if let rootPost {
+                        postRow(for: rootPost)
+
+                        replyCountDivider
+
+                        if hasMoreOlderReplies {
+                            loadOlderRepliesButton(proxy: proxy)
+                        }
+
+                        ForEach(replies) { reply in
+                            postRow(for: reply)
+
+                            Divider()
+                                .overlay(BuddiesTheme.hairline)
+                                .padding(.leading, 60)
+                        }
+                    } else if isLoading {
+                        loadingSkeleton
+                    } else if let error = channelsStore.lastError {
+                        InlineErrorCard(message: error) {
+                            Task { await refreshThread() }
+                        }
+                        .padding(BuddiesTheme.Spacing.lg)
+                    } else {
+                        EmptyStateView(
+                            icon: "bubble.left.and.text.bubble.right",
+                            title: "Thread unavailable",
+                            message: "Pull to refresh or return to the channel."
+                        )
+                        .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
+                    }
+
+                    Color.clear
+                        .frame(height: 12)
+                        .id(Self.bottomAnchorID)
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(BuddiesTheme.canvas)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
+                return distanceFromBottom < 120
+            } action: { _, nearBottom in
+                isNearBottom = nearBottom
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                bottomChrome
+            }
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Button {
+                        Haptics.impact(.light)
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(Self.topAnchorID, anchor: .top)
+                        }
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text("Thread")
+                                .font(BuddiesTheme.headlineFont)
+                                .foregroundStyle(BuddiesTheme.textPrimary)
+
+                            if let channelBadgeTitle {
+                                Text(channelBadgeTitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(BuddiesTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Scrolls to top of thread")
+                }
+
+                ToolbarItem(placement: ChannelFeedHelpers.trailingToolbarPlacement) {
+                    Button {
+                        toggleSpeakThread()
+                    } label: {
+                        Image(systemName: isSpeakingThisThread ? "stop.circle.fill" : "speaker.wave.2")
+                            .foregroundStyle(isSpeakingThisThread ? BuddiesTheme.accent : BuddiesTheme.textPrimary)
+                    }
+                    .disabled(rootPost == nil && replies.isEmpty && !isSpeakingThisThread)
+                    .accessibilityLabel(isSpeakingThisThread ? "Stop reading thread" : "Read thread aloud")
+                }
+            }
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .task(id: rootPostId) {
+                await loadInitial(proxy: proxy)
+            }
+            .onChange(of: replies.last?.id) { oldId, newId in
+                handleLatestReplyChange(oldId: oldId, newId: newId, proxy: proxy)
+            }
+            .refreshable {
+                await refreshThread()
+            }
+            .sheet(item: $editingPost) { post in
+                ChannelFeedEditPostSheet(post: post) { updatedBody in
+                    try await channelsStore.editPost(
+                        postId: post.id,
+                        channelId: post.channelId,
+                        body: updatedBody,
+                        baseRevision: post.editRevision ?? 1
+                    )
+                }
+            }
+            .sheet(item: $lightboxItem) { item in
+                ChannelFeedImageLightboxSheet(item: item)
+            }
+            .modifier(
+                ChannelFeedAttachmentModifier(
+                    showAttachmentMenu: $showAttachmentMenu,
+                    showPhotoPicker: $showPhotoPicker,
+                    showFileImporter: $showFileImporter,
+                    selectedPhotoItems: $selectedPhotoItems,
+                    attachments: $attachments,
+                    onError: { message in composerError = message }
+                )
+            )
+        }
+    }
+
+    // MARK: - Subviews
+
+    private func postRow(for post: Post) -> some View {
+        let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
+        let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
+        let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
+
+        return PostRowView(
+            post: post,
+            authorName: authorName,
+            authorBuddy: authorBuddy,
+            isOwner: post.author.isOwner,
+            threadStat: nil,
+            isInThread: true,
+            resolveMediaURL: { connection.mediaURL(for: $0) },
+            isSpeaking: isSpeaking,
+            onReply: nil,
+            onOpenThread: nil,
+            onReact: { emoji, currentlyActive in
+                Task {
+                    await channelsStore.toggleReaction(
+                        postId: post.id,
+                        channelId: post.channelId,
+                        emoji: emoji,
+                        currentlyActive: currentlyActive
+                    )
+                }
+            },
+            onSpeak: {
+                ChannelFeedHelpers.toggleSpeak(
+                    post: post,
+                    authorName: authorName,
+                    voice: voice
+                )
+            },
+            onRetry: {
+                Task {
+                    await channelsStore.retryReply(postId: post.id, channelId: post.channelId)
+                }
+            },
+            onEdit: post.author.isOwner ? { editingPost = post } : nil,
+            onOpenImage: { url, alt in
+                lightboxItem = ChannelFeedLightboxItem(url: url, alt: alt)
+            }
+        )
+        .id(post.id)
+    }
+
+    private var replyCountDivider: some View {
+        HStack(spacing: BuddiesTheme.Spacing.md) {
+            Text(replyCountLabel)
+                .font(BuddiesTheme.captionFont)
+                .foregroundStyle(BuddiesTheme.textSecondary)
+
+            Rectangle()
+                .fill(BuddiesTheme.hairline)
+                .frame(height: 1)
+        }
+        .padding(.horizontal, BuddiesTheme.Spacing.lg)
+        .padding(.vertical, BuddiesTheme.Spacing.sm)
+    }
+
+    private func loadOlderRepliesButton(proxy: ScrollViewProxy) -> some View {
+        HStack {
+            Spacer()
+            Button {
+                let anchorId = replies.first?.id
+                Task {
+                    await channelsStore.loadOlderThreadReplies(rootPostId: rootPostId)
+                    if let anchorId {
+                        proxy.scrollTo(anchorId, anchor: .top)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.caption.weight(.semibold))
+                    }
+                    Text(isLoading ? "Loading…" : "Load older replies")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(BuddiesTheme.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(BuddiesTheme.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoading)
+            Spacer()
+        }
+        .padding(.vertical, BuddiesTheme.Spacing.sm)
+    }
+
+    private var loadingSkeleton: some View {
+        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
+            ForEach(0..<4, id: \.self) { idx in
+                SkeletonRowView(showsAvatar: true, lineCount: idx == 0 ? 3 : 2)
+                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
+            }
+        }
+        .padding(.vertical, BuddiesTheme.Spacing.md)
+    }
+
+    private var bottomChrome: some View {
+        VStack(spacing: 0) {
+            if let composerError {
+                InlineErrorCard(message: composerError, retryTitle: "Dismiss") {
+                    self.composerError = nil
+                }
+                .padding(.horizontal, BuddiesTheme.Spacing.md)
+                .padding(.vertical, BuddiesTheme.Spacing.xs)
+                .background(BuddiesTheme.canvas)
+            }
+
+            if !threadRespondingEntries.isEmpty {
+                ChannelFeedRespondingStrip(
+                    entries: threadRespondingEntries,
+                    connection: connection
+                )
+            }
+
+            NativeComposerBar(
+                text: $draftText,
+                mode: .thread,
+                buddies: workspaceBuddies,
+                voice: voice,
+                attachments: $attachments,
+                isSending: isSending,
+                onSend: sendReply,
+                onPickAttachment: { showAttachmentMenu = true }
+            )
+        }
+    }
+
+    // MARK: - Actions & Lifecycle
+
+    private func loadInitial(proxy: ScrollViewProxy) async {
+        hasPerformedInitialScroll = false
+        lastObservedReplyId = nil
+        lastMarkedReadPostId = nil
+        isNearBottom = true
+        composerError = nil
+
+        async let threadTask: Void = channelsStore.loadThread(rootPostId: rootPostId, refresh: true)
+        async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
+        _ = await (threadTask, respondingTask)
+
+        guard !Task.isCancelled else { return }
+
+        if !replies.isEmpty {
+            lastObservedReplyId = replies.last?.id
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        }
+        hasPerformedInitialScroll = true
+        await markLatestReadIfNeeded()
+    }
+
+    private func refreshThread() async {
+        async let threadTask: Void = channelsStore.loadThread(rootPostId: rootPostId, refresh: true)
+        async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
+        _ = await (threadTask, respondingTask)
+        await markLatestReadIfNeeded()
+    }
+
+    private func handleLatestReplyChange(oldId: String?, newId: String?, proxy: ScrollViewProxy) {
+        guard let newId, newId != oldId else { return }
+
+        if !hasPerformedInitialScroll {
+            hasPerformedInitialScroll = true
+            lastObservedReplyId = newId
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            Task { await markLatestReadIfNeeded() }
+            return
+        }
+
+        let previous = lastObservedReplyId
+        lastObservedReplyId = newId
+        guard newId != previous else { return }
+
+        let newestIsOwner = replies.last?.author.isOwner ?? false
+        if isNearBottom || newestIsOwner {
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+        }
+        Task { await markLatestReadIfNeeded() }
+    }
+
+    private func markLatestReadIfNeeded() async {
+        let targetId = replies.last?.id ?? rootPost?.id
+        guard let targetId, targetId != lastMarkedReadPostId else { return }
+        lastMarkedReadPostId = targetId
+        await channelsStore.markThreadRead(rootId: rootPostId, postId: targetId)
+    }
+
+    private func sendReply() {
+        let body = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let staged = attachments
+        guard (!body.isEmpty || !staged.isEmpty), !isSending else { return }
+
+        isSending = true
+        composerError = nil
+
+        let uploads = staged.map {
+            MediaAttachmentUpload(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
+        }
+
+        Task {
+            do {
+                let created = try await channelsStore.sendPost(
+                    channelId: channelId,
+                    body: body,
+                    replyToId: rootPostId,
+                    kind: .inform,
+                    attachments: uploads
+                )
+                draftText = ""
+                attachments = []
+                lastMarkedReadPostId = created.id
+                await channelsStore.markThreadRead(rootId: rootPostId, postId: created.id)
+            } catch {
+                composerError = error.localizedDescription
+            }
+            isSending = false
+        }
+    }
+
+    private func toggleSpeakThread() {
+        if isSpeakingThisThread {
+            voice.stopSpeaking()
+            return
+        }
+
+        let speakableReplies = replies
+            .filter { !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .suffix(Self.maxQueuedReplies)
+
+        voice.stopSpeaking()
+
+        if !speakableReplies.isEmpty {
+            for reply in speakableReplies {
+                let authorName = ChannelFeedHelpers.authorName(for: reply.author, connection: connection)
+                voice.enqueue(text: reply.body, sourceId: reply.id, authorName: authorName)
+            }
+        } else if let rootPost,
+                  !rootPost.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let authorName = ChannelFeedHelpers.authorName(for: rootPost.author, connection: connection)
+            voice.enqueue(text: rootPost.body, sourceId: rootPost.id, authorName: authorName)
+        }
+    }
+}

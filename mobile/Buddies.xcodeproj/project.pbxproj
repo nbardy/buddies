@@ -1,0 +1,422 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		8B239E375449E70DA3875E90 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8F1FB0873EB3863C2FC7A343 /* Assets.xcassets */; };
+		9A27245613E938BD5E86EF7E /* BuddiesApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 426B65B188D1F560E6D11C9D /* BuddiesApp.swift */; };
+		AC4AE3B74492B71A436A656B /* BuddiesUI in Frameworks */ = {isa = PBXBuildFile; productRef = 2E5D8C91F3D611A92C34264C /* BuddiesUI */; };
+		C8EFD40D897181BB40808808 /* BuddiesCore in Frameworks */ = {isa = PBXBuildFile; productRef = E91E5BB207FCBB3279ED5CFD /* BuddiesCore */; };
+		D61ED557209A43F80D2C8514 /* BuddiesWire in Frameworks */ = {isa = PBXBuildFile; productRef = 1E6639C4D58B81E7BE688D73 /* BuddiesWire */; };
+		E0AE4A3466BA96B3CCFBFB5D /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E8D000E77A93978B027829A3 /* PrivacyInfo.xcprivacy */; };
+		F8977850452B55572A34F7D9 /* BuddiesVoice in Frameworks */ = {isa = PBXBuildFile; productRef = 0B61109ED4F0E03D836353CA /* BuddiesVoice */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		4066A0C10034CFCE6D407001 /* Buddies.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Buddies.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		426B65B188D1F560E6D11C9D /* BuddiesApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuddiesApp.swift; sourceTree = "<group>"; };
+		48A97DACEE4FC6FF64213D6B /* Buddies.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Buddies.entitlements; sourceTree = "<group>"; };
+		64345BCAFA92EC4B6C21CB1A /* TestFlightOwner.local */ = {isa = PBXFileReference; path = TestFlightOwner.local; sourceTree = "<group>"; };
+		64B6E2FA7FF28D99909CC6F8 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
+		7985A45BA762D35421C3395A /* Signing.xcconfig.example */ = {isa = PBXFileReference; path = Signing.xcconfig.example; sourceTree = "<group>"; };
+		8F1FB0873EB3863C2FC7A343 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		94D68994004BA2ABABC4BF92 /* TestFlightKey.local */ = {isa = PBXFileReference; path = TestFlightKey.local; sourceTree = "<group>"; };
+		BA1499A2184C4468CC7F56CF /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		E7B05B4EDA35A403602419A4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		E8D000E77A93978B027829A3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		F3064988CD438A20F2470EE3 /* mobile */ = {isa = PBXFileReference; lastKnownFileType = folder; name = mobile; path = .; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		1F202F560EE749F5BD78B067 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D61ED557209A43F80D2C8514 /* BuddiesWire in Frameworks */,
+				C8EFD40D897181BB40808808 /* BuddiesCore in Frameworks */,
+				F8977850452B55572A34F7D9 /* BuddiesVoice in Frameworks */,
+				AC4AE3B74492B71A436A656B /* BuddiesUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		19A7B756057C9798980F246D /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				64B6E2FA7FF28D99909CC6F8 /* Config.xcconfig */,
+				BA1499A2184C4468CC7F56CF /* Signing.xcconfig */,
+				7985A45BA762D35421C3395A /* Signing.xcconfig.example */,
+				94D68994004BA2ABABC4BF92 /* TestFlightKey.local */,
+				64345BCAFA92EC4B6C21CB1A /* TestFlightOwner.local */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		96ED917FED8ADE0E99E66F79 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				4066A0C10034CFCE6D407001 /* Buddies.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A4D35683B0BCB4B469A7FACA = {
+			isa = PBXGroup;
+			children = (
+				ED255DD746962120FDF2C4D4 /* App */,
+				19A7B756057C9798980F246D /* Config */,
+				B800CC6F68761351E79FCFEA /* Packages */,
+				96ED917FED8ADE0E99E66F79 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B800CC6F68761351E79FCFEA /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				F3064988CD438A20F2470EE3 /* mobile */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		ED255DD746962120FDF2C4D4 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				8F1FB0873EB3863C2FC7A343 /* Assets.xcassets */,
+				48A97DACEE4FC6FF64213D6B /* Buddies.entitlements */,
+				426B65B188D1F560E6D11C9D /* BuddiesApp.swift */,
+				E7B05B4EDA35A403602419A4 /* Info.plist */,
+				E8D000E77A93978B027829A3 /* PrivacyInfo.xcprivacy */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		5DDADEB04804FAC246795B39 /* Buddies */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B4FA18F35B28C8C7B2C4D7DC /* Build configuration list for PBXNativeTarget "Buddies" */;
+			buildPhases = (
+				5D1BDB14525486777EA97B7C /* Sources */,
+				555CE4509940EEB1C862A1F8 /* Resources */,
+				1F202F560EE749F5BD78B067 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Buddies;
+			packageProductDependencies = (
+				1E6639C4D58B81E7BE688D73 /* BuddiesWire */,
+				E91E5BB207FCBB3279ED5CFD /* BuddiesCore */,
+				0B61109ED4F0E03D836353CA /* BuddiesVoice */,
+				2E5D8C91F3D611A92C34264C /* BuddiesUI */,
+			);
+			productName = Buddies;
+			productReference = 4066A0C10034CFCE6D407001 /* Buddies.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		7EEA48393846E983423C1AE8 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					5DDADEB04804FAC246795B39 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = DE1B8C81DF4704D4F63CE13A /* Build configuration list for PBXProject "Buddies" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = A4D35683B0BCB4B469A7FACA;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				79964AAB6974711646513CD5 /* XCLocalSwiftPackageReference "." */,
+			);
+			preferredProjectObjectVersion = 77;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5DDADEB04804FAC246795B39 /* Buddies */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		555CE4509940EEB1C862A1F8 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8B239E375449E70DA3875E90 /* Assets.xcassets in Resources */,
+				E0AE4A3466BA96B3CCFBFB5D /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		5D1BDB14525486777EA97B7C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A27245613E938BD5E86EF7E /* BuddiesApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		40F46DB3BCDE2790430C9427 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 64B6E2FA7FF28D99909CC6F8 /* Config.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		46CD4405AC35594A12F6B3DB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/Buddies.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bardy.buddies;
+				PRODUCT_NAME = Buddies;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		5008F1372324369641B712B7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/Buddies.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bardy.buddies;
+				PRODUCT_NAME = Buddies;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E05945555ECA764A080EC0BB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 64B6E2FA7FF28D99909CC6F8 /* Config.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B4FA18F35B28C8C7B2C4D7DC /* Build configuration list for PBXNativeTarget "Buddies" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5008F1372324369641B712B7 /* Debug */,
+				46CD4405AC35594A12F6B3DB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DE1B8C81DF4704D4F63CE13A /* Build configuration list for PBXProject "Buddies" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E05945555ECA764A080EC0BB /* Debug */,
+				40F46DB3BCDE2790430C9427 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		79964AAB6974711646513CD5 /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		0B61109ED4F0E03D836353CA /* BuddiesVoice */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = BuddiesVoice;
+		};
+		1E6639C4D58B81E7BE688D73 /* BuddiesWire */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = BuddiesWire;
+		};
+		2E5D8C91F3D611A92C34264C /* BuddiesUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = BuddiesUI;
+		};
+		E91E5BB207FCBB3279ED5CFD /* BuddiesCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = BuddiesCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 7EEA48393846E983423C1AE8 /* Project object */;
+}

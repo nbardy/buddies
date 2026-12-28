@@ -1,0 +1,491 @@
+@preconcurrency import AVFoundation
+import Foundation
+import Observation
+
+/// Coordinates on-device Kokoro-82M TTS playback and Parakeet CoreML dictation
+/// with smart audio arbitration between playback and microphone capture.
+@MainActor
+@Observable
+public final class VoiceCoordinator {
+    // MARK: - Observable State
+
+    public var ttsStatus: VoiceEngineStatus = .unloaded
+    public var sttStatus: VoiceEngineStatus = .unloaded
+    public var selectedVoiceId: String = "af_heart"
+    public var playbackSpeed: Float = 1.0
+    public var parakeetVersion: ParakeetModelChoice = .v3
+
+    public private(set) var queue: [SpeechQueueItem] = []
+    public private(set) var currentItem: SpeechQueueItem?
+    public private(set) var isSpeaking: Bool = false
+    public private(set) var isPaused: Bool = false
+
+    public private(set) var dictationState: DictationState = .idle
+    public private(set) var confirmedTranscript: String = ""
+    public private(set) var volatileTranscript: String = ""
+    public private(set) var audioLevel: Float = 0
+
+    public var fullTranscript: String {
+        Self.joinTranscriptParts(confirmedTranscript, volatileTranscript)
+    }
+
+    // MARK: - Dependencies
+
+    private let tts: any TTSSynthesizing
+    private let stt: any STTTranscribing
+    private let audio: any AudioPlaybackControlling & AudioCaptureControlling
+
+    // MARK: - Internal Coordination State
+
+    private var playbackTask: Task<Void, Never>?
+    private var playbackGeneration: UInt64 = 0
+    private var transcriptTask: Task<Void, Never>?
+    private var audioFeedTask: Task<Void, Never>?
+    private var audioBufferContinuation: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var dictationGeneration: UInt64 = 0
+    private var activeVoiceOverride: String?
+    private var preparedParakeetVersion: ParakeetModelChoice?
+
+    public init(
+        tts: any TTSSynthesizing = FluidKokoroTTSEngine(),
+        stt: any STTTranscribing = FluidParakeetSTTEngine(),
+        audio: any AudioPlaybackControlling & AudioCaptureControlling = AudioSessionController()
+    ) {
+        self.tts = tts
+        self.stt = stt
+        self.audio = audio
+    }
+
+    // MARK: - Model Lifecycle
+
+    public func prepareKokoro() async {
+        if ttsStatus.isReady { return }
+        if case .downloading = ttsStatus { return }
+        if case .loading = ttsStatus { return }
+
+        ttsStatus = .loading
+        do {
+            try await tts.prepare(defaultVoice: selectedVoiceId)
+            ttsStatus = await tts.status()
+        } catch {
+            ttsStatus = .error(error.localizedDescription)
+        }
+    }
+
+    public func unloadKokoro() async {
+        stopSpeaking()
+        await tts.unload()
+        ttsStatus = await tts.status()
+    }
+
+    public func prepareParakeet() async {
+        let version = parakeetVersion
+        if sttStatus.isReady, preparedParakeetVersion == version {
+            return
+        }
+
+        sttStatus = .downloading(progress: 0)
+        do {
+            try await stt.prepare(version: version) { [weak self] progress in
+                let clamped = min(max(progress, 0), 1)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .downloading = self.sttStatus {
+                        self.sttStatus = .downloading(progress: clamped)
+                    }
+                }
+            }
+            let updatedStatus = await stt.status()
+            sttStatus = updatedStatus
+            preparedParakeetVersion = updatedStatus.isReady ? version : nil
+        } catch {
+            preparedParakeetVersion = nil
+            sttStatus = .error(error.localizedDescription)
+        }
+    }
+
+    public func unloadParakeet() async {
+        await cancelDictation()
+        await stt.unload()
+        preparedParakeetVersion = nil
+        sttStatus = await stt.status()
+    }
+
+    // MARK: - TTS Playback
+
+    public func speak(text: String, sourceId: String? = nil, authorName: String? = nil) {
+        speakInternal(
+            text: text,
+            sourceId: sourceId,
+            authorName: authorName,
+            voiceOverride: nil
+        )
+    }
+
+    public func enqueue(text: String, sourceId: String? = nil, authorName: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized = MarkdownSpeechSanitizer.sanitize(trimmed)
+        guard !sanitized.isEmpty else { return }
+
+        let item = SpeechQueueItem(
+            sourceId: sourceId,
+            authorName: authorName,
+            text: trimmed,
+            sanitizedText: sanitized
+        )
+        queue.append(item)
+        startDrainingIfNeeded()
+    }
+
+    public func previewVoice(_ voiceId: String) {
+        speakInternal(
+            text: "Hi, this is your selected Buddies voice.",
+            sourceId: "voice-preview-\(voiceId)",
+            authorName: "Voice Preview",
+            voiceOverride: voiceId
+        )
+    }
+
+    public func togglePause() {
+        guard isSpeaking else { return }
+        if isPaused {
+            isPaused = false
+            Task { await audio.resumePlayback() }
+        } else {
+            isPaused = true
+            Task { await audio.pausePlayback() }
+        }
+    }
+
+    public func skipCurrent() {
+        guard isSpeaking || !queue.isEmpty else { return }
+
+        playbackGeneration &+= 1
+        playbackTask?.cancel()
+        playbackTask = nil
+        currentItem = nil
+        isPaused = false
+
+        let hasMore = !queue.isEmpty
+        if !hasMore {
+            isSpeaking = false
+        }
+
+        let generation = playbackGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.audio.stopPlayback()
+            guard self.playbackGeneration == generation else { return }
+            if hasMore {
+                self.startDrainingIfNeeded()
+            }
+        }
+    }
+
+    public func stopSpeaking() {
+        playbackGeneration &+= 1
+        playbackTask?.cancel()
+        playbackTask = nil
+        activeVoiceOverride = nil
+        queue.removeAll()
+        currentItem = nil
+        isSpeaking = false
+        isPaused = false
+
+        Task { await audio.stopPlayback() }
+    }
+
+    // MARK: - STT Dictation
+
+    public func startDictation() async {
+        switch dictationState {
+        case .idle, .error:
+            break
+        case .preparing, .listening, .finalizing:
+            return
+        }
+
+        // Arbitrate audio: pause active Kokoro playback before opening the microphone.
+        if isSpeaking, !isPaused {
+            isPaused = true
+            await audio.pausePlayback()
+        }
+
+        confirmedTranscript = ""
+        volatileTranscript = ""
+        audioLevel = 0
+        dictationState = .preparing
+
+        dictationGeneration &+= 1
+        let generation = dictationGeneration
+
+        let permitted = await audio.requestMicrophonePermission()
+        guard dictationGeneration == generation else { return }
+        guard permitted else {
+            dictationState = .error("Microphone permission was denied.")
+            return
+        }
+
+        if !sttStatus.isReady || preparedParakeetVersion != parakeetVersion {
+            await prepareParakeet()
+            guard dictationGeneration == generation else { return }
+            guard sttStatus.isReady else {
+                if case .error(let message) = sttStatus {
+                    dictationState = .error(message)
+                } else {
+                    dictationState = .error("Parakeet model failed to prepare.")
+                }
+                return
+            }
+        }
+
+        do {
+            let updates = try await stt.startSession()
+            guard dictationGeneration == generation else {
+                await stt.cancelSession()
+                return
+            }
+
+            transcriptTask?.cancel()
+            transcriptTask = Task { @MainActor [weak self] in
+                for await update in updates {
+                    guard let self, self.dictationGeneration == generation else { break }
+                    self.applyTranscriptionUpdate(update)
+                }
+            }
+
+            // Use a bounded FIFO stream so PCM buffers reach Parakeet in strict chronological order
+            // instead of racing across unordered unstructured Tasks.
+            let (audioStream, audioContinuation) = AsyncStream<AVAudioPCMBuffer>.makeStream(
+                bufferingPolicy: .bufferingNewest(64)
+            )
+            audioBufferContinuation?.finish()
+            audioFeedTask?.cancel()
+            audioBufferContinuation = audioContinuation
+
+            let sttEngine = self.stt
+            audioFeedTask = Task {
+                for await buffer in audioStream {
+                    guard !Task.isCancelled else { break }
+                    await sttEngine.feedAudio(buffer)
+                }
+            }
+
+            try await audio.startCapture { [weak self] buffer, level in
+                let clamped = min(max(level, 0), 1)
+                audioContinuation.yield(buffer)
+                Task { @MainActor [weak self] in
+                    guard let self, self.dictationGeneration == generation else { return }
+                    self.audioLevel = clamped
+                }
+            }
+
+            guard dictationGeneration == generation else {
+                await audio.stopCapture()
+                audioBufferContinuation?.finish()
+                audioBufferContinuation = nil
+                audioFeedTask?.cancel()
+                audioFeedTask = nil
+                await stt.cancelSession()
+                transcriptTask?.cancel()
+                transcriptTask = nil
+                return
+            }
+
+            dictationState = .listening
+        } catch {
+            transcriptTask?.cancel()
+            transcriptTask = nil
+            audioBufferContinuation?.finish()
+            audioBufferContinuation = nil
+            audioFeedTask?.cancel()
+            audioFeedTask = nil
+            await audio.stopCapture()
+            await stt.cancelSession()
+            audioLevel = 0
+            if dictationGeneration == generation {
+                dictationState = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    public func stopDictation() async -> String {
+        switch dictationState {
+        case .listening, .preparing:
+            break
+        case .idle, .finalizing, .error:
+            return fullTranscript
+        }
+
+        let generation = dictationGeneration
+        dictationState = .finalizing
+        await audio.stopCapture()
+        audioBufferContinuation?.finish()
+        audioBufferContinuation = nil
+        await audioFeedTask?.value
+        audioFeedTask = nil
+
+        let finalResult: String
+        do {
+            let raw = try await stt.finishSession()
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            finalResult = trimmed.isEmpty ? fullTranscript : trimmed
+        } catch {
+            finalResult = fullTranscript
+        }
+
+        transcriptTask?.cancel()
+        transcriptTask = nil
+        audioLevel = 0
+
+        if dictationGeneration == generation {
+            confirmedTranscript = finalResult
+            volatileTranscript = ""
+            dictationState = .idle
+        }
+
+        return finalResult
+    }
+
+    public func cancelDictation() async {
+        dictationGeneration &+= 1
+        transcriptTask?.cancel()
+        transcriptTask = nil
+        audioBufferContinuation?.finish()
+        audioBufferContinuation = nil
+        audioFeedTask?.cancel()
+        audioFeedTask = nil
+        await audio.stopCapture()
+        await stt.cancelSession()
+        confirmedTranscript = ""
+        volatileTranscript = ""
+        audioLevel = 0
+        dictationState = .idle
+    }
+
+    // MARK: - Private Helpers
+
+    private func speakInternal(
+        text: String,
+        sourceId: String?,
+        authorName: String?,
+        voiceOverride: String?
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized = MarkdownSpeechSanitizer.sanitize(trimmed)
+        guard !sanitized.isEmpty else { return }
+
+        playbackGeneration &+= 1
+        playbackTask?.cancel()
+        playbackTask = nil
+        queue.removeAll()
+        currentItem = nil
+        isPaused = false
+        activeVoiceOverride = voiceOverride
+
+        let item = SpeechQueueItem(
+            sourceId: sourceId,
+            authorName: authorName,
+            text: trimmed,
+            sanitizedText: sanitized
+        )
+        queue.append(item)
+
+        let generation = playbackGeneration
+        isSpeaking = true
+        playbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.audio.stopPlayback()
+            guard self.playbackGeneration == generation else { return }
+            await self.drainQueue(generation: generation)
+        }
+    }
+
+    private func startDrainingIfNeeded() {
+        guard playbackTask == nil, !queue.isEmpty else { return }
+        let generation = playbackGeneration
+        isSpeaking = true
+        playbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.drainQueue(generation: generation)
+        }
+    }
+
+    private func drainQueue(generation: UInt64) async {
+        while playbackGeneration == generation, !queue.isEmpty {
+            let item = queue.removeFirst()
+            currentItem = item
+            isSpeaking = true
+
+            if !ttsStatus.isReady {
+                await prepareKokoro()
+                guard playbackGeneration == generation else { return }
+                guard ttsStatus.isReady else {
+                    break
+                }
+            }
+
+            let voice = activeVoiceOverride ?? selectedVoiceId
+            let speed = min(max(playbackSpeed, 0.5), 2.0)
+
+            do {
+                try await audio.preparePlayback()
+                guard !Task.isCancelled, playbackGeneration == generation else { return }
+
+                let stream = tts.synthesizeStream(
+                    text: item.sanitizedText,
+                    voice: voice,
+                    speed: speed
+                )
+                for try await chunk in stream {
+                    guard !Task.isCancelled, playbackGeneration == generation else { return }
+                    try await audio.scheduleChunk(chunk)
+                }
+                guard !Task.isCancelled, playbackGeneration == generation else { return }
+                await audio.waitUntilDrained()
+            } catch {
+                if Task.isCancelled || playbackGeneration != generation {
+                    return
+                }
+                ttsStatus = .error(error.localizedDescription)
+            }
+
+            activeVoiceOverride = nil
+            currentItem = nil
+        }
+
+        if playbackGeneration == generation {
+            playbackTask = nil
+            activeVoiceOverride = nil
+            currentItem = nil
+            isSpeaking = false
+            isPaused = false
+        }
+    }
+
+    private func applyTranscriptionUpdate(_ update: TranscriptionUpdate) {
+        if !update.confirmedTranscript.isEmpty || !update.volatileTranscript.isEmpty {
+            confirmedTranscript = update.confirmedTranscript
+            volatileTranscript = update.volatileTranscript
+            return
+        }
+
+        let piece = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !piece.isEmpty else { return }
+
+        if update.isConfirmed {
+            confirmedTranscript = Self.joinTranscriptParts(confirmedTranscript, piece)
+            volatileTranscript = ""
+        } else {
+            volatileTranscript = piece
+        }
+    }
+
+    private static func joinTranscriptParts(_ lhs: String, _ rhs: String) -> String {
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        return "\(a) \(b)"
+    }
+}

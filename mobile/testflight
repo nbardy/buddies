@@ -1,0 +1,461 @@
+#!/usr/bin/env -S uv run --no-project --offline --script
+"""Buddies internal TestFlight releases. Modeled on AIRAW's proven release gate.
+
+Actions:
+  rehearse <build>   Build and verify an unsigned Release iOS archive
+  archive  <build>   Build and verify a signed Release iOS archive
+  verify   <path>    Verify an existing .xcarchive bundle
+  ship     <build>   Build, sign, upload (internal-only TestFlight), and assign to owner group
+  status   <build>   Check App Store Connect build/upload status
+  assign   <build>   Assign a processed build to the owner-only internal group
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+BUNDLE = "com.bardy.buddies"
+GROUP = "Buddies · Owner"
+VERSION = "0.1"
+ASC_PROFILE = os.environ.get("BUDDIES_ASC_PROFILE", "AIRAW")
+SCHEDULER = Path.home() / ".local/bin/agent-build"
+APPLE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+OPTIONS = dict(
+    method="app-store-connect",
+    destination="upload",
+    signingStyle="automatic",
+    testFlightInternalTestingOnly=True,
+    uploadSymbols=True,
+    manageAppVersionAndBuildNumber=False,
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def asc(*args):
+    return subprocess.check_output(
+        ["asc", "--profile", ASC_PROFILE, "--strict-auth", *args],
+        cwd=ROOT,
+        text=True,
+    )
+
+
+def get(path, *filters, many=True):
+    args = ["api", "GET", "/v1/" + path]
+    if many:
+        args.append("--paginate")
+    for item in filters:
+        key, value = item.split("=", 1)
+        args.extend(["--query", f"filter[{key}]={value}"])
+    result = json.loads(asc(*args))
+    require(not (result.get("links") or {}).get("next"), "Incomplete Apple response")
+    data = result["data"]
+    require(isinstance(data, list if many else dict), "Unexpected Apple response")
+    return data
+
+
+def resolve_app_id():
+    apps = get("apps", f"bundleId={BUNDLE}")
+    require(
+        len(apps) == 1,
+        f"No App Store Connect app record found for bundle ID {BUNDLE}.\n"
+        f"Create it once in App Store Connect (Apps -> + -> New App -> iOS, Name: Buddies, "
+        f"Bundle ID: {BUNDLE}, SKU: BUDDIES-IOS-001), or run:\n"
+        f"  asc web auth login && asc web apps create --name Buddies --bundle-id {BUNDLE} --sku BUDDIES-IOS-001",
+    )
+    return apps[0]["id"]
+
+
+def owner_group(app_id):
+    local = ROOT / "Config/TestFlightOwner.local"
+    email = os.environ.get("BUDDIES_OWNER_EMAIL")
+    if email is None and local.is_file():
+        email = local.read_text()
+    email = (email or "").strip().casefold()
+    require(
+        email and "@" in email,
+        "Set BUDDIES_OWNER_EMAIL or write Config/TestFlightOwner.local.",
+    )
+    groups = get("betaGroups", f"app={app_id}", "isInternalGroup=true")
+    for group in groups:
+        require(
+            group["attributes"].get("hasAccessToAllBuilds") is False,
+            f"Internal group '{group['attributes'].get('name')}' has automatic distribution enabled. "
+            "Disable automatic distribution in App Store Connect before shipping.",
+        )
+    matches = [g for g in groups if g["attributes"]["name"] == GROUP]
+    if not matches:
+        # Create owner-only internal group with automatic distribution OFF.
+        created = json.loads(
+            asc(
+                "testflight",
+                "groups",
+                "create",
+                "--app",
+                app_id,
+                "--name",
+                GROUP,
+                "--internal",
+            )
+        )
+        gid = created["data"]["id"]
+        print(f"Created internal TestFlight group '{GROUP}' ({gid}); add {email} as sole tester.")
+        return gid
+    require(len(matches) == 1, f"Expected exactly one internal '{GROUP}' group")
+    gid = matches[0]["id"]
+    testers = get(f"betaGroups/{gid}/betaTesters")
+    emails = {(t["attributes"].get("email") or "").casefold() for t in testers}
+    require(
+        emails <= {email},
+        f"Internal group '{GROUP}' contains unexpected tester(s) beyond the configured owner.",
+    )
+    print(GROUP, "·", len(testers), "tester(s) verified")
+    return gid
+
+
+def builds(app_id, number):
+    return get(
+        "builds",
+        f"app={app_id}",
+        "preReleaseVersion.platform=IOS",
+        f"preReleaseVersion.version={VERSION}",
+        f"version={number}",
+    )
+
+
+def uploads(app_id, number):
+    return get(
+        f"apps/{app_id}/buildUploads",
+        "platform=IOS",
+        f"cfBundleShortVersionString={VERSION}",
+        f"cfBundleVersion={number}",
+    )
+
+
+def unused(app_id, number):
+    owner_group(app_id)
+    require(
+        not builds(app_id, number) and not uploads(app_id, number),
+        "Apple already has this build or upload. Use status, never retry blindly.",
+    )
+
+
+def upload_state(row):
+    state = row["attributes"]["state"]
+    if isinstance(state, dict):
+        require(
+            not state.get("errors"),
+            "Apple reported upload errors. Inspect the upload before continuing.",
+        )
+        state = state.get("state")
+    require(
+        isinstance(state, str)
+        and state in {"AWAITING_UPLOAD", "PROCESSING", "COMPLETE", "FAILED", "CANCELED"},
+        f"Unrecognized Apple upload state: {state}",
+    )
+    return state
+
+
+def check_remote(number, assign):
+    app_id = resolve_app_id()
+    gid = owner_group(app_id)
+    rows = builds(app_id, number)
+    if not rows:
+        states = [upload_state(u) for u in uploads(app_id, number)]
+        print(
+            f"Buddies {VERSION} ({number})",
+            "· upload states " + ", ".join(states)
+            if states
+            else "· Apple lists no build or upload yet.",
+        )
+        require(not set(states).intersection({"FAILED", "CANCELED"}), "Upload failed")
+        return False
+    require(len(rows) == 1, "Ambiguous build")
+    build = rows[0]
+    a = build["attributes"]
+    require(
+        a["version"] == number
+        and a["buildAudienceType"] == "INTERNAL_ONLY"
+        and a["expired"] is False,
+        "Expected an unexpired internal-only build",
+    )
+    print(VERSION, number, a["processingState"], "expires", a.get("expirationDate"))
+    if a["processingState"] == "PROCESSING":
+        return False
+    require(a["processingState"] == "VALID", "Build failed validation")
+    bid = build["id"]
+    state = get(f"builds/{bid}/buildBetaDetail", many=False)["attributes"]["internalBuildState"]
+    linked = get("betaGroups", f"builds={bid}")
+    require([g["id"] for g in linked] in ([], [gid]), "Unexpected group assignment")
+    print(state, "·", "assigned" if linked else "unassigned")
+    if not assign:
+        return True
+    if state == "IN_BETA_TESTING" and linked:
+        return True
+    if state in {"PROCESSING", "IN_PROCESSING"}:
+        return False
+    require(
+        state in {"READY_FOR_BETA_TESTING", "IN_BETA_TESTING"},
+        f"Apple reports {state}. Resolve in TestFlight, then run ./testflight assign {number}.",
+    )
+    if not linked:
+        asc("builds", "add-groups", "--build-id", bid, "--group", gid)
+    for _ in range(12):
+        time.sleep(5)
+        membership = get("betaGroups", f"builds={bid}")
+        current = get(f"builds/{bid}/buildBetaDetail", many=False)["attributes"]["internalBuildState"]
+        if [g["id"] for g in membership] == [gid] and current == "IN_BETA_TESTING":
+            print("Testing · owner group verified")
+            return True
+    raise SystemExit("Assignment not confirmed. Check status before resuming.")
+
+
+def plist(path):
+    return plistlib.loads(path.read_bytes())
+
+
+def signing_team():
+    config = (ROOT / "Config/Signing.xcconfig").read_text()
+    teams = re.findall(
+        r"(?m)^[ \t]*DEVELOPMENT_TEAM[ \t]*=[ \t]*([A-Z0-9]{10})[ \t]*(?://.*)?$",
+        config,
+    )
+    require(len(teams) == 1, "Set one DEVELOPMENT_TEAM in Config/Signing.xcconfig")
+    return teams[0]
+
+
+def xcode_auth():
+    link = ROOT / "Config/TestFlightKey.local"
+    if not link.exists() and not link.is_symlink():
+        print("Signing with the Xcode account")
+        return ()
+    require(link.is_file() and not link.is_symlink(), "Expected a local key path in TestFlightKey.local")
+    path = Path(link.read_text().strip()).expanduser()
+    require(
+        path.is_absolute()
+        and not path.is_symlink()
+        and path.is_file()
+        and not path.resolve().is_relative_to(ROOT.parent.resolve()),
+        "Select an existing, external App Store Connect key in TestFlightKey.local",
+    )
+    info = path.stat()
+    require(
+        info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) in (0o400, 0o600),
+        "The App Store Connect key must be owner-only (0400 or 0600)",
+    )
+    keys = [
+        item["keyId"]
+        for item in json.loads(asc("auth", "status"))["credentials"]
+        if item.get("name") == ASC_PROFILE
+    ]
+    require(
+        len(keys) == 1
+        and re.fullmatch("[A-Z0-9]{10}", keys[0])
+        and path.name == f"AuthKey_{keys[0]}.p8",
+        f"Selected key must match the {ASC_PROFILE} profile",
+    )
+    issuer = asc("auth", "issuer-id").strip()
+    require(
+        re.fullmatch(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", issuer),
+        "Xcode needs the issuer ID of an App Store Connect team key",
+    )
+    print(f"Signing with App Store Connect team key ({keys[0]})")
+    return (
+        "-authenticationKeyPath",
+        str(path),
+        "-authenticationKeyID",
+        keys[0],
+        "-authenticationKeyIssuerID",
+        issuer,
+    )
+
+
+def verify(archive, *, signed=True, expected=None):
+    app = archive / "Products/Applications/Buddies.app"
+    record = plist(archive / "Info.plist")
+    props = record["ApplicationProperties"]
+    require(
+        record["SchemeName"] == "Buddies"
+        and props["ApplicationPath"] == "Applications/Buddies.app"
+        and props["CFBundleIdentifier"] == BUNDLE
+        and "arm64" in props["Architectures"]
+        and props["CFBundleShortVersionString"] == VERSION,
+        f"Wrong iOS archive properties: {props}",
+    )
+    if signed:
+        require(props.get("Team") == signing_team(), "Unexpected signing team")
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    info = plist(app / "Info.plist")
+    number = props["CFBundleVersion"]
+    require(expected is None or number == expected, f"Expected build {expected}, got {number}")
+    require(
+        info["CFBundleIdentifier"] == BUNDLE
+        and info["CFBundleVersion"] == number
+        and info["CFBundleShortVersionString"] == VERSION
+        and info["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
+        and (app / info["CFBundleExecutable"]).is_file(),
+        "Unexpected bundle metadata in Buddies.app",
+    )
+    plist(app / "PrivacyInfo.xcprivacy")
+    symbols = archive / "dSYMs/Buddies.app.dSYM/Contents/Resources/DWARF/Buddies"
+    require(symbols.is_file(), "Missing dSYM symbols for Buddies.app")
+    require(
+        info.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon")
+        and info.get("NSMicrophoneUsageDescription")
+        and info.get("NSCameraUsageDescription")
+        and info.get("NSLocalNetworkUsageDescription")
+        and (app / "Assets.car").is_file(),
+        "Incomplete iOS archive (missing icon/Assets.car or usage descriptions)",
+    )
+    require(
+        info.get("ITSAppUsesNonExemptEncryption") is False,
+        "Expected Boolean false for ITSAppUsesNonExemptEncryption in Info.plist",
+    )
+    kind = "signed" if signed else "unsigned"
+    print(f"Verified {kind} {BUNDLE} {VERSION} ({number}) · {archive}")
+
+
+def managed(out, phase, *args):
+    log = out / (phase + ".log")
+    print(log, flush=True)
+    resources = ["--light", "--cpu-cores", "1"] if phase == "upload" else ["--cpu-cores", "3"]
+    command = [
+        str(SCHEDULER),
+        *resources,
+        "--max-wait",
+        "75",
+        "--reason",
+        "Buddies " + phase,
+        "--",
+        "/usr/bin/env",
+        "PATH=" + APPLE_PATH,
+        "/usr/bin/xcodebuild",
+        *args,
+    ]
+    with log.open("x") as stream:
+        result = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
+    require(
+        result.returncode == 0,
+        f"{phase} failed (exit {result.returncode}). Inspect {log}.",
+    )
+
+
+def archive(number, *, signed, auth):
+    if signed:
+        signing_team()
+    (ROOT / "dist").mkdir(exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"testflight-b{number}.", dir=ROOT / "dist"))
+    path = out / "Buddies.xcarchive"
+    signing_args = ["-allowProvisioningUpdates"] if signed else ["CODE_SIGNING_ALLOWED=NO"]
+    source_packages = ROOT / ".derived-data/SourcePackages"
+    package_args = (
+        ["-clonedSourcePackagesDirPath", str(source_packages)]
+        if source_packages.is_dir()
+        else []
+    )
+    managed(
+        out,
+        "archive",
+        "-project",
+        "Buddies.xcodeproj",
+        "-scheme",
+        "Buddies",
+        "-configuration",
+        "Release",
+        "-destination",
+        "generic/platform=iOS",
+        "-jobs",
+        "3",
+        "-derivedDataPath",
+        str(ROOT / ".derived-data"),
+        *package_args,
+        "-archivePath",
+        str(path),
+        *signing_args,
+        *auth,
+        "CURRENT_PROJECT_VERSION=" + number,
+        "archive",
+    )
+    verify(path, signed=signed, expected=number)
+    return path
+
+
+def ship(number):
+    app_id = resolve_app_id()
+    unused(app_id, number)
+    help_text = subprocess.check_output(["/usr/bin/xcodebuild", "-help"], stderr=subprocess.STDOUT)
+    require(
+        re.search(rb"testFlightInternalTestingOnly\s*:\s*Bool\b", help_text),
+        "Xcode lacks internal-only distribution",
+    )
+    auth = xcode_auth()
+    path = archive(number, signed=True, auth=auth)
+    options = path.parent / "InternalOnly.plist"
+    options.write_bytes(plistlib.dumps(OPTIONS))
+    managed(
+        path.parent,
+        "upload",
+        "-exportArchive",
+        "-archivePath",
+        str(path),
+        "-exportOptionsPlist",
+        str(options),
+        "-exportPath",
+        str(path.parent / "delivery"),
+        "-allowProvisioningUpdates",
+        *auth,
+    )
+    print("Upload accepted. Resume without uploading via ./testflight assign", number, flush=True)
+    for _ in range(60):
+        if check_remote(number, True):
+            return
+        time.sleep(30)
+    raise SystemExit("Processing not confirmed. Resume with assign after processing.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "action",
+        choices=["rehearse", "verify", "archive", "status", "ship", "assign"],
+        help="rehearse is unsigned, archive signs, ship uploads and assigns, assign resumes",
+    )
+    parser.add_argument("target", help="positive build number, or .xcarchive path for verify")
+    args = parser.parse_args(argv)
+    if args.action == "verify":
+        verify(Path(args.target).resolve())
+        return
+    require(re.fullmatch("[1-9][0-9]*", args.target), "Expected a positive build number")
+    if args.action in {"archive", "rehearse"}:
+        signed = args.action == "archive"
+        archive(args.target, signed=signed, auth=xcode_auth() if signed else ())
+    elif args.action == "ship":
+        ship(args.target)
+    else:
+        ready = check_remote(args.target, args.action == "assign")
+        require(ready or args.action == "status", "Build unavailable. Resume with assign later.")
+
+
+if __name__ == "__main__":
+    try:
+        os.umask(0o077)
+        xcode = Path.home() / "Applications/Developer-26.0.1/Xcode.app/Contents/Developer"
+        if xcode.is_dir():
+            os.environ.setdefault("DEVELOPER_DIR", str(xcode))
+        main()
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"{exc.cmd[0]} failed ({exc.returncode}). Check credentials and errors above.")
+    except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as exc:
+        sys.exit(f"Release stopped: {exc}")
