@@ -116,7 +116,8 @@
       "!**/shared/src/generated",
       "!**/crates/target",
       "!**/client/src/components/buddies/emoji-data.json",
-      "!**/server/test/fixtures/tool-contracts/input-schemas.json"
+      "!**/server/test/fixtures/tool-contracts/input-schemas.json",
+      "!**/*.xcassets"
     ]
   }
 }
