@@ -31,6 +31,28 @@ while IFS= read -r line; do
       auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
       ;;
     *'"method":"session/prompt"'*)
+      if [ -f "$FAKE_DIR/chat" ]; then
+        case "$line" in
+          *original*)
+            pending=$id
+            /usr/bin/curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' > "$FAKE_DIR/initialized"
+            continue ;;
+          *violet*)
+            [ -n "$pending" ] || exit 1
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pending"
+            pending=$id
+            continue ;;
+          *retry*)
+            if [ -n "$pending" ]; then
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id"
+              continue
+            fi ;;
+        esac
+        printf '%s\n' "$line" >> "$FAKE_DIR/restarted"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       if [ -f "$FAKE_DIR/steer" ]; then
         printf '%s\n' "$line" >> "$FAKE_DIR/prompts"
         # Real agy 1.6.5 ends only the previous request when a prompt steers a running turn.
@@ -59,7 +81,7 @@ while IFS= read -r line; do
 done
 "#;
 
-fn thread(stores: &Stores) -> (Backend, String, String, String) {
+fn hire_gemini(stores: &Stores) -> (Backend, String, String) {
     stores.write_bin("agy", FAKE_AGY);
     stores.write_bin("claude", FAKE_CLAUDE);
     let backend = Backend::start(stores, &Options::default().executing().env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"));
@@ -71,6 +93,11 @@ fn thread(stores: &Stores) -> (Backend, String, String, String) {
     );
     assert_eq!(status, 201, "{hired}");
     let buddy = hired["id"].as_str().unwrap().to_string();
+    (backend, buddy, workspace)
+}
+
+fn thread(stores: &Stores) -> (Backend, String, String, String) {
+    let (backend, buddy, workspace) = hire_gemini(stores);
     let (status, channel) = backend.api(
         "POST",
         &format!("/api/buddies/workspaces/{workspace}/channels"),
@@ -174,4 +201,47 @@ fn gemini_steers_without_a_tool() {
     assert_eq!(settled.len(), 3);
     assert_eq!(stores.read_marker("prompts").lines().count(), 3);
     assert!(!stores.read_marker("mcp.reply").contains("new messages arrived"));
+}
+
+#[tokio::test]
+async fn a_chat_interrupt_keeps_the_queue() {
+    let stores = Stores::new();
+    stores.touch_marker("chat");
+    let (backend, buddy, _) = hire_gemini(&stores);
+    let (status, chat) = backend.api("POST", &format!("/api/buddies/{buddy}/direct"), Some(json!({})));
+    assert_eq!(status, 200, "{chat}");
+    let id = chat["conversationId"].as_str().unwrap();
+    let mut ws = Ws::open(&backend).await;
+    ws.hello().await;
+    let input = |kind: &str, text: &str| json!({"type":kind,"commandId":text,"conversationId":id,"content":text});
+    ws.send(input("queue_message", "original")).await;
+    eventually(
+        "a foreground Buddy gets the delegation guidance",
+        Duration::from_secs(20),
+        || stores.read_marker("initialized"),
+        |s| s.contains("invoke_subagent"),
+    );
+    ws.send(input("queue_message", "later")).await;
+    ws.send(input("interrupt_and_send", "violet")).await;
+    ws.until("the driver accepts the interrupt", |frame| {
+        frame["type"] == "message" && frame["role"] == "user" && frame["body"]["text"] == "violet"
+    })
+    .await;
+    let detail = || backend.api("GET", &format!("/api/conversations/{id}"), None).1;
+    let queue = detail()["queue"].clone();
+    assert_eq!(queue.as_array().unwrap().len(), 2, "{queue}");
+    assert_eq!(queue[0]["content"], "original");
+    assert_eq!(queue[1]["content"], "later");
+    assert_eq!(stores.read_marker("agy.argv").lines().count(), 1, "the same process must still be alive");
+
+    // A rejected interrupt falls back to the normal new turn. It runs before the pending message.
+    ws.send(input("interrupt_and_send", "retry")).await;
+    eventually("the queue to drain", Duration::from_secs(30), detail, |d| d["queue"].as_array().is_some_and(Vec::is_empty));
+    let resumed: Vec<_> = stores
+        .read_marker("restarted")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["params"]["prompt"][0]["text"].clone())
+        .collect();
+    assert_eq!(resumed, vec![json!("retry"), json!("later")], "{}", backend.log());
+    ws.close().await;
 }

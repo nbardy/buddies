@@ -975,6 +975,8 @@ struct Live {
     queue: VecDeque<Queued>,
     busy: bool,
     stop: Option<oneshot::Sender<()>>,
+    /// Sole sender, present only while this chat's driver can accept interrupts in-session.
+    interrupts: Option<tokio::sync::mpsc::UnboundedSender<Queued>>,
     /// `MessagePage.epoch`: moves when ingest REPLACED history instead of appending.
     epoch: u32,
 }
@@ -982,7 +984,7 @@ struct Live {
 impl Live {
     /// Where a promoted or interrupting message goes: after a message already being sent.
     fn front_slot(&self) -> usize {
-        usize::from(self.queue.front().is_some_and(|q| q.status == QueueStatus::Sending))
+        self.queue.iter().take_while(|q| q.status == QueueStatus::Sending).count()
     }
 }
 
@@ -1620,29 +1622,95 @@ impl Core {
             if let Err(error) = core.db(move |records, _| Ok(records.mark_input_executing(&input, &at)?)).await {
                 tracing::warn!(%error, "mark input executing failed");
             }
-            core.events.broadcast_frame(&ServerFrame::Message {
-                conversation_id: id.clone(),
-                role: "user".into(),
-                body: json!({ "t": "text", "text": item.content }),
-            });
+            core.echo_input(&id, &item);
             let outcome =
                 core.execute(&id, item.content.clone(), TURN_MAX_RUNTIME_MS, Access::default(), Some(item.id.clone()), stop).await;
             tracing::info!(conversation = %id, reason = %outcome.reason, "owner turn settled");
-            let input = item.id.clone();
-            if let Err(error) = core.db(move |records, _| Ok(records.settle_input(&input)?)).await {
-                tracing::warn!(%error, "settle input failed");
-            }
+            core.settle_input(item.id.clone()).await;
             core.finish(&id, Some(&item.id)).await;
             core.pump(&id).await;
         });
+    }
+
+    fn echo_input(&self, id: &str, item: &Queued) {
+        self.events.broadcast_frame(&ServerFrame::Message {
+            conversation_id: id.to_string(),
+            role: "user".into(),
+            body: json!({ "t": "text", "text": item.content }),
+        });
+    }
+
+    async fn settle_input(&self, input: String) {
+        if let Err(error) = self.db(move |records, _| Ok(records.settle_input(&input)?)).await {
+            tracing::warn!(%error, "settle input failed");
+        }
+    }
+
+    // Pattern: durable-intake (docs/patterns.md#durable-intake)
+    // Direct chats bypass channel delivery. Interrupt used to kill Gemini and its helpers even
+    // when it could accept the correction directly. Guard: a_chat_interrupt_keeps_the_queue.
+    pub(crate) async fn steer_chat(&self, id: &str, mut socket: axum::extract::ws::WebSocket, granted: impl Fn() -> bool) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut live = self.live.lock().await;
+            let Some(l) = live.get_mut(id) else { return };
+            if !granted() || l.stop.is_none() || l.interrupts.is_some() {
+                return;
+            }
+            l.interrupts = Some(tx);
+        }
+        let refused = loop {
+            let item = tokio::select! {
+                _ = socket.recv() => break false,
+                item = rx.recv() => match item {
+                    Some(item) if !rx.is_closed() && granted() => item,
+                    _ => return,
+                }
+            };
+            if !crate::buddies_mcp::prompt_driver(&mut socket, item.content.clone()).await {
+                break true;
+            }
+            {
+                let mut live = self.live.lock().await;
+                let Some(l) = live.get_mut(id) else { return };
+                // The old driver must never retire the new turn's input after a handoff.
+                if rx.is_closed() || !granted() {
+                    return;
+                }
+                l.queue.retain(|q| q.id != item.id);
+                self.echo_input(id, &item);
+                self.patch_queue(id, l);
+            }
+            self.settle_input(item.id).await;
+        };
+        let mut live = self.live.lock().await;
+        if let Some(l) = live.get_mut(id)
+            && !rx.is_closed()
+        {
+            l.interrupts = None;
+            // Only an explicit interrupt awaiting handoff can fall back to stop-and-send.
+            if (refused || !rx.is_empty())
+                && let Some(stop) = l.stop.take()
+            {
+                let _ = stop.send(());
+            }
+        }
     }
 
     async fn finish(&self, id: &str, settled: Option<&str>) {
         let mut live = self.live.lock().await;
         if let Some(l) = live.get_mut(id) {
             (l.busy, l.stop, l.run) = (false, None, RunState::Idle);
+            l.interrupts = None;
             if let Some(settled) = settled {
                 l.queue.retain(|q| q.id != settled);
+            }
+            // A disconnect or end-of-turn race leaves unaccepted interrupts first in line.
+            let retry = l.front_slot();
+            for item in l.queue.iter_mut().take(retry) {
+                item.status = QueueStatus::Pending;
+            }
+            if settled.is_some() || retry > 0 {
                 self.patch_queue(id, l);
             }
         }
@@ -2386,7 +2454,7 @@ impl Core {
     }
 
     async fn enqueue(self: &Arc<Self>, id: &str, content: String, input_id: String, interrupt: bool) -> Result<(), CommandError> {
-        let queued = Queued { id: input_id, content, queued_at: now_iso(), status: QueueStatus::Pending };
+        let mut queued = Queued { id: input_id, content, queued_at: now_iso(), status: QueueStatus::Pending };
         let (cid, qid, at) = (id.to_string(), queued.id.clone(), queued.queued_at.clone());
         let body = json!({ "content": queued.content }).to_string();
         let stored = self
@@ -2407,10 +2475,12 @@ impl Core {
             let l = live.entry(id.to_string()).or_default();
             if interrupt {
                 let slot = l.front_slot();
-                l.queue.insert(slot, queued);
-                if let Some(stop) = l.stop.take() {
+                if l.stop.is_some() && l.interrupts.as_ref().is_some_and(|tx| tx.send(queued.clone()).is_ok()) {
+                    queued.status = QueueStatus::Sending;
+                } else if let Some(stop) = l.stop.take() {
                     let _ = stop.send(());
                 }
+                l.queue.insert(slot, queued);
             } else {
                 l.queue.push_back(queued);
             }

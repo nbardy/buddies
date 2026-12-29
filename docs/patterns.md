@@ -314,6 +314,9 @@ Three orthogonal primitives now own all routing:
    `finish_steering` record the reply boundary and remove those queued copies from the responding
    indicator. A disconnect releases the reservation. A new driver connection after adoption checks
    the queue again. Explicit picks keep their own turn.
+   Direct Gemini Buddy chats share this transport. Only an explicit interrupt uses it.
+   The conversation input queue owns the message until acknowledgement, so a rejected
+   interrupt can still run before pending follow-ups. See `a_chat_interrupt_keeps_the_queue` in `agy_mcp.rs`.
    Guards: `gemini_steers_without_a_tool`, `a_live_prompt_needs_acknowledgement_before_a_reply_counts`.
 Guards: crate `a_burst_in_one_thread_coalesces_while_two_threads_stay_strictly_siloed`,
 `through_ord_cap_and_explicit_picks_are_never_swallowed`,

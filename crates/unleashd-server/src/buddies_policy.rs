@@ -310,6 +310,10 @@ pub fn stable_conversation_id(seed: &str) -> String {
 /// A Buddy's seat in a thread (channels.ts `seatId`, generation 0).
 // ---- briefing (briefing.ts) --------------------------------------------------------------------
 
+// A direct chat took 22 tool calls (166 s) before launching the ten requested helpers.
+// The chat gets this from MCP initialization. Thread turns get it in the cached briefing.
+pub const DELEGATION: &str = "For independent owner tasks, launch native subagents together before extended investigation (Gemini uses invoke_subagent). Honor the requested count and model when available. Give each a distinct scope, relay corrections immediately, verify results and report any launch shortfall. Keep simple work local.";
+
 // The `unleashd_buddy` tools (mcp.ts). Part of the generation's identity: a contract change re-briefs.
 pub const BUDDY_TOOL_GUIDE: &str = "BUDDY TOOLS (`unleashd_buddy` MCP server, bound to you, this workspace and this turn)
 inbox: requests you owe, your open requests, unread channels. Start there.
@@ -318,7 +322,6 @@ channel_read: read a channel or thread, or search every channel you can read ({s
 tasks: list rows by {buddyId}|{taskId}|{workspace}, then get one task (children, comments as previews). task_write: create/update; comments use post {channel:{task}}.
 doc_read / doc_write: soul, working and long-term memory. working (max 2,000 chars) is a FIFO: doc_write appends your content as its newest entries (a top-level bullet with its nested lines, or a paragraph; no baseRevision) and the oldest whole entries are evicted to fit. When two entries disagree the newest wins. long-term (max 4,000: durable decisions, verified facts, pointers) is refined by the server from the evicted entries; to replace it or the soul, doc_write with the revision you read (on conflict, re-read and reconcile). Scheduled check-ins report in a post, not in memory.
 Detailed notes: agent_notes/<date>_<topic>.md, written and searched with file tools.
-For independent parts of an owner task, launch native subagents together early (Gemini: invoke_subagent). Honor the requested count and model when available. Give each a distinct scope, relay corrections to affected helpers immediately, then verify and combine results. Report any launch shortfall. Keep simple work local.
 Background worker: post kind \"request\" with worker {provider, model} to {direct:[]} (you) or a report: a tracked run whose answer wakes you. While it runs, post {channel:{request:id, to:\"worker\"}} directs it and its {to:\"parent\"} asks you; each lands after the next tool call. Never shell out to agent CLIs.
 Run builds, full tests, simulations and GPU jobs through agent-build (prefer ~/.local/bin/agent-build when present). Use --light for a small crate, --sim for CPU simulations and --gpu for GPU benchmarks. Honor queue/timeout refusals. Where Cambium is installed, use git cambium add -b BRANCH -name NAME -ephemeral ~/git/_wt/NAME for isolated worktrees. Preserve outputs before git cambium remove --safe NAME.
 runs: scoped slim rows with waiting reasons, plus get/cancel. schedule: scoped cron runs. team: list rows, then get one body.
@@ -416,12 +419,14 @@ pub fn assemble_briefing(src: &BriefingSources) -> Result<Briefing, String> {
         bounded(if task_lines.is_empty() { "(none)" } else { &task_lines }, TASKS_MAX),
         String::new(),
         BUDDY_TOOL_GUIDE.into(),
+        DELEGATION.into(),
     ]
     .join("\n");
     if text.chars().count() > BRIEFING_MAX_CHARACTERS {
         return Err(format!("Buddy briefing exceeds {BRIEFING_MAX_CHARACTERS} characters"));
     }
-    let identity = serde_json::json!([buddy.name, buddy.role, soul.map_or(0, |d| d.revision), buddy.id, workspace.id, BUDDY_TOOL_GUIDE]);
+    let identity =
+        serde_json::json!([buddy.name, buddy.role, soul.map_or(0, |d| d.revision), buddy.id, workspace.id, BUDDY_TOOL_GUIDE, DELEGATION]);
     let identity = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
     Ok(Briefing {
         text,

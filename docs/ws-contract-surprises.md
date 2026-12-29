@@ -195,7 +195,12 @@ Queue commands (`queue_message`, `interrupt_and_send`, `cancel_queued_message`,
 [TurnQueue](../server/src/turns/queue.ts). The semantics, settled
 2026-09-19 after interrupt silently discarded queued work:
 
-- `interrupt_and_send` stops the active turn and sends the new message FIRST.
+- `interrupt_and_send` sends the new message FIRST. In a direct Gemini Buddy chat the
+  driver can supersede the prompt in the same session. The new input stays durable until
+  agy acknowledges the handoff. A missing driver, rejection or two-second handoff timeout
+  falls back to stopping the active turn and sending the interrupt next, as other harnesses
+  do. Queue remains an ordinary follow-up. Explicit Stop still stops the process group.
+  Guard: `a_chat_interrupt_keeps_the_queue` in `crates/unleashd-server/tests/agy_mcp.rs`.
   Pending queued work is KEPT in order behind it. Only the killed turn's
   in-flight head is retired — and that retirement is load-bearing, not
   cleanup: the close handler consumes a `sending` head on its own, so a stale

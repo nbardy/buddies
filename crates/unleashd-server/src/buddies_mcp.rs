@@ -397,11 +397,18 @@ async fn handle_rpc(state: &AppState, grant: &TurnGrant, message: Value) -> Opti
     let id = id?;
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": MCP_SERVER_NAME, "version": "1.0.0" },
-        })),
+        "initialize" => {
+            let mut info = json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": MCP_SERVER_NAME, "version": "1.0.0" },
+            });
+            // Direct chats send the owner's exact text, without a thread briefing.
+            if matches!(grant.role, TurnGrantRole::Buddy { subscribes_self: false, .. }) {
+                info["instructions"] = json!(policy::DELEGATION);
+            }
+            Ok(info)
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": visible(grant).map(Tool::listing).collect::<Vec<_>>() })),
         "tools/call" => match params.get("name").and_then(Value::as_str) {
@@ -2187,17 +2194,33 @@ fn steered_thread(s: &Store, seat: &Seat) -> unleashd_buddies::Result<Option<Ste
 async fn steer(State(state): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> ApiResult<Response> {
     let token = bearer(&headers).unwrap_or_default();
     let grant = state.grants.lookup(token).ok_or_else(|| ApiError::Unauthorized("expired turn grant".into()))?;
-    let seat = Seat::of(&grant).ok_or_else(|| denied("thread steering"))?;
+    let seat = Seat::of(&grant).ok_or_else(|| denied("Buddy steering"))?;
+    let hash = token_hash(token);
+    if !seat.subscribes_self {
+        return Ok(ws.on_upgrade(move |socket| async move {
+            state.conversations.steer_chat(&seat.conversation_id, socket, || state.grants.map().contains_key(&hash)).await;
+        }));
+    }
     let thread = {
         let seat = seat.clone();
         state.buddies_read(move |s| steered_thread(s, &seat)).await?.ok_or_else(|| denied("thread steering"))?
     };
-    let hash = token_hash(token);
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(error) = push_owner_posts(&state, seat, thread, &hash, socket).await {
             tracing::warn!(%error, "[buddies-mcp] live prompt deferred");
         }
     }))
+}
+
+/// agy ends the superseded request before it answers the new one. A stuck driver must
+/// release the durable fallback. The timeout is for that handoff, never for the reply.
+pub(crate) async fn prompt_driver(socket: &mut WebSocket, text: String) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        socket.send(Message::Text(text.into())).await.is_ok()
+            && matches!(socket.recv().await, Some(Ok(Message::Text(ack))) if ack == "accepted")
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Private driver connection. The grant supplies the thread and Buddy, never the caller. Subscribe
@@ -2215,14 +2238,10 @@ async fn push_owner_posts(state: &AppState, seat: Seat, thread: Steered, hash: &
             let through = posts.last().expect("nonempty steering page").ord.clone();
             let text = steering_text(&thread.root, &posts, unshown);
             // One outstanding page. A dropped connection cannot turn an earlier post into an answer.
-            let result = match socket.send(Message::Text(text.into())).await {
-                Ok(())
-                    if matches!(socket.recv().await, Some(Ok(Message::Text(ack))) if ack == "accepted")
-                        && state.grants.map().contains_key(hash) =>
-                {
-                    PromptDelivery::Accepted
-                }
-                _ => PromptDelivery::Disconnected,
+            let result = if prompt_driver(&mut socket, text).await && state.grants.map().contains_key(hash) {
+                PromptDelivery::Accepted
+            } else {
+                PromptDelivery::Disconnected
             };
             let (run, root) = (thread.run_id.clone(), thread.root.clone());
             state.buddies_write(move |s| s.finish_steering(&run, &root, &through, result)).await?;

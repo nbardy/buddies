@@ -44,7 +44,7 @@ pub struct Launch {
     /// Absent in a launch written before this field: `Bypass`, what every turn ran with.
     #[serde(default)]
     pub permissions: Permissions,
-    /// Only a Buddy answering a thread can receive owner prompts over its loopback grant.
+    /// A Buddy can receive owner prompts on its private loopback connection.
     #[serde(default)]
     pub steer: bool,
 }
