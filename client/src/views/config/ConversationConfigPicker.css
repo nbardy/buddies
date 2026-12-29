@@ -212,29 +212,25 @@
   line-height: 1;
   text-align: center;
 }
-.config-picker__slider {
-  margin-top: 12px;
-}
-.config-picker__slider-heading {
-  display: flex;
-  align-items: center;
+.config-picker__slider-heading,
+.config-picker__slider-stops {
   justify-content: space-between;
-  min-height: 30px;
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
+  color: var(--picker-muted);
+  font-size: var(--fs-3);
 }
 .config-picker__slider-value {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--sp-1);
-  color: var(--text-bright);
-  font-size: var(--fs-3);
+  gap: var(--sp-3);
+  color: var(--primary-bright);
+  font-weight: 600;
+  text-transform: capitalize;
+}
+.config-picker__slider-value .config-picker__default-hint::before {
+  content: "· ";
 }
 .config-picker__slider input[type="range"] {
   display: block;
   width: 100%;
-  height: 32px;
+  height: 44px;
   margin: 0;
   padding: 0;
   accent-color: var(--accent-primary);
@@ -242,22 +238,35 @@
 }
 .config-picker__slider input[type="range"]:focus-visible {
   outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 .config-picker__slider input[type="range"]:disabled {
   opacity: 0.5;
   cursor: default;
 }
-.config-picker__slider-stops {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  color: var(--text-secondary);
-  font-size: var(--fs-1);
-}
 .config-picker__slider-stops [data-selected] {
-  color: var(--text-bright);
+  color: var(--primary-bright);
+  font-weight: 600;
 }
-[data-device="mobile"] .config-picker__slider input[type="range"] {
-  height: 44px;
+/* Eight stops (e.g. Astra) cannot fit on a phone. Keep the bounds and
+   the live value above the thumb instead of overlapping the labels. */
+.config-picker__slider-stops:has(:nth-child(6)) span:not(:first-child, :last-child) {
+  display: none;
+}
+/* Forced colors remove the gradient, so keep the native range there. */
+@media (forced-colors: none) {
+  @supports selector(input::-webkit-slider-thumb) {
+    .config-picker__slider input[type="range"] {
+      appearance: none;
+      background: linear-gradient(to right, var(--accent-primary) var(--fill, 0%), var(--border-default) var(--fill, 0%)) center / 100% 4px no-repeat;
+    }
+    .config-picker__slider input::-webkit-slider-thumb {
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--accent-primary);
+      box-shadow: 0 0 0 4px var(--primary-glow);
+    }
+  }
 }

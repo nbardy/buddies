@@ -1,5 +1,5 @@
 import type { ConversationConfig, Provider, ProviderCatalog } from '@unleashd/shared';
-import { useId } from 'react';
+import { type CSSProperties, useId } from 'react';
 import { type ConfigGroup, type DefaultsDisplay, configGroups } from './config-options';
 import './ConversationConfigPicker.css';
 
@@ -59,11 +59,11 @@ export function ConversationConfigPicker({
             const active = group.choices[index];
             return (
               <div key={group.id} className="config-picker__slider">
-                <div className="config-picker__slider-heading">
+                <div className="config-picker__slider-heading ui-row">
                   <label id={name} htmlFor={`${name}-range`}>
                     Thinking
                   </label>
-                  <div className="config-picker__slider-value">
+                  <div className="config-picker__slider-value ui-row">
                     <output htmlFor={`${name}-range`}>{active.label}</output>
                     {active.meta && (
                       <span className="config-picker__default-hint">{active.meta}</span>
@@ -77,6 +77,11 @@ export function ConversationConfigPicker({
                   max={group.choices.length - 1}
                   step={1}
                   value={index}
+                  style={
+                    {
+                      '--fill': `${(100 * index) / Math.max(1, group.choices.length - 1)}%`,
+                    } as CSSProperties
+                  }
                   disabled={locked || group.choices.length < 2}
                   aria-labelledby={name}
                   aria-valuetext={active.label}
@@ -85,7 +90,7 @@ export function ConversationConfigPicker({
                     if (choice.availability === 'available') onChange(choice.next, 'choice');
                   }}
                 />
-                <div className="config-picker__slider-stops" aria-hidden="true">
+                <div className="config-picker__slider-stops ui-row" aria-hidden="true">
                   {group.choices.map((choice) => (
                     <span key={choice.key} data-selected={choice.selected || undefined}>
                       {choice.label}

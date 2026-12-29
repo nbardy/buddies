@@ -40,12 +40,17 @@ export function inspectChannelModelPicker() {
   if (!options.querySelector('input[type="range"]')) {
     throw new Error('Model picker must reuse the thinking slider');
   }
-  const harnesses = [
-    ...options.querySelectorAll('.config-picker__group--provider .config-picker__option'),
-  ];
-  const firstTop = harnesses[0]?.getBoundingClientRect().top;
-  if (harnesses.some((choice) => Math.abs(choice.getBoundingClientRect().top - firstTop) > 1)) {
-    throw new Error('Harness choices wrapped beneath their floating default hint');
+  // One row let Antigravity spill into its neighbours. Allow more rows only
+  // when every label and its default hint stay inside the same tap target.
+  for (const choice of options.querySelectorAll('.config-picker__option')) {
+    const box = choice.getBoundingClientRect();
+    const hint = choice.querySelector('.config-picker__default-hint')?.getBoundingClientRect();
+    if (choice.scrollWidth > choice.clientWidth + 1 || (hint && hint.bottom > box.bottom + 1)) {
+      throw new Error(`Model picker label overflows its control: ${choice.textContent}`);
+    }
+    if (dialog.closest('[data-device="mobile"]') && box.height < 44) {
+      throw new Error(`Model picker tap target too short: ${choice.textContent}`);
+    }
   }
   return { visible: true, optionsScroll: options.scrollHeight > options.clientHeight };
 }

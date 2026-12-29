@@ -282,8 +282,7 @@ a.mobile-channels-wake-done {
   width: 32px;
   height: 32px;
 }
-.mobile-channel-compose .channel-composer-send,
-.mobile-channel-compose .channel-composer-model-actions button {
+.mobile-channel-compose .channel-composer-send {
   min-height: 32px;
   padding: 0 var(--sp-7);
   border-radius: var(--ui-radius);
@@ -293,7 +292,6 @@ a.mobile-channels-wake-done {
   border-radius: var(--ui-radius);
 }
 .mobile-channel-compose .channel-composer-picker button,
-.mobile-channel-compose .channel-composer-model-actions button,
 .mobile-channel-compose__head button {
   min-height: 44px;
 }

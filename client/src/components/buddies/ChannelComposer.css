@@ -164,11 +164,6 @@
   padding: var(--sp-2) var(--sp-6);
   border: 1px solid var(--border-subtle);
 }
-.channel-composer-model-actions button {
-  min-height: 32px;
-  padding: var(--sp-3) var(--sp-6);
-  border-radius: var(--ui-radius);
-}
 .channel-composer-picker,
 .channel-composer-model {
   position: absolute;
@@ -278,173 +273,167 @@
 .channel-composer-model-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 19;
   padding: 0;
   border: 0;
-  background: transparent;
+  background: rgb(0 0 0 / 40%);
+  backdrop-filter: blur(4px);
   cursor: default;
 }
+/* Pattern: tokens-and-shells (docs/patterns.md#tokens-and-shells) */
 .channel-composer-model {
-  --channel-picker-surface: oklch(from var(--elev-surface-3) l calc(c * 0.15) h);
-  --channel-picker-ink: color-mix(in srgb, var(--text-bright) 60%, var(--pole-fg-pop));
-  --channel-picker-selection: color-mix(in srgb, var(--text-primary) 16%, transparent);
+  --ui-radius: calc(var(--landing-radius) / 2);
+  --ui-choice-height: 44px;
+  --picker-muted: color-mix(in srgb, var(--text-bright) 68%, var(--pane-raised));
   inset: auto 0 calc(100% + 8px) auto;
-  width: min(100%, 420px);
-  color: var(--text-bright);
-  gap: var(--sp-3);
-  max-height: min(80vh, 600px);
+  width: min(100%, 460px);
+  max-height: min(80dvh, 640px);
   padding: var(--sp-8);
+  gap: var(--sp-7);
   overflow: hidden;
-  border-radius: var(--ui-radius);
-  background: var(--channel-picker-surface);
-}
-.channel-composer-model-options {
-  min-height: 0;
-  overflow-y: auto;
+  border-radius: var(--landing-radius);
+  background: var(--pane-raised);
+  color: var(--text-bright);
+  font: var(--fs-4) / 1.4 var(--landing-body);
 }
 .channel-composer-model-head {
-  flex-shrink: 0;
-  gap: var(--sp-5);
-  padding-bottom: var(--sp-4);
+  flex: none;
+  gap: var(--sp-6);
+  padding-bottom: var(--sp-7);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.channel-composer-model-head .channel-composer-mention-sigil {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--ui-radius);
 }
 .channel-composer-model-title,
-.channel-composer-model-note,
-.channel-composer-model .config-picker__label {
-  color: var(--text-secondary);
-  font-size: var(--fs-2);
-}
-.channel-composer-model-title {
-  min-width: 0;
-  gap: var(--sp-1);
-  line-height: 1.4;
+.channel-composer-model-note {
+  color: var(--picker-muted);
+  overflow-wrap: anywhere;
 }
 .channel-composer-model-title strong {
-  color: var(--channel-picker-ink);
-  font-size: var(--fs-5);
+  color: var(--text-bright);
+  font: 650 var(--fs-7) / 1.5 var(--landing-display);
+  letter-spacing: -0.025em;
+}
+.channel-composer-model-options {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: var(--sp-8);
+}
+.channel-composer-model .config-picker__section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-4);
+}
+.channel-composer-model .config-picker__label,
+.channel-composer-model .config-picker__slider-heading label {
+  margin: 0;
+  color: var(--picker-muted);
+  font-size: var(--fs-2);
   font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
 }
-.channel-composer-model .config-picker__label {
-  margin: 10px 0 2px;
-  font-weight: 500;
-  letter-spacing: normal;
-  text-transform: none;
-}
-.channel-composer-model .config-picker__group--provider,
-.channel-composer-model .config-picker__group--model {
+/* Six harnesses in one row put Antigravity in a 49px cell on a 375px phone.
+   Keep defaults inside the label they describe. Guard: inspectChannelModelPicker. */
+.channel-composer-model .config-picker__group {
   display: grid;
   gap: var(--sp-1);
   margin: 0;
+  padding: var(--sp-2);
+  border-radius: calc(var(--ui-radius) + var(--sp-2));
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
 }
 .channel-composer-model .config-picker__group--provider {
-  /* A fifth harness wrapped under the default hint. Guard: inspectChannelModelPicker. */
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  padding: var(--sp-2);
-  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-  border-radius: var(--ui-radius);
-}
-.channel-composer-model .ui-choice.ui-choice {
-  width: 100%;
-  min-width: 0;
-  min-height: 36px;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-1);
-  padding: var(--sp-3) var(--sp-4);
-  border: 0;
-  background: transparent;
-  color: var(--channel-picker-ink);
-  font-size: var(--fs-3);
-  line-height: 1.3;
-  text-align: center;
-  box-shadow: none;
-}
-.channel-composer-model .config-picker__default-hint {
-  color: var(--text-secondary);
-  font-size: var(--fs-1);
-  line-height: 1;
-}
-/* Owner 2026-09-29: "default" sits under its button; groups holding one keep room. */
-.channel-composer-model .config-picker__option--default .config-picker__default-hint {
-  position: absolute;
-  inset: calc(100% + 4px) 0 auto;
-}
-.channel-composer-model .config-picker__group:has(.config-picker__option--default) {
-  margin-bottom: 14px;
-}
-.channel-composer-model .ui-choice.ui-choice:hover {
-  background: var(--channel-picker-selection);
-  color: var(--text-bright);
-}
-.channel-composer-model .ui-choice.ui-choice:is([aria-pressed="true"], .selected) {
-  background: var(--channel-picker-selection);
-  color: var(--channel-picker-ink);
-  box-shadow: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .channel-composer-model .config-picker__group--model {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-8) var(--sp-2);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+}
+.channel-composer-model .ui-choice.ui-choice {
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  color: var(--text-primary);
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  outline-offset: -2px;
+}
+.channel-composer-model .config-picker__default-hint {
+  color: var(--picker-muted);
+  font: 400 var(--fs-2) / 1.1 var(--landing-body);
+  text-transform: capitalize;
 }
 .channel-composer-model .config-picker__group--model .ui-choice {
-  min-height: 44px;
-  padding: var(--sp-3) var(--sp-2);
-  font-size: var(--fs-2);
+  align-items: start;
+  padding-inline: var(--sp-6) var(--sp-10);
+  font-size: var(--fs-5);
 }
-.channel-composer-model input[type="radio"] {
+.channel-composer-model .ui-choice.selected {
+  color: var(--primary-bright);
+  background: var(--primary-glow);
+  border-color: transparent;
+  box-shadow: none;
+  font-weight: 600;
+}
+.channel-composer-model .config-picker__group--model .selected::after {
+  content: "✓" / "";
   position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  overflow: hidden;
-  clip-path: inset(50%);
+  right: var(--sp-7);
+  font-size: var(--fs-7);
 }
 .channel-composer-model .config-picker__custom {
   grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  font-size: var(--fs-3);
+  padding: var(--sp-4);
 }
 .channel-composer-model-note {
-  margin: 10px 0 0;
-  line-height: 1.5;
+  margin: 0;
 }
 .channel-composer-model-actions {
-  flex-shrink: 0;
+  flex: none;
   display: flex;
-  justify-content: space-between;
-  gap: var(--sp-4);
-  margin-top: 8px;
-  padding-top: var(--sp-5);
+  gap: var(--sp-6);
+  padding-top: var(--sp-7);
   border-top: 1px solid var(--border-subtle);
 }
-.channel-composer-model-actions .channel-composer-model-done {
-  background: var(--text-bright);
-  color: var(--bg-base);
+.channel-composer-model-actions button {
+  flex: 1;
+  min-height: 44px;
+  border-radius: var(--ui-radius);
+  background: var(--landing-card);
+  color: var(--text-bright);
+  font-size: var(--fs-5);
   font-weight: 600;
 }
-[data-device="mobile"] .channel-composer-model .ui-choice.ui-choice {
-  min-height: 44px;
+.channel-composer-model-actions .channel-composer-model-done {
+  flex: 2;
+  background: var(--primary-bright);
+  color: var(--text-on-accent);
 }
 .channel-harness-picker--above {
   margin-top: var(--sp-3);
 }
-/* Inline retry controls can sit anywhere in a scrolling thread: keep the picker in view. */
+/* Inline retry controls can sit anywhere in a scrolling thread. */
 .channel-harness-picker > .channel-composer-model {
   position: fixed;
   inset: 50% auto auto 50%;
   transform: translate(-50%, -50%);
-  width: min(420px, calc(100vw - 2 * var(--sp-6)));
+  width: min(460px, calc(100vw - 2 * var(--sp-6)));
   max-height: calc(100dvh - 2 * var(--sp-6));
 }
 [data-device="mobile"] .channel-composer-model,
 [data-device="mobile"] .channel-harness-picker > .channel-composer-model {
+  --sheet-inset: max(var(--sp-4), env(safe-area-inset-bottom));
   position: fixed;
-  inset: auto var(--sp-4) calc(var(--picker-bottom, 0px) + var(--sp-4));
+  inset: auto 0 calc(var(--picker-bottom, 0px) + var(--sheet-inset));
   transform: none;
-  width: auto;
-  max-height: calc(var(--picker-visible-height, 100dvh) - 2 * var(--sp-4));
+  width: min(100% - 2 * var(--sp-4), 520px);
+  margin-inline: auto;
+  max-height: calc(var(--picker-visible-height, 100dvh) - var(--sheet-inset) - var(--sp-4));
+  padding: var(--sp-7);
 }
 .dm-channels-notice {
   gap: var(--sp-3);
