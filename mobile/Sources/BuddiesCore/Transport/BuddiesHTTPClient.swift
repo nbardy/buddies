@@ -489,11 +489,9 @@ public actor BuddiesHTTPClient {
             guard result.files.count == 1, let file = result.files.first, file.absolutePath.hasPrefix("/") else {
                 throw BuddiesHTTPError.invalidResponse
             }
-            let name = file.originalName
-                .replacingOccurrences(of: "[", with: "(")
-                .replacingOccurrences(of: "]", with: ")")
-            let prefix = file.mimeType.lowercased().hasPrefix("image/") ? "!" : ""
-            links.append("\(prefix)[\(name)](\(file.absolutePath))")
+            links.append(ChannelsStore.mediaMarkdown(
+                originalName: file.originalName, absolutePath: file.absolutePath, mimeType: file.mimeType
+            ))
         }
         if !text.isEmpty { text += "\n\n" }
         return text + links.joined(separator: "\n")

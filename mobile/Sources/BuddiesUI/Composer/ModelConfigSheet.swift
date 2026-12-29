@@ -13,8 +13,12 @@ struct ModelConfigSheet: View {
     let providers: [CatalogProvider]
     /// Shown above the form, e.g. a saved config the catalog can no longer resolve.
     var status: String? = nil
-    /// Shown under the model picker: what applying a different model will do.
-    var modelNote: String? = nil
+    /// Optional provider predicate (e.g. `supportsRequiredMcp` for Buddy turns).
+    var providerFilter: ((CatalogProvider) -> Bool)? = nil
+    /// Optional footer note explaining the scope of this change.
+    var note: String? = nil
+    /// Label for the reset button when `onReset` is supplied.
+    var resetTitle: String = "Use the thread’s model"
     /// Set when there is a choice to undo: drops it and closes.
     var onReset: (() -> Void)? = nil
     let onApply: (ConversationConfig) async throws -> Void
@@ -25,7 +29,9 @@ struct ModelConfigSheet: View {
         initial: ConversationConfig,
         providers: [CatalogProvider],
         status: String? = nil,
-        modelNote: String? = nil,
+        providerFilter: ((CatalogProvider) -> Bool)? = nil,
+        note: String? = nil,
+        resetTitle: String = "Use the thread’s model",
         onReset: (() -> Void)? = nil,
         onApply: @escaping (ConversationConfig) async throws -> Void
     ) {
@@ -33,15 +39,49 @@ struct ModelConfigSheet: View {
         self.initial = initial
         self.providers = providers
         self.status = status
-        self.modelNote = modelNote
+        self.providerFilter = providerFilter
+        self.note = note
+        self.resetTitle = resetTitle
         self.onReset = onReset
         self.onApply = onApply
+
+        // Initialize @State in init (not onAppear): the onChange resets must only see user edits.
+        // Hydrating on appear cleared a non-Claude config's saved model and effort.
+        let modelId: String
+        let exactPinned: Bool
+        switch initial.model {
+        case .default:
+            modelId = ""
+            exactPinned = false
+        case let .explicit(id, exact):
+            modelId = id
+            exactPinned = (exact == true)
+        }
+        let mode: ReasoningModeChoice
+        let effort: String
+        switch initial.reasoning {
+        case .default:
+            mode = .default
+            effort = ""
+        case .disabled:
+            mode = .disabled
+            effort = ""
+        case let .explicit(value):
+            mode = .explicit
+            effort = value
+        }
+        self._selectedProviderId = State(initialValue: initial.provider)
+        self._selectedModelId = State(initialValue: modelId)
+        self._isExactPinned = State(initialValue: exactPinned)
+        self._reasoningMode = State(initialValue: mode)
+        self._selectedEffort = State(initialValue: effort)
     }
 
-    @State private var selectedProviderId: String = ""
-    @State private var selectedModelId: String = ""
-    @State private var reasoningMode: ReasoningModeChoice = .default
-    @State private var selectedEffort: String = ""
+    @State private var selectedProviderId: String
+    @State private var selectedModelId: String
+    @State private var isExactPinned: Bool
+    @State private var reasoningMode: ReasoningModeChoice
+    @State private var selectedEffort: String
     @State private var isSaving: Bool = false
     @State private var errorMessage: String?
 
@@ -53,20 +93,12 @@ struct ModelConfigSheet: View {
         var id: String { rawValue }
     }
 
-    // Reset dependent choices only for a user edit. Hydrating a non-Claude config used to clear
-    // its saved model and effort on the first render.
-    private var providerSelection: Binding<String> {
-        Binding(get: { selectedProviderId }, set: { provider in
-            guard provider != selectedProviderId else { return }
-            selectedProviderId = provider
-            selectedModelId = ""
-            reasoningMode = .default
-            selectedEffort = ""
-        })
+    private var visibleProviders: [CatalogProvider] {
+        providerFilter.map { providers.filter($0) } ?? providers
     }
 
     private var activeProvider: CatalogProvider? {
-        providers.first(where: { $0.id == selectedProviderId }) ?? providers.first
+        providers.first(where: { $0.id == selectedProviderId }) ?? visibleProviders.first ?? providers.first
     }
 
     private var activeModel: CatalogModel? {
@@ -85,6 +117,21 @@ struct ModelConfigSheet: View {
 
     private var effortLevels: [String] {
         activeModel?.reasoning?.levels ?? []
+    }
+
+    private var modelFooterHint: String? {
+        guard !selectedModelId.isEmpty else { return nil }
+        let display = activeModel?.displayName ?? selectedModelId
+        if isExactPinned {
+            return "Pinned to \(display)."
+        }
+        if let supersededId = activeModel?.supersededBy,
+           let latest = activeProvider?.models.first(where: { $0.id == supersededId })
+        {
+            let family = MentionReplyChoice.familyName(of: latest.displayName)
+            return "Runs \(latest.displayName) (auto-latest\(family.isEmpty ? "" : " \(family)"))."
+        }
+        return "Auto-updates to newer models in this family unless pinned."
     }
 
     var body: some View {
@@ -111,13 +158,24 @@ struct ModelConfigSheet: View {
                 }
 
                 Section {
-                    if !providers.isEmpty {
-                        Picker("Provider", selection: providerSelection) {
-                            ForEach(providers) { provider in
+                    if !visibleProviders.isEmpty {
+                        Picker("Provider", selection: $selectedProviderId) {
+                            ForEach(visibleProviders) { provider in
                                 Text(provider.displayName).tag(provider.id)
+                            }
+                            if let current = providers.first(where: { $0.id == selectedProviderId }),
+                               !visibleProviders.contains(where: { $0.id == current.id })
+                            {
+                                Text("\(current.displayName) (unsupported)").tag(current.id)
                             }
                         }
                         .foregroundStyle(theme.textPrimary)
+                        .onChange(of: selectedProviderId) { _, _ in
+                            selectedModelId = ""
+                            isExactPinned = false
+                            reasoningMode = .default
+                            selectedEffort = ""
+                        }
                         .listRowBackground(theme.elevSurface1)
                     } else {
                         TextField("Provider ID", text: providerSelection)
@@ -153,7 +211,10 @@ struct ModelConfigSheet: View {
                             }
                         }
                         .foregroundStyle(theme.textPrimary)
-                        .onChange(of: selectedModelId) { _, _ in
+                        .onChange(of: selectedModelId) { oldId, newId in
+                            if oldId != newId {
+                                isExactPinned = false
+                            }
                             if !effortLevels.contains(selectedEffort) {
                                 selectedEffort = effortLevels.first ?? ""
                             }
@@ -169,13 +230,21 @@ struct ModelConfigSheet: View {
                             .foregroundStyle(theme.textPrimary)
                             .listRowBackground(theme.elevSurface1)
                     }
+
+                    if !selectedModelId.isEmpty {
+                        Toggle("Pin exact model", isOn: $isExactPinned)
+                            .foregroundStyle(theme.textPrimary)
+                            .listRowBackground(theme.elevSurface1)
+                    }
                 } header: {
                     Text("MODEL")
                         .font(BuddiesTheme.sectionLabelFont)
                         .foregroundStyle(theme.textSecondary)
                 } footer: {
-                    if let modelNote {
-                        Text(modelNote)
+                    if let modelFooterHint {
+                        Text(modelFooterHint)
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
 
@@ -220,13 +289,23 @@ struct ModelConfigSheet: View {
                         .foregroundStyle(theme.textSecondary)
                 }
 
+                if let note {
+                    Section {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
                 if let onReset {
                     Section {
-                        Button("Use the thread’s model") {
+                        Button(resetTitle) {
                             onReset()
                             dismiss()
                         }
                         .foregroundStyle(theme.primary)
+                        .accessibilityHint("Discards this unsent model change")
                         .listRowBackground(theme.elevSurface1)
                     }
                 }
@@ -265,9 +344,6 @@ struct ModelConfigSheet: View {
             #if os(macOS)
             .frame(minWidth: 420, minHeight: 360)
             #endif
-            .onAppear {
-                load(initial)
-            }
             .interactiveDismissDisabled(isSaving)
         }
         .environment(\.buddiesTheme, theme)
@@ -276,42 +352,21 @@ struct ModelConfigSheet: View {
         .presentationBackground(theme.paneRaised)
     }
 
-    private func load(_ config: ConversationConfig) {
-        selectedProviderId = config.provider
-
-        switch config.model {
-        case .default:
-            selectedModelId = ""
-        case let .explicit(modelId, _):
-            selectedModelId = modelId
-        }
-
-        switch config.reasoning {
-        case .default:
-            reasoningMode = .default
-            selectedEffort = ""
-        case .disabled:
-            reasoningMode = .disabled
-            selectedEffort = ""
-        case let .explicit(effort):
-            reasoningMode = .explicit
-            selectedEffort = effort
-        }
-    }
-
     private func apply() {
         isSaving = true
         errorMessage = nil
 
         let trimmedProvider = selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = selectedModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Keep a pin (`exact`) on the model the sheet opened with; the form has no pin control.
-        var keptExact: Bool?
-        if initial.provider == trimmedProvider,
-           case let .explicit(initialId, exact) = initial.model, initialId == trimmedModel { keptExact = exact }
-        let modelSelection: ModelSelection = trimmedModel.isEmpty
+        var modelSelection: ModelSelection = trimmedModel.isEmpty
             ? .default
-            : .explicit(modelId: trimmedModel, exact: keptExact)
+            : .explicit(modelId: trimmedModel, exact: isExactPinned ? true : nil)
+        // Send an untouched model back byte for byte: `exact: false` rewritten as nil reads as a
+        // model change, which starts a fresh DM.
+        if initial.provider == trimmedProvider,
+           case let .explicit(id, exact) = initial.model, id == trimmedModel, (exact == true) == isExactPinned {
+            modelSelection = initial.model
+        }
 
         let reasoningSelection: ReasoningSelection
         switch reasoningMode {

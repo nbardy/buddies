@@ -42,4 +42,95 @@ struct MentionReplyChoiceTests {
         #expect(MentionReplyChoice.resolve(buddy: pinned, picks: [:], seats: .idle, catalog: catalog) == .loading)
         #expect(MentionReplyChoice.resolve(buddy: pinned, picks: [:], seats: .failed("x"), catalog: catalog) == .failed)
     }
+
+    @Test("resolves unique exact @Name, blocks foreign ids without retargeting, and flags ambiguous names")
+    func referenceResolutionGuards() {
+        let lead = Buddy(
+            id: "b-local", workspaceId: "ws", slug: "lead", name: "Lead", role: "Lead",
+            status: .active, maxActiveRuns: 1, createdAt: "2026-01-01T00:00:00Z"
+        )
+        let alex1 = Buddy(
+            id: "b-a1", workspaceId: "ws", slug: "alex-1", name: "Alex", role: "Eng",
+            status: .active, maxActiveRuns: 1, createdAt: "2026-01-01T00:00:00Z"
+        )
+        let alex2 = Buddy(
+            id: "b-a2", workspaceId: "ws", slug: "alex-2", name: "Alex", role: "Ops",
+            status: .active, maxActiveRuns: 1, createdAt: "2026-01-01T00:00:00Z"
+        )
+        let roster = [lead, alex1, alex2]
+
+        // Foreign explicit id stays untouched and is reported even when a local Buddy shares the name.
+        let foreign = MentionParser.resolveReferences(in: "ask [@Lead](buddy:b-other)", buddies: roster)
+        #expect(foreign.foreign == ["@Lead"])
+        #expect(foreign.mentioned.isEmpty)
+        #expect(foreign.body == "ask [@Lead](buddy:b-other)")
+
+        // Ambiguous exact name warns and stays text.
+        let ambiguous = MentionParser.resolveReferences(in: "hi @Alex", buddies: roster)
+        #expect(ambiguous.ambiguous == ["@Alex"])
+        #expect(ambiguous.mentioned.isEmpty)
+        #expect(ambiguous.body == "hi @Alex")
+
+        // Unique exact name resolves on send; code spans and emails stay untouched.
+        let resolved = MentionParser.resolveReferences(
+            in: "ping @Lead, keep `@Lead` and lead@example.com",
+            buddies: roster
+        )
+        #expect(resolved.foreign.isEmpty)
+        #expect(resolved.ambiguous.isEmpty)
+        #expect(resolved.body == "ping [@Lead](buddy:b-local), keep `@Lead` and lead@example.com")
+        #expect(resolved.mentioned.map(\.id) == ["b-local"])
+    }
+
+    @Test("summary appends auto-latest family name for superseded unpinned models")
+    func summaryIncludesAutoLatest() {
+        let catalog = ProviderCatalog(
+            revision: "test",
+            providers: [
+                CatalogProvider(
+                    id: "codex",
+                    displayName: "Codex",
+                    shortName: "Codex",
+                    models: [
+                        CatalogModel(id: "gpt-6.2-astra", displayName: "GPT-6.2 Astra", supersededBy: "gpt-6.3-astra"),
+                        CatalogModel(id: "gpt-6.3-astra", displayName: "GPT-6.3 Astra"),
+                    ],
+                    defaultModelId: "gpt-6.3-astra",
+                    supportsRequiredMcp: true
+                ),
+            ]
+        )
+        let unpinned = MentionReplyChoice.profile(
+            ConversationConfig(provider: "codex", model: .explicit(modelId: "gpt-6.2-astra"))
+        )
+        let pinned = MentionReplyChoice.profile(
+            ConversationConfig(provider: "codex", model: .explicit(modelId: "gpt-6.2-astra", exact: true))
+        )
+        #expect(unpinned.label(catalog: catalog) == "GPT-6.3 Astra (auto-latest Astra)")
+        #expect(pinned.label(catalog: catalog) == "GPT-6.2 Astra (pinned)")
+    }
+
+    @Test("read-only reasons match group DMs (>2 members) and archived channels")
+    func readOnlyReasons() {
+        let groupDm = Channel(
+            id: "c1", workspaceId: "ws",
+            kind: .direct(members: [.owner, .buddy(id: "a"), .buddy(id: "b")]),
+            createdBy: .owner, createdAt: "2026-01-01T00:00:00Z"
+        )
+        let oneToOne = Channel(
+            id: "c2", workspaceId: "ws",
+            kind: .direct(members: [.owner, .buddy(id: "a")]),
+            createdBy: .owner, createdAt: "2026-01-01T00:00:00Z"
+        )
+        let archived = Channel(
+            archivedAt: "2026-02-01T00:00:00Z", id: "c3", workspaceId: "ws",
+            kind: .public(name: "old", purpose: ""),
+            createdBy: .owner, createdAt: "2026-01-01T00:00:00Z"
+        )
+        #expect(ComposerReadOnlyReason.forChannel(groupDm) == .groupDM)
+        #expect(ComposerReadOnlyReason.forChannel(groupDm)?.notice?.contains("read-only") == true)
+        #expect(ComposerReadOnlyReason.forChannel(oneToOne) == nil)
+        #expect(ComposerReadOnlyReason.forChannel(archived) == .archived)
+        #expect(ComposerReadOnlyReason.forChannel(archived)?.notice == nil)
+    }
 }

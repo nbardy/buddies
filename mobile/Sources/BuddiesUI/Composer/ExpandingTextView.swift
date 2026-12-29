@@ -1,4 +1,6 @@
+import BuddiesCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(iOS)
 import UIKit
@@ -19,6 +21,7 @@ public struct ExpandingTextView: View {
     public let maxHeight: CGFloat
     @Binding public var isFocused: Bool
     public let onSubmit: (() -> Void)?
+    public let onPasteAttachments: (([MediaAttachmentUpload]) -> Void)?
 
     public init(
         text: Binding<String>,
@@ -26,7 +29,8 @@ public struct ExpandingTextView: View {
         minHeight: CGFloat = 38,
         maxHeight: CGFloat = 160,
         isFocused: Binding<Bool>,
-        onSubmit: (() -> Void)? = nil
+        onSubmit: (() -> Void)? = nil,
+        onPasteAttachments: (([MediaAttachmentUpload]) -> Void)? = nil
     ) {
         self._text = text
         self.placeholder = placeholder
@@ -34,6 +38,7 @@ public struct ExpandingTextView: View {
         self.maxHeight = maxHeight
         self._isFocused = isFocused
         self.onSubmit = onSubmit
+        self.onPasteAttachments = onPasteAttachments
     }
 
     public var body: some View {
@@ -48,7 +53,8 @@ public struct ExpandingTextView: View {
             placeholderColor: UIColor(theme.textPrimary.opacity(0.62)),
             tintColor: UIColor(theme.primary),
             isFocused: $isFocused,
-            onSubmit: onSubmit
+            onSubmit: onSubmit,
+            onPasteAttachments: onPasteAttachments
         )
         #elseif os(macOS)
         ZStack(alignment: .topLeading) {
@@ -68,7 +74,8 @@ public struct ExpandingTextView: View {
                 textColor: NSColor(theme.textPrimary),
                 tintColor: NSColor(theme.primary),
                 isFocused: $isFocused,
-                onSubmit: onSubmit
+                onSubmit: onSubmit,
+                onPasteAttachments: onPasteAttachments
             )
         }
         #else
@@ -179,6 +186,7 @@ private struct iOSExpandingTextView: UIViewRepresentable {
     let tintColor: UIColor
     @Binding var isFocused: Bool
     let onSubmit: (() -> Void)?
+    let onPasteAttachments: (([MediaAttachmentUpload]) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -193,6 +201,9 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         textView.updatePlaceholderVisibility()
         textView.onSubmitCommand = { [weak coordinator = context.coordinator] in
             coordinator?.handleSubmitCommand()
+        }
+        textView.onPasteAttachments = { [weak coordinator = context.coordinator] attachments in
+            coordinator?.handlePasteAttachments(attachments)
         }
         return textView
     }
@@ -315,6 +326,10 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         func handleSubmitCommand() {
             parent.onSubmit?()
         }
+
+        func handlePasteAttachments(_ attachments: [MediaAttachmentUpload]) {
+            parent.onPasteAttachments?(attachments)
+        }
     }
 }
 
@@ -322,6 +337,7 @@ final class AutoSizingUITextView: UITextView {
     var minHeight: CGFloat = 38
     var maxHeight: CGFloat = 160
     var onSubmitCommand: (() -> Void)?
+    var onPasteAttachments: (([MediaAttachmentUpload]) -> Void)?
 
     private let placeholderLabel = UILabel()
     private var lastReportedWidth: CGFloat = 0
@@ -535,6 +551,129 @@ final class AutoSizingUITextView: UITextView {
         return CGSize(width: UIView.noIntrinsicMetric, height: height)
     }
 
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), onPasteAttachments != nil, Self.pasteboardHasAttachableContent(.general) {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        guard let onPasteAttachments, Self.pasteboardHasAttachableContent(.general) else {
+            super.paste(sender)
+            return
+        }
+        let pasteboard = UIPasteboard.general
+        let providers = pasteboard.itemProviders
+        let fallbackImages = pasteboard.images ?? []
+        Task { @MainActor in
+            let loaded = await Self.loadPasteboardAttachments(providers: providers, fallbackImages: fallbackImages)
+            if !loaded.isEmpty {
+                onPasteAttachments(loaded)
+            } else {
+                // Pass nil instead of capturing non-Sendable `sender` under Swift 6 strict concurrency.
+                super.paste(nil)
+            }
+        }
+    }
+
+    private static func pasteboardHasAttachableContent(_ pasteboard: UIPasteboard) -> Bool {
+        if pasteboard.hasImages { return true }
+        let attachableTypes: [UTType] = [.image, .movie, .pdf, .fileURL]
+        return pasteboard.itemProviders.contains { provider in
+            attachableTypes.contains { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+        }
+    }
+
+    private static func loadPasteboardAttachments(
+        providers: [NSItemProvider],
+        fallbackImages: [UIImage]
+    ) async -> [MediaAttachmentUpload] {
+        var attachments: [MediaAttachmentUpload] = []
+        let candidateTypes: [UTType] = [.fileURL, .image, .movie, .pdf]
+
+        for (index, provider) in providers.enumerated() {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               let url = await loadFileURL(from: provider),
+               let fileAttachment = readAttachment(from: url)
+            {
+                attachments.append(fileAttachment)
+                continue
+            }
+            guard let matchedType = candidateTypes.dropFirst().first(where: {
+                provider.hasItemConformingToTypeIdentifier($0.identifier)
+            }) else {
+                continue
+            }
+            if let data = await loadData(from: provider, type: matchedType) {
+                if matchedType.conforms(to: .image), let photo = MediaAttachmentUpload.photo(data) {
+                    attachments.append(photo)
+                    continue
+                }
+                let ext = matchedType.preferredFilenameExtension ?? (matchedType.conforms(to: .image) ? "png" : "bin")
+                let mime = matchedType.preferredMIMEType ?? "application/octet-stream"
+                let baseName = provider.suggestedName.flatMap { $0.isEmpty ? nil : $0 } ?? "pasted-\(index + 1)"
+                let filename = baseName.hasSuffix(".\(ext)") ? baseName : "\(baseName).\(ext)"
+                attachments.append(MediaAttachmentUpload(filename: filename, mimeType: mime, data: data))
+            }
+        }
+
+        if attachments.isEmpty {
+            for (index, image) in fallbackImages.enumerated() {
+                if let png = image.pngData() {
+                    attachments.append(
+                        MediaAttachmentUpload(
+                            filename: "pasted-image-\(index + 1).png",
+                            mimeType: "image/png",
+                            data: png
+                        )
+                    )
+                } else if let jpg = image.jpegData(compressionQuality: 0.9) {
+                    attachments.append(
+                        MediaAttachmentUpload(
+                            filename: "pasted-image-\(index + 1).jpg",
+                            mimeType: "image/jpeg",
+                            data: jpg
+                        )
+                    )
+                }
+            }
+        }
+        return attachments
+    }
+
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func loadData(from provider: NSItemProvider, type: UTType) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+    }
+
+    private static func readAttachment(from url: URL) -> MediaAttachmentUpload? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+        let utType = UTType(filenameExtension: url.pathExtension)
+        let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
+        return MediaAttachmentUpload(filename: filename, mimeType: mimeType, data: data)
+    }
+
     @objc private func handleSubmitKeyCommand() {
         onSubmitCommand?()
     }
@@ -552,6 +691,7 @@ private struct macOSExpandingTextView: NSViewRepresentable {
     let tintColor: NSColor
     @Binding var isFocused: Bool
     let onSubmit: (() -> Void)?
+    let onPasteAttachments: (([MediaAttachmentUpload]) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -573,6 +713,9 @@ private struct macOSExpandingTextView: NSViewRepresentable {
         textView.setExternalText(text)
         textView.onReturnSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.handleReturnSubmit() ?? false
+        }
+        textView.onPasteAttachments = { [weak coordinator = context.coordinator] attachments in
+            coordinator?.handlePasteAttachments(attachments)
         }
 
         scrollView.documentView = textView
@@ -694,11 +837,58 @@ private struct macOSExpandingTextView: NSViewRepresentable {
             onSubmit()
             return true
         }
+
+        func handlePasteAttachments(_ attachments: [MediaAttachmentUpload]) {
+            parent.onPasteAttachments?(attachments)
+        }
     }
 }
 
 final class ComposerNSTextView: NSTextView {
     var onReturnSubmit: (() -> Bool)?
+    var onPasteAttachments: (([MediaAttachmentUpload]) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        guard let onPasteAttachments else {
+            super.paste(sender)
+            return
+        }
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty
+        {
+            let loaded = urls.compactMap(Self.readAttachment(from:))
+            if !loaded.isEmpty {
+                onPasteAttachments(loaded)
+                return
+            }
+        }
+        // Only intercept raw image paste when no plain text accompanies it (e.g. spreadsheets copy both).
+        if pb.string(forType: .string) == nil,
+           let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:])
+        {
+            onPasteAttachments([
+                MediaAttachmentUpload(
+                    filename: "pasted-image.png",
+                    mimeType: "image/png",
+                    data: png
+                ),
+            ])
+            return
+        }
+        super.paste(sender)
+    }
+
+    private static func readAttachment(from url: URL) -> MediaAttachmentUpload? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+        let utType = UTType(filenameExtension: url.pathExtension)
+        let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
+        return MediaAttachmentUpload(filename: filename, mimeType: mimeType, data: data)
+    }
 
     private var appliedTextColor: NSColor?
     private var appliedTintColor: NSColor?

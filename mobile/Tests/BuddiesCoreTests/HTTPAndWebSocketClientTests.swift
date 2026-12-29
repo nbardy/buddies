@@ -246,7 +246,7 @@ struct HTTPAndWebSocketClientTests {
         let image = MediaAttachmentUpload(filename: "shot.png", mimeType: "image/png", data: bytes)
         let post = try await client.attach([image], to: "See this", in: .channel("ch_9"))
         let dm = try await client.attach([image], to: "", in: .conversation("conv_42"))
-        #expect(dm == "![shot.png](/tmp/uploads/shot.png)")
+        #expect(dm == "![shot](/tmp/uploads/shot.png)")
         #expect(post == "See this\n\n" + dm)
 
         let calls = captured.withLock { $0 }

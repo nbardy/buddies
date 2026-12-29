@@ -438,7 +438,9 @@ public struct ChannelFeedView: View {
                 onSend: sendMessage,
                 onAttachmentError: { composerError = $0 },
                 mentionPicks: $mentionPicks,
-                catalog: connection.providerCatalog
+                catalog: connection.providerCatalog,
+                draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
+                readOnly: ComposerReadOnlyReason.forChannel(channel)
             )
         }
     }
@@ -529,9 +531,17 @@ public struct ChannelFeedView: View {
     }
 
     private func sendMessage() {
-        let body = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard (!body.isEmpty || !staged.isEmpty), !isSending else { return }
+        guard (!rawBody.isEmpty || !staged.isEmpty), !isSending else { return }
+
+        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
+        guard resolution.foreign.isEmpty else {
+            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+            return
+        }
+        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftKey = ComposerDraftStore.channelDraftId(channelId: channel.id)
 
         isSending = true
         composerError = nil
@@ -547,8 +557,11 @@ public struct ChannelFeedView: View {
                     mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
                 )
                 draftText = ""
-                attachments = []
+                // Only what was sent: an image pasted while sending stays staged.
+                let sent = Set(staged.map(\.id))
+                attachments.removeAll { sent.contains($0.id) }
                 mentionPicks = [:]
+                ComposerDraftStore.shared.clear(for: draftKey)
                 lastMarkedReadPostId = created.id
                 let saved = await channelsStore.markChannelRead(channelId: channel.id, postId: created.id)
                 if saved {
@@ -1168,10 +1181,15 @@ struct ChannelFeedEditPostSheet: View {
     @State private var isSaving = false
     @State private var errorMessage: String?
 
+    private var draftKey: String {
+        ComposerDraftStore.editPostDraftId(postId: post.id)
+    }
+
     init(post: Post, onSave: @escaping (String) async throws -> Post) {
         self.post = post
         self.onSave = onSave
-        self._draftBody = State(initialValue: post.body)
+        let saved = ComposerDraftStore.shared.load(for: ComposerDraftStore.editPostDraftId(postId: post.id))
+        self._draftBody = State(initialValue: saved.isEmpty ? post.body : saved.text)
     }
 
     private var trimmedDraft: String {
@@ -1246,6 +1264,7 @@ struct ChannelFeedEditPostSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        ComposerDraftStore.shared.clear(for: draftKey)
                         dismiss()
                     }
                     .foregroundStyle(theme.textSecondary)
@@ -1269,6 +1288,13 @@ struct ChannelFeedEditPostSheet: View {
                     .disabled(!canSave)
                 }
             }
+            .onChange(of: draftBody) { _, updated in
+                if updated == post.body || updated.isEmpty {
+                    ComposerDraftStore.shared.clear(for: draftKey)
+                } else {
+                    ComposerDraftStore.shared.save(ComposerDraft(text: updated), for: draftKey)
+                }
+            }
             .onAppear {
                 isEditorFocused = true
             }
@@ -1288,6 +1314,7 @@ struct ChannelFeedEditPostSheet: View {
         Task {
             do {
                 _ = try await onSave(updatedBody)
+                ComposerDraftStore.shared.clear(for: draftKey)
                 Haptics.notification(.success)
                 dismiss()
             } catch {

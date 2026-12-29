@@ -328,7 +328,7 @@ public struct ConversationDetailView: View {
                     if case let .unavailable(_, error, _) = detail.config.resolution { return error.message }
                     return nil
                 },
-                modelNote: directMessageModelNote,
+                note: directMessageModelNote,
                 onApply: { config in
                     // A started DM cannot change provider or model in place; show the chat it moved to.
                     let target = try await store.applyConfig(config, to: conversationId)

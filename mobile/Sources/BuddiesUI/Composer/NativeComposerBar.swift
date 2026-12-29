@@ -12,6 +12,31 @@ import UIKit
 import AppKit
 #endif
 
+/// Why a channel or thread composer is disabled (matches web `ChannelCompose` / `GroupDmNotice`).
+public enum ComposerReadOnlyReason: Sendable, Equatable {
+    case archived
+    case groupDM
+
+    public var notice: String? {
+        switch self {
+        case .groupDM:
+            "This group conversation is read-only. A direct message is one-to-one: continue in a public channel, or message each Buddy separately."
+        case .archived:
+            nil
+        }
+    }
+
+    public static func forChannel(_ channel: Channel) -> ComposerReadOnlyReason? {
+        if case .direct(let members) = channel.kind, members.count > 2 {
+            return .groupDM
+        }
+        if channel.archivedAt != nil {
+            return .archived
+        }
+        return nil
+    }
+}
+
 /// Context-specific mode controlling placeholder copy, `@mention` availability,
 /// and Send / Queue / Stop / Interrupt controls.
 public enum ComposerMode: Sendable, Equatable {
@@ -44,14 +69,19 @@ public struct NativeComposerBar: View {
     public let catalog: ProviderCatalog?
     /// The thread's seats; a top-level channel post has none (`.loaded([])`).
     public let seats: ThreadSeatsState
-    /// Reads the seats: called once the draft mentions someone while they are `.idle`, and as
-    /// a failed chip's retry.
+    /// Reads the seats: called once the draft mentions someone or is typing `@` while `.idle`,
+    /// and as a failed chip's retry.
     public let loadSeats: (() -> Void)?
+    /// Device-local draft persistence key (e.g. `ComposerDraftStore.channelDraftId(...)`).
+    public let draftKey: String?
+    /// When set, hides the composer and shows any read-only notice (e.g. legacy group DMs).
+    public let readOnly: ComposerReadOnlyReason?
 
     @State private var loadingAttachments = false
 
     @State private var isFocused: Bool = false
     @State private var choosingFor: Buddy?
+    @State private var loadedDraftKey: String?
 
     public init(
         text: Binding<String>,
@@ -67,7 +97,9 @@ public struct NativeComposerBar: View {
         mentionPicks: Binding<[String: ConversationConfig]> = .constant([:]),
         catalog: ProviderCatalog? = nil,
         seats: ThreadSeatsState = .loaded([]),
-        loadSeats: (() -> Void)? = nil
+        loadSeats: (() -> Void)? = nil,
+        draftKey: String? = nil,
+        readOnly: ComposerReadOnlyReason? = nil
     ) {
         self._text = text
         self.mode = mode
@@ -83,14 +115,31 @@ public struct NativeComposerBar: View {
         self.catalog = catalog
         self.seats = seats
         self.loadSeats = loadSeats
+        self.draftKey = draftKey
+        self.readOnly = readOnly
+    }
+
+    private var referenceResolution: ReferenceResolution? {
+        guard allowsMentions else { return nil }
+        return MentionParser.resolveReferences(in: text, buddies: buddies)
     }
 
     private var mentioned: [Buddy] {
-        allowsMentions ? MentionParser.mentionedBuddies(in: text, among: buddies) : []
+        guard let resolution = referenceResolution else { return [] }
+        let byId = Dictionary(buddies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return resolution.mentioned.compactMap { byId[$0.id] }
+    }
+
+    private var foreignMentions: [String] {
+        referenceResolution?.foreign ?? []
+    }
+
+    private var ambiguousNames: [String] {
+        referenceResolution?.ambiguous ?? []
     }
 
     private var needsSeats: Bool {
-        seats == .idle && !mentioned.isEmpty
+        seats == .idle && (activeMention != nil || !mentioned.isEmpty)
     }
 
     private var activeMention: (query: String, range: Range<String.Index>)? {
@@ -107,6 +156,10 @@ public struct NativeComposerBar: View {
 
     private var hasDraftContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    private var canSend: Bool {
+        hasDraftContent && !isSending && !loadingAttachments && foreignMentions.isEmpty
     }
 
     private var isConversationRunning: Bool {
@@ -142,6 +195,30 @@ public struct NativeComposerBar: View {
     }
 
     public var body: some View {
+        if let readOnly {
+            if let notice = readOnly.notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(containerBackground)
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(theme.borderSubtle.opacity(0.75))
+                            .frame(height: 1 / max(displayScale, 1))
+                            .allowsHitTesting(false)
+                    }
+            }
+        } else {
+            activeBody
+        }
+    }
+
+    private var activeBody: some View {
         VStack(spacing: 0) {
             // 1. Mention autocomplete tray (desktop .channel-composer-picker)
             if let activeMention {
@@ -165,6 +242,21 @@ public struct NativeComposerBar: View {
             if !attachments.isEmpty {
                 attachmentStrip
                     .padding(.top, 8)
+            }
+
+            // Foreign mention error (blocks Send) or ambiguous name warning (informational)
+            if let foreign = foreignMentions.first {
+                inlineHint(
+                    text: "\(foreign) is not a Buddy in this workspace; edit it to mention someone else",
+                    icon: "exclamationmark.triangle.fill",
+                    color: theme.danger
+                )
+            } else if let ambiguous = ambiguousNames.first {
+                inlineHint(
+                    text: "\(ambiguous) names more than one Buddy; pick one from the @ menu",
+                    icon: "exclamationmark.circle",
+                    color: theme.warning
+                )
             }
 
             // Optional subtle queue badge
@@ -201,19 +293,76 @@ public struct NativeComposerBar: View {
         .animation(.easeInOut(duration: 0.18), value: attachments.count)
         .animation(.easeOut(duration: 0.18), value: isFocused)
         .animation(.easeOut(duration: 0.16), value: hasDraftContent)
+        .onChange(of: draftKey, initial: true) { _, key in
+            loadDraft(for: key)
+        }
+        .onChange(of: text) { _, _ in
+            saveDraftIfLoaded()
+        }
+        .onChange(of: mentionPicks) { _, _ in
+            saveDraftIfLoaded()
+        }
         .onChange(of: needsSeats, initial: true) { _, needed in
             if needed { loadSeats?() }
         }
         .sheet(item: $choosingFor) { buddy in
             let choice = choice(for: buddy)
+            let defaultProvider = catalog?.providers.first(where: { $0.supportsRequiredMcp })?.id
+                ?? catalog?.providers.first?.id
+                ?? "claude"
             ModelConfigSheet(
                 title: "\(buddy.name)’s reply",
-                initial: choice.config ?? ConversationConfig(provider: catalog?.providers.first?.id ?? "claude"),
+                initial: choice.config ?? ConversationConfig(provider: defaultProvider),
                 providers: catalog?.providers ?? [],
+                providerFilter: { $0.supportsRequiredMcp },
+                note: choice.isSeat
+                    ? "Updates this thread’s current harness, model, and thinking level."
+                    : "Applies to future replies in this thread.",
+                resetTitle: "Reset",
                 onReset: resetAction(for: buddy, choice: choice),
                 onApply: { config in mentionPicks[buddy.id] = config }
             )
         }
+    }
+
+    private func inlineHint(text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption2)
+            Text(text)
+                .font(.caption2.weight(.medium))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+    }
+
+    private func loadDraft(for key: String?) {
+        guard let key else {
+            loadedDraftKey = nil
+            return
+        }
+        // Only restore when switching keys so we never clobber live edits in the same composer.
+        guard loadedDraftKey != key else { return }
+        let saved = ComposerDraftStore.shared.load(for: key)
+        text = saved.text
+        mentionPicks = Dictionary(
+            saved.mentionConfigs.map { ($0.buddyId, $0.config) },
+            uniquingKeysWith: { _, last in last }
+        )
+        loadedDraftKey = key
+    }
+
+    private func saveDraftIfLoaded() {
+        guard let key = draftKey, loadedDraftKey == key else { return }
+        let configs = mentionPicks
+            .sorted { $0.key < $1.key }
+            .map { OwnerPostMentionConfig(buddyId: $0.key, config: $0.value) }
+        ComposerDraftStore.shared.save(
+            ComposerDraft(text: text, mentionConfigs: configs),
+            for: key
+        )
     }
 
     private func resetAction(for buddy: Buddy, choice: MentionReplyChoice) -> (() -> Void)? {
@@ -270,7 +419,8 @@ public struct NativeComposerBar: View {
                 minHeight: 38,
                 maxHeight: 152,
                 isFocused: $isFocused,
-                onSubmit: handleSubmit
+                onSubmit: handleSubmit,
+                onPasteAttachments: { attachments.append(contentsOf: $0) }
             )
             .padding(.horizontal, 14)
             .padding(.top, 6)
@@ -434,27 +584,27 @@ public struct NativeComposerBar: View {
                 } else {
                     Text("Send")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(hasDraftContent ? theme.textOnAccent : theme.textSecondary.opacity(0.7))
+                        .foregroundStyle(canSend ? theme.textOnAccent : theme.textSecondary.opacity(0.7))
                 }
             }
             .padding(.horizontal, 14)
             .frame(height: 30)
             .background(
-                hasDraftContent ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
+                canSend ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .frame(minHeight: 36)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(ComposerPressStyle())
-        .disabled(!hasDraftContent || isSending || loadingAttachments)
+        .disabled(!canSend)
         .padding(.leading, 2)
         .padding(.trailing, 2)
         .accessibilityLabel(accessibilityLabel)
     }
 
     private func handleSubmit() {
-        guard hasDraftContent, !isSending, !loadingAttachments else { return }
+        guard canSend else { return }
         Haptics.impact(.light)
         onSend()
     }
@@ -613,6 +763,19 @@ private struct AttachmentChip: View {
 
 // MARK: - Shared photo and file picker
 
+extension MediaAttachmentUpload {
+    /// Names and types image bytes by what they are. A picker's compatible export can turn HEIC
+    /// into JPEG, and a pasteboard often offers only the abstract `public.image`.
+    static func photo(_ data: Data) -> MediaAttachmentUpload? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let identifier = CGImageSourceGetType(source),
+              let type = UTType(identifier as String),
+              let ext = type.preferredFilenameExtension, let mimeType = type.preferredMIMEType
+        else { return nil }
+        return MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).\(ext)", mimeType: mimeType, data: data)
+    }
+}
+
 // Pattern: one-definition (docs/patterns.md#one-definition)
 // A separate opt-in button left conversation composers without attachments. All three modes own it.
 private struct AttachmentPicker: View {
@@ -701,15 +864,11 @@ private struct AttachmentPicker: View {
                     onError("Couldn’t load the selected photo.")
                     continue
                 }
-                // Compatible export can change HEIC to JPEG. Label the bytes that were actually loaded.
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let identifier = CGImageSourceGetType(source),
-                      let type = UTType(identifier as String),
-                      let ext = type.preferredFilenameExtension, let mimeType = type.preferredMIMEType else {
+                guard let photo = MediaAttachmentUpload.photo(data) else {
                     onError("Couldn’t identify the selected photo.")
                     continue
                 }
-                attachments.append(MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).\(ext)", mimeType: mimeType, data: data))
+                attachments.append(photo)
             } catch {
                 onError("Failed to load photo: \(error.localizedDescription)")
             }

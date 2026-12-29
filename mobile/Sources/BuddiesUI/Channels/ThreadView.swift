@@ -411,7 +411,11 @@ public struct ThreadView: View {
                 mentionPicks: $mentionPicks,
                 catalog: connection.providerCatalog,
                 seats: channelsStore.seats(for: rootPostId),
-                loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } }
+                loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } },
+                draftKey: ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId),
+                readOnly: (channelsStore.channels(for: workspaceId).first { $0.id == channelId }
+                    ?? followedThread?.channel)
+                    .flatMap(ComposerReadOnlyReason.forChannel)
             )
         }
     }
@@ -484,9 +488,17 @@ public struct ThreadView: View {
     }
 
     private func sendReply() {
-        let body = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard (!body.isEmpty || !staged.isEmpty), !isSending else { return }
+        guard (!rawBody.isEmpty || !staged.isEmpty), !isSending else { return }
+
+        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
+        guard resolution.foreign.isEmpty else {
+            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+            return
+        }
+        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftKey = ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId)
 
         isSending = true
         composerError = nil
@@ -502,8 +514,11 @@ public struct ThreadView: View {
                     mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
                 )
                 draftText = ""
-                attachments = []
+                // Only what was sent: an image pasted while sending stays staged.
+                let sent = Set(staged.map(\.id))
+                attachments.removeAll { sent.contains($0.id) }
                 mentionPicks = [:]
+                ComposerDraftStore.shared.clear(for: draftKey)
                 lastMarkedReadPostId = created.id
                 // Posting already advances the author's cursor on the server.
                 await connection.refreshUnread()

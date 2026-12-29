@@ -465,6 +465,56 @@ public final class ChannelsStore {
         seatsByRoot[rootId] = next
     }
 
+    // MARK: - Media Framing
+
+    private nonisolated static let imageExtensions: Set<String> = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+    private nonisolated static let videoExtensions: Set<String> = [".mp4", ".webm", ".mov"]
+
+    /// Formats an uploaded file as Markdown matching web `mediaMarkdown`
+    /// (`client/src/components/buddies/channel-text.ts`): images and videos render with `![name](path)`,
+    /// other files as `[name](path)`, and targets containing spaces, parens, or angle brackets are `<...>` wrapped.
+    public nonisolated static func mediaMarkdown(
+        originalName: String,
+        absolutePath: String,
+        mimeType: String? = nil
+    ) -> String {
+        let lowerMime = mimeType?.lowercased() ?? ""
+        let pathOnly = absolutePath.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? absolutePath
+        let lowerPath = pathOnly.lowercased()
+        let ext: String
+        if let dot = lowerPath.lastIndex(of: ".") {
+            ext = String(lowerPath[dot...])
+        } else {
+            ext = ""
+        }
+        let preview = imageExtensions.contains(ext)
+            || videoExtensions.contains(ext)
+            || lowerMime.hasPrefix("image/")
+            || lowerMime.hasPrefix("video/")
+
+        let strippedName: String
+        if preview, let dot = originalName.lastIndex(of: "."), dot < originalName.endIndex {
+            strippedName = String(originalName[..<dot])
+        } else {
+            strippedName = originalName
+        }
+        let label = strippedName
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+
+        let needsAngles = absolutePath.contains(where: { $0.isWhitespace || $0 == "(" || $0 == ")" || $0 == "<" || $0 == ">" })
+        let target: String
+        if needsAngles {
+            let escaped = absolutePath
+                .replacingOccurrences(of: "<", with: "%3C")
+                .replacingOccurrences(of: ">", with: "%3E")
+            target = "<\(escaped)>"
+        } else {
+            target = absolutePath
+        }
+        return "\(preview ? "!" : "")[\(label)](\(target))"
+    }
+
     // MARK: - Mutations
 
     /// Uploads any attachments first, appends markdown image/file links to `body`, submits with a
