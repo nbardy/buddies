@@ -139,7 +139,7 @@ public struct DirectMessageChainView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.md) {
+                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xl) {
                         if isLoadingChain && visibleGenerations.isEmpty {
                             VStack(spacing: BuddiesTheme.Spacing.md) {
                                 SkeletonRowView(showsAvatar: false, lineCount: 2)
@@ -188,14 +188,23 @@ public struct DirectMessageChainView: View {
                                 if let prevId {
                                     generationDivider(currentId: genId, previousId: prevId)
                                 }
-                                generationMessages(conversationId: genId)
+                                // A plainText loop drew empty cards for tools and dropped receipts.
+                                // Group each generation separately so replies never span a model change.
+                                ConversationTranscriptRows(
+                                    messages: store.messagesByConversation[genId] ?? [],
+                                    conversationId: genId,
+                                    author: .init(id: buddyId, name: buddyName),
+                                    voice: voice,
+                                    resolveMediaURL: { connection.mediaURL(for: $0) },
+                                    onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
+                                )
                             }
 
                             if !activeStreamingText.isEmpty {
-                                dmStreamingBubble(text: activeStreamingText)
+                                LiveStreamingBubble(text: activeStreamingText)
                                     .id("dm-stream")
                             } else if isRunning {
-                                dmThinkingRow
+                                ThinkingIndicatorRow(runState: activeRow?.run ?? .running)
                                     .id("dm-thinking")
                             } else if activeMessages.isEmpty && visibleGenerations.count == 1 {
                                 EmptyStateView(
@@ -542,102 +551,6 @@ public struct DirectMessageChainView: View {
         case let .explicit(modelId, _):
             return provider?.models.first(where: { $0.id == modelId })?.displayName ?? modelId
         }
-    }
-
-    @ViewBuilder
-    private func generationMessages(conversationId: String) -> some View {
-        let msgs = store.messagesByConversation[conversationId] ?? []
-        ForEach(Array(msgs.enumerated()), id: \.offset) { _, message in
-            dmMessageRow(message: message)
-        }
-    }
-
-    @ViewBuilder
-    private func dmMessageRow(message: ConversationMessage) -> some View {
-        let text = message.body.plainText
-        switch message.role {
-        case .user:
-            HStack {
-                Spacer(minLength: 36)
-                VStack(alignment: .trailing, spacing: 4) {
-                    MarkdownContentView(
-                        text,
-                        resolveMediaURL: { connection.mediaURL(for: $0) },
-                        onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        theme.bgUserMessage,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(theme.user.opacity(0.28), lineWidth: 1)
-                    }
-                    RelativeTimestampText(date: message.timestamp.date, style: .compact)
-                }
-            }
-        case .assistant:
-            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
-                HStack(spacing: BuddiesTheme.Spacing.sm) {
-                    AvatarView(id: buddyId, name: buddyName, size: 22, shape: .squircle)
-                    Text(buddyName)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(theme.textBright)
-                    Spacer(minLength: 4)
-                    RelativeTimestampText(date: message.timestamp.date, style: .compact)
-                }
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    MarkdownContentView(
-                        text,
-                        resolveMediaURL: { connection.mediaURL(for: $0) },
-                        onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
-                    )
-                }
-            }
-            .padding(14)
-            .buddiesElevation(.level1, cornerRadius: 12, specularTop: true)
-        case .system:
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-                .padding(.horizontal, BuddiesTheme.Spacing.md)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(theme.codeBackground, in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous))
-        }
-    }
-
-    private func dmStreamingBubble(text: String) -> some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(theme.aiBright)
-                    .frame(width: 6.5, height: 6.5)
-                Text("STREAMING")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.aiBright)
-            }
-            MarkdownContentView(text)
-        }
-        .padding(14)
-        .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.md, borderColor: theme.ai.opacity(0.45), specularTop: true)
-    }
-
-    private var dmThinkingRow: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(theme.aiBright)
-            Text("\(buddyName) is replying…")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.textSecondary)
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.md, specularTop: true)
     }
 
     private func dmQueueStrip(conversationId: String) -> some View {
