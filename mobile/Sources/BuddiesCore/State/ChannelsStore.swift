@@ -180,8 +180,7 @@ public final class ChannelsStore {
     // MARK: - Hidden Threads (device-local UserDefaults)
 
     public func isThreadHidden(_ thread: FollowedThread) -> Bool {
-        guard let hiddenAtOrd = hiddenThreadOrds[thread.root.id] else { return false }
-        return thread.latestActivityOrd <= hiddenAtOrd
+        isThreadHidden(rootId: thread.root.id, activityOrd: thread.latestActivityOrd)
     }
 
     public func hideThread(_ thread: FollowedThread) {

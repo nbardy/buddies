@@ -3,6 +3,19 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
+#if os(iOS)
+private struct ShowThreadsKey: EnvironmentKey {
+    static let defaultValue: @MainActor @Sendable () -> Void = {}
+}
+
+extension EnvironmentValues {
+    var showThreads: @MainActor @Sendable () -> Void {
+        get { self[ShowThreadsKey.self] }
+        set { self[ShowThreadsKey.self] = newValue }
+    }
+}
+#endif
+
 /// Primary top-level tabs in the native Buddies app.
 public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
     case home
@@ -337,6 +350,11 @@ public struct RootTabView: View {
                 }
         }
         #if os(iOS)
+        .environment(\.showThreads, {
+            // A thread opened from another tab can have a different thread behind it in Threads.
+            if !threadsPath.isEmpty { threadsPath = NavigationPath() }
+            selectedTab = .threads
+        })
         .toolbarBackground(theme.paneBase, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarColorScheme(theme.colorScheme, for: .tabBar)
@@ -428,7 +446,7 @@ public struct RootTabView: View {
         NavigationStack(path: path) {
             root()
                 .navigationDestination(for: AppRoute.self) { route in
-                    destinationView(for: route, tab: tab, path: path)
+                    destinationView(for: route, tab: tab)
                 }
         }
         #if os(iOS)
@@ -442,7 +460,7 @@ public struct RootTabView: View {
     }
 
     @ViewBuilder
-    private func destinationView(for route: AppRoute, tab: AppTab, path: Binding<NavigationPath>) -> some View {
+    private func destinationView(for route: AppRoute, tab: AppTab) -> some View {
         switch route {
         case .channel(let channel, let workspaceId):
             ChannelFeedView(
@@ -467,16 +485,7 @@ public struct RootTabView: View {
                 rootPostId: rootPostId,
                 workspaceId: workspaceId,
                 connection: connection,
-                voice: voice,
-                onShowThreads: {
-                    // A thread can also be pushed from Search, a project, or a deep link.
-                    // Leave its source tab one level back and always reveal the main inbox.
-                    if tab != .threads, !path.wrappedValue.isEmpty {
-                        path.wrappedValue.removeLast()
-                    }
-                    threadsPath = NavigationPath()
-                    selectedTab = .threads
-                }
+                voice: voice
             )
         case .threadsInbox(let workspaceId):
             ThreadsInboxView(connection: connection, workspaceId: workspaceId)
