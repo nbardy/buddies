@@ -627,7 +627,7 @@ public actor BuddiesHTTPClient {
 
     // MARK: - Core Request Pipeline
 
-    private func get<T: Decodable>(
+    func get<T: Decodable>(
         _ path: String,
         queryItems: [URLQueryItem] = [],
         useETag: Bool = false
@@ -638,7 +638,7 @@ public actor BuddiesHTTPClient {
         return try decode(T.self, from: data)
     }
 
-    private func send<Body: Encodable, Response: Decodable>(
+    func send<Body: Encodable, Response: Decodable>(
         method: String,
         path: String,
         body: Body
@@ -655,7 +655,7 @@ public actor BuddiesHTTPClient {
         return try decode(Response.self, from: data)
     }
 
-    private func sendEmpty<Response: Decodable>(method: String, path: String) async throws -> Response {
+    func sendEmpty<Response: Decodable>(method: String, path: String) async throws -> Response {
         let url = try buildURL(path: path, queryItems: [])
         let request = makeRequest(url: url, method: method, body: nil, contentType: nil)
         let data = try await execute(request)
@@ -781,7 +781,7 @@ public actor BuddiesHTTPClient {
         return (nil, fallback)
     }
 
-    private func encodePathSegment(_ value: String) -> String {
+    func encodePathSegment(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) ?? value
     }
 

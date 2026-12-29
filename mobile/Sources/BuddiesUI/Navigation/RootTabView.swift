@@ -8,6 +8,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
     case home
     case channels
     case threads
+    case expeditions
     case search
 
     public var id: String { rawValue }
@@ -17,6 +18,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
         case .home: "Home"
         case .channels: "Channels"
         case .threads: "Threads"
+        case .expeditions: "Expeditions"
         case .search: "Search"
         }
     }
@@ -26,6 +28,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
         case .home: "house"
         case .channels: "number"
         case .threads: "bubble.left.and.bubble.right"
+        case .expeditions: "flag.2.crossed"
         case .search: "magnifyingglass"
         }
     }
@@ -37,6 +40,8 @@ public enum AppRoute: Hashable, Sendable {
     case thread(channelId: String, rootPostId: String, workspaceId: String)
     case threadsInbox(workspaceId: String)
     case conversation(id: String)
+    case expeditions(workspaceId: String?)
+    case expedition(id: String)
 }
 
 /// Parsed deep-link target produced by ``DeepLinkRouter``.
@@ -151,6 +156,7 @@ public struct RootTabView: View {
     @State private var homePath = NavigationPath()
     @State private var channelsPath = NavigationPath()
     @State private var threadsPath = NavigationPath()
+    @State private var expeditionsPath = NavigationPath()
     @State private var searchPath = NavigationPath()
     @State private var showSettings = false
 
@@ -311,6 +317,13 @@ public struct RootTabView: View {
                 Label(AppTab.threads.title, systemImage: AppTab.threads.systemImage)
             }
 
+            expeditionsTab(theme: theme)
+                .tag(AppTab.expeditions)
+                .badge(connection.expeditionsStore.needsAttentionCount)
+                .tabItem {
+                    Label(AppTab.expeditions.title, systemImage: AppTab.expeditions.systemImage)
+                }
+
             searchTab(theme: theme)
                 .tag(AppTab.search)
                 .tabItem {
@@ -367,6 +380,14 @@ public struct RootTabView: View {
         }
     }
 
+    private func expeditionsTab(theme: ResolvedTheme) -> some View {
+        tabNavigationStack(path: $expeditionsPath, tab: .expeditions, theme: theme) {
+            ExpeditionsListView(connection: connection)
+                .toolbar {
+                    settingsToolbarItem
+                }
+        }
+    }
     private func searchTab(theme: ResolvedTheme) -> some View {
         tabNavigationStack(path: $searchPath, tab: .search, theme: theme) {
             SearchScreenView(
@@ -451,6 +472,13 @@ public struct RootTabView: View {
                 voice: voice,
                 onOpenConversation: { push(.conversation(id: $0), on: tab) }
             )
+        case .expeditions(let workspaceId):
+            ExpeditionsListView(
+                connection: connection,
+                initialScope: workspaceId != nil ? .thisProject : .running
+            )
+        case .expedition(let id):
+            ExpeditionDetailView(expeditionId: id, connection: connection)
         }
     }
 
@@ -502,6 +530,8 @@ public struct RootTabView: View {
             channelsPath.append(route)
         case .threads:
             threadsPath.append(route)
+        case .expeditions:
+            expeditionsPath.append(route)
         case .search:
             searchPath.append(route)
         }

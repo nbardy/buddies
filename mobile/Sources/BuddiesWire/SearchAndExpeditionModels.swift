@@ -330,12 +330,13 @@ public struct ExpeditionDiscussion: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Forward-compatible expedition status (`shared/src/expedition.ts`).
+/// Forward-compatible expedition status (`shared/src/expedition.ts` & `crates/unleashd-server/src/expedition.rs`).
 /// Unknown status strings decode to `.unknown(raw)` instead of rejecting the whole list.
 public enum ExpeditionStatus: Codable, Sendable, Equatable, Hashable {
     case proposed
     case declined
     case running
+    case paused
     case held
     case met
     case stopped
@@ -346,6 +347,7 @@ public enum ExpeditionStatus: Codable, Sendable, Equatable, Hashable {
         case .proposed: return "proposed"
         case .declined: return "declined"
         case .running: return "running"
+        case .paused: return "paused"
         case .held: return "held"
         case .met: return "met"
         case .stopped: return "stopped"
@@ -358,6 +360,7 @@ public enum ExpeditionStatus: Codable, Sendable, Equatable, Hashable {
         case "proposed": self = .proposed
         case "declined": self = .declined
         case "running": self = .running
+        case "paused": self = .paused
         case "held": self = .held
         case "met": self = .met
         case "stopped": self = .stopped
@@ -382,6 +385,7 @@ public enum ExpeditionState: String, Codable, Sendable, Equatable, Hashable {
     case declined
     case running
     case waiting
+    case paused
     case held
     case done
     case stopped
@@ -393,6 +397,7 @@ public func expeditionDisplayState(status: ExpeditionStatus, hasQuestions: Bool)
     case .proposed: return .proposed
     case .declined: return .declined
     case .running: return hasQuestions ? .waiting : .running
+    case .paused: return .paused
     case .held: return .held
     case .met: return .done
     case .stopped: return .stopped
@@ -405,7 +410,8 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
     public var workspaceId: String
     /// Epoch milliseconds.
     public var at: Double
-    public var repo: String
+    /// Present for runs and proposals with a checkout; optional to match `GET /api/expeditions/{id}`.
+    public var repo: String?
     public var managerId: String
     public var status: ExpeditionStatus
     public var goal: String
@@ -414,23 +420,64 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
     public var reserved: Double
     public var steps: [ExpeditionStep]
     public var questions: [ExpeditionQuestion]
+    /// Omitted by the server on unapproved proposals (`proposal_row`); defaults to `[]`.
     public var versions: [Int]
     public var discussion: ExpeditionDiscussion?
     public var reason: String?
+    public var mainRepo: String?
+    public var proposal: ExpeditionProposalInfo?
+    /// Epoch milliseconds when the run's state last changed.
+    public var updatedAt: Double?
+    public var workspaceName: String?
+    public var managerName: String?
 
     public var atDate: Date {
         Date(timeIntervalSince1970: at / 1000.0)
+    }
+
+    public var updatedDate: Date? {
+        updatedAt.map { Date(timeIntervalSince1970: $0 / 1000.0) }
     }
 
     public var displayState: ExpeditionState {
         expeditionDisplayState(status: status, hasQuestions: !questions.isEmpty)
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, workspaceId, at, repo, managerId, status, goal, budget
+        case spend, reserved, steps, questions, versions, discussion, reason
+        case mainRepo, proposal, updatedAt, workspaceName, managerName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        workspaceId = try container.decodeIfPresent(String.self, forKey: .workspaceId) ?? "local"
+        at = try container.decodeIfPresent(Double.self, forKey: .at) ?? 0
+        repo = try container.decodeIfPresent(String.self, forKey: .repo)
+        managerId = try container.decodeIfPresent(String.self, forKey: .managerId) ?? ""
+        status = try container.decode(ExpeditionStatus.self, forKey: .status)
+        goal = try container.decode(String.self, forKey: .goal)
+        budget = try container.decode(ExpeditionBudget.self, forKey: .budget)
+        spend = try container.decodeIfPresent(Double.self, forKey: .spend) ?? 0
+        reserved = try container.decodeIfPresent(Double.self, forKey: .reserved) ?? 0
+        steps = try container.decodeIfPresent([ExpeditionStep].self, forKey: .steps) ?? []
+        questions = try container.decodeIfPresent([ExpeditionQuestion].self, forKey: .questions) ?? []
+        versions = try container.decodeIfPresent([Int].self, forKey: .versions) ?? []
+        discussion = try container.decodeIfPresent(ExpeditionDiscussion.self, forKey: .discussion)
+        reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        mainRepo = try container.decodeIfPresent(String.self, forKey: .mainRepo)
+        proposal = try container.decodeIfPresent(ExpeditionProposalInfo.self, forKey: .proposal)
+        updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt)
+        workspaceName = try container.decodeIfPresent(String.self, forKey: .workspaceName)
+        managerName = try container.decodeIfPresent(String.self, forKey: .managerName)
+    }
+
     public init(
         id: String,
         workspaceId: String,
         at: Double,
-        repo: String,
+        repo: String? = nil,
         managerId: String,
         status: ExpeditionStatus,
         goal: String,
@@ -439,9 +486,14 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
         reserved: Double,
         steps: [ExpeditionStep],
         questions: [ExpeditionQuestion],
-        versions: [Int],
+        versions: [Int] = [],
         discussion: ExpeditionDiscussion? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        mainRepo: String? = nil,
+        proposal: ExpeditionProposalInfo? = nil,
+        updatedAt: Double? = nil,
+        workspaceName: String? = nil,
+        managerName: String? = nil
     ) {
         self.id = id
         self.workspaceId = workspaceId
@@ -458,6 +510,11 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
         self.versions = versions
         self.discussion = discussion
         self.reason = reason
+        self.mainRepo = mainRepo
+        self.proposal = proposal
+        self.updatedAt = updatedAt
+        self.workspaceName = workspaceName
+        self.managerName = managerName
     }
 }
 

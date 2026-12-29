@@ -327,15 +327,40 @@ def verify(archive, *, signed=True, expected=None):
     print(f"Verified {kind} {BUNDLE} {VERSION} ({number}) · {archive}")
 
 
+def _archive_max_minutes_args():
+    """Request up to 25m for archive without exceeding agent-build's active policy cap."""
+    target = 25
+    try:
+        out = subprocess.check_output(
+            [str(SCHEDULER), "--status"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    first_line = out.splitlines()[0] if out else ""
+    match = re.search(r"per job\b[^|]*?,\s*([0-9]+(?:\.[0-9]+)?)m\b", first_line)
+    if not match:
+        return []
+    cap = float(match.group(1))
+    if cap <= 10:
+        return []
+    limit = min(target, int(cap))
+    return ["--max-minutes", str(limit), "Release iOS archive can take over 10m"]
+
+
 def managed(out, phase, *args):
     log = out / (phase + ".log")
     print(log, flush=True)
     resources = ["--light", "--cpu-cores", "1"] if phase in ("upload", "export") else ["--cpu-cores", "5"]
+    duration = _archive_max_minutes_args() if phase == "archive" else []
     command = [
         str(SCHEDULER),
         *resources,
         "--max-wait",
         "75",
+        *duration,
         "--reason",
         "Buddies " + phase,
         "--",
