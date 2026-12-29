@@ -7,6 +7,7 @@ import SwiftUI
 /// pause/resume controls, and a hairline-divided step list.
 public struct ExpeditionDetailView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     private let expeditionId: String
     private let connection: AppConnectionStore
@@ -14,6 +15,8 @@ public struct ExpeditionDetailView: View {
     @State private var draftAnswers: [String: String] = [:]
     @State private var actionError: String?
     @State private var confirmDecline = false
+    @State private var showBuddyPicker = false
+    @State private var isOpeningChat = false
 
     public init(expeditionId: String, connection: AppConnectionStore) {
         self.expeditionId = expeditionId
@@ -98,13 +101,64 @@ public struct ExpeditionDetailView: View {
         return "Local"
     }
 
+    private var displayChat: ExpeditionChatRef? {
+        detail?.chat ?? fallbackRow?.chat
+    }
+
+    private var displayManagerId: String {
+        detail?.managerId ?? fallbackRow?.managerId ?? ""
+    }
+
+    private var displayWorkspaceId: String {
+        detail?.workspaceId ?? fallbackRow?.workspaceId ?? "local"
+    }
+
     private var managerName: String? {
         if let name = detail?.managerName ?? fallbackRow?.managerName, !name.isEmpty {
             return name
         }
-        let managerId = detail?.managerId ?? fallbackRow?.managerId ?? ""
-        guard !managerId.isEmpty else { return nil }
-        return connection.buddy(for: managerId)?.name
+        guard !displayManagerId.isEmpty else { return nil }
+        return connection.buddy(for: displayManagerId)?.name
+    }
+
+    private var chatBuddyName: String? {
+        if let chat = displayChat {
+            if let name = connection.buddy(for: chat.buddyId)?.name, !name.isEmpty {
+                return name
+            }
+            if chat.buddyId == displayManagerId {
+                return managerName
+            }
+            return nil
+        }
+        return managerName
+    }
+
+    private var eligibleChatBuddies: [Buddy] {
+        func isEligible(_ buddy: Buddy) -> Bool {
+            !buddy.isArchived && !connection.archivedBuddyIds.contains(buddy.id)
+        }
+        if displayWorkspaceId != "local",
+           let workspace = connection.workspace(for: displayWorkspaceId) {
+            return workspace.buddies.filter(isEligible)
+        }
+        let repo = detail?.mainRepo ?? fallbackRow?.mainRepo ?? detail?.repo ?? fallbackRow?.repo
+        if let repo, !repo.isEmpty {
+            let matched = connection.workspaces
+                .filter { ws in
+                    guard !ws.rootPath.isEmpty else { return false }
+                    let root = ws.rootPath.hasSuffix("/") ? String(ws.rootPath.dropLast()) : ws.rootPath
+                    return repo == root || repo.hasPrefix(root + "/")
+                }
+                .max(by: { $0.rootPath.count < $1.rootPath.count })
+            if let matched {
+                let active = matched.buddies.filter(isEligible)
+                if !active.isEmpty {
+                    return active
+                }
+            }
+        }
+        return connection.workspaces.flatMap { $0.buddies.filter(isEligible) }
     }
 
     public var body: some View {
@@ -121,6 +175,9 @@ public struct ExpeditionDetailView: View {
                     .padding(16)
                 } else {
                     headerSection
+                    hairlineDivider
+
+                    chatActionSection
                     hairlineDivider
 
                     if let actionError {
@@ -170,6 +227,32 @@ public struct ExpeditionDetailView: View {
         }
         .task(id: expeditionId) {
             await store.loadDetail(id: expeditionId)
+            while !Task.isCancelled {
+                let currentStatus = store.detailById[expeditionId]?.status
+                    ?? store.allExpeditions.first(where: { $0.id == expeditionId })?.status
+                    ?? .unknown("unknown")
+                let interval = ExpeditionsStore.detailPollInterval(for: currentStatus)
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
+                await store.loadDetail(id: expeditionId)
+            }
+        }
+        .sheet(isPresented: $showBuddyPicker) {
+            ExpeditionChatBuddyPickerSheet(
+                buddies: eligibleChatBuddies,
+                workspaceName: displayWorkspaceId == "local" ? nil : projectName,
+                isBusy: isOpeningChat
+            ) { buddy in
+                showBuddyPicker = false
+                Task { await openChatAndNavigate(buddyId: buddy.id) }
+            }
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
         }
         .confirmationDialog(
             "Decline this expedition proposal?",
@@ -208,9 +291,25 @@ public struct ExpeditionDetailView: View {
                 if let managerName {
                     Text("·")
                         .foregroundStyle(theme.textMuted)
-                    Text(managerName)
-                        .font(.caption)
-                        .foregroundStyle(theme.textSecondary)
+                    if !displayManagerId.isEmpty {
+                        Button {
+                            openDestination(.buddy(id: displayManagerId))
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(managerName)
+                                    .font(.caption.weight(.medium))
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(theme.primaryBright)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens manager Buddy")
+                    } else {
+                        Text(managerName)
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                    }
                 }
 
                 Spacer(minLength: 0)
@@ -273,6 +372,72 @@ public struct ExpeditionDetailView: View {
                 .fill(railColor)
                 .frame(width: 3)
         }
+    }
+
+    // MARK: - Expedition Chat
+
+    private var chatActionSection: some View {
+        let hasChat = displayChat != nil
+        let isCLI = !hasChat && displayManagerId.isEmpty
+        let title: String = if hasChat {
+            chatBuddyName.map { "Open Chat with \($0)" } ?? "Open Expedition Chat"
+        } else if let managerName {
+            "Chat with \(managerName)"
+        } else {
+            "Chat with Expedition"
+        }
+        let subtitle: String = if hasChat {
+            "Open the persistent thread for this expedition."
+        } else if isCLI {
+            "Started from the CLI — choose a Buddy to discuss this run."
+        } else {
+            "Ask about progress, failures, or next steps."
+        }
+
+        return Button {
+            handleOpenChatTap()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.primary.opacity(0.14))
+                        .frame(width: 36, height: 36)
+                    if isOpeningChat {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: hasChat ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.text.bubble.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.primaryBright)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.textBright)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.textMuted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(theme.elevSurface1.opacity(0.55))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpeningChat)
+        .accessibilityHint(hasChat ? "Opens expedition chat thread" : "Starts an expedition chat thread")
     }
 
     // MARK: - Proposal Actions
@@ -573,13 +738,126 @@ public struct ExpeditionDetailView: View {
             actionError = error.localizedDescription
         }
     }
+
+    private func handleOpenChatTap() {
+        if let chat = displayChat {
+            openDestination(.thread(channelId: chat.channelId, rootId: chat.rootId, linkedPostId: nil))
+            return
+        }
+        if displayManagerId.isEmpty {
+            showBuddyPicker = true
+            return
+        }
+        Task { await openChatAndNavigate(buddyId: nil) }
+    }
+
+    private func openChatAndNavigate(buddyId: String?) async {
+        guard !isOpeningChat else { return }
+        actionError = nil
+        isOpeningChat = true
+        defer { isOpeningChat = false }
+
+        if let chat = await store.openChat(id: expeditionId, buddyId: buddyId) {
+            openDestination(.thread(channelId: chat.channelId, rootId: chat.rootId, linkedPostId: nil))
+        } else {
+            actionError = store.actionError ?? "Couldn't open expedition chat."
+        }
+    }
+}
+
+private struct ExpeditionChatBuddyPickerSheet: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    let buddies: [Buddy]
+    let workspaceName: String?
+    let isBusy: Bool
+    let onSelect: (Buddy) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if buddies.isEmpty {
+                    EmptyStateView(
+                        icon: "person.crop.circle.badge.questionmark",
+                        title: "No active Buddies",
+                        message: workspaceName.map { "Add an active Buddy to \($0) to chat about this expedition." }
+                            ?? "Add an active Buddy to chat about this expedition."
+                    )
+                    .padding()
+                } else {
+                    List(buddies) { buddy in
+                        Button {
+                            onSelect(buddy)
+                        } label: {
+                            HStack(spacing: 12) {
+                                AvatarView(buddy: buddy, size: 32)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(buddy.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(theme.textBright)
+                                    if !buddy.role.isEmpty {
+                                        Text(buddy.role)
+                                            .font(.caption)
+                                            .foregroundStyle(theme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Choose a Buddy")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 340, minHeight: 280)
+        #endif
+    }
 }
 
 private struct ExpeditionStepRow: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
     let step: ExpeditionStep
 
+    private var linkedConversationId: String? {
+        guard let cid = step.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cid.isEmpty else { return nil }
+        return cid
+    }
+
     var body: some View {
+        if let cid = linkedConversationId {
+            Button {
+                openDestination(.conversation(id: cid))
+            } label: {
+                rowContent(isTappable: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens step conversation")
+        } else {
+            rowContent(isTappable: false)
+        }
+    }
+
+    private func rowContent(isTappable: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(step.key)
@@ -598,6 +876,12 @@ private struct ExpeditionStepRow: View {
                 Text(step.state)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(ExpeditionStyle.stepTextColor(for: step.state, theme: theme))
+
+                if isTappable {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.textMuted)
+                }
             }
 
             HStack(spacing: 8) {
@@ -631,6 +915,7 @@ private struct ExpeditionStepRow: View {
         .padding(.leading, 15)
         .padding(.trailing, 14)
         .padding(.vertical, 9)
+        .contentShape(Rectangle())
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(ExpeditionStyle.stepRailColor(for: step.state, theme: theme))

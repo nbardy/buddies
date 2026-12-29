@@ -28,6 +28,7 @@ public struct PostRowView: View {
 
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.openDestination) private var openDestination
+    @Environment(\.taskStatusLookup) private var envTaskStatusLookup
 
     private let post: Post
     private let authorName: String
@@ -40,6 +41,7 @@ public struct PostRowView: View {
     private let host: PostRowHost?
     private let resolveMediaURL: ((String) -> URL?)?
     private let isSpeaking: Bool
+    private let hasUnreadReplies: Bool
     private let onReply: (() -> Void)?
     private let onOpenThread: (() -> Void)?
     private let onReact: ((_ emoji: String, _ currentlyActive: Bool) -> Void)?
@@ -47,6 +49,8 @@ public struct PostRowView: View {
     private let onRetry: (() -> Void)?
     private let onEdit: (() -> Void)?
     private let onOpenImage: ((_ url: URL, _ alt: String) -> Void)?
+    private let onExpandFullMessage: (() -> Void)?
+    private let taskStatusLookup: ((String) -> TaskStatus?)?
 
     @State private var copyFeedback: String?
     @State private var copyResetTask: Task<Void, Never>?
@@ -66,13 +70,16 @@ public struct PostRowView: View {
         host: PostRowHost? = nil,
         resolveMediaURL: ((String) -> URL?)? = nil,
         isSpeaking: Bool = false,
+        hasUnreadReplies: Bool = false,
         onReply: (() -> Void)? = nil,
         onOpenThread: (() -> Void)? = nil,
         onReact: ((_ emoji: String, _ currentlyActive: Bool) -> Void)? = nil,
         onSpeak: (() -> Void)? = nil,
         onRetry: (() -> Void)? = nil,
         onEdit: (() -> Void)? = nil,
-        onOpenImage: ((_ url: URL, _ alt: String) -> Void)? = nil
+        onOpenImage: ((_ url: URL, _ alt: String) -> Void)? = nil,
+        onExpandFullMessage: (() -> Void)? = nil,
+        taskStatusLookup: ((String) -> TaskStatus?)? = nil
     ) {
         self.post = post
         self.authorName = authorName
@@ -85,6 +92,7 @@ public struct PostRowView: View {
         self.host = host
         self.resolveMediaURL = resolveMediaURL
         self.isSpeaking = isSpeaking
+        self.hasUnreadReplies = hasUnreadReplies
         self.onReply = onReply
         self.onOpenThread = onOpenThread
         self.onReact = onReact
@@ -92,6 +100,8 @@ public struct PostRowView: View {
         self.onRetry = onRetry
         self.onEdit = onEdit
         self.onOpenImage = onOpenImage
+        self.onExpandFullMessage = onExpandFullMessage
+        self.taskStatusLookup = taskStatusLookup
     }
 
     private var reactionGroups: [ReactionGroup] {
@@ -280,6 +290,12 @@ public struct PostRowView: View {
 
     // MARK: - Body Content
 
+    private var effectiveTaskStatusLookup: ((String) -> TaskStatus?)? {
+        if let taskStatusLookup { return taskStatusLookup }
+        if let envTaskStatusLookup { return { envTaskStatusLookup($0) } }
+        return nil
+    }
+
     @ViewBuilder
     private var postBodyContent: some View {
         if let workerParentRunId = post.workerParentRunId {
@@ -302,13 +318,15 @@ public struct PostRowView: View {
                     onPickModel: openRetryModelPicker
                 )
             case .requestFailed:
-                MarkdownContentView(
-                    post.body,
-                    collapsible: !isInThread,
+                MessageBodyPartsView(
+                    body: MessageBodyParser.parse(post: post),
+                    collapsible: !isInThread && post.clippedFrom == nil,
                     resolveMediaURL: resolveMediaURL,
                     onOpenImage: onOpenImage,
-                    buddyNames: host?.buddyNames ?? [:]
+                    buddyNames: host?.buddyNames ?? [:],
+                    taskStatusLookup: effectiveTaskStatusLookup
                 )
+                clippedExpansionButton
                 ReplyStatusCard(
                     heading: "Couldn’t reply",
                     message: "This request failed to complete.",
@@ -320,14 +338,26 @@ public struct PostRowView: View {
                     onPickModel: openRetryModelPicker
                 )
             case .none:
-                MarkdownContentView(
-                    post.body,
-                    collapsible: !isInThread,
+                MessageBodyPartsView(
+                    body: MessageBodyParser.parse(post: post),
+                    collapsible: !isInThread && post.clippedFrom == nil,
                     resolveMediaURL: resolveMediaURL,
                     onOpenImage: onOpenImage,
-                    buddyNames: host?.buddyNames ?? [:]
+                    buddyNames: host?.buddyNames ?? [:],
+                    taskStatusLookup: effectiveTaskStatusLookup
                 )
+                clippedExpansionButton
             }
+        }
+    }
+
+    @ViewBuilder
+    private var clippedExpansionButton: some View {
+        if let clippedFrom = post.clippedFrom {
+            ClippedPostExpansionButton(
+                characterCount: clippedFrom,
+                action: onExpandFullMessage ?? onOpenThread
+            )
         }
     }
 
@@ -543,9 +573,16 @@ public struct PostRowView: View {
             onOpenThread?()
         } label: {
             HStack(spacing: 7) {
+                if hasUnreadReplies {
+                    Circle()
+                        .fill(theme.primary)
+                        .frame(width: 7, height: 7)
+                        .accessibilityLabel("Unread replies")
+                }
+
                 Text(stat.replies == 1 ? "1 reply" : "\(stat.replies) replies")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(theme.user)
+                    .font(.system(size: 12.5, weight: hasUnreadReplies ? .bold : .semibold))
+                    .foregroundStyle(hasUnreadReplies ? theme.primaryBright : theme.user)
                     .monospacedDigit()
 
                 Text("·")

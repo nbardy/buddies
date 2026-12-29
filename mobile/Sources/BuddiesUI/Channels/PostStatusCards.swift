@@ -261,41 +261,155 @@ private struct WorkersStartedDetailSheet: View {
     }
 }
 
+/// Compact tappable card for `expedition:<id>` entries in `post.evidence` or typed parts.
+/// Routes directly to `openDestination(.expedition(id:))`.
+struct PostExpeditionEvidenceCard: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
+
+    let expeditionId: String
+
+    var body: some View {
+        Button {
+            Haptics.selection()
+            openDestination(.expedition(id: expeditionId))
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "map.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.primary)
+                    .frame(width: 24, height: 24)
+                    .background(theme.primarySoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Expedition")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.textBright)
+                    Text(expeditionId)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .buddiesElevation(
+                .level1,
+                cornerRadius: BuddiesTheme.Radius.md,
+                showBorder: true,
+                borderColor: theme.primary.opacity(0.28)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open expedition \(expeditionId)")
+    }
+}
+
+/// Expansion affordance shown on clipped preview posts (`post.clippedFrom != nil`).
+struct ClippedPostExpansionButton: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let characterCount: Int
+    let action: (() -> Void)?
+
+    private var label: String {
+        "Show full message (\(characterCount) characters)"
+    }
+
+    var body: some View {
+        if let action {
+            Button {
+                Haptics.selection()
+                action()
+            } label: {
+                pillContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(label)
+        } else {
+            pillContent
+                .opacity(0.75)
+        }
+    }
+
+    private var pillContent: some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(theme.primary)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
+        .background(theme.primarySoft, in: Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(theme.primary.opacity(0.28), lineWidth: 0.75)
+        )
+    }
+}
+
 /// Compact raw evidence list rendered on posts carrying `evidence` entries
-/// (`BuddyMessages.tsx` / `BuddyTaskComments.tsx`).
+/// (`BuddyMessages.tsx` / `BuddyTaskComments.tsx`). `expedition:<id>` entries render as
+/// dedicated tappable `ExpeditionEvidenceCard`s without duplication.
 struct PostEvidenceList: View {
     @Environment(\.buddiesTheme) private var theme
 
     let evidence: [String]
 
+    private var expeditionIds: [String] {
+        PostEvidenceParser.expeditionIds(from: evidence)
+    }
+
+    private var rawEntries: [String] {
+        PostEvidenceParser.nonExpeditionEntries(from: evidence)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("EVIDENCE")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .tracking(0.5)
-                .foregroundStyle(theme.textMuted)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(expeditionIds, id: \.self) { id in
+                PostExpeditionEvidenceCard(expeditionId: id)
+            }
 
-            ForEach(Array(evidence.enumerated()), id: \.offset) { _, entry in
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "link")
-                        .font(.system(size: 10, weight: .semibold))
+            if !rawEntries.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("EVIDENCE")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.5)
                         .foregroundStyle(theme.textMuted)
-                        .padding(.top, 2)
 
-                    Text(entry)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(theme.textSecondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(Array(rawEntries.enumerated()), id: \.offset) { _, entry in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "link")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(theme.textMuted)
+                                .padding(.top, 2)
+
+                            Text(entry)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(theme.textSecondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(theme.elevSurface1.opacity(0.7), in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 1)
                 }
             }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(theme.elevSurface1.opacity(0.7), in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
-                .strokeBorder(theme.borderSubtle, lineWidth: 1)
         }
     }
 }

@@ -158,6 +158,11 @@ public struct NativeComposerBar: View {
         return MentionParser.activeMentionQuery(in: text)
     }
 
+    private var activeEmoji: EmojiTrigger? {
+        guard activeMention == nil else { return nil }
+        return EmojiCompletionEngine.activeQuery(in: text)
+    }
+
     private var allowsMentions: Bool {
         switch mode {
         case .channel, .thread, .workspaceHome: true
@@ -257,6 +262,17 @@ public struct NativeComposerBar: View {
                 )
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+            } else if let activeEmoji {
+                // 1b. Emoji shortcode autocomplete strip (desktop .channel-composer-picker for :query)
+                EmojiAutocompleteBar(query: activeEmoji.query) { choice in
+                    text = EmojiCompletionEngine.splice(
+                        emoji: choice.emoji,
+                        into: text,
+                        replacing: activeEmoji
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
 
             // 2. Staged attachments strip
@@ -312,6 +328,7 @@ public struct NativeComposerBar: View {
             }
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeEmoji?.query)
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: voice.dictationState)
         .animation(.easeInOut(duration: 0.18), value: attachments.count)
         .animation(.easeOut(duration: 0.18), value: isFocused)
@@ -337,7 +354,7 @@ public struct NativeComposerBar: View {
                 title: "\(buddy.name)’s reply",
                 initial: choice.config ?? ConversationConfig(provider: defaultProvider),
                 providers: catalog?.providers ?? [],
-                providerFilter: { $0.supportsRequiredMcp },
+                requiresMcpSupport: true,
                 note: choice.isSeat
                     ? "Updates this thread’s current harness, model, and thinking level."
                     : "Applies to future replies in this thread.",
@@ -403,11 +420,15 @@ public struct NativeComposerBar: View {
             HStack(spacing: 6) {
                 ForEach(mentioned) { buddy in
                     let choice = choice(for: buddy)
-                    MentionReplyChip(buddy: buddy, label: choice.label(catalog: catalog), isChosen: choice.isChosen) {
+                    MentionReplyChip(
+                        buddy: buddy,
+                        label: choice.label(catalog: catalog),
+                        choice: choice
+                    ) {
                         Haptics.selection()
                         if case .failed = choice { loadSeats?() } else { choosingFor = buddy }
                     }
-                    .disabled(choice == .loading)
+                    .disabled(!choice.isInteractive)
                 }
             }
             .padding(.horizontal, 2)
@@ -757,8 +778,28 @@ private struct MentionReplyChip: View {
     @Environment(\.buddiesTheme) private var theme
     let buddy: Buddy
     let label: String
-    let isChosen: Bool
+    let choice: MentionReplyChoice
     let onTap: () -> Void
+
+    private var labelColor: Color {
+        if choice.isWarning { return theme.warning }
+        if choice.isChosen { return theme.primary }
+        if case .failed = choice { return theme.danger }
+        if case .unreported = choice { return theme.textMuted }
+        return theme.textSecondary
+    }
+
+    private var fillColor: Color {
+        if choice.isWarning { return theme.warningSoft }
+        if choice.isChosen { return theme.primarySoft }
+        return theme.rawTextBright.withAlpha(0.06).color
+    }
+
+    private var strokeColor: Color {
+        if choice.isWarning { return theme.warning.opacity(0.45) }
+        if choice.isChosen { return theme.primary.opacity(0.5) }
+        return theme.borderSubtle
+    }
 
     var body: some View {
         Button(action: onTap) {
@@ -769,23 +810,31 @@ private struct MentionReplyChip: View {
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .frame(maxWidth: 110, alignment: .leading)
+                if choice.isWarning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.warning)
+                        .accessibilityHidden(true)
+                }
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isChosen ? theme.primary : theme.textSecondary)
+                    .foregroundStyle(labelColor)
                     .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary.opacity(0.8))
+                if choice.isInteractive {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary.opacity(0.8))
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 28)
-            .background(isChosen ? theme.primarySoft : theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
-            .overlay(Capsule().strokeBorder(isChosen ? theme.primary.opacity(0.5) : theme.borderSubtle, lineWidth: 0.75))
+            .background(fillColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(PressScaleButtonStyle())
         .accessibilityLabel("\(buddy.name) replies on \(label)")
-        .accessibilityHint("Choose the model for this reply")
+        .accessibilityHint(choice.chipHint)
     }
 }
 

@@ -15,6 +15,10 @@ struct ModelConfigSheet: View {
     var status: String? = nil
     /// Optional provider predicate (e.g. `supportsRequiredMcp` for Buddy turns).
     var providerFilter: ((CatalogProvider) -> Bool)? = nil
+    /// When true, restricts selectable providers to those reporting `supportsRequiredMcp`.
+    var requiresMcpSupport: Bool = false
+    /// When set, locks provider/harness switching (e.g. after a conversation turn has started).
+    var lockedProviderId: String? = nil
     /// Optional footer note explaining the scope of this change.
     var note: String? = nil
     /// Label for the reset button when `onReset` is supplied.
@@ -30,6 +34,8 @@ struct ModelConfigSheet: View {
         providers: [CatalogProvider],
         status: String? = nil,
         providerFilter: ((CatalogProvider) -> Bool)? = nil,
+        requiresMcpSupport: Bool = false,
+        lockedProviderId: String? = nil,
         note: String? = nil,
         resetTitle: String = "Use the thread’s model",
         onReset: (() -> Void)? = nil,
@@ -40,6 +46,10 @@ struct ModelConfigSheet: View {
         self.providers = providers
         self.status = status
         self.providerFilter = providerFilter
+        self.requiresMcpSupport = requiresMcpSupport
+        let trimmedLock = lockedProviderId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLock = (trimmedLock?.isEmpty == false) ? trimmedLock : nil
+        self.lockedProviderId = resolvedLock
         self.note = note
         self.resetTitle = resetTitle
         self.onReset = onReset
@@ -70,7 +80,7 @@ struct ModelConfigSheet: View {
             mode = .explicit
             effort = value
         }
-        self._selectedProviderId = State(initialValue: initial.provider)
+        self._selectedProviderId = State(initialValue: resolvedLock ?? initial.provider)
         self._selectedModelId = State(initialValue: modelId)
         self._isExactPinned = State(initialValue: exactPinned)
         self._reasoningMode = State(initialValue: mode)
@@ -94,7 +104,11 @@ struct ModelConfigSheet: View {
     }
 
     private var visibleProviders: [CatalogProvider] {
-        providerFilter.map { providers.filter($0) } ?? providers
+        providers.filter { provider in
+            if requiresMcpSupport && !provider.supportsRequiredMcp { return false }
+            if let providerFilter, !providerFilter(provider) { return false }
+            return true
+        }
     }
 
     private var activeProvider: CatalogProvider? {
@@ -119,19 +133,34 @@ struct ModelConfigSheet: View {
         activeModel?.reasoning?.levels ?? []
     }
 
+    private var activeAutoLatestLabel: String {
+        guard let provider = activeProvider else { return "auto-latest" }
+        let target: CatalogModel?
+        if let supersededId = activeModel?.supersededBy {
+            target = provider.models.first(where: { $0.id == supersededId })
+        } else {
+            target = activeModel
+        }
+        let family = target.map { MentionReplyChoice.familyName(of: $0.displayName) } ?? ""
+        return family.isEmpty ? "auto-latest" : "auto-latest \(family)"
+    }
+
     private var modelFooterHint: String? {
-        guard !selectedModelId.isEmpty else { return nil }
+        if selectedModelId.isEmpty {
+            guard let provider = activeProvider else { return nil }
+            let defaultName = activeModel?.displayName ?? provider.defaultModelId
+            return "Runs \(defaultName) (\(activeAutoLatestLabel))."
+        }
         let display = activeModel?.displayName ?? selectedModelId
         if isExactPinned {
-            return "Pinned to \(display)."
+            return "Pinned to exact model \(display)."
         }
         if let supersededId = activeModel?.supersededBy,
            let latest = activeProvider?.models.first(where: { $0.id == supersededId })
         {
-            let family = MentionReplyChoice.familyName(of: latest.displayName)
-            return "Runs \(latest.displayName) (auto-latest\(family.isEmpty ? "" : " \(family)"))."
+            return "Runs \(latest.displayName) (\(activeAutoLatestLabel))."
         }
-        return "Auto-updates to newer models in this family unless pinned."
+        return "Follows \(activeAutoLatestLabel) unless pinned."
     }
 
     var body: some View {
@@ -158,7 +187,20 @@ struct ModelConfigSheet: View {
                 }
 
                 Section {
-                    if !visibleProviders.isEmpty {
+                    if let lockedProviderId {
+                        let lockedName = providers.first(where: { $0.id == lockedProviderId })?.displayName ?? lockedProviderId
+                        HStack {
+                            Text(lockedName)
+                                .foregroundStyle(theme.textPrimary)
+                            Spacer()
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(theme.textSecondary)
+                                .accessibilityHidden(true)
+                        }
+                        .accessibilityLabel("\(lockedName), harness locked")
+                        .listRowBackground(theme.elevSurface1)
+                    } else if !visibleProviders.isEmpty {
                         Picker("Provider", selection: $selectedProviderId) {
                             ForEach(visibleProviders) { provider in
                                 Text(provider.displayName).tag(provider.id)
@@ -189,11 +231,21 @@ struct ModelConfigSheet: View {
                 } header: {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(theme.providerColor(for: selectedProviderId))
+                            .fill(theme.providerColor(for: lockedProviderId ?? selectedProviderId))
                             .frame(width: 6, height: 6)
                         Text("PROVIDER")
                             .font(BuddiesTheme.sectionLabelFont)
                             .foregroundStyle(theme.textSecondary)
+                    }
+                } footer: {
+                    if lockedProviderId != nil {
+                        Text("Harness cannot be switched after a conversation turn has started.")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                    } else if requiresMcpSupport && visibleProviders.isEmpty && !providers.isEmpty {
+                        Text("No installed harness supports required MCP tools.")
+                            .font(.caption)
+                            .foregroundStyle(theme.warning)
                     }
                 }
 
@@ -232,9 +284,16 @@ struct ModelConfigSheet: View {
                     }
 
                     if !selectedModelId.isEmpty {
-                        Toggle("Pin exact model", isOn: $isExactPinned)
-                            .foregroundStyle(theme.textPrimary)
-                            .listRowBackground(theme.elevSurface1)
+                        Toggle(isOn: $isExactPinned) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Pin exact model")
+                                    .foregroundStyle(theme.textPrimary)
+                                Text(isExactPinned ? "Exact version pinned" : activeAutoLatestLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(isExactPinned ? theme.textSecondary : theme.primary)
+                            }
+                        }
+                        .listRowBackground(theme.elevSurface1)
                     }
                 } header: {
                     Text("MODEL")
@@ -356,7 +415,7 @@ struct ModelConfigSheet: View {
         isSaving = true
         errorMessage = nil
 
-        let trimmedProvider = selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProvider = lockedProviderId ?? selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = selectedModelId.trimmingCharacters(in: .whitespacesAndNewlines)
         var modelSelection: ModelSelection = trimmedModel.isEmpty
             ? .default

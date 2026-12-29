@@ -359,6 +359,12 @@ private struct ExpeditionListRow: View {
                     }
 
                     HStack(spacing: 8) {
+                        if row.chat != nil {
+                            Image(systemName: "bubble.left")
+                                .font(.caption2)
+                                .foregroundStyle(theme.primaryBright)
+                                .accessibilityLabel("Has chat thread")
+                        }
                         if let progress {
                             Text(progress)
                         }

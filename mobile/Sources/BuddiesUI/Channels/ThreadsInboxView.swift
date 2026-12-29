@@ -1,4 +1,5 @@
 import BuddiesCore
+import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
@@ -9,16 +10,32 @@ public struct ThreadsInboxView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private let connection: AppConnectionStore
+    private let injectedVoice: VoiceCoordinator?
+    @State private var ownedVoice = VoiceCoordinator()
+
     @State private var scope: ThreadScope
     @State private var unreadOnly = false
     @State private var isLoading = false
     @State private var showHidden = false
     @State private var undoHiddenThreadId: String?
     @State private var undoDismissTask: Task<Void, Never>?
+    @State private var snapshotOrder = ThreadsSnapshotOrder()
+    @State private var cards: [ThreadCardSnapshot] = []
+    @State private var expandedReplyRoots: Set<String> = []
+    @State private var replyingToRootId: String?
 
-    public init(connection: AppConnectionStore, workspaceId: String? = nil) {
+    public init(
+        connection: AppConnectionStore,
+        workspaceId: String? = nil,
+        voice: VoiceCoordinator? = nil
+    ) {
         self.connection = connection
+        self.injectedVoice = voice
         _scope = State(initialValue: workspaceId.map(ThreadScope.project) ?? .all)
+    }
+
+    private var activeVoice: VoiceCoordinator {
+        injectedVoice ?? ownedVoice
     }
 
     private var store: ChannelsStore { connection.channelsStore }
@@ -30,6 +47,16 @@ public struct ThreadsInboxView: View {
         return [scope]
     }
 
+    private var allBuddyNames: [String: String] {
+        var names: [String: String] = [:]
+        for workspace in connection.workspaces {
+            for buddy in workspace.buddies {
+                names[buddy.id] = buddy.name
+            }
+        }
+        return names
+    }
+
     private func name(_ value: ThreadScope) -> String {
         switch value {
         case .all: "All projects"
@@ -39,7 +66,8 @@ public struct ThreadsInboxView: View {
 
     public var body: some View {
         let ids = scopes
-        let rows = store.followedThreads(in: ids).filter { !unreadOnly || $0.isUnread }
+        let latestThreads = store.followedThreads(in: ids)
+        let displayedCards = cards.filter { !unreadOnly || $0.isStickyUnread || $0.thread.isUnread }
         let hiddenRows = store.hiddenFollowedThreads(in: ids)
         let failures = ids.filter { store.followedErrors[$0] != nil }
         let truncated = ids.filter { id in
@@ -47,51 +75,99 @@ public struct ThreadsInboxView: View {
             return !unreadOnly || page.threads.allSatisfy(\.isUnread)
         }
         let expandable = truncated.filter { (store.followedPages[$0]?.threads.count ?? 0) < 200 }
+        let buddyNames = allBuddyNames
 
         VStack(spacing: 0) {
             filters
             HairlineDivider()
-            List {
-                if !failures.isEmpty {
-                    Button {
-                        Task { await load(failures) }
-                    } label: {
-                        let names = failures.map { name($0) }
-                        Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
-                            .font(.subheadline)
-                            .foregroundStyle(theme.warning)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            ZStack(alignment: .top) {
+                List {
+                    if snapshotOrder.pendingUpdateCount > 0 {
+                        Color.clear
+                            .frame(height: 44)
+                            .plainThreadListRow()
                     }
-                    .buttonStyle(.plain)
-                    .plainThreadListRow()
-                }
-                if rows.isEmpty && (isLoading || connection.isConnecting) {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding()
+
+                    if !failures.isEmpty {
+                        Button {
+                            Task { await load(failures) }
+                        } label: {
+                            let names = failures.map { name($0) }
+                            Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
+                                .font(.subheadline)
+                                .foregroundStyle(theme.warning)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .background(
+                                    theme.warning.opacity(theme.isLight ? 0.08 : 0.12),
+                                    in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
                         .plainThreadListRow()
-                } else if rows.isEmpty && failures.isEmpty {
-                    EmptyStateView(
-                        icon: "bubble.left.and.bubble.right",
-                        title: unreadOnly
-                            ? "You’re caught up"
-                            : (hiddenRows.isEmpty ? "No followed threads" : "All threads hidden"),
-                        message: unreadOnly
-                            ? "No unread threads here."
-                            : (hiddenRows.isEmpty
-                                ? "Threads you start or reply to will appear here."
-                                : "Expand Hidden below to restore any thread.")
-                    )
-                    .padding(.vertical, 32)
-                    .frame(maxWidth: .infinity)
-                    .plainThreadListRow()
-                }
-                ForEach(rows, id: \.root.id) { thread in
-                    threadListRow(thread)
+                    }
+
+                    if displayedCards.isEmpty && (isLoading || connection.isConnecting) {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                            .plainThreadListRow()
+                    } else if displayedCards.isEmpty && failures.isEmpty {
+                        EmptyStateView(
+                            icon: "bubble.left.and.bubble.right",
+                            title: unreadOnly
+                                ? "You’re caught up"
+                                : (hiddenRows.isEmpty ? "No followed threads" : "All threads hidden"),
+                            message: unreadOnly
+                                ? "No unread threads here."
+                                : (hiddenRows.isEmpty
+                                    ? "Threads you start or reply to will appear here."
+                                    : "Expand Hidden below to restore any thread.")
+                        )
+                        .padding(.vertical, 32)
+                        .frame(maxWidth: .infinity)
+                        .plainThreadListRow()
+                    }
+
+                    ForEach(displayedCards) { card in
+                        FollowedThreadCard(
+                            card: card,
+                            connection: connection,
+                            buddyNames: buddyNames,
+                            projectName: scope == .all ? connection.workspace(for: card.thread.channel.workspaceId)?.name : nil,
+                            isExpandedReplies: expandedReplyRoots.contains(card.id),
+                            isComposingReply: replyingToRootId == card.id,
+                            onToggleExpandReplies: {
+                                toggleExpandReplies(for: card.id)
+                            },
+                            onToggleComposer: {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    if replyingToRootId == card.id {
+                                        replyingToRootId = nil
+                                    } else {
+                                        replyingToRootId = card.id
+                                    }
+                                }
+                            },
+                            onReplySent: { post in
+                                snapshotOrder.recordLocalOwnerReply(post, rootId: card.id)
+                                cards = snapshotOrder.update(with: store.followedThreads(in: scopes))
+                                replyingToRootId = nil
+                                Task {
+                                    async let badges: Void = connection.refreshUnread()
+                                    async let responding: Void = store.loadResponding(channelId: card.thread.channel.id)
+                                    _ = await (badges, responding)
+                                }
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .plainThreadListRow()
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button {
-                                hideThread(thread)
+                                hideThread(card.thread)
                             } label: {
                                 Label("Hide", systemImage: "eye.slash")
                             }
@@ -99,59 +175,72 @@ public struct ThreadsInboxView: View {
                         }
                         .contextMenu {
                             Button {
-                                hideThread(thread)
+                                hideThread(card.thread)
                             } label: {
                                 Label("Hide thread", systemImage: "eye.slash")
                             }
                         }
-                }
-                if !expandable.isEmpty {
-                    Button("Show older threads") {
-                        Task { await load(expandable, loadMore: true) }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .disabled(isLoading)
-                    .plainThreadListRow()
-                } else if !truncated.isEmpty {
-                    Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
-                        .font(.footnote)
-                        .foregroundStyle(theme.textSecondary)
-                        .padding(12)
+
+                    if !expandable.isEmpty {
+                        Button("Show older threads") {
+                            Task { await load(expandable, loadMore: true) }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(theme.primaryBright)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .disabled(isLoading)
                         .plainThreadListRow()
-                }
-                if !hiddenRows.isEmpty {
-                    hiddenSectionHeader(hiddenRows: hiddenRows)
-                        .plainThreadListRow()
-                    if showHidden {
-                        ForEach(hiddenRows, id: \.root.id) { thread in
-                            threadListRow(thread)
-                                .opacity(0.75)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button {
-                                        unhideThread(thread)
-                                    } label: {
-                                        Label("Unhide", systemImage: "eye")
+                    } else if !truncated.isEmpty {
+                        Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
+                            .font(.footnote)
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .plainThreadListRow()
+                    }
+
+                    if !hiddenRows.isEmpty {
+                        hiddenSectionHeader(hiddenRows: hiddenRows)
+                            .plainThreadListRow()
+                        if showHidden {
+                            ForEach(hiddenRows, id: \.root.id) { thread in
+                                threadListRow(thread)
+                                    .opacity(0.75)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button {
+                                            unhideThread(thread)
+                                        } label: {
+                                            Label("Unhide", systemImage: "eye")
+                                        }
+                                        .tint(theme.primary)
                                     }
-                                    .tint(theme.primary)
-                                }
-                                .contextMenu {
-                                    Button {
-                                        unhideThread(thread)
-                                    } label: {
-                                        Label("Unhide thread", systemImage: "eye")
+                                    .contextMenu {
+                                        Button {
+                                            unhideThread(thread)
+                                        } label: {
+                                            Label("Unhide thread", systemImage: "eye")
+                                        }
                                     }
-                                }
+                            }
                         }
                     }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, 0)
+                .refreshable {
+                    await connection.refreshOverview()
+                    await load(scopes, resort: true)
+                }
+
+                if snapshotOrder.pendingUpdateCount > 0 {
+                    updatedThreadsPill(count: snapshotOrder.pendingUpdateCount)
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .environment(\.defaultMinListRowHeight, 0)
-            .refreshable {
-                await connection.refreshOverview()
-                await load(scopes)
-            }
+            .animation(.easeInOut(duration: 0.2), value: snapshotOrder.pendingUpdateCount)
         }
         .overlay(alignment: .bottom) {
             if undoHiddenThreadId != nil {
@@ -164,11 +253,28 @@ public struct ThreadsInboxView: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .buddiesPane(.center)
+        .presentsBuddiesDestinations(connection: connection, voice: activeVoice)
         .navigationTitle("Threads")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: ids) { await load(ids) }
+        .onAppear {
+            if !snapshotOrder.hasInitialSnapshot && !latestThreads.isEmpty {
+                cards = snapshotOrder.update(with: latestThreads)
+            }
+        }
+        .task(id: ids) {
+            await load(ids)
+        }
+        .onChange(of: scope) { _, _ in
+            snapshotOrder.reset()
+            expandedReplyRoots.removeAll()
+            replyingToRootId = nil
+            cards = snapshotOrder.update(with: store.followedThreads(in: scopes))
+        }
+        .onChange(of: latestThreads) { _, updated in
+            cards = snapshotOrder.update(with: updated)
+        }
         .onChange(of: connection.workspaces.map(\.id)) { _, roster in
             if case .project(let id) = scope, !roster.contains(id) { scope = .all }
         }
@@ -254,6 +360,7 @@ public struct ThreadsInboxView: View {
                     Haptics.selection()
                     withAnimation(.snappy(duration: 0.25)) {
                         store.unhideThreads(rootIds: hiddenRows.map(\.root.id))
+                        cards = snapshotOrder.applyRefresh(with: store.followedThreads(in: scopes))
                         showHidden = false
                         if let undoId = undoHiddenThreadId,
                            hiddenRows.contains(where: { $0.root.id == undoId }) {
@@ -304,6 +411,7 @@ public struct ThreadsInboxView: View {
         Haptics.impact(.light)
         withAnimation(.snappy(duration: 0.25)) {
             store.hideThread(thread)
+            cards = snapshotOrder.update(with: store.followedThreads(in: scopes))
             undoHiddenThreadId = thread.root.id
         }
         scheduleUndoDismiss()
@@ -313,6 +421,7 @@ public struct ThreadsInboxView: View {
         Haptics.selection()
         withAnimation(.snappy(duration: 0.25)) {
             store.unhideThread(rootId: thread.root.id)
+            cards = snapshotOrder.applyRefresh(with: store.followedThreads(in: scopes))
             if undoHiddenThreadId == thread.root.id {
                 dismissUndo()
             }
@@ -325,6 +434,7 @@ public struct ThreadsInboxView: View {
         dismissUndo()
         withAnimation(.snappy(duration: 0.25)) {
             store.unhideThread(rootId: rootId)
+            cards = snapshotOrder.applyRefresh(with: store.followedThreads(in: scopes))
         }
     }
 
@@ -350,29 +460,68 @@ public struct ThreadsInboxView: View {
         undoHiddenThreadId = nil
     }
 
+    private func updatedThreadsPill(count: Int) -> some View {
+        let label = "\(count) \(count == 1 ? "thread" : "threads") updated · Show"
+        return Button {
+            Haptics.selection()
+            withAnimation(.easeInOut(duration: 0.22)) {
+                cards = snapshotOrder.applyRefresh(with: store.followedThreads(in: scopes))
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.caption.weight(.semibold))
+                Text(label)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(theme.textOnAccent)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(theme.primary, in: Capsule())
+            .shadow(color: Color.black.opacity(theme.isLight ? 0.14 : 0.35), radius: 8, x: 0, y: 3)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityHint("Re-sorts threads to show the latest updates")
+    }
+
     private var filters: some View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
             : AnyLayout(HStackLayout(spacing: 8))
+        let newReplies = snapshotOrder.newRepliesCount
         return layout {
-            Menu {
-                Picker("Project", selection: $scope) {
-                    Text("All projects").tag(ThreadScope.all)
-                    ForEach(connection.workspaces) { project in
-                        Text(project.name).tag(ThreadScope.project(project.id))
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("Project", selection: $scope) {
+                        Text("All projects").tag(ThreadScope.all)
+                        ForEach(connection.workspaces) { project in
+                            Text(project.name).tag(ThreadScope.project(project.id))
+                        }
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(name(scope))
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                        Image(systemName: "chevron.down").font(.caption.bold())
+                    }
+                    .foregroundStyle(theme.textBright)
+                    .frame(minHeight: 44)
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(name(scope))
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                    Image(systemName: "chevron.down").font(.caption.bold())
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+
+                if newReplies > 0 {
+                    Text("\(newReplies) new \(newReplies == 1 ? "reply" : "replies")")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.userBright)
+                        .monospacedDigit()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.user.opacity(theme.isLight ? 0.12 : 0.18), in: Capsule())
                 }
-                .foregroundStyle(theme.textBright)
-                .frame(minHeight: 44)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+
             if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
             Button {
                 unreadOnly.toggle()
@@ -389,13 +538,51 @@ public struct ThreadsInboxView: View {
         .padding(.horizontal, 12)
     }
 
-    private func load(_ ids: [ThreadScope], loadMore: Bool = false) async {
+    private func toggleExpandReplies(for rootId: String) {
+        if expandedReplyRoots.contains(rootId) {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                expandedReplyRoots.remove(rootId)
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                expandedReplyRoots.insert(rootId)
+            }
+            Task {
+                await store.loadThread(rootPostId: rootId, refresh: false)
+            }
+        }
+    }
+
+    private func load(_ ids: [ThreadScope], loadMore: Bool = false, resort: Bool = false) async {
         isLoading = true
         defer { if !Task.isCancelled { isLoading = false } }
         async let badges: Void = connection.refreshUnread()
         async let responding: Void = store.loadReplyingRoots()
         await store.loadFollowedThreads(scopes: ids, loadMore: loadMore)
         _ = await (badges, responding)
+        guard !Task.isCancelled else { return }
+
+        let latest = store.followedThreads(in: ids)
+        if resort {
+            cards = snapshotOrder.applyRefresh(with: latest)
+        } else {
+            cards = snapshotOrder.update(with: latest)
+        }
+
+        // Load full per-channel responding state so cards show exact waiting/reach verbs
+        // and clickable silence notices (`no output for Nm — waiting on <cmd>`).
+        var seenChannelIDs = Set<String>()
+        var channelIDs: [String] = []
+        for thread in latest where seenChannelIDs.insert(thread.channel.id).inserted {
+            channelIDs.append(thread.channel.id)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for (index, channelId) in channelIDs.enumerated() {
+                if index >= 4 { await group.next() }
+                guard !Task.isCancelled else { break }
+                group.addTask { await self.store.loadResponding(channelId: channelId) }
+            }
+        }
     }
 }
 
@@ -408,6 +595,628 @@ private extension View {
             .listRowBackground(Color.clear)
     }
 }
+
+// MARK: - Wave-2 Thread Card
+
+private struct FollowedThreadCard: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.openDestination) private var openDestination
+
+    let card: ThreadCardSnapshot
+    let connection: AppConnectionStore
+    let buddyNames: [String: String]
+    let projectName: String?
+    let isExpandedReplies: Bool
+    let isComposingReply: Bool
+    let onToggleExpandReplies: () -> Void
+    let onToggleComposer: () -> Void
+    let onReplySent: (Post) -> Void
+
+    @State private var replyDraft = ""
+    @State private var isSending = false
+    @State private var composerError: String?
+    @FocusState private var isComposerFocused: Bool
+
+    private var store: ChannelsStore { connection.channelsStore }
+    private var thread: FollowedThread { card.thread }
+    private var largeText: Bool { typeSize.isAccessibilitySize }
+
+    private var participantsLine: String {
+        formatParticipantsList(participants: thread.participants, buddyNames: buddyNames)
+    }
+
+    private var threadResponses: [ChannelResponse] {
+        store.channelResponses(for: thread.channel.id).filter { $0.threadRootId == thread.root.id }
+    }
+
+    private var liveStatus: ThreadLiveStatusPresentation? {
+        formatThreadLiveStatus(responses: threadResponses, buddyNames: buddyNames)
+    }
+
+    private var fallbackSilenceMinutes: Int? {
+        guard liveStatus == nil else { return nil }
+        return store.silentMinutes[thread.root.id]
+    }
+
+    private var fallbackIsReplying: Bool {
+        guard liveStatus == nil, fallbackSilenceMinutes == nil else { return false }
+        return store.replyingRoots.contains(thread.root.id)
+    }
+
+    private var expandedReplies: [Post] {
+        let loaded = store.threadReplies(for: thread.root.id)
+        return loaded.isEmpty ? card.posts : loaded
+    }
+
+    private var isLoadingExpandedReplies: Bool {
+        store.isLoadingThread(thread.root.id) && store.threadReplies(for: thread.root.id).isEmpty
+    }
+
+    private var workspaceBuddies: [Buddy] {
+        ChannelFeedHelpers.activeBuddies(in: thread.channel.workspaceId, connection: connection)
+    }
+
+    var body: some View {
+        let channelLabel = ChannelFeedHelpers.channelBadgeLabel(for: thread.channel, connection: connection)
+        let statusLabel = FollowedThreadRow.status(thread)
+        let needsReply = thread.needsOwnerReply
+        let stickyUnread = card.isStickyUnread
+        let emphasized = stickyUnread || needsReply
+        let activity = thread.latestReply?.createdDate ?? thread.root.createdDate
+        let isArchived = thread.channel.archivedAt != nil
+        let threadRoute = AppRoute.thread(
+            channelId: thread.channel.id,
+            rootPostId: thread.root.id,
+            workspaceId: thread.channel.workspaceId
+        )
+        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Card header — tapping opens full ThreadView.
+            NavigationLink(value: threadRoute) {
+                VStack(alignment: .leading, spacing: 3) {
+                    let headerLayout = largeText
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                        : AnyLayout(HStackLayout(spacing: 6))
+                    headerLayout {
+                        HStack(spacing: 5) {
+                            if let projectName {
+                                Text(projectName)
+                                    .foregroundStyle(theme.textSecondary)
+                                Text("·")
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                            Text(channelLabel)
+                                .fontWeight(.semibold)
+                                .foregroundStyle(theme.primaryBright)
+                            if isArchived {
+                                Text("Archived")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                        }
+                        .lineLimit(largeText ? nil : 1)
+
+                        if !largeText { Spacer(minLength: 4) }
+
+                        HStack(spacing: 8) {
+                            if needsReply {
+                                Text("Needs reply")
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(theme.queueBright)
+                            } else if stickyUnread {
+                                Text(statusLabel)
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(theme.userBright)
+                            } else {
+                                Text(statusLabel)
+                                    .foregroundStyle(theme.textSecondary)
+                            }
+
+                            if let activity {
+                                TimelineView(.periodic(from: .now, by: 60)) { context in
+                                    Text(RelativeTimestampText.formatted(activity, relativeTo: context.date))
+                                        .foregroundStyle(theme.textMuted)
+                                        .accessibilityLabel(Text(activity.formatted(.relative(presentation: .numeric))))
+                                }
+                            }
+
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.textMuted)
+                        }
+                        .monospacedDigit()
+                        .layoutPriority(1)
+                    }
+                    .font(.footnote)
+
+                    if !participantsLine.isEmpty {
+                        Text(participantsLine)
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(largeText ? nil : 1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens full thread")
+
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+
+            // Root post
+            ThreadCardPostRow(
+                post: thread.root,
+                rootId: thread.root.id,
+                connection: connection,
+                buddyNames: buddyNames,
+                isStickyUnreadReply: false
+            )
+
+            // Replies section: folded tail or inline expanded replies
+            if isExpandedReplies {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        if store.hasMoreThreadReplies(for: thread.root.id) {
+                            NavigationLink(value: threadRoute) {
+                                Text("Earlier replies are in the thread ›")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(theme.primaryBright)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                        Button("Collapse replies") {
+                            onToggleExpandReplies()
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(theme.elevSurface2.opacity(theme.isLight ? 0.45 : 0.35))
+
+                    if isLoadingExpandedReplies {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading replies…")
+                                .font(.caption)
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+
+                    ForEach(expandedReplies, id: \.id) { reply in
+                        Rectangle().fill(theme.borderSubtle.opacity(0.6)).frame(height: 0.5)
+                        ThreadCardPostRow(
+                            post: reply,
+                            rootId: thread.root.id,
+                            connection: connection,
+                            buddyNames: buddyNames,
+                            isStickyUnreadReply: card.stickyUnreadReplyIDs.contains(reply.id)
+                        )
+                    }
+                }
+            } else {
+                if card.hiddenCount > 0 {
+                    Button {
+                        onToggleExpandReplies()
+                    } label: {
+                        let foldLabel = "View \(card.hiddenCount) previous \(card.hiddenCount == 1 ? "reply" : "replies")"
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.caption2)
+                            Text(foldLabel)
+                                .font(.caption.weight(.semibold))
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(theme.primaryBright)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .background(theme.elevSurface2.opacity(theme.isLight ? 0.45 : 0.35))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(card.posts, id: \.id) { reply in
+                    Rectangle().fill(theme.borderSubtle.opacity(0.6)).frame(height: 0.5)
+                    ThreadCardPostRow(
+                        post: reply,
+                        rootId: thread.root.id,
+                        connection: connection,
+                        buddyNames: buddyNames,
+                        isStickyUnreadReply: card.stickyUnreadReplyIDs.contains(reply.id)
+                    )
+                }
+            }
+
+            // Live status: rich waiting/reach verbs + clickable silence notice
+            if let liveStatus {
+                liveStatusRow(liveStatus)
+            } else if let fallbackSilenceMinutes {
+                HStack(spacing: 6) {
+                    Circle().fill(theme.warning).frame(width: 6, height: 6)
+                    Text("no output for \(fallbackSilenceMinutes) min")
+                        .font(BuddiesTheme.captionFont.italic())
+                        .foregroundStyle(theme.warningBright)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.warning.opacity(theme.isLight ? 0.08 : 0.1))
+            } else if fallbackIsReplying {
+                HStack(spacing: 6) {
+                    Circle().fill(theme.success).frame(width: 6, height: 6)
+                    Text("Replying…")
+                        .font(BuddiesTheme.captionFont)
+                        .foregroundStyle(theme.success)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+
+            // Inline quick-reply composer footer
+            if !isArchived {
+                Rectangle().fill(theme.borderSubtle.opacity(0.7)).frame(height: 0.5)
+                if isComposingReply {
+                    inlineComposer
+                } else {
+                    HStack(spacing: 12) {
+                        Button {
+                            onToggleComposer()
+                            isComposerFocused = true
+                        } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+
+                        NavigationLink(value: threadRoute) {
+                            Text("Open thread")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(theme.primaryBright)
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .background {
+            ZStack {
+                shape.fill(theme.bgCard)
+                if emphasized {
+                    shape.fill(
+                        (needsReply ? theme.queue : theme.user)
+                            .opacity(theme.isLight ? 0.045 : 0.06)
+                    )
+                }
+            }
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                emphasized
+                    ? (needsReply ? theme.queue : theme.user).opacity(theme.isLight ? 0.35 : 0.4)
+                    : theme.borderSubtle,
+                lineWidth: emphasized ? 1 : 0.75
+            )
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .leading) {
+            if emphasized {
+                Rectangle()
+                    .fill(needsReply ? theme.queue : theme.user)
+                    .frame(width: 3)
+            }
+        }
+        .clipShape(shape)
+        .onChange(of: isComposingReply) { _, composing in
+            if composing {
+                isComposerFocused = true
+            } else {
+                isComposerFocused = false
+                composerError = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func liveStatusRow(_ status: ThreadLiveStatusPresentation) -> some View {
+        Rectangle().fill(theme.borderSubtle.opacity(0.6)).frame(height: 0.5)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Circle()
+                    .fill(status.silence != nil ? theme.warning : (status.hasRunning ? theme.success : theme.queue))
+                    .frame(width: 6, height: 6)
+                Text(status.text)
+                    .font(BuddiesTheme.captionFont)
+                    .foregroundStyle(status.hasRunning ? theme.textSecondary : theme.queueBright)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let silence = status.silence {
+                if let conversationId = silence.conversationId {
+                    Button {
+                        Haptics.selection()
+                        openDestination(.conversation(id: conversationId))
+                    } label: {
+                        Text(silence.text)
+                            .font(BuddiesTheme.captionFont.italic())
+                            .foregroundStyle(theme.warningBright)
+                            .underline()
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens the stalled conversation")
+                } else {
+                    Text(silence.text)
+                        .font(BuddiesTheme.captionFont.italic())
+                        .foregroundStyle(theme.warningBright)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            status.silence != nil
+                ? theme.warning.opacity(theme.isLight ? 0.08 : 0.1)
+                : theme.elevSurface2.opacity(theme.isLight ? 0.35 : 0.25)
+        )
+    }
+
+    private var inlineComposer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Reply…", text: $replyDraft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .foregroundStyle(theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        theme.elevSurface2,
+                        in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                            .strokeBorder(theme.borderDefault, lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    .focused($isComposerFocused)
+                    .submitLabel(.send)
+                    .onSubmit { sendQuickReply() }
+                    .disabled(isSending)
+
+                Button {
+                    sendQuickReply()
+                } label: {
+                    if isSending {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 34, height: 34)
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(canSendReply ? theme.primary : theme.textMuted)
+                            .frame(width: 34, height: 34)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSendReply || isSending)
+                .accessibilityLabel("Send reply")
+            }
+
+            if let composerError {
+                Text(composerError)
+                    .font(.caption)
+                    .foregroundStyle(theme.dangerBright)
+            }
+
+            HStack {
+                Button("Cancel") {
+                    replyDraft = ""
+                    composerError = nil
+                    onToggleComposer()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+                .buttonStyle(.plain)
+                .disabled(isSending)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(theme.elevSurface1.opacity(theme.isLight ? 0.5 : 0.35))
+    }
+
+    private var canSendReply: Bool {
+        !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func sendQuickReply() {
+        let rawBody = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawBody.isEmpty, !isSending else { return }
+
+        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
+        guard resolution.foreign.isEmpty else {
+            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+            return
+        }
+        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return }
+
+        isSending = true
+        composerError = nil
+
+        Task {
+            do {
+                let created = try await store.sendPost(
+                    channelId: thread.channel.id,
+                    body: body,
+                    replyToId: thread.root.id,
+                    kind: .inform
+                )
+                replyDraft = ""
+                isSending = false
+                Haptics.impact(.light)
+                onReplySent(created)
+            } catch {
+                isSending = false
+                composerError = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Compact Post Row inside Thread Card (with clipped preview expansion)
+
+private struct ThreadCardPostRow: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let post: Post
+    let rootId: String
+    let connection: AppConnectionStore
+    let buddyNames: [String: String]
+    let isStickyUnreadReply: Bool
+
+    @State private var requestedFullMessage = false
+
+    private var store: ChannelsStore { connection.channelsStore }
+
+    private var displayedPost: Post {
+        if post.id == rootId {
+            return store.threadRoot(for: rootId) ?? post
+        }
+        return store.threadReplies(for: rootId).first(where: { $0.id == post.id }) ?? post
+    }
+
+    private var authorName: String {
+        ChannelFeedHelpers.authorName(for: displayedPost.author, connection: connection)
+    }
+
+    private var authorBuddy: Buddy? {
+        displayedPost.author.buddyId.flatMap { connection.buddy(for: $0) }
+    }
+
+    var body: some View {
+        let current = displayedPost
+        let isLoadingFull = requestedFullMessage && store.isLoadingThread(rootId)
+        let loadError = requestedFullMessage ? store.threadRefreshError(for: rootId) : nil
+        let loadedThread = store.threadRoot(for: rootId) != nil
+
+        HStack(alignment: .top, spacing: 9) {
+            if current.author.isOwner {
+                AvatarView.owner(size: 26)
+            } else if let authorBuddy {
+                AvatarView(buddy: authorBuddy, size: 26)
+            } else {
+                AvatarView(id: current.author.actorKey, name: authorName, size: 26)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(authorName)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(theme.textBright)
+                    if let created = current.createdDate {
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            Text(RelativeTimestampText.formatted(created, relativeTo: context.date))
+                                .font(.caption2)
+                                .foregroundStyle(theme.textMuted)
+                                .monospacedDigit()
+                        }
+                    }
+                    if isStickyUnreadReply {
+                        Text("New")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.userBright)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                MarkdownContentView(
+                    current.body,
+                    collapsible: current.clippedFrom == nil,
+                    resolveMediaURL: { connection.mediaURL(for: $0) },
+                    buddyNames: buddyNames
+                )
+
+                if let clippedFrom = current.clippedFrom {
+                    if isLoadingFull {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading full message…")
+                                .font(.caption)
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .padding(.top, 2)
+                    } else if loadError != nil {
+                        Button("Could not load: retry") {
+                            loadFullMessage()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.warningBright)
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    } else if requestedFullMessage && loadedThread {
+                        Text("Longer than the latest page: open the thread to read it")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.top, 2)
+                    } else {
+                        Button("Show full message (\(clippedFrom) characters)") {
+                            loadFullMessage()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.primaryBright)
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(isStickyUnreadReply ? theme.user.opacity(theme.isLight ? 0.06 : 0.085) : Color.clear)
+        .overlay(alignment: .leading) {
+            if isStickyUnreadReply {
+                Rectangle().fill(theme.user.opacity(0.65)).frame(width: 2)
+            }
+        }
+    }
+
+    private func loadFullMessage() {
+        requestedFullMessage = true
+        Task {
+            await store.loadThread(rootPostId: rootId, refresh: true)
+        }
+    }
+}
+
+// MARK: - Legacy Compact Row (used by WorkspaceHomeView, Hidden section & status unit tests)
 
 struct FollowedThreadRow: View {
     let thread: FollowedThread

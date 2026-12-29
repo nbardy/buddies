@@ -16,6 +16,11 @@ public enum MentionReplyChoice: Sendable, Equatable {
     /// An unpinned profile with no seat: the server runs it on the install's agent, which this
     /// app does not read, so the chip says "Default" rather than guess.
     case serverDefault
+    /// The Buddy's resolved provider is missing/uninstalled in the loaded catalog, or the catalog
+    /// has no available harnesses at all. The reply would fail, so the chip warns explicitly.
+    case noAgent(provider: String?)
+    /// A Buddy whose model/harness cannot be resolved to any known provider in the loaded catalog.
+    case unreported
     case loading
     /// The thread's seats could not be read. Send still works (the server resolves the seat);
     /// the chip is a retry.
@@ -35,7 +40,26 @@ public enum MentionReplyChoice: Sendable, Equatable {
             return .failed
         case .loaded(let seats):
             if let seat = seats.first(where: { $0.buddyId == buddy.id }) { return .seat(seat.config) }
-            return profileConfig(of: buddy, catalog: catalog).map(MentionReplyChoice.profile) ?? .serverDefault
+            if let explicit = buddy.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty,
+               let catalog,
+               !catalog.providers.contains(where: { $0.id == explicit }) {
+                return .noAgent(provider: explicit)
+            }
+            if let config = profileConfig(of: buddy, catalog: catalog) {
+                return .profile(config)
+            }
+            if let catalog {
+                if let model = buddy.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !model.isEmpty,
+                   !catalog.providers.contains(where: { $0.models.contains { $0.id == model } }) {
+                    return .unreported
+                }
+                if catalog.providers.isEmpty {
+                    return .noAgent(provider: nil)
+                }
+            }
+            return .serverDefault
         }
     }
 
@@ -43,7 +67,7 @@ public enum MentionReplyChoice: Sendable, Equatable {
     public var config: ConversationConfig? {
         switch self {
         case .chosen(let config), .seat(let config), .profile(let config): config
-        case .serverDefault, .loading, .failed: nil
+        case .serverDefault, .noAgent, .unreported, .loading, .failed: nil
         }
     }
 
@@ -57,11 +81,50 @@ public enum MentionReplyChoice: Sendable, Equatable {
         return false
     }
 
+    /// Matches desktop `ChannelComposer.tsx`: loading, unreported, and no-agent chips are disabled.
+    public var isInteractive: Bool {
+        switch self {
+        case .loading, .noAgent, .unreported: false
+        case .chosen, .seat, .profile, .serverDefault, .failed: true
+        }
+    }
+
+    public var isWarning: Bool {
+        if case .noAgent = self { return true }
+        return false
+    }
+
+    public var chipHint: String {
+        switch self {
+        case .loading:
+            "Loading this thread’s reply model"
+        case .failed:
+            "Could not read this thread’s reply model. Tap to retry; Send still works."
+        case .unreported:
+            "This Buddy runs on a harness the picker does not know"
+        case .noAgent(let provider):
+            if let provider, !provider.isEmpty {
+                "Provider \(provider) is not installed on this server, so this Buddy cannot reply."
+            } else {
+                "No agent is installed, so this Buddy cannot reply. Install Claude Code or Codex from Setup."
+            }
+        case .chosen, .seat, .profile, .serverDefault:
+            "Choose the model for this reply"
+        }
+    }
+
     public func label(catalog: ProviderCatalog?) -> String {
         switch self {
         case .loading: "Loading model…"
         case .failed: "Model unavailable · retry"
         case .serverDefault: "Default"
+        case .unreported: "default"
+        case .noAgent(let provider):
+            if let provider, !provider.isEmpty {
+                "Needs \(provider)"
+            } else {
+                "Needs an agent"
+            }
         case .chosen(let config), .seat(let config), .profile(let config):
             Self.summary(of: config, catalog: catalog)
         }

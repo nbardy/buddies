@@ -258,9 +258,11 @@ struct ComposerErrorBanner: View {
 /// Toolbar workspace switcher menu shared by Home and Channels.
 struct WorkspaceSwitcherMenu: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     let connection: AppConnectionStore
     var onSelect: ((String) -> Void)? = nil
+    var onNewWorkspace: (() -> Void)? = nil
 
     private var activeWorkspace: WorkspaceRoster? {
         connection.selectedWorkspace
@@ -288,6 +290,28 @@ struct WorkspaceSwitcherMenu: View {
                             }
                         }
                     }
+                }
+            }
+
+            if activeWorkspace != nil || onNewWorkspace != nil {
+                Divider()
+            }
+
+            if let workspaceId = activeWorkspace?.id {
+                Button {
+                    Haptics.selection()
+                    openDestination(.workspaceActivity(workspaceId: workspaceId))
+                } label: {
+                    Label("Workspace activity", systemImage: "waveform.path.ecg")
+                }
+            }
+
+            if let onNewWorkspace {
+                Button {
+                    Haptics.selection()
+                    onNewWorkspace()
+                } label: {
+                    Label("New workspace", systemImage: "plus")
                 }
             }
         } label: {

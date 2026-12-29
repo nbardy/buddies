@@ -14,6 +14,7 @@ public final class ExpeditionsStore {
     public private(set) var loadingDetailIds: Set<String> = []
     public private(set) var mutatingIds: Set<String> = []
     public private(set) var lastError: String?
+    public private(set) var actionError: String?
     public private(set) var detailErrors: [String: String] = [:]
 
     @ObservationIgnored private var httpClient: BuddiesHTTPClient?
@@ -35,6 +36,7 @@ public final class ExpeditionsStore {
         loadingDetailIds = []
         mutatingIds = []
         lastError = nil
+        actionError = nil
         detailErrors = [:]
         knownWorkspaces = []
     }
@@ -97,6 +99,16 @@ public final class ExpeditionsStore {
             return true
         case .proposed, .running, .waiting, .paused, .held, .unknown:
             return false
+        }
+    }
+
+    /// Polling interval for `ExpeditionDetailView`: `3s` while open/active, `10s` once terminal.
+    nonisolated public static func detailPollInterval(for status: ExpeditionStatus) -> Duration {
+        switch status {
+        case .running, .proposed, .paused, .held, .unknown:
+            return .seconds(3)
+        case .met, .stopped, .declined:
+            return .seconds(10)
         }
     }
 
@@ -210,8 +222,11 @@ public final class ExpeditionsStore {
         defer { loadingDetailIds.remove(id) }
 
         do {
-            let view = try await httpClient.getExpedition(id: id)
+            var view = try await httpClient.getExpedition(id: id)
             guard self.httpClient === httpClient else { return }
+            if view.chat == nil, let cached = detailById[id]?.chat {
+                view.chat = cached
+            }
             detailById[id] = view
         } catch {
             guard self.httpClient === httpClient else { return }
@@ -310,7 +325,50 @@ public final class ExpeditionsStore {
         _ = await (listRefresh, detailRefresh)
     }
 
+    /// Opens or returns the persistent owner chat thread for an expedition, caching the
+    /// returned `ExpeditionChatRef` onto loaded detail and list entries.
+    public func openChat(id: String, buddyId: String? = nil) async -> ExpeditionChatRef? {
+        guard let httpClient else {
+            actionError = "Not connected to a server."
+            return nil
+        }
+        mutatingIds.insert(id)
+        actionError = nil
+        defer { mutatingIds.remove(id) }
+
+        do {
+            let chat = try await httpClient.openExpeditionChat(id: id, buddyId: buddyId)
+            guard self.httpClient === httpClient else { return nil }
+            cacheChat(chat, for: id)
+            return chat
+        } catch {
+            guard self.httpClient === httpClient else { return nil }
+            actionError = error.localizedDescription
+            return nil
+        }
+    }
+
     // MARK: - Internal Indexing
+
+    private func cacheChat(_ chat: ExpeditionChatRef, for id: String) {
+        if var view = detailById[id] {
+            view.chat = chat
+            detailById[id] = view
+        }
+        if let index = allExpeditions.firstIndex(where: { $0.id == id }) {
+            var row = allExpeditions[index]
+            row.chat = chat
+            allExpeditions[index] = row
+            var grouped = byWorkspace
+            for (workspaceId, var rows) in grouped {
+                if let rowIndex = rows.firstIndex(where: { $0.id == id }) {
+                    rows[rowIndex].chat = chat
+                    grouped[workspaceId] = rows
+                }
+            }
+            byWorkspace = grouped
+        }
+    }
 
     private func applyAllRows(_ rows: [ExpeditionRow]) {
         let sorted = Self.sorted(rows)
