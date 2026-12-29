@@ -15,7 +15,12 @@ public struct VoiceInputBar: View {
     public let voice: VoiceCoordinator
     public let onInsert: (String) -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     @State private var sessionStartDate: Date?
+
+    /// Icon-only action buttons at accessibility sizes: a text capsule there is wider than the card.
+    private var compactActions: Bool { dynamicTypeSize.isAccessibilitySize }
 
     public init(
         voice: VoiceCoordinator,
@@ -73,8 +78,8 @@ public struct VoiceInputBar: View {
                         level: voice.audioLevel,
                         isActive: voice.dictationState == .listening
                     )
-                    .frame(height: 22)
                     .frame(maxWidth: .infinity)
+                    .layoutPriority(-1)
                 } else {
                     Spacer(minLength: 0)
                 }
@@ -82,6 +87,7 @@ public struct VoiceInputBar: View {
                 elapsedTimer
 
                 actionButtons
+                    .fixedSize()
             }
 
             transcriptPreview
@@ -132,6 +138,8 @@ public struct VoiceInputBar: View {
                 Text(Self.formatDuration(elapsed))
                     .font(.caption.monospacedDigit().weight(.medium))
                     .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
                     .accessibilityLabel("Elapsed time \(elapsed) seconds")
             }
         }
@@ -144,13 +152,23 @@ public struct VoiceInputBar: View {
                 Haptics.impact(.light)
                 Task { await voice.cancelDictation() }
             } label: {
-                Text("Cancel")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(theme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(theme.rawTextBright.withAlpha(0.08).color, in: Capsule())
-                    .contentShape(Capsule())
+                Group {
+                    if compactActions {
+                        Image(systemName: "xmark")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 40, height: 40)
+                    } else {
+                        Text("Cancel")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    }
+                }
+                .foregroundStyle(theme.textSecondary)
+                .background(theme.rawTextBright.withAlpha(0.08).color, in: Capsule())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Cancel dictation")
@@ -159,13 +177,23 @@ public struct VoiceInputBar: View {
                 Button {
                     Task { await voice.startDictation() }
                 } label: {
-                    Text("Retry")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.textOnAccent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.primary, in: Capsule())
-                        .contentShape(Capsule())
+                    Group {
+                        if compactActions {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.footnote.weight(.semibold))
+                                .frame(width: 40, height: 40)
+                        } else {
+                            Text("Retry")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .foregroundStyle(theme.textOnAccent)
+                    .background(theme.primary, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Retry dictation")
@@ -186,15 +214,23 @@ public struct VoiceInputBar: View {
                                 .controlSize(.mini)
                                 .tint(theme.textOnAccent)
                         } else {
-                            Image(systemName: "arrow.down.doc")
-                                .font(.caption2.weight(.semibold))
+                            Image(systemName: compactActions ? "checkmark" : "arrow.down.doc")
+                                .font((compactActions ? Font.footnote : .caption2).weight(.semibold))
                         }
-                        Text("Insert")
-                            .font(.caption.weight(.semibold))
+                        if !compactActions {
+                            Text("Insert")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
                     .foregroundStyle(theme.textOnAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, compactActions ? 0 : 12)
+                    .padding(.vertical, compactActions ? 0 : 6)
+                    .frame(
+                        minWidth: compactActions ? 40 : nil,
+                        minHeight: compactActions ? 40 : nil
+                    )
                     .background(theme.primary, in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -221,10 +257,10 @@ public struct VoiceInputBar: View {
             if confirmed.isEmpty && volatile.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(placeholderText)
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundStyle(theme.textSecondary)
-                        .italic()
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if voice.dictationState == .preparing,
                        case .downloading(let progress) = voice.sttStatus
@@ -265,6 +301,12 @@ public struct VoiceInputBar: View {
     private var placeholderText: String {
         switch voice.dictationState {
         case .preparing:
+            if case .downloading(let progress) = voice.sttStatus,
+               voice.sttDownloadProgress?.isCompiling != true
+            {
+                let percent = Int((min(max(progress, 0), 1) * 100).rounded())
+                return "Downloading \(voice.parakeetVersion.shortDisplayName) · \(percent)%"
+            }
             return voice.sttStatus.preparingLabel(
                 modelName: voice.parakeetVersion.shortDisplayName,
                 downloadProgress: voice.sttDownloadProgress
@@ -303,16 +345,29 @@ private struct LiveWaveformView: View {
     let level: Float
     let isActive: Bool
 
-    private let barCount = 18
+    @ScaledMetric(relativeTo: .footnote) private var barWidth: CGFloat = 2.5
+    @ScaledMetric(relativeTo: .footnote) private var barSpacing: CGFloat = 3
+    @ScaledMetric(relativeTo: .footnote) private var maxBarHeight: CGFloat = 20
 
     var body: some View {
+        // Bar count follows the width the strip leaves us, so it reads as a waveform at every size.
+        GeometryReader { proxy in
+            let count = max(6, Int((proxy.size.width + barSpacing) / (barWidth + barSpacing)))
+            bars(count: count)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .frame(height: maxBarHeight + 2)
+        .accessibilityHidden(true)
+    }
+
+    private func bars(count barCount: Int) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isActive)) { context in
             let phase = context.date.timeIntervalSinceReferenceDate * 7.5
             let clamped = min(max(Double(level), 0), 1)
             // Boost quiet speech slightly so natural voice levels read clearly on screen.
             let boosted = pow(clamped, 0.65)
 
-            let bars = HStack(spacing: 3) {
+            let bars = HStack(spacing: barSpacing) {
                 ForEach(0..<barCount, id: \.self) { index in
                     let heightFraction = Self.barHeight(
                         index: index,
@@ -322,7 +377,7 @@ private struct LiveWaveformView: View {
                         isActive: isActive
                     )
                     Capsule()
-                        .frame(width: 2.5, height: max(3, 20 * heightFraction))
+                        .frame(width: barWidth, height: max(3, maxBarHeight * heightFraction))
                 }
             }
             .animation(.easeOut(duration: 0.08), value: level)
@@ -343,7 +398,6 @@ private struct LiveWaveformView: View {
                 }
             }
         }
-        .accessibilityHidden(true)
     }
 
     private static func barHeight(
