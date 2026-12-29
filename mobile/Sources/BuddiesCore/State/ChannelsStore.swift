@@ -122,6 +122,13 @@ public final class ChannelsStore {
         followedPages[.project(workspaceId)]?.threads ?? []
     }
 
+    // All projects can open a thread before its project page or channels have loaded.
+    // Keep its title and full reply count available. Guard: globalThreadsContract.
+    public func followedThread(rootId: String, workspaceId: String) -> FollowedThread? {
+        followedThreads(for: workspaceId).first { $0.root.id == rootId }
+            ?? followedPages[.all]?.threads.first { $0.root.id == rootId && $0.channel.workspaceId == workspaceId }
+    }
+
     /// Returns active responding Buddy entries projected to ``Responding``.
     public func responding(for channelId: String) -> [Responding] {
         (responsesByChannel[channelId] ?? []).map { response in

@@ -83,9 +83,13 @@ public struct ThreadView: View {
         ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
     }
 
+    private var followedThread: FollowedThread? {
+        channelsStore.followedThread(rootId: rootPostId, workspaceId: workspaceId)
+    }
+
     private var channelBadgeTitle: String? {
         let channel = channelsStore.channels(for: workspaceId).first { $0.id == channelId }
-            ?? channelsStore.followedThreads(for: workspaceId).first { $0.root.id == rootPostId }?.channel
+            ?? followedThread?.channel
         guard let channel else { return nil }
         let name = ChannelFeedHelpers.channelDisplayTitle(for: channel, connection: connection)
         guard let project = connection.workspace(for: workspaceId) else { return name }
@@ -107,7 +111,7 @@ public struct ThreadView: View {
 
     private var replyCount: Int {
         let statCount = channelsStore.threadStats(for: channelId)[rootPostId]?.replies ?? 0
-        return max(replies.count, statCount)
+        return max(replies.count, statCount, followedThread?.replies ?? 0)
     }
 
     private var replyCountLabel: String {
