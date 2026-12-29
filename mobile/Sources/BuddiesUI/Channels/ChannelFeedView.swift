@@ -281,6 +281,7 @@ public struct ChannelFeedView: View {
                             isContinuation: isContinuation,
                             threadStat: threadStats[post.id],
                             isInThread: false,
+                            host: PostRowHost(workspaceId: workspaceId, connection: connection),
                             resolveMediaURL: { connection.mediaURL(for: $0) },
                             isSpeaking: isSpeaking,
                             onReply: { onOpenThread(post) },
@@ -699,12 +700,7 @@ enum ChannelFeedHelpers {
     }
 
     static func isContinuation(previous: Post?, current: Post) -> Bool {
-        guard let previous else { return false }
-        guard previous.author == current.author else { return false }
-        guard let prevDate = previous.createdDate, let currDate = current.createdDate else {
-            return false
-        }
-        return currDate.timeIntervalSince(prevDate) < 300
+        PostGrouping.isContinuation(previous: previous, current: current)
     }
 
     static func plainSnippet(from markdown: String, maxLength: Int = 140, topic: Bool = false) -> String {

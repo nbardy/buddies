@@ -181,6 +181,7 @@ public struct Post: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var returnChannelId: String?
     public var editRevision: Int?
     public var editedAt: String?
+    public var clippedFrom: Int?
     public var reactions: [PostReaction]?
     public var id: String
     public var channelId: String
@@ -204,6 +205,7 @@ public struct Post: Codable, Sendable, Equatable, Hashable, Identifiable {
         returnChannelId: String? = nil,
         editRevision: Int? = nil,
         editedAt: String? = nil,
+        clippedFrom: Int? = nil,
         reactions: [PostReaction]? = nil,
         id: String,
         channelId: String,
@@ -226,6 +228,7 @@ public struct Post: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.returnChannelId = returnChannelId
         self.editRevision = editRevision
         self.editedAt = editedAt
+        self.clippedFrom = clippedFrom
         self.reactions = reactions
         self.id = id
         self.channelId = channelId

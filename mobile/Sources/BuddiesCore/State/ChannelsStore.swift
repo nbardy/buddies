@@ -29,11 +29,14 @@ public struct MediaAttachmentUpload: Sendable, Equatable, Identifiable {
 /// Errors thrown by ``ChannelsStore`` mutation methods when preconditions are not met.
 public enum ChannelsStoreError: Error, LocalizedError, Sendable, Equatable {
     case notConnected
+    case retryRejected(String)
 
     public var errorDescription: String? {
         switch self {
         case .notConnected:
             return "Not connected to a Buddies server."
+        case .retryRejected(let reason):
+            return reason
         }
     }
 }
@@ -104,9 +107,10 @@ public final class ChannelsStore {
         channelsByWorkspace[workspaceId] ?? []
     }
 
-    /// Returns channel posts sorted oldest-first and deduplicated by `id`.
+    /// Returns channel posts sorted oldest-first, deduplicated by `id`, with superseded
+    /// `reply_failed` posts hidden.
     public func posts(for channelId: String) -> [Post] {
-        postsByChannel[channelId] ?? []
+        Self.withoutSupersededFailures(postsByChannel[channelId] ?? [])
     }
 
     public func threadStats(for channelId: String) -> [String: ThreadStat] {
@@ -117,9 +121,10 @@ public final class ChannelsStore {
         threadRootByPost[postId]
     }
 
-    /// Returns thread replies sorted oldest-first and deduplicated by `id`.
+    /// Returns thread replies sorted oldest-first, deduplicated by `id`, with superseded
+    /// `reply_failed` posts hidden.
     public func threadReplies(for postId: String) -> [Post] {
-        threadRepliesByPost[postId] ?? []
+        Self.withoutSupersededFailures(threadRepliesByPost[postId] ?? [])
     }
 
     /// A thread's Buddy seats, read only once its composer holds an @mention (`loadSeats`).
@@ -601,7 +606,25 @@ public final class ChannelsStore {
         emoji: String,
         currentlyActive: Bool
     ) async {
-        guard let httpClient else { return }
+        try? await toggleReactionOrThrow(
+            postId: postId,
+            channelId: channelId,
+            emoji: emoji,
+            currentlyActive: currentlyActive
+        )
+    }
+
+    public func toggleReactionOrThrow(
+        postId: String,
+        channelId: String,
+        emoji: String,
+        currentlyActive: Bool
+    ) async throws {
+        guard let httpClient else {
+            let error = ChannelsStoreError.notConnected
+            lastError = error.localizedDescription
+            throw error
+        }
         let generation = storeGeneration
         do {
             let updated = try await httpClient.react(
@@ -615,8 +638,9 @@ public final class ChannelsStore {
         } catch is CancellationError {
             return
         } catch {
-            guard generation == storeGeneration else { return }
+            guard generation == storeGeneration else { throw error }
             lastError = error.localizedDescription
+            throw error
         }
     }
 
@@ -625,7 +649,19 @@ public final class ChannelsStore {
         channelId: String,
         config: ConversationConfig = .defaultConfig()
     ) async {
-        guard let httpClient else { return }
+        try? await retryReplyOrThrow(postId: postId, channelId: channelId, config: config)
+    }
+
+    public func retryReplyOrThrow(
+        postId: String,
+        channelId: String,
+        config: ConversationConfig
+    ) async throws {
+        guard let httpClient else {
+            let error = ChannelsStoreError.notConnected
+            lastError = error.localizedDescription
+            throw error
+        }
         let generation = storeGeneration
         do {
             let result = try await httpClient.retryReply(
@@ -634,16 +670,24 @@ public final class ChannelsStore {
                 key: UUID().uuidString
             )
             guard generation == storeGeneration else { return }
-            if case let .rejected(_, reason) = result {
+            switch result {
+            case let .rejected(_, reason):
                 lastError = reason
-            } else {
+                throw ChannelsStoreError.retryRejected(reason)
+            case .started:
                 await loadResponding(channelId: channelId)
+            case let .unknown(status):
+                let reason = "Unexpected retry response: \(status)"
+                lastError = reason
+                throw ChannelsStoreError.retryRejected(reason)
             }
         } catch is CancellationError {
             return
         } catch {
-            guard generation == storeGeneration else { return }
-            lastError = error.localizedDescription
+            if generation == storeGeneration {
+                lastError = error.localizedDescription
+            }
+            throw error
         }
     }
 
@@ -976,6 +1020,32 @@ public final class ChannelsStore {
             map[stat.rootId] = stat
         }
         threadStatsByChannel[channelId] = map
+    }
+
+    /// Hides older `reply_failed` posts superseded by a later reply (failed or successful) from
+    /// the same Buddy to the same `replyToId` (`channel-data.ts` `channelRows`).
+    public static func withoutSupersededFailures(_ posts: [Post]) -> [Post] {
+        // Pattern: fix-guards (docs/patterns.md#fix-guards)
+        // Repeated delivery attempts left permanent failure posts beside a successful answer:
+        // project one status per trigger/Buddy. Guard: supersededReplyFailures.
+        var statuses: [String: Post] = [:]
+        var superseded = Set<String>()
+        for post in posts {
+            guard case .buddy(let buddyId) = post.author, let replyToId = post.replyToId else {
+                continue
+            }
+            let key = "\(replyToId):\(buddyId)"
+            if let previous = statuses[key] {
+                superseded.insert(previous.id)
+            }
+            if post.purpose == "reply_failed" {
+                statuses[key] = post
+            } else {
+                statuses.removeValue(forKey: key)
+            }
+        }
+        guard !superseded.isEmpty else { return posts }
+        return posts.filter { !superseded.contains($0.id) }
     }
 
     private static func sortedOldestFirst(_ posts: [Post]) -> [Post] {

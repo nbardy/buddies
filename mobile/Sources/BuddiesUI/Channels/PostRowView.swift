@@ -1,14 +1,22 @@
+import BuddiesCore
 import BuddiesWire
 import SwiftUI
 
 /// Desktop-unified Slack/Channels post row (`ChannelBrowser.css`):
 /// - Glowing rounded-square Buddy sigil (collapsed on continuation posts)
 /// - Crisp `15pt` reading typography with zero divider clutter
-/// - Reactions strip rendered only when reactions exist
+/// - Reactions strip rendered only when reactions exist, with inline toggle errors
 /// - Thread footer rendered strictly outside any message fold
-/// - Quiet compact speak/reply affordance (full react/edit/copy/retry in context menu)
+/// - Quiet compact speak/reply/eye affordance (react/emoji picker/copy link/edit/retry in menu)
 public struct PostRowView: View {
     private static let quickReactions = ["👍", "👀", "🔥", "✅", "❤️", "🎉"]
+
+    private static let editedDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
     private struct ReactionGroup: Identifiable {
         let emoji: String
@@ -19,6 +27,7 @@ public struct PostRowView: View {
     }
 
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     private let post: Post
     private let authorName: String
@@ -27,6 +36,8 @@ public struct PostRowView: View {
     private let isContinuation: Bool
     private let threadStat: ThreadStat?
     private let isInThread: Bool
+    private let showsRequestBadge: Bool
+    private let host: PostRowHost?
     private let resolveMediaURL: ((String) -> URL?)?
     private let isSpeaking: Bool
     private let onReply: (() -> Void)?
@@ -37,8 +48,11 @@ public struct PostRowView: View {
     private let onEdit: (() -> Void)?
     private let onOpenImage: ((_ url: URL, _ alt: String) -> Void)?
 
-    @State private var didCopy = false
+    @State private var copyFeedback: String?
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var reactionError: String?
+    @State private var showEmojiPicker = false
+    @State private var showRetryModelSheet = false
 
     public init(
         post: Post,
@@ -48,6 +62,8 @@ public struct PostRowView: View {
         isContinuation: Bool = false,
         threadStat: ThreadStat? = nil,
         isInThread: Bool = false,
+        showsRequestBadge: Bool = false,
+        host: PostRowHost? = nil,
         resolveMediaURL: ((String) -> URL?)? = nil,
         isSpeaking: Bool = false,
         onReply: (() -> Void)? = nil,
@@ -65,6 +81,8 @@ public struct PostRowView: View {
         self.isContinuation = isContinuation
         self.threadStat = threadStat
         self.isInThread = isInThread
+        self.showsRequestBadge = showsRequestBadge
+        self.host = host
         self.resolveMediaURL = resolveMediaURL
         self.isSpeaking = isSpeaking
         self.onReply = onReply
@@ -102,13 +120,71 @@ public struct PostRowView: View {
         }
     }
 
+    /// Web (`ChannelPostContent.tsx` `EditedMark`) keys the edited marker strictly off `editedAt`.
     private var isEdited: Bool {
-        (post.editRevision ?? 0) > 1
+        guard let editedAt = post.editedAt else { return false }
+        return !editedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var isRequestFailed: Bool {
-        if case .failed = post.request { return true }
-        return false
+    private var editedTooltip: String {
+        if let date = post.editedDate {
+            return "Edited \(Self.editedDateFormatter.string(from: date))"
+        }
+        return post.editedAt.map { "Edited \($0)" } ?? "Edited"
+    }
+
+    private var purposeLabel: String? {
+        PostPurposeLabel.classify(post.purpose).text
+    }
+
+    private var showBroadcastMeta: Bool {
+        post.broadcast && post.rootId != nil && !isInThread
+    }
+
+    private var failureKind: PostFailure.Kind {
+        PostFailure.kind(for: post)
+    }
+
+    private var isRetryableFailure: Bool {
+        switch failureKind {
+        case .replyFailed(let retryable): retryable
+        case .requestFailed: onRetry != nil || host != nil
+        case .none: false
+        }
+    }
+
+    private var isConversationAvailable: Bool {
+        guard let conversationId = post.conversationId else { return false }
+        return host?.isConversationAvailable(conversationId) ?? true
+    }
+
+    private var isThreadResponding: Bool {
+        guard !isInThread, let host else { return false }
+        return host.isThreadResponding(channelId: post.channelId, rootId: post.id)
+    }
+
+    private var canReact: Bool {
+        onReact != nil || host != nil
+    }
+
+    private var canEdit: Bool {
+        // Never allow editing a clipped Threads preview, or Save would overwrite the whole post.
+        isOwner && post.clippedFrom == nil && onEdit != nil
+    }
+
+    private var retrySeedConfig: ConversationConfig {
+        host?.resolvedSeedConfig(for: post, authorBuddy: authorBuddy) ?? .defaultConfig()
+    }
+
+    private var retryStatusHint: String? {
+        guard let host else { return nil }
+        let rootId = post.rootId ?? post.id
+        switch host.seats(for: rootId) {
+        case .failed(let message):
+            return "Could not load thread seat (\(message)); seeded with default."
+        case .idle, .loading, .loaded:
+            return nil
+        }
     }
 
     public var body: some View {
@@ -124,27 +200,35 @@ public struct PostRowView: View {
             VStack(alignment: .leading, spacing: 5) {
                 if !isContinuation {
                     headerRow
+                } else if isEdited || showBroadcastMeta || purposeLabel != nil {
+                    continuationMetaRow
                 }
 
-                // Message body (collapsible only in channel feeds, never hiding actions or thread footer)
-                MarkdownContentView(
-                    post.body,
-                    collapsible: !isInThread,
-                    resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage
-                )
+                postBodyContent
+
+                if !post.evidence.isEmpty {
+                    PostEvidenceList(evidence: post.evidence)
+                }
 
                 // Existing reactions strip (shown only when reactions exist — zero empty chrome)
                 if !reactionGroups.isEmpty {
                     reactionsStrip
                 }
 
+                if let reactionError {
+                    InlineErrorCard(message: reactionError, retryTitle: "Dismiss") {
+                        self.reactionError = nil
+                    }
+                }
+
                 // Thread footer strictly outside any message fold (AGENTS.md / c262968)
                 if !isInThread, let stat = threadStat, stat.replies > 0 {
                     threadFooter(stat: stat)
+                } else if !isInThread, isThreadResponding, onOpenThread != nil {
+                    openThreadFooter
                 }
 
-                // Quiet, slim utility footer (Speak / Reply / Retry if failed)
+                // Quiet, slim utility footer (Speak / Reply / Eye / Copy feedback)
                 if shouldShowQuietFooter {
                     quietActionFooter
                 }
@@ -158,67 +242,274 @@ public struct PostRowView: View {
         .contextMenu {
             contextMenuItems
         }
+        .sheet(isPresented: $showEmojiPicker) {
+            EmojiPickerSheet(usage: EmojiUsageStore.shared.counts) { emoji in
+                triggerReaction(emoji: emoji, currentlyActive: isOwnerReacted(emoji))
+            }
+        }
+        .sheet(isPresented: $showRetryModelSheet) {
+            if let host {
+                ModelConfigSheet(
+                    title: "Retry with model",
+                    initial: retrySeedConfig,
+                    providers: host.catalog?.providers ?? [],
+                    status: retryStatusHint
+                ) { config in
+                    try await host.retryReply(post: post, config: config)
+                }
+            }
+        }
+        .task(id: retrySeatLoadKey) {
+            guard isRetryableFailure, let host else { return }
+            let rootId = post.rootId ?? post.id
+            if case .idle = host.seats(for: rootId) {
+                host.loadSeats(rootId: rootId)
+            }
+        }
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
         }
     }
 
+    private var retrySeatLoadKey: String? {
+        guard isRetryableFailure, host != nil else { return nil }
+        return post.rootId ?? post.id
+    }
+
     private var shouldShowQuietFooter: Bool {
-        isSpeaking || isRequestFailed || (!isInThread && (threadStat?.replies ?? 0) == 0 && onReply != nil) || onSpeak != nil
+        isSpeaking
+            || copyFeedback != nil
+            || (post.conversationId != nil && isConversationAvailable)
+            || (!isInThread && (threadStat?.replies ?? 0) == 0 && !isThreadResponding && onReply != nil)
+            || onSpeak != nil
+    }
+
+    // MARK: - Body Content
+
+    @ViewBuilder
+    private var postBodyContent: some View {
+        if let workerParentRunId = post.workerParentRunId {
+            WorkersStartedCard(
+                parentRunId: workerParentRunId,
+                label: post.body,
+                statuses: post.workerStatuses
+            )
+        } else {
+            switch failureKind {
+            case .replyFailed(let retryable):
+                ReplyStatusCard(
+                    heading: "Couldn’t reply",
+                    message: PostFailure.detailMessage(from: post.body),
+                    isPending: host?.isRetryPending(for: post) ?? false,
+                    isRetryable: retryable,
+                    canRetryDirectly: directRetryAction != nil,
+                    canPickModel: host != nil,
+                    onRetry: directRetryAction,
+                    onPickModel: openRetryModelPicker
+                )
+            case .requestFailed:
+                MarkdownContentView(
+                    post.body,
+                    collapsible: !isInThread,
+                    resolveMediaURL: resolveMediaURL,
+                    onOpenImage: onOpenImage
+                )
+                ReplyStatusCard(
+                    heading: "Couldn’t reply",
+                    message: "This request failed to complete.",
+                    isPending: host?.isRetryPending(for: post) ?? false,
+                    isRetryable: directRetryAction != nil || host != nil,
+                    canRetryDirectly: directRetryAction != nil,
+                    canPickModel: host != nil,
+                    onRetry: directRetryAction,
+                    onPickModel: openRetryModelPicker
+                )
+            case .none:
+                MarkdownContentView(
+                    post.body,
+                    collapsible: !isInThread,
+                    resolveMediaURL: resolveMediaURL,
+                    onOpenImage: onOpenImage
+                )
+            }
+        }
+    }
+
+    private var directRetryAction: (() async throws -> Void)? {
+        if let host {
+            guard let seed = host.resolvedSeedConfig(for: post, authorBuddy: authorBuddy) else {
+                return nil
+            }
+            return {
+                try await host.retryReply(post: post, config: seed)
+            }
+        }
+        if let onRetry {
+            return {
+                onRetry()
+            }
+        }
+        return nil
     }
 
     // MARK: - Avatar & Header
 
     @ViewBuilder
     private var avatarView: some View {
-        if isOwner {
-            AvatarView.owner(size: 36)
-        } else if let authorBuddy {
-            AvatarView(buddy: authorBuddy, size: 36)
+        let content = Group {
+            if isOwner {
+                AvatarView.owner(size: 36)
+            } else if let authorBuddy {
+                AvatarView(buddy: authorBuddy, size: 36)
+            } else {
+                AvatarView(
+                    id: post.author.actorKey,
+                    name: authorName,
+                    size: 36
+                )
+            }
+        }
+        if !isOwner, let buddyId = post.author.buddyId {
+            Button {
+                Haptics.selection()
+                openDestination(.buddy(id: buddyId))
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open \(authorName)")
         } else {
-            AvatarView(
-                id: post.author.actorKey,
-                name: authorName,
-                size: 36
-            )
+            content
         }
     }
 
     private var headerRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text(authorName)
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(theme.textBright)
-                .lineLimit(1)
+            if !isOwner, let buddyId = post.author.buddyId {
+                Button {
+                    Haptics.selection()
+                    openDestination(.buddy(id: buddyId))
+                } label: {
+                    Text(authorName)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(theme.textBright)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Buddy profile")
+            } else {
+                Text(authorName)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(theme.textBright)
+                    .lineLimit(1)
+            }
 
-            if let purpose = post.purpose, !purpose.isEmpty {
-                Text(purpose)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.aiBright)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(theme.ai.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            if let conversationId = post.conversationId {
+                instanceTag(conversationId: conversationId)
             }
 
             RelativeTimestampText(isoString: post.createdAt)
 
             if isEdited {
-                Text("(edited)")
-                    .font(.caption2)
-                    .foregroundStyle(theme.textMuted)
+                editedMark
             }
 
-            if let badge = requestBadge(for: post.request) {
+            if showBroadcastMeta {
+                broadcastMetaButton
+            }
+
+            if let purposeLabel {
+                purposePill(purposeLabel)
+            }
+
+            if showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
+                let tint = requestTint(for: badge)
                 Text(badge.label)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(badge.tint)
+                    .foregroundStyle(tint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(badge.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             }
 
             Spacer(minLength: 0)
+        }
+    }
+
+    private var continuationMetaRow: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            if isEdited {
+                editedMark
+            }
+            if showBroadcastMeta {
+                broadcastMetaButton
+            }
+            if let purposeLabel {
+                purposePill(purposeLabel)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var editedMark: some View {
+        Text("· edited")
+            .font(.caption2)
+            .foregroundStyle(theme.textMuted)
+            .help(editedTooltip)
+            .accessibilityLabel(editedTooltip)
+    }
+
+    private var broadcastMetaButton: some View {
+        Button {
+            Haptics.selection()
+            onOpenThread?()
+        } label: {
+            Text("replied to a thread")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(theme.textMuted)
+                .underline(onOpenThread != nil)
+        }
+        .buttonStyle(.plain)
+        .disabled(onOpenThread == nil)
+    }
+
+    private func purposePill(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(theme.aiBright)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(theme.ai.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func instanceTag(conversationId: String) -> some View {
+        let label = "conv \(String(conversationId.prefix(8)))"
+        let tooltip = host?.conversationTooltip(for: conversationId) ?? "Open conversation \(String(conversationId.prefix(8)))"
+        if isConversationAvailable {
+            Button {
+                Haptics.selection()
+                openDestination(.conversation(id: conversationId))
+            } label: {
+                Text(label)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(theme.elevSurface1, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(tooltip)
+            .accessibilityLabel(tooltip)
+        } else {
+            Text(label)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(theme.textMuted.opacity(0.75))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(theme.elevSurface1.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .help(tooltip)
         }
     }
 
@@ -229,9 +520,9 @@ public struct PostRowView: View {
             HStack(spacing: 6) {
                 ForEach(reactionGroups) { group in
                     Button {
-                        guard let onReact else { return }
+                        guard canReact else { return }
                         Haptics.selection()
-                        onReact(group.emoji, group.isOwnerActive)
+                        triggerReaction(emoji: group.emoji, currentlyActive: group.isOwnerActive)
                     } label: {
                         HStack(spacing: 4) {
                             Text(group.emoji)
@@ -256,7 +547,7 @@ public struct PostRowView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(onReact == nil)
+                    .disabled(!canReact)
                     .accessibilityLabel("\(group.emoji) reaction, \(group.count)")
                 }
             }
@@ -292,7 +583,22 @@ public struct PostRowView: View {
                 .accessibilityLabel(isSpeaking ? "Stop reading aloud" : "Read aloud with Kokoro")
             }
 
-            if !isInThread, (threadStat?.replies ?? 0) == 0, let onReply {
+            if let conversationId = post.conversationId, isConversationAvailable {
+                Button {
+                    Haptics.selection()
+                    openDestination(.conversation(id: conversationId))
+                } label: {
+                    Image(systemName: "eye")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textMuted.opacity(0.85))
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open the conversation")
+            }
+
+            if !isInThread, (threadStat?.replies ?? 0) == 0, !isThreadResponding, let onReply {
                 Button {
                     Haptics.impact(.light)
                     onReply()
@@ -305,28 +611,10 @@ public struct PostRowView: View {
                 .buttonStyle(.plain)
             }
 
-            if isRequestFailed, let onRetry {
-                Button {
-                    Haptics.impact(.light)
-                    onRetry()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                        Text("Retry")
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.danger)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(theme.dangerSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            if didCopy {
+            if let copyFeedback {
                 HStack(spacing: 3) {
                     Image(systemName: "checkmark")
-                    Text("Copied")
+                    Text(copyFeedback)
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(theme.success)
@@ -371,14 +659,52 @@ public struct PostRowView: View {
         .padding(.top, 3)
     }
 
+    private var openThreadFooter: some View {
+        Button {
+            Haptics.selection()
+            onOpenThread?()
+        } label: {
+            HStack(spacing: 6) {
+                Text("Open thread")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.user)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textMuted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .buddiesElevation(.level1, cornerRadius: 8, showBorder: true, borderColor: theme.borderSubtle)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 3)
+    }
+
     // MARK: - Context Menu
 
     @ViewBuilder
     private var contextMenuItems: some View {
         Button {
-            copyPostBody()
+            copyText(post.body, feedback: "Copied")
         } label: {
             Label("Copy Text", systemImage: "doc.on.doc")
+        }
+
+        if let host {
+            Button {
+                copyText(host.permalink(for: post), feedback: "Link copied")
+            } label: {
+                Label("Copy Link", systemImage: "link")
+            }
+        }
+
+        if let conversationId = post.conversationId, isConversationAvailable {
+            Button {
+                openDestination(.conversation(id: conversationId))
+            } label: {
+                Label("Open Conversation", systemImage: "eye")
+            }
         }
 
         if let onSpeak {
@@ -406,12 +732,12 @@ public struct PostRowView: View {
             }
         }
 
-        if let onReact {
+        if canReact {
             Menu("Quick React") {
                 ForEach(Self.quickReactions, id: \.self) { emoji in
                     let active = isOwnerReacted(emoji)
                     Button {
-                        onReact(emoji, active)
+                        triggerReaction(emoji: emoji, currentlyActive: active)
                     } label: {
                         HStack {
                             Text(emoji)
@@ -422,17 +748,31 @@ public struct PostRowView: View {
                     }
                 }
             }
-        }
 
-        if isRequestFailed, let onRetry {
             Button {
-                onRetry()
+                showEmojiPicker = true
             } label: {
-                Label("Retry", systemImage: "arrow.clockwise")
+                Label("Add Reaction…", systemImage: "face.smiling")
             }
         }
 
-        if isOwner, let onEdit {
+        if isRetryableFailure {
+            if host != nil {
+                Button {
+                    openRetryModelPicker()
+                } label: {
+                    Label("Retry with model…", systemImage: "arrow.clockwise")
+                }
+            } else if let onRetry {
+                Button {
+                    onRetry()
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                }
+            }
+        }
+
+        if canEdit, let onEdit {
             Button {
                 onEdit()
             } label: {
@@ -443,37 +783,59 @@ public struct PostRowView: View {
 
     // MARK: - Helpers
 
+    private func openRetryModelPicker() {
+        guard let host else { return }
+        let rootId = post.rootId ?? post.id
+        if case .idle = host.seats(for: rootId) { host.loadSeats(rootId: rootId) }
+        if case .failed = host.seats(for: rootId) { host.loadSeats(rootId: rootId) }
+        showRetryModelSheet = true
+    }
+
     private func isOwnerReacted(_ emoji: String) -> Bool {
         let ownerKey = Actor.owner.actorKey
         return post.reactions?.contains { $0.emoji == emoji && $0.actorKey == ownerKey } ?? false
     }
 
-    private func copyPostBody() {
-        ClipboardHelper.copy(post.body)
+    private func triggerReaction(emoji: String, currentlyActive: Bool) {
+        reactionError = nil
+        if let host {
+            Task {
+                do {
+                    try await host.toggleReaction(post: post, emoji: emoji, currentlyActive: currentlyActive)
+                    if !currentlyActive {
+                        EmojiUsageStore.shared.recordUse(emoji)
+                    }
+                } catch {
+                    reactionError = error.localizedDescription
+                }
+            }
+        } else if let onReact {
+            if !currentlyActive {
+                EmojiUsageStore.shared.recordUse(emoji)
+            }
+            onReact(emoji, currentlyActive)
+        }
+    }
+
+    private func copyText(_ text: String, feedback: String) {
+        ClipboardHelper.copy(text)
         Haptics.notification(.success)
-        didCopy = true
+        copyFeedback = feedback
         copyResetTask?.cancel()
         copyResetTask = Task {
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
-            didCopy = false
+            copyFeedback = nil
         }
     }
 
-    private func requestBadge(for state: RequestState) -> (label: String, tint: Color)? {
-        switch state {
-        case .none:
-            return nil
-        case .awaiting:
-            return ("Request", theme.warning)
-        case .answered:
-            return ("Answered", theme.success)
-        case .failed:
-            return ("Failed", theme.danger)
-        case .cancelled:
-            return ("Cancelled", theme.textMuted)
-        case .unknown(let raw):
-            return (raw.capitalized, theme.textSecondary)
+    private func requestTint(for badge: PostRequestBadge) -> Color {
+        switch badge {
+        case .awaiting: theme.warning
+        case .answered: theme.success
+        case .failed: theme.danger
+        case .cancelled: theme.textMuted
+        case .unknown: theme.textSecondary
         }
     }
 }
