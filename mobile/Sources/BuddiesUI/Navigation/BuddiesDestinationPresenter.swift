@@ -4,14 +4,13 @@ import SwiftUI
 
 extension View {
     /// Provides `openDestination` for every post below this view and presents what it opens.
-    /// A conversation opens natively. A Buddy, a Task or a file opens on its web page until it
+    /// A conversation and a Task open natively. A Buddy or a file opens on its web page until it
     /// has a native screen; change that here, in one place.
     public func presentsBuddiesDestinations(
-        workspaceId: String,
         connection: AppConnectionStore,
         voice: VoiceCoordinator
     ) -> some View {
-        modifier(BuddiesDestinationPresenter(workspaceId: workspaceId, connection: connection, voice: voice))
+        modifier(BuddiesDestinationPresenter(connection: connection, voice: voice))
     }
 }
 
@@ -22,7 +21,6 @@ private struct PresentedDestination: Identifiable {
 
 private struct BuddiesDestinationPresenter: ViewModifier {
     @Environment(\.buddiesTheme) private var theme
-    let workspaceId: String
     let connection: AppConnectionStore
     let voice: VoiceCoordinator
 
@@ -30,16 +28,18 @@ private struct BuddiesDestinationPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         let presenting = $presented
+        // The environment goes outside the sheet so a link inside an open sheet (a Buddy in a
+        // Task's discussion) reaches this handler too; it replaces the sheet.
         content
-            .environment(\.openDestination, OpenBuddiesDestination { destination in
-                presenting.wrappedValue = PresentedDestination(destination: destination)
-            })
             .sheet(item: $presented) { item in
                 sheet(for: item.destination)
                     .environment(\.buddiesTheme, theme)
                     .preferredColorScheme(theme.colorScheme)
                     .tint(theme.primary)
             }
+            .environment(\.openDestination, OpenBuddiesDestination { destination in
+                presenting.wrappedValue = PresentedDestination(destination: destination)
+            })
     }
 
     @ViewBuilder
@@ -48,16 +48,12 @@ private struct BuddiesDestinationPresenter: ViewModifier {
         case .conversation(let id):
             NavigationStack {
                 ConversationDetailView(conversationId: id, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
             }
         case .buddy(let id):
             web(title: connection.buddy(for: id)?.name ?? "Buddy", url: connection.authenticatedWebURL(forPath: "/buddies/\(Self.segment(id))"))
         case .task(let id):
-            web(
-                title: "Task",
-                url: connection.authenticatedWebURL(
-                    forPath: "/buddies/workspaces/\(Self.segment(workspaceId))/channels?task=\(Self.segment(id))"
-                )
-            )
+            TaskDestinationSheet(taskId: id, connection: connection, voice: voice)
         case .file(let path):
             web(title: (path as NSString).lastPathComponent, url: connection.mediaURL(for: path))
         }
@@ -81,5 +77,16 @@ private struct BuddiesDestinationPresenter: ViewModifier {
 
     private static func segment(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/", "?", "&", "="])) ?? value
+    }
+}
+
+/// The close button every destination sheet carries; a swipe is not the only way out.
+struct SheetDoneButton: ToolbarContent {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("Done") { dismiss() }
+        }
     }
 }

@@ -200,8 +200,10 @@ public struct MarkdownTaskStatusView: Sendable, Equatable {
     public let tone: MarkdownTaskTone
 
     public static func forStatus(_ status: TaskStatus?) -> MarkdownTaskStatusView {
+        // nil = this screen has no status for the Task (the native app reads no workspace Task
+        // list yet), not a deleted Task: a neutral chip, never the "missing" tone on every Task.
         guard let status else {
-            return MarkdownTaskStatusView(glyph: "?", label: "Task", tone: .missing)
+            return MarkdownTaskStatusView(glyph: "◇", label: "Task", tone: .idle)
         }
         switch status {
         case .open:

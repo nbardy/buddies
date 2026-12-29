@@ -118,7 +118,7 @@ public struct ThreadView: View {
     }
 
     public var body: some View {
-        screen.presentsBuddiesDestinations(workspaceId: workspaceId, connection: connection, voice: voice)
+        screen.presentsBuddiesDestinations(connection: connection, voice: voice)
     }
 
     @ViewBuilder

@@ -1018,7 +1018,7 @@ public struct MarkdownContentView: View {
 
     /// - Parameters:
     ///   - buddyNames: Optional `[buddyId: currentName]` map so `@mention` pills show current names.
-    ///   - taskStatuses: Optional `[taskId: TaskStatus]` map for Task chip glyphs/tones; absent ids render as `?`.
+    ///   - taskStatuses: Optional `[taskId: TaskStatus]` map for Task chip glyphs/tones; an absent id renders a neutral chip.
     public init(
         _ markdown: String,
         collapsible: Bool = false,

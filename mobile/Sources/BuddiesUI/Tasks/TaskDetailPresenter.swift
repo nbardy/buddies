@@ -2,85 +2,33 @@ import BuddiesCore
 import BuddiesVoice
 import SwiftUI
 
-private struct PresentedTaskSheet: Identifiable, Hashable {
-    let id: String
-}
-
-private struct TaskDetailPresenterModifier: ViewModifier {
+/// The sheet a `.task(id:)` destination opens (`BuddiesDestinationPresenter`): the Task, with
+/// parent and subtask hops pushed onto its own stack. Any other destination tapped inside it
+/// goes to the outer handler.
+struct TaskDestinationSheet: View {
     @Environment(\.openDestination) private var outerOpenDestination
+    let taskId: String
     let connection: AppConnectionStore
-    let voice: VoiceCoordinator?
-    let tasksStore: TasksStore?
+    let voice: VoiceCoordinator
 
-    @State private var presentedTask: PresentedTaskSheet?
     @State private var navigationPath: [String] = []
 
-    func body(content: Content) -> some View {
-        content
-            .environment(
-                \.openDestination,
-                OpenBuddiesDestination { destination in
-                    if case .task(let id) = destination {
-                        navigationPath = []
-                        presentedTask = PresentedTaskSheet(id: id)
-                    } else {
-                        outerOpenDestination(destination)
-                    }
+    var body: some View {
+        let outer = outerOpenDestination
+        let path = $navigationPath
+        NavigationStack(path: $navigationPath) {
+            TaskDetailView(taskId: taskId, connection: connection, voice: voice)
+                .toolbar { SheetDoneButton() }
+                .navigationDestination(for: String.self) { nextTaskId in
+                    TaskDetailView(taskId: nextTaskId, connection: connection, voice: voice)
                 }
-            )
-            .sheet(item: $presentedTask) { root in
-                NavigationStack(path: $navigationPath) {
-                    TaskDetailView(
-                        taskId: root.id,
-                        connection: connection,
-                        voice: voice,
-                        tasksStore: tasksStore
-                    )
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") {
-                                presentedTask = nil
-                            }
-                        }
-                    }
-                    .navigationDestination(for: String.self) { nextTaskId in
-                        TaskDetailView(
-                            taskId: nextTaskId,
-                            connection: connection,
-                            voice: voice,
-                            tasksStore: tasksStore
-                        )
-                    }
-                }
-                .environment(
-                    \.openDestination,
-                    OpenBuddiesDestination { destination in
-                        if case .task(let id) = destination {
-                            navigationPath.append(id)
-                        } else {
-                            outerOpenDestination(destination)
-                        }
-                    }
-                )
+        }
+        .environment(\.openDestination, OpenBuddiesDestination { destination in
+            if case .task(let id) = destination {
+                path.wrappedValue.append(id)
+            } else {
+                outer(destination)
             }
-    }
-}
-
-extension View {
-    /// Intercepts `\.openDestination` calls for `.task(id:)` and presents `TaskDetailView`
-    /// in a sheet with push navigation for parent/subtask hops. All other destinations pass
-    /// through unchanged to the outer `\.openDestination` handler.
-    public func taskDetailPresenter(
-        connection: AppConnectionStore,
-        voice: VoiceCoordinator? = nil,
-        tasksStore: TasksStore? = nil
-    ) -> some View {
-        modifier(
-            TaskDetailPresenterModifier(
-                connection: connection,
-                voice: voice,
-                tasksStore: tasksStore
-            )
-        )
+        })
     }
 }
