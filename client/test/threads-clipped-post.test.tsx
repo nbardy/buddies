@@ -37,3 +37,38 @@ test('a clipped post offers the full message and no Edit; a whole post offers Ed
   assert.match(whole, /Edit message/);
   assert.doesNotMatch(whole, /Show full message/);
 });
+
+test('an expedition reply keeps its Markdown and expansion controls above every distinct run', () => {
+  const reply = postFixture({
+    id: 'reply',
+    rootId: 'thread',
+    author: { kind: 'buddy', id: 'scientist' },
+    body: '**Training paused.** The review timed out.',
+    evidence: ['report.md', 'expedition:old', 'expedition: ', 'expedition: old ', 'expedition:new'],
+  });
+  const whole = render(reply);
+  assert.match(whole, /<strong>Training paused\.<\/strong> The review timed out\..*Expedition/s);
+  assert.equal(whole.match(/aria-haspopup="dialog"/g)?.length, 2);
+  const preview = render({ ...reply, clippedFrom: 5000, purpose: 'expedition' });
+  assert.match(preview, /Training paused\..*Show full message.*Expedition/s);
+});
+
+test('automatic expedition cards omit the host brief and proposal boilerplate', () => {
+  const root = postFixture({
+    id: 'root',
+    purpose: 'expedition_chat',
+    body: 'Chat about expedition exp_1: Read the folder and answer here.',
+    evidence: ['expedition:exp_1'],
+  });
+  const proposal = {
+    ...root,
+    author: { kind: 'buddy', id: 'scientist' } as const,
+    purpose: 'expedition',
+    body: 'Proposed expedition: Review the data.',
+  };
+  for (const post of [root, proposal]) {
+    const html = render(post);
+    assert.match(html, /aria-haspopup="dialog"/);
+    assert.doesNotMatch(html, /Read the folder|Review the data/);
+  }
+});

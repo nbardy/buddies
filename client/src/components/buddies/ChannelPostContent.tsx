@@ -22,7 +22,7 @@ import {
 } from './channel-data';
 import { EmojiPicker } from './EmojiPicker';
 import { ExpeditionStarted } from './ExpeditionStarted';
-import { expeditionOfPost } from './expedition-data';
+import { expeditionIds } from './expedition-data';
 import { ReplyRetry } from './HarnessPicker';
 import { ReplyStatus } from './ReplyStatus';
 import type { ClippedPost, ThreadPage } from './types';
@@ -65,6 +65,15 @@ export function ChannelPostContent({
   );
   const post: ClippedPost = (thread.data && wholePostIn(thread.data, shown.id)) ?? shown;
   const clipped = post.clippedFrom !== undefined;
+  // Pattern: fix-guards (docs/patterns.md#fix-guards)
+  // Returning the first card hid a 736-character reply and its second run (threads-clipped-post.test).
+  // Only the host's proposal and chat brief stand in for a card. Buddies can set purpose too.
+  const runs = expeditionIds(post.evidence);
+  const cardOnly =
+    runs.length > 0 &&
+    !post.editedAt &&
+    ((post.purpose === 'expedition_chat' && post.author.kind === 'owner') ||
+      (post.purpose === 'expedition' && post.body.startsWith('Proposed expedition: ')));
   const [editing, setEditing] = useState<ClippedPost | null>(null);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -152,13 +161,15 @@ export function ChannelPostContent({
         />
       ) : (
         <>
-          <PostBody
-            key={`${post.id}:${clipped}`}
-            post={post}
-            directory={directory}
-            initiallyExpanded={asked}
-          />
-          {clipped && (
+          {!cardOnly && (
+            <PostBody
+              key={`${post.id}:${clipped}`}
+              post={post}
+              directory={directory}
+              initiallyExpanded={asked}
+            />
+          )}
+          {clipped && !cardOnly && (
             <button
               type="button"
               className="threads-fold"
@@ -171,6 +182,13 @@ export function ChannelPostContent({
                   ? 'Longer than the latest page: open the thread to read it'
                   : `Show full message (${post.clippedFrom} characters)`}
             </button>
+          )}
+          {runs.length > 0 && (
+            <div className="channel-post-chips ui-row">
+              {runs.map((id) => (
+                <ExpeditionStarted key={id} id={id} />
+              ))}
+            </div>
           )}
           {reactions.size > 0 && (
             <div className="channel-post-chips ui-row">
@@ -206,8 +224,6 @@ function PostBody(props: {
   initiallyExpanded: boolean;
 }) {
   const { post, directory } = props;
-  const expeditionId = expeditionOfPost(post);
-  if (expeditionId) return <ExpeditionStarted id={expeditionId} />;
   if (post.workerParentRunId)
     return (
       <WorkersStarted

@@ -4,10 +4,21 @@ import { wire } from '../../hooks/usePolledFetch';
 
 // The owner's read of the expedition host: one list, one run, one answer.
 export const EXPEDITIONS_URL = '/api/expeditions';
-/** A channel post about an expedition names it in `evidence` (the post's own ref list). */
-export const EXPEDITION_REF = 'expedition:';
-export const expeditionOfPost = (post: { evidence?: string[] }) =>
-  post.evidence?.find((ref) => ref.startsWith(EXPEDITION_REF))?.slice(EXPEDITION_REF.length);
+const EXPEDITION_REF = 'expedition:';
+
+/** One card per run, in evidence order, as in the native PostEvidenceParser. */
+export function expeditionIds(evidence: readonly string[]): readonly string[] {
+  if (!evidence.length) return evidence;
+  const ids = new Set<string>();
+  for (const entry of evidence) {
+    const ref = entry.trim();
+    if (!ref.startsWith(EXPEDITION_REF)) continue;
+    const id = ref.slice(EXPEDITION_REF.length).trim();
+    if (id) ids.add(id);
+  }
+  return [...ids];
+}
+
 export const expeditionUrl = (id: string) => `${EXPEDITIONS_URL}/${encodeURIComponent(id)}`;
 export const expeditionsResource = () => wire(EXPEDITIONS_URL, z.array(ExpeditionRow));
 export const expeditionResource = (id: string) => wire(expeditionUrl(id), ExpeditionRow);
