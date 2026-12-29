@@ -2,13 +2,12 @@ import BuddiesWire
 import Foundation
 import Observation
 
-/// Debounced search across the active Buddy workspace and global conversations.
+/// Debounced search for channels and posts in the active project.
 @MainActor
 @Observable
 public final class SearchStore {
     public var query: String = ""
     public private(set) var workspaceResults: SearchResults?
-    public private(set) var conversationHits: [GlobalSearchHit] = []
     public private(set) var isSearching: Bool = false
     public private(set) var errorMessage: String?
 
@@ -36,28 +35,15 @@ public final class SearchStore {
         let generation = searchGeneration
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            workspaceResults = nil
-            conversationHits = []
+        workspaceResults = nil
+        errorMessage = nil
+        guard !trimmed.isEmpty, let client = httpClient, let workspaceId, !workspaceId.isEmpty else {
             isSearching = false
-            errorMessage = nil
             return
         }
-
-        guard let client = httpClient else {
-            workspaceResults = nil
-            conversationHits = []
-            isSearching = false
-            errorMessage = nil
-            return
-        }
-
-        let targetWorkspaceId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveWorkspaceId = (targetWorkspaceId?.isEmpty == false) ? targetWorkspaceId : nil
         let debounce = debounceDuration
 
         isSearching = true
-        errorMessage = nil
 
         searchTask = Task { [weak self] in
             do {
@@ -68,40 +54,15 @@ public final class SearchStore {
 
             guard !Task.isCancelled else { return }
 
-            async let workspaceOutcome: Result<SearchResults?, Error> = Self.performWorkspaceSearch(
-                client: client,
-                workspaceId: effectiveWorkspaceId,
-                query: trimmed
-            )
-            async let conversationsOutcome: Result<GlobalSearchResponse, Error> = Self.performConversationSearch(
-                client: client,
-                query: trimmed
-            )
-
-            let (wsResult, convResult) = await (workspaceOutcome, conversationsOutcome)
-            guard !Task.isCancelled, let self, self.searchGeneration == generation else {
-                return
+            do {
+                let result = try await client.searchWorkspace(workspaceId: workspaceId, query: trimmed)
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
+                self.workspaceResults = result
+            } catch {
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
+                self.errorMessage = error.localizedDescription
             }
-
-            var errors: [String] = []
-
-            switch wsResult {
-            case .success(let value):
-                self.workspaceResults = value
-            case .failure(let error):
-                self.workspaceResults = nil
-                errors.append(error.localizedDescription)
-            }
-
-            switch convResult {
-            case .success(let response):
-                self.conversationHits = response.results
-            case .failure(let error):
-                self.conversationHits = []
-                errors.append(error.localizedDescription)
-            }
-
-            self.errorMessage = errors.isEmpty ? nil : errors.joined(separator: " ")
+            guard let self else { return }
             self.isSearching = false
             self.searchTask = nil
         }
@@ -113,34 +74,7 @@ public final class SearchStore {
         searchGeneration &+= 1
         query = ""
         workspaceResults = nil
-        conversationHits = []
         isSearching = false
         errorMessage = nil
-    }
-
-    private static func performWorkspaceSearch(
-        client: BuddiesHTTPClient,
-        workspaceId: String?,
-        query: String
-    ) async -> Result<SearchResults?, Error> {
-        guard let workspaceId else {
-            return .success(nil)
-        }
-        do {
-            return .success(try await client.searchWorkspace(workspaceId: workspaceId, query: query))
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    private static func performConversationSearch(
-        client: BuddiesHTTPClient,
-        query: String
-    ) async -> Result<GlobalSearchResponse, Error> {
-        do {
-            return .success(try await client.searchConversations(query: query))
-        } catch {
-            return .failure(error)
-        }
     }
 }

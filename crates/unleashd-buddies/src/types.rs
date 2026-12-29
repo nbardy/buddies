@@ -1040,6 +1040,9 @@ pub struct FollowedThread {
     pub channel: Channel,
     pub root: Post,
     pub replies: i64,
+    /// Exact count of unread replies by others after the actor's `thread_read` cursor (0 when caught up).
+    #[serde(default)]
+    pub unread: i64,
     /// Distinct authors, root author first.
     pub participants: Vec<Actor>,
     pub tail: ThreadTail,

@@ -14,7 +14,19 @@ public final class AppConnectionStore {
     public private(set) var connectionState: WebSocketConnectionState = .disconnected
     public private(set) var workspaces: [WorkspaceRoster] = []
     public var selectedWorkspaceId: String?
-    public private(set) var unread: OwnerUnread?
+    // The owner endpoint returns one row per project. Decoding a singleton left every badge at
+    // zero on a real server. Guard: bearerHeaderAndETag304Cache.
+    public private(set) var unreadByWorkspace: [String: OwnerUnread] = [:]
+    @ObservationIgnored private var unreadRequest = 0
+
+    public var unreadThreadCount: Int {
+        unreadByWorkspace.values.reduce(0) { $0 + $1.unreadThreads }
+    }
+
+    public var unreadChannelCount: Int {
+        unreadByWorkspace.values.reduce(0) { $0 + $1.requests + $1.unreadChannels }
+    }
+
     public private(set) var providerCatalog: ProviderCatalog?
     public private(set) var serverColorPaletteKey: String?
     public private(set) var customPalettes: [String: Palette16] = [:]
@@ -287,17 +299,27 @@ public final class AppConnectionStore {
 
     public func refreshUnread() async {
         guard let httpClient else { return }
-        let generation = connectionGeneration
+        unreadRequest &+= 1
+        let request = unreadRequest
         do {
-            let value = try await httpClient.fetchUnread()
-            guard connectionGeneration == generation else { return }
-            unread = value
+            let rows = try await httpClient.fetchUnread()
+            guard request == unreadRequest, self.httpClient === httpClient, !Task.isCancelled else { return }
+            unreadByWorkspace = Dictionary(uniqueKeysWithValues: rows.map { ($0.workspaceId, $0) })
+            // Reconcile even after a missed socket event. A truncated unread-only page cannot
+            // contain more than its loaded limit, regardless of the server badge.
+            let changed = rows.compactMap { row -> ThreadScope? in
+                let scope = ThreadScope.project(row.workspaceId)
+                guard let page = channelsStore.followedPages[scope] else { return nil }
+                let expected = page.more ? min(row.unreadThreads, page.threads.count) : row.unreadThreads
+                return page.threads.count(where: \.isUnread) == expected ? nil : scope
+            }
+            await channelsStore.loadFollowedThreads(scopes: changed)
         } catch {
-            guard connectionGeneration == generation else { return }
+            guard request == unreadRequest, self.httpClient === httpClient, !Task.isCancelled else { return }
             if case BuddiesHTTPError.unauthorized = error {
                 connectionState = .authFailed
-                lastError = error.localizedDescription
             }
+            lastError = error.localizedDescription
         }
     }
 
@@ -466,7 +488,7 @@ public final class AppConnectionStore {
     private func resetServerData() {
         workspaces = []
         selectedWorkspaceId = nil
-        unread = nil
+        unreadByWorkspace = [:]
         providerCatalog = nil
         serverColorPaletteKey = nil
         customPalettes = [:]

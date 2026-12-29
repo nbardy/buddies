@@ -1,41 +1,25 @@
 import BuddiesCore
-import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Global search across workspace channels/posts and all conversations with scoped filtering.
+/// Search channels and posts in the current project.
 public struct SearchScreenView: View {
     @Environment(\.buddiesTheme) private var theme
 
-    public enum Scope: String, CaseIterable, Identifiable, Sendable {
-        case all = "All"
-        case channelsAndPosts = "Channels & Posts"
-        case chats = "Chats"
-
-        public var id: String { rawValue }
-    }
-
     private let connection: AppConnectionStore
-    private let voice: VoiceCoordinator
     private let onOpenChannel: (Channel) -> Void
     private let onOpenThread: (_ channelId: String, _ rootPostId: String) -> Void
-    private let onOpenConversation: (String) -> Void
 
     @State private var searchText: String = ""
-    @State private var selectedScope: Scope = .all
 
     public init(
         connection: AppConnectionStore,
-        voice: VoiceCoordinator,
         onOpenChannel: @escaping (Channel) -> Void,
-        onOpenThread: @escaping (_ channelId: String, _ rootPostId: String) -> Void,
-        onOpenConversation: @escaping (String) -> Void
+        onOpenThread: @escaping (_ channelId: String, _ rootPostId: String) -> Void
     ) {
         self.connection = connection
-        self.voice = voice
         self.onOpenChannel = onOpenChannel
         self.onOpenThread = onOpenThread
-        self.onOpenConversation = onOpenConversation
     }
 
     private var searchStore: SearchStore {
@@ -54,40 +38,17 @@ public struct SearchScreenView: View {
         searchStore.workspaceResults?.posts ?? []
     }
 
-    private var matchingConversations: [GlobalSearchHit] {
-        searchStore.conversationHits
-    }
-
-    private var visibleChannels: [Channel] {
-        selectedScope == .chats ? [] : matchingChannels
-    }
-
-    private var visiblePosts: [Post] {
-        selectedScope == .chats ? [] : matchingPosts
-    }
-
-    private var visibleConversations: [GlobalSearchHit] {
-        selectedScope == .channelsAndPosts ? [] : matchingConversations
-    }
-
-    private var hasAnyResultsInCurrentScope: Bool {
-        !visibleChannels.isEmpty || !visiblePosts.isEmpty || !visibleConversations.isEmpty
-    }
-
-    private var hasResultsOutsideScope: Bool {
-        switch selectedScope {
-        case .all:
-            return false
-        case .channelsAndPosts:
-            return !matchingConversations.isEmpty
-        case .chats:
-            return !matchingChannels.isEmpty || !matchingPosts.isEmpty
-        }
+    private var hasResults: Bool {
+        !matchingChannels.isEmpty || !matchingPosts.isEmpty
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            scopeHeader
+            if let error = searchStore.errorMessage {
+                InlineErrorCard(message: error) {
+                    searchStore.search(query: searchText, workspaceId: connection.selectedWorkspace?.id)
+                }
+            }
             resultsArea
         }
         .buddiesPane(.center)
@@ -97,7 +58,7 @@ public struct SearchScreenView: View {
         #endif
         .searchable(
             text: $searchText,
-            prompt: "Search channels, posts, and chats"
+            prompt: "Search channels and posts"
         )
         .onChange(of: searchText) { _, newValue in
             searchStore.search(query: newValue, workspaceId: connection.selectedWorkspace?.id)
@@ -116,38 +77,6 @@ public struct SearchScreenView: View {
         }
     }
 
-    // MARK: - Scope Picker & Errors
-
-    private var scopeHeader: some View {
-        VStack(spacing: BuddiesTheme.Spacing.sm) {
-            Picker("Search scope", selection: $selectedScope) {
-                ForEach(Scope.allCases) { scope in
-                    Text(scope.rawValue).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: selectedScope) { _, _ in
-                Haptics.selection()
-            }
-
-            if let errorMessage = searchStore.errorMessage {
-                InlineErrorCard(
-                    message: errorMessage,
-                    retryTitle: "Retry",
-                    onRetry: {
-                        searchStore.search(query: searchText, workspaceId: connection.selectedWorkspace?.id)
-                    }
-                )
-            }
-        }
-        .padding(.horizontal, BuddiesTheme.Spacing.lg)
-        .padding(.top, BuddiesTheme.Spacing.sm)
-        .padding(.bottom, BuddiesTheme.Spacing.md)
-        .frame(maxWidth: 760)
-        .frame(maxWidth: .infinity)
-        .background(theme.paneCenter)
-    }
-
     // MARK: - Results Content
 
     @ViewBuilder
@@ -163,7 +92,7 @@ public struct SearchScreenView: View {
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
-        } else if searchStore.isSearching && !hasAnyResultsInCurrentScope {
+        } else if searchStore.isSearching && !hasResults {
             VStack(spacing: BuddiesTheme.Spacing.md) {
                 ProgressView()
                     .controlSize(.regular)
@@ -173,16 +102,12 @@ public struct SearchScreenView: View {
                     .foregroundStyle(theme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if !hasAnyResultsInCurrentScope {
+        } else if !hasResults {
             ScrollView {
                 EmptyStateView(
                     icon: "doc.text.magnifyingglass",
                     title: "No Results",
-                    message: hasResultsOutsideScope
-                        ? "No matches in \(selectedScope.rawValue). Switch scope to view other results."
-                        : "Nothing matched \"\(trimmedQuery)\". Try a shorter keyword or different phrase.",
-                    actionTitle: hasResultsOutsideScope ? "Show All" : nil,
-                    action: hasResultsOutsideScope ? { selectedScope = .all } : nil
+                    message: "Nothing matched “\(trimmedQuery)”. Try a shorter keyword or phrase."
                 )
                 .padding(.top, BuddiesTheme.Spacing.xl)
                 .frame(maxWidth: 760)
@@ -191,22 +116,10 @@ public struct SearchScreenView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.lg) {
-                    if searchStore.isSearching {
-                        HStack(spacing: BuddiesTheme.Spacing.sm) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(theme.primary)
-                            Text("Updating results…")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(theme.textSecondary)
-                        }
-                        .padding(.horizontal, BuddiesTheme.Spacing.xs)
-                    }
-
-                    if !visibleChannels.isEmpty {
-                        sectionHeader(title: "Channels", count: visibleChannels.count, icon: "number")
-                        VStack(spacing: BuddiesTheme.Spacing.sm) {
-                            ForEach(visibleChannels) { channel in
+                    if !matchingChannels.isEmpty {
+                        sectionHeader(title: "Channels", count: matchingChannels.count, icon: "number")
+                        VStack(spacing: 0) {
+                            ForEach(matchingChannels) { channel in
                                 Button {
                                     Haptics.impact(.light)
                                     onOpenChannel(channel)
@@ -218,10 +131,10 @@ public struct SearchScreenView: View {
                         }
                     }
 
-                    if !visiblePosts.isEmpty {
-                        sectionHeader(title: "Posts", count: visiblePosts.count, icon: "text.bubble")
-                        VStack(spacing: BuddiesTheme.Spacing.sm) {
-                            ForEach(visiblePosts) { post in
+                    if !matchingPosts.isEmpty {
+                        sectionHeader(title: "Posts", count: matchingPosts.count, icon: "text.bubble")
+                        VStack(spacing: 0) {
+                            ForEach(matchingPosts) { post in
                                 Button {
                                     Haptics.impact(.light)
                                     onOpenThread(post.channelId, post.rootId ?? post.id)
@@ -229,27 +142,8 @@ public struct SearchScreenView: View {
                                     PostHitCard(
                                         post: post,
                                         query: trimmedQuery,
-                                        authorName: Self.authorName(for: post.author, connection: connection),
+                                        authorName: ChannelFeedHelpers.authorName(for: post.author, connection: connection),
                                         authorId: post.author.actorKey
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if !visibleConversations.isEmpty {
-                        sectionHeader(title: "Chats", count: visibleConversations.count, icon: "bubble.left.and.bubble.right")
-                        VStack(spacing: BuddiesTheme.Spacing.sm) {
-                            ForEach(visibleConversations) { hit in
-                                Button {
-                                    Haptics.impact(.light)
-                                    onOpenConversation(hit.conversationId)
-                                } label: {
-                                    ConversationHitCard(
-                                        hit: hit,
-                                        query: trimmedQuery,
-                                        title: Self.conversationTitle(for: hit, connection: connection)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -266,10 +160,8 @@ public struct SearchScreenView: View {
     }
 
     private var emptyPromptMessage: String {
-        if let workspace = connection.selectedWorkspace {
-            return "Find channels and posts in \(workspace.name), plus messages across all conversations."
-        }
-        return "Find channels, posts, and messages across all conversations."
+        guard let workspace = connection.selectedWorkspace else { return "Select a project to search." }
+        return "Find channels and posts in \(workspace.name)."
     }
 
     private func sectionHeader(title: String, count: Int, icon: String) -> some View {
@@ -290,31 +182,6 @@ public struct SearchScreenView: View {
         .padding(.top, 2)
     }
 
-    // MARK: - Helpers
-
-    private static func authorName(for actor: Actor, connection: AppConnectionStore) -> String {
-        switch actor {
-        case .owner:
-            return "You"
-        case .system:
-            return "System"
-        case let .buddy(id):
-            return connection.buddy(for: id)?.name ?? id
-        case let .unknown(raw):
-            return raw
-        }
-    }
-
-    private static func conversationTitle(for hit: GlobalSearchHit, connection: AppConnectionStore) -> String {
-        if let row = connection.conversationsStore.rowById[hit.conversationId] {
-            let trimmed = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed
-            }
-        }
-        let pathComponent = URL(fileURLWithPath: hit.workingDirectory).lastPathComponent
-        return pathComponent.isEmpty ? hit.conversationId : pathComponent
-    }
 }
 
 // MARK: - Result Cards
@@ -357,7 +224,6 @@ private struct ChannelHitCard: View {
                             .foregroundStyle(theme.textMuted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(theme.codeBackground, in: Capsule())
                     }
                 }
 
@@ -375,9 +241,12 @@ private struct ChannelHitCard: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(theme.textMuted)
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
-        .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -409,7 +278,6 @@ private struct PostHitCard: View {
                             .foregroundStyle(theme.textMuted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(theme.codeBackground, in: Capsule())
                     }
 
                     Spacer(minLength: 4)
@@ -417,83 +285,19 @@ private struct PostHitCard: View {
                     RelativeTimestampText(isoString: post.createdAt, style: .compact)
                 }
 
-                Text(highlightedSnippet(post.body, query: query, theme: theme))
+                Text(highlightedSnippet(ChannelFeedHelpers.plainSnippet(from: post.body, maxLength: 280), query: query, theme: theme))
                     .font(.subheadline)
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
-        .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
-    }
-}
-
-private struct ConversationHitCard: View {
-    @Environment(\.buddiesTheme) private var theme
-    let hit: GlobalSearchHit
-    let query: String
-    let title: String
-
-    private var compactCwd: String {
-        let trimmed = hit.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let last = URL(fileURLWithPath: trimmed).lastPathComponent
-        return last.isEmpty ? trimmed : last
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: BuddiesTheme.Spacing.sm) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                RelativeTimestampText(isoString: hit.timestamp, style: .compact)
-            }
-
-            Text(highlightedSnippet(hit.snippet, query: query, theme: theme))
-                .font(.subheadline)
-                .foregroundStyle(theme.textSecondary)
-                .lineLimit(3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 6) {
-                let isAssistant = hit.role.lowercased() == "assistant"
-                Text(hit.role.capitalized)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(isAssistant ? theme.primary : theme.textSecondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        isAssistant ? theme.primarySoft : theme.codeBackground,
-                        in: Capsule()
-                    )
-
-                if !compactCwd.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 10))
-                        Text(compactCwd)
-                            .lineLimit(1)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(theme.textMuted)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(theme.textMuted)
-            }
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .buddiesSurface(cornerRadius: BuddiesTheme.Radius.md)
-        .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
+        .contentShape(Rectangle())
     }
 }
 

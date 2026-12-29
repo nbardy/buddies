@@ -12,47 +12,6 @@ public struct SearchResults: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Global conversation search (`GET /api/search`)
-
-public struct GlobalSearchHit: Codable, Sendable, Equatable, Hashable, Identifiable {
-    public var conversationId: String
-    public var messageIndex: Int
-    public var role: String
-    public var snippet: String
-    public var workingDirectory: String
-    public var timestamp: String
-
-    public var id: String {
-        "\(conversationId):\(messageIndex)"
-    }
-
-    public init(
-        conversationId: String,
-        messageIndex: Int,
-        role: String,
-        snippet: String,
-        workingDirectory: String,
-        timestamp: String
-    ) {
-        self.conversationId = conversationId
-        self.messageIndex = messageIndex
-        self.role = role
-        self.snippet = snippet
-        self.workingDirectory = workingDirectory
-        self.timestamp = timestamp
-    }
-}
-
-public struct GlobalSearchResponse: Codable, Sendable, Equatable {
-    public var query: String
-    public var results: [GlobalSearchHit]
-
-    public init(query: String, results: [GlobalSearchHit] = []) {
-        self.query = query
-        self.results = results
-    }
-}
-
 // MARK: - Mobile access & pairing (`GET /api/mobile-access`, `POST /api/mobile-access/pairing`)
 
 public enum MobileAccessKeyLocation: Codable, Sendable, Equatable, Hashable {

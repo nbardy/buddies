@@ -14,7 +14,8 @@ public enum DebugGalleryScreen: String, CaseIterable, Sendable {
     case channels
     case channel
     case thread
-    case chats
+    case threads
+    case projectThreads = "projectthreads"
     case chat
     case settings
 }
@@ -221,12 +222,15 @@ public enum PreviewFixtures {
         ]
     )
 
-    public static let unread = OwnerUnread(
-        workspaceId: workspaceId,
-        requests: 2,
-        unreadChannels: 2,
-        unreadThreads: 3
+    public static let research = WorkspaceRoster(
+        id: "ws_fonts", name: "Icon Foundry", rootPath: "/Users/dev/git/fonts",
+        createdAt: iso(minutesAgo: 52_000), buddies: [], taskCounts: []
     )
+
+    public static let unread = [
+        OwnerUnread(workspaceId: workspaceId, requests: 1, unreadChannels: 2, unreadThreads: 2),
+        OwnerUnread(workspaceId: research.id, requests: 0, unreadChannels: 0, unreadThreads: 1),
+    ]
 
     // MARK: - Channels
 
@@ -408,57 +412,56 @@ public enum PreviewFixtures {
         ),
     ]
 
-    public static let followedThreads: [FollowedThread] = [
-        FollowedThread(
-            channel: channelDesign,
-            root: designPosts[1],
-            replies: threadReplies.count,
-            participants: [.owner, .buddy(id: buddyUIId), .buddy(id: buddyVisualMathId), .buddy(id: buddyProductLeadId)],
-            tail: .unread(hidden: 1, posts: Array(threadReplies.suffix(2)))
-        ),
-        FollowedThread(
-            channel: channelDev,
-            root: Post(
-                id: "post_dev_root",
-                channelId: channelDevId,
-                author: .buddy(id: buddyDevLeadId),
-                body: "Syncing `/api/settings` `colorPalette` and `/api/custom-palettes` between Rust server and SwiftUI client.",
-                createdAt: iso(minutesAgo: 180),
-                ord: "000050"
-            ),
-            replies: 4,
-            participants: [.buddy(id: buddyDevLeadId), .buddy(id: buddyUIId)],
-            tail: .unread(
-                hidden: 0,
-                posts: [
-                    Post(
-                        id: "post_dev_reply_1",
-                        channelId: channelDevId,
-                        author: .buddy(id: buddyUIId),
-                        rootId: "post_dev_root",
-                        replyToId: "post_dev_root",
-                        body: "Merged and verified with mocked `URLProtocol` tests in `PaletteSyncTests`.",
-                        createdAt: iso(minutesAgo: 42),
-                        ord: "000054"
-                    ),
-                ]
-            )
-        ),
-        FollowedThread(
-            channel: channelReleases,
-            root: Post(
-                id: "post_rel_root",
-                channelId: channelReleasesId,
-                author: .buddy(id: buddyReleaseId),
-                body: "TestFlight 1.2 checklist: iOS 18 simulator gallery green, zero Swift 6 concurrency warnings.",
-                createdAt: iso(minutesAgo: 420),
-                ord: "000030"
-            ),
-            replies: 2,
-            participants: [.buddy(id: buddyReleaseId), .owner],
-            tail: .caughtUp(hidden: 0, posts: [])
-        ),
-    ]
+    public static let followedThreads: [FollowedThread] = {
+        let fonts = Channel(id: "ch_fonts", workspaceId: research.id,
+                            kind: .public(name: "research", purpose: ""), createdBy: .owner,
+                            createdAt: iso(minutesAgo: 1_000))
+        let data = Channel(id: "ch_data", workspaceId: research.id,
+                           kind: .public(name: "data", purpose: ""), createdBy: .owner,
+                           createdAt: iso(minutesAgo: 1_000))
+        func row(_ channel: Channel, _ title: String, _ reply: String, _ age: Int,
+                 _ count: Int, _ author: Actor, unread: Int = 0) -> FollowedThread {
+            let root = Post(id: "root_\(age)", channelId: channel.id, author: .owner, body: title,
+                            createdAt: iso(minutesAgo: Double(age + 60)), ord: String(100_000 - age - 60))
+            let shown = unread > 0 ? unread : min(2, count)
+            let posts = (0..<shown).map { i in
+                let minutes = age + shown - i - 1
+                return Post(id: "\(root.id)_\(i)", channelId: channel.id, author: author, rootId: root.id,
+                            replyToId: root.id, body: reply, createdAt: iso(minutesAgo: Double(minutes)),
+                            ord: String(100_000 - minutes))
+            }
+            return FollowedThread(channel: channel, root: root, replies: count, participants: [.owner, author],
+                                  tail: unread > 0 ? .unread(hidden: count - shown, posts: posts)
+                                                   : .caughtUp(hidden: count - shown, posts: posts))
+        }
+        let direct = Channel(id: "dm_owner", workspaceId: workspaceId, kind: .direct(members: [.owner, .buddy(id: buddyReleaseId)]),
+                             createdBy: .owner, createdAt: iso(minutesAgo: 800))
+        var request = row(direct, "Which specimen should we publish?", "The two proofs are in the folder.",
+                          690, 2, .buddy(id: buddyReleaseId))
+        request.root.author = .buddy(id: buddyReleaseId)
+        request.root.request = .awaiting
+        return [
+            row(fonts, "Which fonts are ready for training?", "**Yes**, all 42 families passed the export checks.",
+                5, 10, .buddy(id: buddyVisualMathId), unread: 2),
+            row(channelDesign, "Can we fit more threads on a phone?", "I’ve added a compact layout for review.",
+                9, 31, .buddy(id: buddyUIId), unread: 1),
+            request,
+            row(channelDev, "Sync the desktop palette with iOS", "The Mac and phone now use the same colors.",
+                42, 4, .buddy(id: buddyDevLeadId), unread: 3),
+            row(data, "https://www.figma.com/community/icons?utm_source=test Icon dataset",
+                "Check the licensing notes before upload.", 25, 10, .owner),
+            row(fonts, "[@Chief Scientist](buddy:buddy_b2fa-59c1) Resume training at step 16,000",
+                "**All fonts** passed. I’m checking the SVG set.", 27, 31, .buddy(id: buddyVisualMathId)),
+            row(channelReleases, "TestFlight checklist for the next build", "![Build screenshot](/files/release.png)",
+                62, 2, .buddy(id: buddyReleaseId)),
+            row(channelGeneral, "Voice notes in channel replies", "I tested dictation with the phone offline.",
+                121, 6, .buddy(id: buddyUIId)),
+            row(fonts, "Competitor analysis", "Compare the two smallest families first.", 660, 6, .owner),
+            row(channelDesign, "Keyboard shortcuts for the iPad", "Return to send works with a hardware keyboard.",
+                900, 5, .buddy(id: buddyProductLeadId)),
+            row(channelDev, "Keep drafts when switching projects", "I can reproduce it on iOS.", 1540, 9, .buddy(id: buddyDevLeadId)),
+        ]
+    }()
 
     public static let designResponding: [ChannelResponse] = [
         ChannelResponse(
@@ -736,7 +739,7 @@ public enum PreviewFixtures {
 
         // Hydrate channels, posts, threads, responding indicators, and the showcase conversation.
         await connection.channelsStore.loadChannels(workspaceId: workspaceId)
-        await connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        await connection.channelsStore.loadFollowedThreads(.project(workspaceId))
         await connection.channelsStore.loadChannelPosts(channelId: channelDesignId, refresh: true)
         await connection.channelsStore.loadChannelPosts(channelId: channelGeneralId, refresh: true)
         await connection.channelsStore.loadResponding(channelId: channelDesignId)
@@ -987,7 +990,7 @@ public final class PreviewLoopbackServer: @unchecked Sendable {
         }
 
         if path == "/api/buddies/overview" {
-            return encode([PreviewFixtures.workspace])
+            return encode([PreviewFixtures.workspace, PreviewFixtures.research])
         }
         if path == "/api/buddies/unread" {
             return encode(PreviewFixtures.unread)
@@ -1004,8 +1007,17 @@ public final class PreviewLoopbackServer: @unchecked Sendable {
         if path.hasSuffix("/channels") {
             return encode(PreviewFixtures.channels)
         }
-        if path.hasSuffix("/threads") {
+        if path == "/api/buddies/threads" {
             return encode(FollowedThreads(threads: PreviewFixtures.followedThreads, more: false))
+        }
+        if path == "/api/buddies/responding" {
+            return encode([ChannelResponse(channelId: "ch_data", threadRootId: "root_25",
+                                           buddyId: PreviewFixtures.buddyUIId,
+                                           startedAt: PreviewFixtures.workspace.createdAt, state: .replying)])
+        }
+        if path.hasSuffix("/threads") {
+            let rows = PreviewFixtures.followedThreads.filter { path.contains("/\($0.channel.workspaceId)/") }
+            return encode(FollowedThreads(threads: rows, more: false))
         }
         if path.hasSuffix("/responding") {
             if path.contains(PreviewFixtures.channelDesignId) {
@@ -1014,6 +1026,13 @@ public final class PreviewLoopbackServer: @unchecked Sendable {
             return Data("[]".utf8)
         }
         if path.contains("/posts/") && path.hasSuffix("/thread") {
+            if let row = PreviewFixtures.followedThreads.first(where: { path.contains("/\($0.root.id)/") }) {
+                switch row.tail {
+                case let .unread(_, posts), let .caughtUp(_, posts):
+                    return encode(ThreadPage(root: row.root, posts: posts, next: nil))
+                case .unknown: break
+                }
+            }
             return encode(ThreadPage(root: PreviewFixtures.designPosts[1], posts: PreviewFixtures.threadReplies, next: nil))
         }
         if path.contains("/channels/\(PreviewFixtures.channelDesignId)/posts") {

@@ -108,18 +108,9 @@ public struct ChannelListView: View {
     }
 
     private var totalUnreadThreads: Int {
-        if let unread = connection.unread,
-           let workspaceId = activeWorkspaceId,
-           unread.workspaceId == workspaceId {
-            return unread.unreadThreads
-        }
         guard let workspaceId = activeWorkspaceId else { return 0 }
-        return connection.channelsStore.followedThreads(for: workspaceId).reduce(0) { count, thread in
-            if case .unread = thread.tail {
-                return count + 1
-            }
-            return count
-        }
+        return connection.unreadByWorkspace[workspaceId]?.unreadThreads
+            ?? connection.channelsStore.followedThreads(for: workspaceId).count(where: \.isUnread)
     }
 
     private var taskCountByBuddyId: [String: TaskCount] {
@@ -320,13 +311,9 @@ public struct ChannelListView: View {
                 Spacer(minLength: 4)
 
                 if totalUnreadThreads > 0 {
-                    Text("\(totalUnreadThreads)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .frame(minWidth: 20)
-                        .background(theme.danger, in: Capsule())
+                    Text("\(totalUnreadThreads) unread")
+                        .font(.footnote.bold())
+                        .foregroundStyle(theme.userBright)
                         .monospacedDigit()
                 }
             }
@@ -672,7 +659,7 @@ public struct ChannelListView: View {
         isLoading = true
         defer { isLoading = false }
         async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-        async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
         _ = await (channels, threads)
     }
 
@@ -682,7 +669,7 @@ public struct ChannelListView: View {
         _ = await (overview, unread)
         if let workspaceId = activeWorkspaceId {
             async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-            async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+            async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
             _ = await (channels, threads)
         }
     }

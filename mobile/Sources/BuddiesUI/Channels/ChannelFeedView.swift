@@ -636,12 +636,25 @@ enum ChannelFeedHelpers {
         return currDate.timeIntervalSince(prevDate) < 300
     }
 
-    static func plainSnippet(from markdown: String, maxLength: Int = 140) -> String {
-        let collapsed = markdown
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
+    static func plainSnippet(from markdown: String, maxLength: Int = 140, topic: Bool = false) -> String {
+        // Parse before clipping: a single [@Name](buddy:UUID) used to fill both subject lines.
+        // Guard: threadPreviewAndUnreadCounts.
+        let withoutAddressees = topic ? markdown.replacingOccurrences(
+            of: #"^(?:\s*\[@[^\]]+\]\(buddy:[^)]+\)[,:]?\s*)+"#, with: "", options: .regularExpression
+        ) : markdown
+        let cleaned = (withoutAddressees.isEmpty ? markdown : withoutAddressees)
+            .replacingOccurrences(of: #"(?m)^\s*#{1,6}\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"!\[([^\]]*)\]\([^\n]*?\)"#, with: " $1 ", options: .regularExpression)
+        let plain = String(MarkdownBlockParser.renderInline(cleaned).characters)
+            .replacingOccurrences(of: "**", with: "")
+        let collapsed = plain.split(whereSeparator: \.isWhitespace).map { word -> String in
+            guard word.hasPrefix("https://") || word.hasPrefix("http://"),
+                  let url = URL(string: String(word)), let host = url.host else { return String(word) }
+            let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            let path = url.path
+            return domain + (path.count > 40 ? "/…" + String(path.suffix(24)) : path)
+        }.joined(separator: " ")
+        if collapsed.isEmpty { return markdown.contains("![") ? "Image" : "Attachment" }
         guard collapsed.count > maxLength else { return collapsed }
         let idx = collapsed.index(collapsed.startIndex, offsetBy: maxLength)
         return "\(collapsed[..<idx].trimmingCharacters(in: .whitespaces))…"

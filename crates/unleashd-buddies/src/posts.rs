@@ -965,6 +965,17 @@ impl Store {
     /// first, then by newest post. Each card carries its fold and tail (`ThreadTail`), so no client
     /// decides which replies to show.
     pub fn followed_threads(&self, actor: &Actor, workspace_id: &str, limit: i64) -> Result<FollowedThreads> {
+        self.followed_threads_scoped(actor, Some(workspace_id), limit)
+    }
+
+    /// Cross-workspace Threads view: threads with replies that the actor follows across every
+    /// workspace, unread first, then by newest post. Single SQL query so multi-workspace clients
+    /// never fan out N per-workspace requests.
+    pub fn followed_threads_all(&self, actor: &Actor, limit: i64) -> Result<FollowedThreads> {
+        self.followed_threads_scoped(actor, None, limit)
+    }
+
+    fn followed_threads_scoped(&self, actor: &Actor, workspace_id: Option<&str>, limit: i64) -> Result<FollowedThreads> {
         let (me, my_buddy) = (actor.key(), actor.buddy_id());
         let sql = format!(
             "SELECT t.root_id, t.last_ord,
@@ -972,7 +983,7 @@ impl Store {
                     (SELECT count(*) FROM post r WHERE r.root_id = t.root_id AND r.ord > t.last_ord AND r.author_id IS NOT ?3) AS unread,
                     (SELECT max(r.ord) FROM post r WHERE r.root_id = t.root_id) AS latest
              FROM thread_read t JOIN post root ON root.id = t.root_id JOIN channel c ON c.id = root.channel_id
-             WHERE t.reader = ?1 AND c.workspace_id = ?2 AND {} AND latest IS NOT NULL
+             WHERE t.reader = ?1 AND (?2 IS NULL OR c.workspace_id = ?2) AND {} AND latest IS NOT NULL
              ORDER BY unread > 0 DESC, latest DESC LIMIT ?4",
             readable_by("?1")
         );
@@ -1014,13 +1025,14 @@ impl Store {
             true => ThreadTail::Unread { hidden, posts },
             false => ThreadTail::CaughtUp { hidden, posts },
         };
-        Ok(FollowedThread { channel, root, replies, participants, tail })
+        Ok(FollowedThread { channel, root, replies, unread, participants, tail })
     }
 
     /// Moves the actor's cursor in a thread it follows forward to `post_id` (the root or a reply).
-    /// Never creates a row: reading a thread is not following it. A Buddy's read fences the
+    /// Never creates a row: reading a thread is not following it. Returns `true` iff the cursor
+    /// actually advanced, so callers skip no-op invalidation broadcasts. A Buddy's read fences the
     /// deliveries it covers (deliveries.rs `fence`).
-    pub fn mark_thread_read(&mut self, actor: &Actor, root_id: &str, post_id: &str) -> Result<()> {
+    pub fn mark_thread_read(&mut self, actor: &Actor, root_id: &str, post_id: &str) -> Result<bool> {
         self.write(|tx| {
             let post = get_post(tx, post_id)?;
             if post.id != root_id && post.root_id.as_deref() != Some(root_id) {
@@ -1031,10 +1043,12 @@ impl Store {
                 "UPDATE thread_read SET last_ord = ?3, updated_at = ?4 WHERE reader = ?1 AND root_id = ?2 AND last_ord < ?3",
                 params![actor.key(), root_id, post.ord, now_iso()],
             )?;
-            match (moved, actor) {
-                (1, Actor::Buddy { id }) => crate::deliveries::fence(tx, id, root_id, &post.ord),
-                _ => Ok(()),
+            if moved == 1 {
+                if let Actor::Buddy { id } = actor {
+                    crate::deliveries::fence(tx, id, root_id, &post.ord)?;
+                }
             }
+            Ok(moved > 0)
         })
     }
 

@@ -1644,6 +1644,7 @@ fn followed_threads_track_replies_apart_from_the_channel() {
 
     let page = s.followed_threads(&Actor::Owner, WS, 10).unwrap();
     assert_eq!(page.threads.len(), 1, "a thread the owner never wrote in is not followed");
+    assert_eq!(page.threads[0].unread, 2);
     assert_eq!(page.threads[0].participants, [Actor::Owner, buddy("ic"), buddy("mid")]);
     match &page.threads[0].tail {
         ThreadTail::Unread { hidden, posts } => {
@@ -1652,10 +1653,11 @@ fn followed_threads_track_replies_apart_from_the_channel() {
         other => panic!("expected unread, got {other:?}"),
     }
 
-    s.mark_thread_read(&Actor::Owner, &mine.id, &r2.id).unwrap();
-    s.mark_thread_read(&Actor::Owner, &mine.id, &r1.id).unwrap();
+    assert!(s.mark_thread_read(&Actor::Owner, &mine.id, &r2.id).unwrap(), "advancing cursor returns true");
+    assert!(!s.mark_thread_read(&Actor::Owner, &mine.id, &r2.id).unwrap(), "re-marking same post is a no-op");
+    assert!(!s.mark_thread_read(&Actor::Owner, &mine.id, &r1.id).unwrap(), "older mark is a no-op");
     assert_eq!(unread(s), (0, 0), "an older mark never moves the cursor back");
-    s.mark_thread_read(&Actor::Owner, &theirs.id, &theirs.id).unwrap();
+    assert!(!s.mark_thread_read(&Actor::Owner, &theirs.id, &theirs.id).unwrap(), "unfollowed thread is a no-op");
     assert_eq!(order(s), [mine.id.clone()], "reading a thread does not follow it");
 
     // Unread sorts first even when a caught-up thread has newer activity.
@@ -1665,12 +1667,69 @@ fn followed_threads_track_replies_apart_from_the_channel() {
     let r4 = s.post(&Actor::Owner, to(), say("r4 mine", Some(&mine))).unwrap();
     assert_eq!(order(s), [later.id.clone(), mine.id.clone()], "l1 is unread; the owner's own r4 read `mine` through it");
     assert!(s.followed_threads(&Actor::Owner, WS, 1).unwrap().more);
-    match &s.followed_threads(&Actor::Owner, WS, 10).unwrap().threads[1].tail {
+    let after = s.followed_threads(&Actor::Owner, WS, 10).unwrap();
+    assert_eq!((after.threads[0].unread, after.threads[1].unread), (1, 0));
+    match &after.threads[1].tail {
         ThreadTail::CaughtUp { hidden, posts } => {
             assert_eq!((*hidden, posts.last().map(|p| &p.id)), (2, Some(&r4.id)), "the last two, the rest folded")
         }
         other => panic!("expected caught up, got {other:?}"),
     }
+
+    // Exact `unread` stays accurate even with read history folded in `hidden` and >20 unread replies.
+    for i in 0..22 {
+        s.post(&buddy("ic"), to(), say(&format!("burst-{i}"), Some(&mine))).unwrap();
+    }
+    let burst = s.followed_threads(&Actor::Owner, WS, 10).unwrap();
+    let mine_card = burst.threads.iter().find(|t| t.root.id == mine.id).unwrap();
+    assert_eq!(mine_card.replies, 26);
+    assert_eq!(mine_card.unread, 22, "exact unread count excludes earlier read replies and exceeds the 20-post tail cap");
+    match &mine_card.tail {
+        ThreadTail::Unread { hidden, posts } => {
+            assert_eq!((posts.len(), *hidden), (20, 6));
+        }
+        other => panic!("expected unread, got {other:?}"),
+    }
+
+    // Cross-workspace `followed_threads_all` merges every workspace, unread first then newest.
+    let ws2 = s
+        .create_workspace(
+            &Actor::Owner,
+            WorkspaceInput { repository_identity: None, name: "Second".into(), root_path: "/tmp/ws2-followed".into() },
+        )
+        .unwrap();
+    let b2 = s
+        .create_buddy(
+            &Actor::Owner,
+            BuddyCreate {
+                workspace_id: ws2.id.clone(),
+                slug: "ic2".into(),
+                name: "IC2".into(),
+                role: "r".into(),
+                manager: ManagerRef::Nobody,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                key: "ic2-create".into(),
+            },
+        )
+        .unwrap();
+    let ch2 = s
+        .create_channel(&Actor::Owner, ChannelInput { workspace_id: ws2.id.clone(), name: "research".into(), purpose: "p".into(), key: "g2".into() })
+        .unwrap();
+    let r_ws2_root = s.post(&Actor::Owner, ChannelRef::Id { id: ch2.id.clone() }, say("ws2 root", None)).unwrap();
+    let r_ws2_reply = s
+        .post(&Actor::Buddy { id: b2.id }, ChannelRef::Id { id: ch2.id.clone() }, say("ws2 reply", Some(&r_ws2_root)))
+        .unwrap();
+    let all = s.followed_threads_all(&Actor::Owner, 10).unwrap();
+    assert_eq!(all.threads.len(), 3);
+    assert_eq!(all.threads[0].root.id, r_ws2_root.id, "newest unread across workspaces comes first");
+    assert_eq!(all.threads[0].channel.workspace_id, ws2.id);
+    assert_eq!(all.threads[0].unread, 1);
+    assert!(s.mark_thread_read(&Actor::Owner, &r_ws2_root.id, &r_ws2_reply.id).unwrap());
+    let all_after = s.followed_threads_all(&Actor::Owner, 10).unwrap();
+    assert_eq!(all_after.threads.last().unwrap().root.id, r_ws2_root.id, "caught-up ws2 thread sorts below unread ws1 threads");
+    assert_eq!(all_after.threads.last().unwrap().unread, 0);
 
     // Also send to #channel: a flagged reply joins the channel feed and its unread count.
     assert!(matches!(s.post(&Actor::Owner, to(), PostInput { broadcast: true, ..say("top", None) }), Err(CoreError::Invalid(_))));

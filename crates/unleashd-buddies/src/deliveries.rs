@@ -464,8 +464,77 @@ impl Store {
         )
     }
 
-    /// Owner retries a failed reply on another model: next attempt of the delivery of `post_id`
-    /// to `buddy_id`, in the same conversation unless provider changes. Duplicate clicks coalesce.
+    /// All Buddies currently replying across every workspace: `(channel_id, Responding)` pairs so
+    /// cross-workspace views (All-Projects Threads) show live replying indicators in one query
+    /// without fanning out per-channel requests. Worker-return receipts emit an extra entry for
+    /// the public/task thread where the launch receipt lives, matching `responding(channel_id)`.
+    pub fn responding_all(&self) -> Result<Vec<(String, Responding)>> {
+        let rows = collect(
+            self.conn
+                .prepare_cached(&format!(
+                    "SELECT p.channel_id, coalesce(p.root_id, p.id), receipt.channel_id, receipt.root_id,
+                            r.buddy_id, coalesce(r.started_at, r.created_at), r.status <> 'queued',
+                            CASE WHEN r.status = 'queued' THEN ({WAITING_REASON_SQL}) ELSE NULL END,
+                            r.conversation_id, r.config IS NOT NULL
+                     FROM workspace
+                     CROSS JOIN run r
+                     JOIN buddy b ON b.id = r.buddy_id
+                     LEFT JOIN (
+                         SELECT buddy_id, count(*) AS active
+                         FROM run INDEXED BY run_active_buddy
+                         WHERE status IN ('running','cancel_requested')
+                         GROUP BY buddy_id
+                     ) activity ON activity.buddy_id = r.buddy_id
+                     JOIN post p ON p.id = r.input_id
+                     LEFT JOIN worker_launch launch ON launch.request_id = p.reply_to_id
+                     LEFT JOIN post receipt ON receipt.id = launch.receipt_id AND receipt.author_id = r.buddy_id
+                     WHERE r.workspace_id = workspace.id AND r.input_kind = 'deliver' AND r.delivery_scope = 'thread'
+                       AND r.status IN ('queued','running','cancel_requested')
+                     ORDER BY r.created_at"
+                ))?
+                .query_map(params![now_iso()], |r| {
+                    let waiting = r
+                        .get::<_, Option<String>>(7)?
+                        .map(|json| {
+                            serde_json::from_str::<RunWaiting>(&json)
+                                .map_err(|error| crate::store::corrupt(CoreError::Corrupt(format!("run waiting reason {json:?}: {error}"))))
+                        })
+                        .transpose()?;
+                    let channel_id: String = r.get(0)?;
+                    let root_id: String = r.get(1)?;
+                    let receipt_channel_id: Option<String> = r.get(2)?;
+                    let receipt_root_id: Option<String> = r.get(3)?;
+                    let base = Responding {
+                        waiting,
+                        buddy_id: r.get(4)?,
+                        thread_root_id: root_id.clone(),
+                        started_at: r.get(5)?,
+                        running: r.get(6)?,
+                        conversation_id: r.get(8)?,
+                        picked: r.get(9)?,
+                    };
+                    Ok((channel_id, receipt_channel_id, receipt_root_id, base))
+                })?,
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (channel_id, receipt_channel_id, receipt_root_id, base) in rows {
+            if let (Some(rc), Some(rr)) = (receipt_channel_id, receipt_root_id) {
+                if rc != channel_id || rr != base.thread_root_id {
+                    let mut receipt_resp = base.clone();
+                    receipt_resp.thread_root_id = rr;
+                    out.push((rc, receipt_resp));
+                }
+            }
+            out.push((channel_id, base));
+        }
+        Ok(out)
+    }
+
+    /// The owner reruns a reply that failed on another model: the next attempt of the delivery of
+    /// `post_id` to `buddy_id` (or a first one, when the failure predates deliveries), in the same
+    /// conversation unless the provider changes (a started session cannot change provider; the
+    /// host opens a new seat for a run with none). A delivery still queued or running starts
+    /// nothing new, so a double click runs once.
     pub fn retry_delivery(&mut self, actor: &Actor, post_id: &str, buddy_id: &str, config: RunConfig) -> Result<Run> {
         self.write(|tx| {
             require(tx, actor, Op::EnqueueRun, &Subject::Buddy { id: buddy_id.to_string() })?;

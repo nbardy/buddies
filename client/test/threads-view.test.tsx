@@ -37,6 +37,7 @@ function thread(
     channel,
     root: postFixture({ id: root, channelId: channel.id }),
     replies,
+    unread: tail.kind === 'unread' ? tail.posts.length : 0,
     participants: [{ kind: 'owner' }, lead],
     tail,
   };

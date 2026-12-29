@@ -47,9 +47,11 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/buddies", post(buddy_create))
         .route("/api/buddies/unread", get(unread))
+        .route("/api/buddies/responding", get(responding_all))
         .route("/api/buddies/overview", get(overview))
         .route("/api/buddies/builder", post(builder_open))
         .route("/api/buddies/read", post(read_mark))
+        .route("/api/buddies/threads", get(threads_all))
         .route("/api/buddies/threads/seats", get(thread_seats))
         .route("/api/buddies/workspaces", post(workspace_create))
         .route("/api/buddies/workspaces/{workspaceId}/tasks", get(workspace_tasks))
@@ -1091,16 +1093,33 @@ async fn threads(State(s): State<AppState>, Path(id): Id, Query(q): Q) -> ApiRes
     ok(followed_threads_json(&followed)?)
 }
 
+async fn threads_all(State(s): State<AppState>, Query(q): Q) -> ApiResult<Response> {
+    let limit = limit(&q, 30, 200)?;
+    let followed = s.buddies_read(move |st| st.followed_threads_all(&OWNER, limit)).await?;
+    ok(followed_threads_json(&followed)?)
+}
+
 /// "X is replying…": a running delivery replies, a queued one says why it waits.
 async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResult<Response> {
     let id = channel_id.clone();
     let rows: Vec<Responding> = s.buddies_read(move |st| st.responding(&id)).await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
+    let pairs = rows.into_iter().map(|r| (channel_id.clone(), r)).collect();
+    ok(build_channel_responses(&s, pairs).await)
+}
+
+async fn responding_all(State(s): State<AppState>) -> ApiResult<Response> {
+    let pairs = s.buddies_read(move |st| st.responding_all()).await?;
+    ok(build_channel_responses(&s, pairs).await)
+}
+
+async fn build_channel_responses(s: &AppState, pairs: Vec<(String, Responding)>) -> Vec<ChannelResponse> {
+    let all_rows: Vec<Responding> = pairs.iter().map(|(_, r)| r.clone()).collect();
+    let mut out = Vec::with_capacity(pairs.len());
+    for (channel_id, r) in pairs {
         let reach =
-            if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) { Some(reach_of(&s, r, &rows).await) } else { None };
+            if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) { Some(reach_of(s, &r, &all_rows).await) } else { None };
         out.push(ChannelResponse {
-            channel_id: channel_id.clone(),
+            channel_id,
             thread_root_id: r.thread_root_id.clone(),
             buddy_id: r.buddy_id.clone(),
             started_at: r.started_at.clone(),
@@ -1109,10 +1128,10 @@ async fn responding(State(s): State<AppState>, Path(channel_id): Id) -> ApiResul
             reach,
             // Fix-guard (task_01a2bcd8): a turn blocked on a macOS privacy prompt sat silent 2 h
             // while this row said only "replying". Guard: tests/silence.rs `a_silent_thread_reply_says_what_it_waits_on`.
-            silence: r.running.then(|| silence_of(r)).flatten(),
+            silence: r.running.then(|| silence_of(&r)).flatten(),
         });
     }
-    ok(out)
+    out
 }
 
 fn silence_of(r: &Responding) -> Option<ResponseSilence> {
@@ -1329,8 +1348,7 @@ async fn read_mark(State(s): State<AppState>, body: Bytes) -> ApiResult<Response
             let mut channels: Vec<String> = Vec::new();
             for mark in &marks {
                 let root = st.get_post(&OWNER, &mark.root_id)?;
-                st.mark_thread_read(&OWNER, &root.id, &mark.post_id)?;
-                if !channels.contains(&root.channel_id) {
+                if st.mark_thread_read(&OWNER, &root.id, &mark.post_id)? && !channels.contains(&root.channel_id) {
                     channels.push(root.channel_id);
                 }
             }

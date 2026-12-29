@@ -1071,6 +1071,7 @@ async fn channel_read(state: &AppState, seat: &Seat, a: ChannelReadArgs) -> ApiR
                 match &query {
                     PostQuery::Channel { channel_id } => s.mark_read(&actor, channel_id, &newest.id)?,
                     PostQuery::Thread { root_id } => {
+                        // A thread cursor belongs to the deterministic seat for that thread.
                         let own_thread = steered_thread(s, &seat)?.is_some_and(|t| t.root == *root_id);
                         if own_thread {
                             s.mark_thread_read(&actor, root_id, &newest.id)?;

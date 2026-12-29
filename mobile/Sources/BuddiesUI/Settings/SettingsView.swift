@@ -32,13 +32,6 @@ public struct SettingsView: View {
             symbol: "square.grid.2x2.fill",
             subtitle: "Desktop workspace home & activity panel"
         ),
-        WebAdminDestination(
-            id: "web-chats",
-            title: "All Chats (Web)",
-            path: "/chats",
-            symbol: "bubble.left.and.bubble.right.fill",
-            subtitle: "Full desktop conversation gallery & diagnostics"
-        ),
     ]
 
     @Environment(\.buddiesTheme) private var theme

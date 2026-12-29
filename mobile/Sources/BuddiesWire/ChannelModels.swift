@@ -477,19 +477,46 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
     public var replies: Int
     public var participants: [Actor]
     public var tail: ThreadTail
+    /// Older servers omit the exact count and send at most 20 unread replies in the tail.
+    public var unread: Int?
+
+    public var latestReply: Post? {
+        switch tail {
+        case .unread(_, let posts), .caughtUp(_, let posts): posts.last
+        case .unknown: nil
+        }
+    }
+
+    /// Awaiting on an outgoing request means the Buddy owes the answer, not the owner.
+    public var needsOwnerReply: Bool {
+        guard case .direct(let members) = channel.kind, members.contains(.owner) else { return false }
+        if root.request == .awaiting && !root.author.isOwner { return true }
+        switch tail {
+        case .unread(_, let posts), .caughtUp(_, let posts):
+            return posts.contains { $0.request == .awaiting && !$0.author.isOwner }
+        case .unknown: return false
+        }
+    }
+
+    public var isUnread: Bool {
+        if case .unread = tail { return true }
+        return false
+    }
 
     public init(
         channel: Channel,
         root: Post,
         replies: Int,
         participants: [Actor],
-        tail: ThreadTail
+        tail: ThreadTail,
+        unread: Int? = nil
     ) {
         self.channel = channel
         self.root = root
         self.replies = replies
         self.participants = participants
         self.tail = tail
+        self.unread = unread
     }
 }
 
@@ -581,6 +608,11 @@ public enum LiveReach: Codable, Sendable, Equatable, Hashable {
 
 /// Response element from `GET /api/buddies/channels/:channelId/responding`.
 public struct ChannelResponse: Codable, Sendable, Equatable, Hashable {
+    public struct Silence: Codable, Sendable, Equatable, Hashable {
+        public var minutes: Int
+    }
+
+    public var silence: Silence?
     public var channelId: String
     public var threadRootId: String
     public var buddyId: String

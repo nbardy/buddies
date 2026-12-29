@@ -1,286 +1,290 @@
 import BuddiesCore
-import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Desktop-unified Threads inbox (`ThreadsPane.css`):
-/// clean `paneCenter` canvas with Material 3 level-1 cards, subtle unread tint and border,
-/// glowing author sigils, channel `#name` pills, and vertical-bar latest-reply previews.
+/// The tab starts across projects. Channels and Home start inside their own project.
 public struct ThreadsInboxView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
 
-    public let workspaceId: String
-    public let connection: AppConnectionStore
-    public let voice: VoiceCoordinator
-    public let onOpenThread: (_ channelId: String, _ rootPostId: String) -> Void
-
+    private let connection: AppConnectionStore
+    @State private var scope: ThreadScope
+    @State private var unreadOnly = false
     @State private var isLoading = false
 
-    public init(
-        workspaceId: String,
-        connection: AppConnectionStore,
-        voice: VoiceCoordinator,
-        onOpenThread: @escaping (_ channelId: String, _ rootPostId: String) -> Void
-    ) {
-        self.workspaceId = workspaceId
+    public init(connection: AppConnectionStore, workspaceId: String? = nil) {
         self.connection = connection
-        self.voice = voice
-        self.onOpenThread = onOpenThread
+        _scope = State(initialValue: workspaceId.map(ThreadScope.project) ?? .all)
     }
 
-    private var channelsStore: ChannelsStore {
-        connection.channelsStore
+    private var store: ChannelsStore { connection.channelsStore }
+
+    private var scopes: [ThreadScope] {
+        if scope == .all && store.needsProjectFanout {
+            return connection.workspaces.map { .project($0.id) }
+        }
+        return [scope]
     }
 
-    private var threads: [FollowedThread] {
-        channelsStore.followedThreads(for: workspaceId)
+    private func name(_ value: ThreadScope) -> String {
+        switch value {
+        case .all: "All projects"
+        case .project(let id): connection.workspace(for: id)?.name ?? "Unavailable project"
+        }
     }
 
     public var body: some View {
-        ScrollView {
-            LazyVStack(spacing: BuddiesTheme.Spacing.md) {
-                if threads.isEmpty && isLoading {
-                    ForEach(0..<5, id: \.self) { _ in
-                        SkeletonRowView(showsAvatar: true, lineCount: 3)
-                            .padding(14)
-                            .buddiesElevation(
-                                .level1,
-                                cornerRadius: BuddiesTheme.Radius.md,
-                                specularTop: true
-                            )
-                    }
-                } else if threads.isEmpty, let error = channelsStore.lastError {
-                    InlineErrorCard(message: error) {
-                        Task { await loadThreads() }
-                    }
-                    .padding(.top, BuddiesTheme.Spacing.lg)
-                } else if threads.isEmpty {
-                    EmptyStateView(
-                        icon: "bubble.left.and.bubble.right",
-                        title: "No followed threads",
-                        message: "Threads you start or reply to across channels will appear here."
-                    )
-                    .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
-                } else {
-                    ForEach(threads, id: \.root.id) { thread in
+        let ids = scopes
+        let rows = store.followedThreads(in: ids).filter { !unreadOnly || $0.isUnread }
+        let failures = ids.filter { store.followedErrors[$0] != nil }
+        let truncated = ids.filter { id in
+            guard let page = store.followedPages[id], page.more else { return false }
+            return !unreadOnly || page.threads.allSatisfy(\.isUnread)
+        }
+        let expandable = truncated.filter { (store.followedPages[$0]?.threads.count ?? 0) < 200 }
+
+        VStack(spacing: 0) {
+            filters
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !failures.isEmpty {
                         Button {
-                            Haptics.impact(.light)
-                            onOpenThread(thread.channel.id, thread.root.id)
+                            Task { await load(failures) }
                         } label: {
-                            FollowedThreadRow(
-                                thread: thread,
-                                connection: connection
-                            )
+                            let names = failures.map { name($0) }
+                            Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
+                                .font(.subheadline)
+                                .foregroundStyle(theme.warning)
+                                .padding(12)
+                                .frame(minHeight: 44)
                         }
-                        .buttonStyle(ThreadCardButtonStyle())
+                        .buttonStyle(.plain)
+                    }
+                    if rows.isEmpty && (isLoading || connection.isConnecting) {
+                        ProgressView().frame(maxWidth: .infinity).padding()
+                    } else if rows.isEmpty && failures.isEmpty {
+                        EmptyStateView(
+                            icon: "bubble.left.and.bubble.right",
+                            title: unreadOnly ? "You’re caught up" : "No followed threads",
+                            message: unreadOnly ? "No unread threads here." : "Threads you start or reply to will appear here."
+                        )
+                        .padding(.vertical, 32)
+                    }
+                    ForEach(rows, id: \.root.id) { thread in
+                        FollowedThreadRow(
+                            thread: thread,
+                            connection: connection,
+                            projectName: scope == .all ? connection.workspace(for: thread.channel.workspaceId)?.name : nil
+                        )
+                    }
+                    if !expandable.isEmpty {
+                        Button("Show older threads") {
+                            Task { await load(expandable, loadMore: true) }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .disabled(isLoading)
+                    } else if !truncated.isEmpty {
+                        Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
+                            .font(.footnote).foregroundStyle(theme.textSecondary).padding(12)
                     }
                 }
             }
-            .frame(maxWidth: 760)
-            .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            .padding(.vertical, BuddiesTheme.Spacing.lg)
-            .frame(maxWidth: .infinity)
+            .refreshable {
+                await connection.refreshOverview()
+                await load(scopes)
+            }
         }
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
         .buddiesPane(.center)
         .navigationTitle("Threads")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: workspaceId) {
-            await loadThreads()
+        .task(id: ids) { await load(ids) }
+        .onChange(of: connection.workspaces.map(\.id)) { _, roster in
+            if case .project(let id) = scope, !roster.contains(id) { scope = .all }
         }
-        .refreshable {
-            await loadThreads()
+        .onChange(of: connection.connectionState) { _, state in
+            if state == .connected && scenePhase == .active { Task { await load(scopes) } }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await load(scopes) } }
         }
     }
 
-    private func loadThreads() async {
+    private var filters: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Menu {
+                Picker("Project", selection: $scope) {
+                    Text("All projects").tag(ThreadScope.all)
+                    ForEach(connection.workspaces) { project in
+                        Text(project.name).tag(ThreadScope.project(project.id))
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(name(scope))
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                    Image(systemName: "chevron.down").font(.caption.bold())
+                }
+                .foregroundStyle(theme.textBright)
+                .frame(minHeight: 44)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            Button {
+                unreadOnly.toggle()
+            } label: {
+                Label("Unread only", systemImage: unreadOnly ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(unreadOnly ? theme.userBright : theme.textSecondary)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .accessibilityAddTraits(unreadOnly ? .isSelected : [])
+        }
+        .font(.subheadline.weight(.medium))
+        .padding(.horizontal, 12)
+    }
+
+    private func load(_ ids: [ThreadScope], loadMore: Bool = false) async {
         isLoading = true
-        defer { isLoading = false }
-        await channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        defer { if !Task.isCancelled { isLoading = false } }
+        async let badges: Void = connection.refreshUnread()
+        async let responding: Void = store.loadReplyingRoots()
+        await store.loadFollowedThreads(scopes: ids, loadMore: loadMore)
+        _ = await (badges, responding)
     }
 }
 
-// MARK: - Followed Thread Row
-
-private struct FollowedThreadRow: View {
+struct FollowedThreadRow: View {
     @Environment(\.buddiesTheme) private var theme
-
+    @Environment(\.dynamicTypeSize) private var typeSize
     let thread: FollowedThread
     let connection: AppConnectionStore
+    let projectName: String?
 
-    private var channelLabel: String {
-        ChannelFeedHelpers.channelBadgeLabel(for: thread.channel, connection: connection)
-    }
+    private var largeText: Bool { typeSize.isAccessibilitySize }
 
-    private var rootAuthorName: String {
-        ChannelFeedHelpers.authorName(for: thread.root.author, connection: connection)
-    }
-
-    private var isUnread: Bool {
-        if case .unread = thread.tail {
-            return true
-        }
-        return false
-    }
-
-    private var unreadCount: Int {
-        if case .unread(let hidden, let posts) = thread.tail {
-            return hidden + posts.count
-        }
-        return 0
-    }
-
-    private var latestReply: Post? {
+    // Hidden includes already-read history. Adding it to the tail made 1 new reply in a
+    // 31-reply thread look like 31 unread. Guard: threadPreviewAndUnreadCounts.
+    static func status(_ thread: FollowedThread) -> String {
         switch thread.tail {
-        case .unread(_, let posts), .caughtUp(_, let posts):
-            return posts.last
+        case .unread(let hidden, let posts):
+            if let count = thread.unread, count > 0 { return "\(count) unread" }
+            if posts.isEmpty { return "Unread" }
+            if posts.count == 20 && hidden > 0 { return "20+ unread" }
+            return "\(posts.count) unread"
+        case .caughtUp:
+            return thread.replies == 1 ? "1 reply" : "\(thread.replies) replies"
         case .unknown:
-            return nil
+            return "Status unknown"
         }
     }
 
-    private var activityDate: Date? {
-        latestReply?.createdDate ?? thread.root.createdDate
+    private func preview(_ reply: Post, channel: String) -> some View {
+        let sender = ChannelFeedHelpers.authorName(for: reply.author, connection: connection)
+        let project = connection.workspace(for: thread.channel.workspaceId)?.name ?? ""
+        let name = sender.hasPrefix(project + " ") ? String(sender.dropFirst(project.count + 1)) : sender
+        let body = ChannelFeedHelpers.plainSnippet(from: reply.body)
+        // Inline attribution lets the second line return to the full left margin.
+        var prefix = AttributedString(channel == sender ? "" : "\(name) · ")
+        prefix.font = .footnote.weight(.semibold)
+        return Text(prefix + AttributedString(body))
+            .font(.footnote)
+            .foregroundStyle(theme.textSecondary)
+            .lineLimit(largeText ? nil : (thread.isUnread || thread.needsOwnerReply ? 2 : 1))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel("\(sender). \(body)")
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
+        let channel = ChannelFeedHelpers.channelBadgeLabel(for: thread.channel, connection: connection)
+        let subject = ChannelFeedHelpers.plainSnippet(from: thread.root.body, topic: true)
+        let status = Self.status(thread)
+        let replying = connection.channelsStore.replyingRoots.contains(thread.root.id)
+        let silence = connection.channelsStore.silentMinutes[thread.root.id]
+        let needsReply = thread.needsOwnerReply
+        let emphasized = thread.isUnread || needsReply
+        let activity = thread.latestReply?.createdDate ?? thread.root.createdDate
+        let quiet = !emphasized && !replying && (activity?.timeIntervalSinceNow ?? 0) <= -86_400
+        NavigationLink(value: AppRoute.thread(
+            channelId: thread.channel.id, rootPostId: thread.root.id, workspaceId: thread.channel.workspaceId
+        )) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(subject)
+                    .font(.callout.weight(emphasized ? .bold : .medium))
+                    .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
+                    .lineLimit(largeText ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
 
-        VStack(alignment: .leading, spacing: 11) {
-            // Header: channel #name pill + reply count + unread indicator + timestamp
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                Text(channelLabel)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(isUnread ? theme.userBright : theme.primaryBright)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(isUnread ? theme.user.opacity(0.16) : theme.primarySoft, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                isUnread ? theme.user.opacity(0.32) : theme.primary.opacity(0.22),
-                                lineWidth: 0.75
-                            )
-                    }
-                    .lineLimit(1)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.caption2)
-                    Text("\(thread.replies)")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                }
-                .foregroundStyle(theme.textMuted)
-
-                Spacer(minLength: BuddiesTheme.Spacing.xs)
-
-                if isUnread {
+                let layout = largeText
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                    : AnyLayout(HStackLayout(spacing: 8))
+                layout {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(theme.user)
-                            .frame(width: 7, height: 7)
-
-                        if unreadCount > 0 {
-                            Text("\(unreadCount)")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(theme.textOnAccent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .frame(minWidth: 19)
-                                .background(theme.user, in: Capsule())
+                        if let projectName {
+                            Text(projectName)
+                            Text("·")
+                        }
+                        Text(channel).foregroundStyle(theme.primaryBright)
+                        if thread.channel.archivedAt != nil { Text("Archived") }
+                    }
+                    .lineLimit(largeText ? nil : 1)
+                    .fontWeight(.medium)
+                    if !largeText { Spacer(minLength: 0) }
+                    HStack(spacing: 10) {
+                        if needsReply {
+                            Text("Needs reply").bold().foregroundStyle(theme.queueBright)
+                        } else if let silence {
+                            Text("Silent \(silence)m").bold().foregroundStyle(theme.warningBright)
+                        } else if replying {
+                            Text("Replying…").bold().foregroundStyle(theme.success)
+                        }
+                        if thread.isUnread || (!needsReply && !replying && silence == nil) {
+                            Text(status)
+                                .fontWeight(thread.isUnread ? .bold : .regular)
+                                .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
+                        }
+                        if let activity {
+                            TimelineView(.periodic(from: .now, by: 60)) { context in
+                                Text(RelativeTimestampText.formatted(activity, relativeTo: context.date))
+                                    .accessibilityLabel(Text(activity.formatted(.relative(presentation: .numeric))))
+                            }
                         }
                     }
-                    .accessibilityLabel(unreadCount > 0 ? "\(unreadCount) unread replies" : "Unread replies")
+                    .monospacedDigit()
+                    .layoutPriority(1)
                 }
+                .font(.footnote)
+                .foregroundStyle(theme.textSecondary)
 
-                if let activityDate {
-                    RelativeTimestampText(date: activityDate, style: .compact)
-                }
+                if let reply = thread.latestReply { preview(reply, channel: channel) }
             }
-
-            // Root post glowing sigil, author & snippet
-            HStack(alignment: .top, spacing: 10) {
-                if thread.root.author.isOwner {
-                    AvatarView.owner(size: 32)
-                } else {
-                    AvatarView(
-                        id: thread.root.author.buddyId ?? thread.root.author.actorKey,
-                        name: rootAuthorName,
-                        size: 32
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(rootAuthorName)
-                        .font(.system(size: 14.5, weight: isUnread ? .bold : .semibold))
-                        .foregroundStyle(isUnread ? theme.textBright : theme.textPrimary)
-                        .lineLimit(1)
-
-                    Text(ChannelFeedHelpers.plainSnippet(from: thread.root.body))
-                        .font(.system(size: 14))
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(emphasized ? theme.user.opacity(0.035) : Color.clear)
+            .overlay(alignment: .leading) {
+                if emphasized { Rectangle().fill(needsReply ? theme.queue : theme.user).frame(width: 3) }
             }
-
-            // Sleek vertical-bar latest reply preview
-            if let latestReply {
-                let replyAuthorName = ChannelFeedHelpers.authorName(for: latestReply.author, connection: connection)
-
-                HStack(alignment: .top, spacing: 9) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(isUnread ? theme.user : theme.borderDefault)
-                        .frame(width: 2.5)
-                        .padding(.vertical, 2)
-
-                    latestReplyPreviewText(authorName: replyAuthorName, body: latestReply.body)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .padding(.leading, 4)
-                .padding(.top, 1)
+            // Fix-guard: SwiftUI's Divider() inside .overlay(alignment: .bottom) inherits the
+            // enclosing horizontal axis on iOS 26 and draws vertically through the row center.
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
             }
+            .contentShape(Rectangle())
         }
-        .padding(14)
-        .background {
-            if isUnread {
-                shape.fill(theme.user.opacity(0.08))
-            }
-        }
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.md,
-            showBorder: true,
-            borderColor: isUnread ? theme.user.opacity(0.35) : nil,
-            specularTop: true
-        )
-        .contentShape(shape)
-    }
-
-    private func latestReplyPreviewText(authorName: String, body: String) -> Text {
-        var authorAttr = AttributedString("\(authorName): ")
-        authorAttr.font = .system(size: 12.5, weight: .semibold)
-        authorAttr.foregroundColor = isUnread ? theme.userBright : theme.textPrimary
-
-        var bodyAttr = AttributedString(ChannelFeedHelpers.plainSnippet(from: body, maxLength: 120))
-        bodyAttr.font = .system(size: 12.5)
-        bodyAttr.foregroundColor = theme.textSecondary
-
-        return Text(authorAttr + bodyAttr)
-    }
-}
-
-private struct ThreadCardButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens thread")
     }
 }
