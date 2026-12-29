@@ -1,10 +1,6 @@
-/* Workspace Home. Classes are prefixed .landing-* (CSS is global). Sizes come from tokens. */
+/* Workspace Home. Classes are prefixed .landing-* (CSS is global). Sizes and the
+   --landing-* card tokens come from ui/tokens.css. */
 .landing {
-  --landing-radius: 14px;
-  --landing-body: 'Inter Variable', Inter, system-ui, sans-serif;
-  --landing-display: 'Plus Jakarta Sans Variable', 'Inter Variable', system-ui, sans-serif;
-  --landing-card: color-mix(in srgb, var(--text-bright) 4%, transparent);
-  --landing-line: color-mix(in srgb, var(--text-bright) 9%, transparent);
   position: relative;
   isolation: isolate;
   font-family: var(--landing-body);

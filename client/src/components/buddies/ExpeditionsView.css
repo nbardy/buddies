@@ -1,225 +1,190 @@
-/* Workspace Expeditions pane (?view=expeditions) and global All Expeditions page (/expeditions). */
+/* Expeditions: the desktop page (`/expeditions`), the workspace pane (?view=expeditions) and the
+   Home strip. Built on the workspace Home's vocabulary (ChannelLanding.css, the --landing-* tokens):
+   display type, rounded translucent cards, quiet section titles. Owner, 2026-12-30: the page had
+   its own header, tabs, rows and mono meta, and read as a different app. */
 .expeditions-page {
   height: 100dvh;
   min-height: 0;
   background: var(--bg-base);
   color: var(--text-primary);
-}
-.expeditions-page[data-frame='mobile'] {
-  height: auto;
-  min-height: 100%;
-  background: var(--pane-center);
+  font-family: var(--landing-body);
 }
 .expeditions-page-header,
-.expeditions-toolbar {
-  flex: none;
-  justify-content: space-between;
-  gap: var(--sp-5);
-  border-bottom: 1px solid var(--border-subtle);
+.expeditions-page-main {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
 }
 .expeditions-page-header {
-  padding: var(--sp-6) var(--sp-9);
-  background: var(--pane-base);
-}
-.expeditions-toolbar {
-  padding: var(--sp-4) var(--sp-7);
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-9);
+  padding: var(--sp-9) var(--sp-9) 0;
 }
 .expeditions-page-heading {
-  gap: var(--sp-1);
+  gap: var(--sp-2);
   min-width: 0;
 }
 .expeditions-page-heading h1 {
   color: var(--text-bright);
-  font-size: var(--fs-7);
-  font-weight: 700;
-  line-height: 1.2;
+  font-family: var(--landing-display);
+  font-size: var(--fs-8);
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
 }
 .expeditions-page-heading p {
-  font-size: var(--fs-2);
-}
-.expeditions-page-nav {
-  flex: none;
-  gap: var(--sp-7);
-}
-.expeditions-page-nav a {
   font-size: var(--fs-4);
-  font-weight: 500;
-  text-decoration: none;
-}
-.expeditions-page-nav a:hover,
-.expeditions-all-link:hover {
-  color: var(--text-bright);
 }
 .expeditions-page-main,
 .expeditions-board {
   flex: 1;
   min-height: 0;
 }
+.expeditions-board {
+  gap: var(--sp-7);
+  padding: var(--sp-7) var(--sp-9) var(--sp-9);
+  font-family: var(--landing-body);
+}
 .expeditions-error {
-  margin: var(--sp-5) var(--sp-7) 0;
   color: var(--danger);
   font-size: var(--fs-3);
 }
+.expeditions-toolbar {
+  flex: none;
+  justify-content: space-between;
+  gap: var(--sp-5);
+}
 .expeditions-filters {
   gap: var(--sp-2);
-}
-.expeditions-filter {
-  padding: var(--sp-2) var(--sp-5);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: var(--fs-3);
-}
-.expeditions-filter[aria-selected='true'] {
-  border-color: var(--border-default);
-  background: var(--bg-raised-2);
-  color: var(--text-bright);
-  font-weight: 600;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .expeditions-attention-note {
-  padding: var(--sp-1) var(--sp-4);
+  padding: var(--sp-1) var(--sp-5);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
-  font: 600 var(--fs-2) / 1.3 var(--font-mono);
-}
-.expeditions-all-link {
-  padding: var(--sp-2) var(--sp-5);
-  color: var(--text-primary);
   font-size: var(--fs-3);
-  font-weight: 500;
-  text-decoration: none;
-  white-space: nowrap;
-}
-.expeditions-all-link:hover {
-  border-color: var(--border-emphasis);
+  font-weight: 600;
 }
 .expeditions-split {
   display: grid;
-  grid-template-columns: minmax(300px, 400px) minmax(0, 1fr);
+  grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+  gap: var(--sp-9);
   flex: 1;
   min-height: 0;
 }
 .expeditions-list-pane {
+  gap: var(--sp-8);
   min-height: 0;
-  border-right: 1px solid var(--border-subtle);
+  padding-right: var(--sp-2);
 }
-.expeditions-group-title {
-  margin: 0;
-  padding: var(--sp-4) var(--sp-7) var(--sp-2);
-  font: 600 var(--fs-1) / 1.4 var(--font-mono);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.expeditions-list,
-.expeditions-home-list {
+.expeditions-list {
+  gap: var(--sp-4);
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.expeditions-item {
-  border-bottom: 1px solid var(--border-subtle);
-}
-.expeditions-row {
-  gap: var(--sp-2);
-  width: 100%;
-  padding: var(--sp-5) var(--sp-7);
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-}
-.expeditions-row:hover,
-.expeditions-home-row:hover {
-  background: color-mix(in srgb, var(--text-emphasis) 4%, transparent);
-}
-.expeditions-row[aria-current='true'] {
-  background: color-mix(in srgb, var(--theme-user) 20%, transparent);
-}
-.expeditions-row-head {
-  align-items: flex-start;
+
+/* One expedition (ExpeditionCard): the board's list and the Home strip. */
+.expedition-card {
   gap: var(--sp-3);
+  padding: var(--sp-6) var(--sp-7);
+  color: inherit;
+  text-decoration: none;
 }
-.expeditions-row-goal,
-.expeditions-home-goal {
-  color: var(--text-bright);
-  font-size: var(--fs-4);
-  font-weight: 600;
-  line-height: 1.35;
+.expedition-card[aria-current='true'] {
+  border-color: color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--accent-primary) 10%, var(--landing-card));
+  box-shadow: inset 3px 0 var(--accent-primary);
 }
-.expeditions-row-goal {
+.expedition-card-head {
+  align-items: flex-start;
+  gap: var(--sp-4);
+}
+.expedition-card-goal {
   display: -webkit-box;
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  color: var(--text-bright);
+  font-size: var(--fs-5);
+  font-weight: 600;
+  line-height: 1.4;
 }
-.expeditions-row-meta,
-.expeditions-home-meta {
-  font: 500 var(--fs-2) / 1.3 var(--font-mono);
+/* One line: the step summary gives way, so the time never drops onto a line of its own. */
+.expedition-card-meta {
+  gap: var(--sp-5);
+  white-space: nowrap;
+  padding-left: var(--sp-7);
+  font-size: var(--fs-3);
+  font-variant-numeric: tabular-nums;
 }
-.expeditions-row-meta {
-  flex-wrap: wrap;
-  gap: var(--sp-1) var(--sp-4);
-  padding-left: var(--sp-6);
+.expedition-card-state {
+  font-weight: 600;
 }
-.expeditions-row-state--running {
-  color: var(--theme-success);
+.expedition-card-project {
+  color: var(--text-secondary);
 }
-.expeditions-row-state--attention {
-  color: var(--accent);
+.expedition-card-steps {
+  min-width: 0;
 }
-.expeditions-row-state--paused {
-  color: var(--theme-warning);
-}
-.expeditions-row-project {
-  color: var(--text-primary);
-}
-.expeditions-row-time {
+.expedition-card-time {
   margin-left: auto;
 }
 .expeditions-dot {
   flex: none;
   width: 8px;
   height: 8px;
-  margin-top: 5px;
+  margin-top: 6px;
   border-radius: 50%;
-  background: var(--text-muted);
+  color: var(--text-muted);
+  background: currentColor;
 }
-.expeditions-dot--running {
-  background: var(--theme-success);
+/* One colour per tone (expeditionTone) for the dot and the state word; done/stopped stay muted. */
+.expedition-tone--running {
+  color: var(--theme-success);
+}
+.expedition-tone--attention {
+  color: var(--accent);
+}
+.expedition-tone--paused {
+  color: var(--theme-warning);
+}
+.expeditions-dot.expedition-tone--running {
   box-shadow: 0 0 6px var(--success-glow);
 }
-.expeditions-dot--attention {
-  background: var(--accent);
-}
-.expeditions-dot--paused {
-  background: var(--theme-warning);
-}
+
+/* The selected run: one larger card of the same surface. */
 .expeditions-inspector {
   min-height: 0;
-  padding: var(--sp-7) var(--sp-9);
-  background: var(--pane-center);
+  padding: var(--sp-9) var(--sp-10);
+  border: 1px solid var(--landing-line);
+  border-radius: var(--landing-radius);
+  background: var(--landing-card);
 }
 .expeditions-inspector-body {
-  gap: var(--sp-5);
-  max-width: 960px;
+  gap: var(--sp-7);
+  max-width: 1040px;
 }
 .expeditions-inspector-goal {
-  margin: 0;
   color: var(--text-bright);
-  font-size: var(--fs-6);
+  font-family: var(--landing-display);
+  font-size: var(--fs-7);
   font-weight: 700;
   line-height: 1.35;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
 }
 .expeditions-back {
   align-self: flex-start;
-  margin-bottom: var(--sp-4);
-  padding: var(--sp-2) 0;
-  border: 0;
-  background: transparent;
-  font-size: var(--fs-4);
+  margin-bottom: var(--sp-6);
+  font-size: var(--fs-5);
+  text-decoration: none;
 }
 .expeditions-empty {
   flex: 1;
@@ -232,33 +197,8 @@
 }
 .expeditions-empty strong {
   color: var(--text-bright);
-  font-size: var(--fs-5);
-}
-.expeditions-inline-link {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--accent);
-  font: inherit;
-  text-decoration: underline;
-  cursor: pointer;
-}
-.expeditions-home-list {
-  overflow: hidden;
-}
-.expeditions-home-list > li + li {
-  border-top: 1px solid var(--border-subtle);
-}
-.expeditions-home-row {
-  gap: var(--sp-5);
-  padding: var(--sp-5) var(--sp-7);
-  color: inherit;
-  text-decoration: none;
-}
-.expeditions-home-copy {
-  flex: 1;
-  min-width: 0;
-  gap: var(--sp-1);
+  font-family: var(--landing-display);
+  font-size: var(--fs-6);
 }
 .expeditions-rail-count {
   margin-left: auto;
@@ -268,21 +208,14 @@
   color: var(--theme-success);
   font: 700 var(--fs-1) / 1.6 var(--font-mono);
 }
-[data-device='mobile'] .expeditions-page-header {
-  padding: var(--sp-6) var(--sp-7);
-}
-[data-device='mobile'] .expeditions-toolbar {
-  padding: var(--sp-4) var(--sp-6);
+
+/* Phones: MobilePage owns the page padding; the list and the detail take turns. */
+[data-device='mobile'] .expeditions-board {
+  padding: 0;
 }
 [data-device='mobile'] .expeditions-split {
   grid-template-columns: minmax(0, 1fr);
 }
-[data-device='mobile'] .expeditions-list-pane {
-  border-right: 0;
-}
-[data-device='mobile'] .expeditions-row {
-  padding: var(--sp-5) var(--sp-6);
-}
 [data-device='mobile'] .expeditions-inspector {
-  padding: var(--sp-6);
+  padding: var(--sp-7);
 }

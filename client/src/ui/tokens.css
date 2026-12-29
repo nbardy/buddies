@@ -46,6 +46,15 @@
 
   /* Command palettes (search, prompts) hang this far below the viewport top. */
   --overlay-top: 80px;
+
+  /* The page vocabulary of the workspace Home (`.landing*`), `/` and `/expeditions`: display
+   * and body faces, the rounded translucent card and its hairline. Scoped to `.landing` until
+   * 2026-12-30, when the expeditions page started sharing its cards. */
+  --landing-radius: 14px;
+  --landing-body: 'Inter Variable', Inter, system-ui, sans-serif;
+  --landing-display: 'Plus Jakarta Sans Variable', 'Inter Variable', system-ui, sans-serif;
+  --landing-card: color-mix(in srgb, var(--text-bright) 4%, transparent);
+  --landing-line: color-mix(in srgb, var(--text-bright) 9%, transparent);
 }
 
 /* Elevation: depth by ROLE, never by file. Material 3's two-layer shadow (tight key +

@@ -251,7 +251,7 @@ test('workspace Expeditions view and global All Expeditions view render real tel
     const globalRunning = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/expeditions']}>
         <Provider store={jotaiStore}>
-          <AllExpeditionsPage frame="desktop" />
+          <AllExpeditionsPage />
         </Provider>
       </MemoryRouter>
     );
@@ -265,12 +265,12 @@ test('workspace Expeditions view and global All Expeditions view render real tel
     const globalAll = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/expeditions?filter=all']}>
         <Provider store={jotaiStore}>
-          <AllExpeditionsPage frame="desktop" />
+          <AllExpeditionsPage />
         </Provider>
       </MemoryRouter>
     );
     assert.match(globalAll, /Completed V5 pretrain run/);
-    assert.match(globalAll, /History \(1\)/);
+    assert.match(globalAll, />History<\/h3><span class="ui-section__meta">1</);
 
     // 4. Mobile workspace Channels Home shows Expeditions row and ?view=expeditions renders the workspace expeditions list.
     const mobileHome = renderToStaticMarkup(

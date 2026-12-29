@@ -1,10 +1,9 @@
 import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
 import { useMemo } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, type To, useSearchParams } from 'react-router-dom';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { formatTimeAgo } from '../../utils/time';
-import { ConfigDropdown } from '../ConfigDropdown';
 import { ChannelLoader } from './ChannelLoader';
 import { RefreshError } from './ChannelRows';
 import { ExpeditionDetail } from './ExpeditionStarted';
@@ -22,10 +21,16 @@ import {
   sortExpeditions,
   summarizeExpeditions,
 } from './expedition-data';
+import { PageNav } from './PageNav';
+import './ChannelLanding.css';
 import './ExpeditionsView.css';
 
 const NO_ROWS: readonly ExpeditionRow[] = [];
 const NO_WORKSPACES: readonly WorkspaceRef[] = [];
+const FILTERS: readonly { id: ExpeditionsFilter; label: string }[] = [
+  { id: 'running', label: 'Running' },
+  { id: 'all', label: 'All' },
+];
 
 export type ExpeditionsScope =
   | { kind: 'all' }
@@ -60,52 +65,55 @@ function rowStepSummary(row: ExpeditionRow): string {
   }
   const c = expeditionStepCounts(row);
   if (c.total === 0) return 'No steps yet';
+  // No "N active": the card's state word already says Running, and the count is what fits.
   const parts = [`${c.settled}/${c.total} steps`];
-  if (c.running > 0) parts.unshift(`${c.running} active`);
   if (c.failed > 0) parts.push(`${c.failed} failed`);
   return parts.join(' · ');
 }
 
-function ExpeditionListItem({
+/**
+ * One expedition as a card on the Home's surface (`.landing-card`): the board's list and the
+ * workspace home strip both render it, so the two stop drifting apart.
+ */
+function ExpeditionCard({
   row,
   workspaces,
-  selected,
+  to,
+  selected = false,
   showProject,
-  onSelect,
 }: {
   row: ExpeditionRow;
   workspaces: readonly WorkspaceRef[];
-  selected: boolean;
+  to: To;
+  selected?: boolean;
   showProject: boolean;
-  onSelect: () => void;
 }) {
   const state = expeditionState(row);
   const tone = expeditionTone(state);
   const project = expeditionProjectLabel(row, workspaces);
   const touched = row.updatedAt ?? row.at;
   return (
-    <li className="expeditions-item">
-      <button
-        type="button"
-        className="expeditions-row ui-stack ui-control"
-        aria-current={selected ? 'true' : undefined}
-        onClick={onSelect}
-      >
-        <div className="expeditions-row-head ui-row">
-          <span className={`expeditions-dot expeditions-dot--${tone}`} aria-hidden="true" />
-          <span className="expeditions-row-goal">{row.goal || row.id}</span>
-        </div>
-        <div className="expeditions-row-meta ui-row ui-muted">
-          <span className={`expeditions-row-state expeditions-row-state--${tone}`}>
-            {EXPEDITION_STATE_SHORT[state]}
-          </span>
-          {showProject && <span className="expeditions-row-project">{project.name}</span>}
-          <span>{rowStepSummary(row)}</span>
-          {!row.proposal && <span>{formatUsd(row.spend)}</span>}
-          <span className="expeditions-row-time">{formatTimeAgo(new Date(touched))}</span>
-        </div>
-      </button>
-    </li>
+    <Link
+      className="expedition-card landing-card ui-stack"
+      to={to}
+      aria-current={selected ? 'true' : undefined}
+    >
+      <span className="expedition-card-head ui-row">
+        <span className={`expeditions-dot expedition-tone--${tone}`} aria-hidden="true" />
+        <span className="expedition-card-goal">{row.goal || row.id}</span>
+      </span>
+      <span className="expedition-card-meta ui-row ui-muted">
+        <span className={`expedition-card-state expedition-tone--${tone}`}>
+          {EXPEDITION_STATE_SHORT[state]}
+        </span>
+        {showProject && <span className="expedition-card-project">{project.name}</span>}
+        <span className="expedition-card-steps ui-truncate">{rowStepSummary(row)}</span>
+        {!row.proposal && <span>{formatUsd(row.spend)}</span>}
+        <time className="expedition-card-time" dateTime={new Date(touched).toISOString()}>
+          {formatTimeAgo(new Date(touched))}
+        </time>
+      </span>
+    </Link>
   );
 }
 
@@ -130,7 +138,7 @@ function LiveSelectedDetail({
   };
   return (
     <div className="expeditions-inspector-body ui-stack">
-      <h3 className="expeditions-inspector-goal">{row.goal || row.id}</h3>
+      <h2 className="expeditions-inspector-goal">{row.goal || row.id}</h2>
       {(live.kind === 'failed' || live.kind === 'stale') && (
         <p className="expedition-control-error" role="alert">
           {live.error.message}
@@ -186,13 +194,15 @@ export function ExpeditionsBoard({
     return frame === 'desktop' ? (visibleRows[0] ?? null) : null;
   }, [selectedParam, visibleRows, rows, frame]);
 
-  const updateParams = (patch: { filter?: ExpeditionsFilter; expedition?: string | null }) => {
+  const nextSearch = (patch: { filter?: ExpeditionsFilter; expedition?: string | null }) => {
     const next = new URLSearchParams(params);
     if (patch.filter !== undefined) next.set('filter', patch.filter);
     if (patch.expedition === null) next.delete('expedition');
     else if (patch.expedition !== undefined) next.set('expedition', patch.expedition);
-    setParams(next);
+    return next;
   };
+  const updateParams = (patch: { filter?: ExpeditionsFilter; expedition?: string | null }) =>
+    setParams(nextSearch(patch));
 
   const showProject = scope.kind === 'all';
   const showDetailOnlyOnMobile = frame === 'mobile' && selectedRow !== null;
@@ -202,26 +212,22 @@ export function ExpeditionsBoard({
       <RefreshError state={expeditions} what="Expeditions" className="expeditions-error" />
       {!showDetailOnlyOnMobile && (
         <div className="expeditions-toolbar ui-row">
-          <div className="expeditions-filters ui-row" role="tablist" aria-label="Expedition filter">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'running'}
-              className="expeditions-filter ui-control"
-              onClick={() => updateParams({ filter: 'running' })}
-            >
-              Running <span className="ui-muted">{counts.active}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'all'}
-              className="expeditions-filter ui-control"
-              onClick={() => updateParams({ filter: 'all' })}
-            >
-              All <span className="ui-muted">{counts.total}</span>
-            </button>
-          </div>
+          <fieldset className="expeditions-filters ui-row" aria-label="Show">
+            {FILTERS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={filter === option.id}
+                className="ui-choice expeditions-filter"
+                onClick={() => updateParams({ filter: option.id })}
+              >
+                {option.label}
+                <span className="ui-muted">
+                  {option.id === 'running' ? counts.active : counts.total}
+                </span>
+              </button>
+            ))}
+          </fieldset>
           {counts.needsAttention > 0 && (
             <span className="expeditions-attention-note">
               {counts.needsAttention} waiting on you
@@ -247,13 +253,7 @@ export function ExpeditionsBoard({
             {filter === 'running' && counts.total > 0 ? (
               <>
                 There {counts.total === 1 ? 'is 1 completed run' : `are ${counts.total} past runs`}.{' '}
-                <button
-                  type="button"
-                  className="expeditions-inline-link"
-                  onClick={() => updateParams({ filter: 'all' })}
-                >
-                  Show all
-                </button>
+                <Link to={{ search: `?${nextSearch({ filter: 'all' })}` }}>Show all</Link>
               </>
             ) : scope.kind === 'workspace' ? (
               <>
@@ -268,44 +268,33 @@ export function ExpeditionsBoard({
       ) : (
         <div className="expeditions-split">
           {!showDetailOnlyOnMobile && (
-            <div className="expeditions-list-pane ui-scroll-quiet">
-              {activeRows.length > 0 && (
-                <section className="expeditions-group" aria-label="Active expeditions">
-                  {pastRows.length > 0 && (
-                    <h3 className="expeditions-group-title ui-muted">
-                      Active ({activeRows.length})
-                    </h3>
-                  )}
-                  <ol className="expeditions-list">
-                    {activeRows.map((row) => (
-                      <ExpeditionListItem
-                        key={row.id}
-                        row={row}
-                        workspaces={workspaces}
-                        selected={selectedRow?.id === row.id}
-                        showProject={showProject}
-                        onSelect={() => updateParams({ expedition: row.id })}
-                      />
-                    ))}
-                  </ol>
-                </section>
-              )}
-              {pastRows.length > 0 && (
-                <section className="expeditions-group" aria-label="Completed and stopped">
-                  <h3 className="expeditions-group-title ui-muted">History ({pastRows.length})</h3>
-                  <ol className="expeditions-list">
-                    {pastRows.map((row) => (
-                      <ExpeditionListItem
-                        key={row.id}
-                        row={row}
-                        workspaces={workspaces}
-                        selected={selectedRow?.id === row.id}
-                        showProject={showProject}
-                        onSelect={() => updateParams({ expedition: row.id })}
-                      />
-                    ))}
-                  </ol>
-                </section>
+            <div className="expeditions-list-pane ui-stack ui-scroll-quiet">
+              {[
+                { label: 'Active', rows: activeRows },
+                { label: 'History', rows: pastRows },
+              ].map(
+                (group) =>
+                  group.rows.length > 0 && (
+                    <section key={group.label} className="expeditions-group ui-stack">
+                      <header className="ui-section__header">
+                        <h3 className="ui-section__title">{group.label}</h3>
+                        <span className="ui-section__meta">{group.rows.length}</span>
+                      </header>
+                      <ol className="expeditions-list ui-stack">
+                        {group.rows.map((row) => (
+                          <li key={row.id}>
+                            <ExpeditionCard
+                              row={row}
+                              workspaces={workspaces}
+                              to={{ search: `?${nextSearch({ expedition: row.id })}` }}
+                              selected={selectedRow?.id === row.id}
+                              showProject={showProject}
+                            />
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  )
               )}
             </div>
           )}
@@ -315,13 +304,12 @@ export function ExpeditionsBoard({
               aria-label="Expedition detail"
             >
               {frame === 'mobile' && (
-                <button
-                  type="button"
-                  className="expeditions-back ui-control ui-muted"
-                  onClick={() => updateParams({ expedition: null })}
+                <Link
+                  className="expeditions-back ui-muted"
+                  to={{ search: `?${nextSearch({ expedition: null })}` }}
                 >
                   ← Expeditions
-                </button>
+                </Link>
               )}
               <LiveSelectedDetail
                 key={selectedRow.id}
@@ -364,7 +352,7 @@ export function ExpeditionsWorkspacePane({
         </div>
         <div />
         <div className="channel-browser-pane-actions ui-row">
-          <Link className="expeditions-all-link ui-card" to="/expeditions">
+          <Link className="landing-more" to="/expeditions">
             All running{globalCounts.active > 0 ? ` (${globalCounts.active})` : ''} →
           </Link>
         </div>
@@ -374,41 +362,27 @@ export function ExpeditionsWorkspacePane({
   );
 }
 
-const GLOBAL_NAV = [
-  { to: '/', label: 'Workspaces' },
-  { to: '/chats', label: 'Chats' },
-  { to: '/buddies', label: 'Buddies' },
-] as const;
+export const ALL_EXPEDITIONS: ExpeditionsScope = { kind: 'all' };
 
-const ALL_SCOPE: ExpeditionsScope = { kind: 'all' };
+export const allExpeditionsSubtitle = (counts: { active: number; total: number }) =>
+  counts.active > 0
+    ? `${counts.active} running across workspaces · ${counts.total} total`
+    : `${counts.total} total across workspaces`;
 
-/** Cross-workspace "All expeditions running" page at `/expeditions`. */
-export function AllExpeditionsPage({ frame }: { frame: 'desktop' | 'mobile' }) {
-  const { counts } = useExpeditionsScope(ALL_SCOPE);
+/** Desktop cross-workspace page at `/expeditions` (phones: `AllExpeditionsMobile`). */
+export function AllExpeditionsPage() {
+  const { counts } = useExpeditionsScope(ALL_EXPEDITIONS);
   return (
-    <div className="expeditions-page ui-stack" data-frame={frame}>
+    <div className="expeditions-page ui-stack">
       <header className="expeditions-page-header ui-row">
         <div className="expeditions-page-heading ui-stack">
           <h1>All expeditions</h1>
-          <p className="ui-muted">
-            {counts.active > 0
-              ? `${counts.active} running across workspaces · ${counts.total} total`
-              : `${counts.total} total across workspaces`}
-          </p>
+          <p className="ui-muted">{allExpeditionsSubtitle(counts)}</p>
         </div>
-        {frame === 'desktop' && (
-          <nav className="expeditions-page-nav ui-row" aria-label="Pages">
-            {GLOBAL_NAV.map((item) => (
-              <Link key={item.to} className="ui-muted" to={item.to}>
-                {item.label}
-              </Link>
-            ))}
-            <ConfigDropdown />
-          </nav>
-        )}
+        <PageNav />
       </header>
       <main className="expeditions-page-main ui-stack">
-        <ExpeditionsBoard scope={ALL_SCOPE} frame={frame} defaultFilter="running" />
+        <ExpeditionsBoard scope={ALL_EXPEDITIONS} frame="desktop" defaultFilter="running" />
       </main>
     </div>
   );
@@ -416,7 +390,7 @@ export function AllExpeditionsPage({ frame }: { frame: 'desktop' | 'mobile' }) {
 
 /** Compact live strip on WorkspaceHome (`/`) when any expedition is active across workspaces. */
 export function RunningExpeditionsStrip() {
-  const { rows, workspaces } = useExpeditionsScope(ALL_SCOPE);
+  const { rows, workspaces } = useExpeditionsScope(ALL_EXPEDITIONS);
   const live = useMemo(() => rows.filter((row) => !isSettled(row)), [rows]);
   if (live.length === 0) return null;
   return (
@@ -428,33 +402,18 @@ export function RunningExpeditionsStrip() {
           All expeditions →
         </Link>
       </div>
-      <ul className="expeditions-home-list landing-card">
-        {live.slice(0, 5).map((row) => {
-          const state = expeditionState(row);
-          const tone = expeditionTone(state);
-          const project = expeditionProjectLabel(row, workspaces);
-          return (
-            <li key={row.id}>
-              <Link
-                className="expeditions-home-row ui-row"
-                to={`/expeditions?expedition=${encodeURIComponent(row.id)}`}
-              >
-                <span className={`expeditions-dot expeditions-dot--${tone}`} aria-hidden="true" />
-                <span className="expeditions-home-copy ui-stack">
-                  <span className="expeditions-home-goal ui-truncate">{row.goal || row.id}</span>
-                  <span className="expeditions-home-meta ui-muted ui-truncate">
-                    {project.name} · {EXPEDITION_STATE_SHORT[state]} · {rowStepSummary(row)}
-                    {!row.proposal ? ` · ${formatUsd(row.spend)}` : ''}
-                  </span>
-                </span>
-                <span className="ui-muted" aria-hidden="true">
-                  ›
-                </span>
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
+      <ol className="expeditions-list ui-stack">
+        {live.slice(0, 5).map((row) => (
+          <li key={row.id}>
+            <ExpeditionCard
+              row={row}
+              workspaces={workspaces}
+              to={`/expeditions?expedition=${encodeURIComponent(row.id)}`}
+              showProject
+            />
+          </li>
+        ))}
+      </ol>
     </section>
   );
 }

@@ -1,0 +1,16 @@
+/* The desktop page bar (PageNav.tsx) shared by `/` and `/expeditions`. */
+.page-nav {
+  flex: none;
+  gap: var(--sp-8);
+  font-family: var(--landing-body);
+}
+.page-nav-link {
+  color: var(--text-muted);
+  font-size: var(--fs-4);
+  font-weight: 500;
+  text-decoration: none;
+}
+.page-nav-link:hover,
+.page-nav-link[aria-current='page'] {
+  color: var(--text-bright);
+}

@@ -2,8 +2,10 @@ import { Link } from 'react-router-dom';
 import type { WorkspaceDirectory } from '../../components/buddies/channel-data';
 import { channelsHref } from '../../components/buddies/channels-view';
 import {
+  ALL_EXPEDITIONS,
   ExpeditionsBoard,
   type ExpeditionsScope,
+  allExpeditionsSubtitle,
   useExpeditionsScope,
 } from '../../components/buddies/ExpeditionsView';
 import { MobilePage } from '../components/MobileUI';
@@ -43,6 +45,16 @@ export function ExpeditionsScreen({
       }
     >
       <ExpeditionsBoard scope={scope} frame="mobile" defaultFilter="all" />
+    </MobilePage>
+  );
+}
+
+/** Mobile `/expeditions` (the Expeditions tab): every workspace's runs, on the shared page frame. */
+export function AllExpeditionsMobile() {
+  const { counts } = useExpeditionsScope(ALL_EXPEDITIONS);
+  return (
+    <MobilePage title="All expeditions" subtitle={allExpeditionsSubtitle(counts)}>
+      <ExpeditionsBoard scope={ALL_EXPEDITIONS} frame="mobile" defaultFilter="running" />
     </MobilePage>
   );
 }

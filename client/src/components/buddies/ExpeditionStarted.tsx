@@ -222,20 +222,20 @@ function Proposal({
         </div>
       )}
       <dl className="expedition-facts">
-        <dt>Budget</dt>
+        <dt className="ui-section__title">Budget</dt>
         <dd>
           ${preview.budget.usd.toFixed(2)} over {preview.budget.hours} h, up to $
           {preview.costUsd.toFixed(2)} a step
         </dd>
-        <dt>Models</dt>
+        <dt className="ui-section__title">Models</dt>
         <dd>{models.join(', ') || 'chosen as the plan runs'}</dd>
         {preview.start && (
           <>
-            <dt>Starts</dt>
+            <dt className="ui-section__title">Starts</dt>
             <dd>{preview.start.line}</dd>
           </>
         )}
-        <dt>Leader</dt>
+        <dt className="ui-section__title">Leader</dt>
         <dd>
           {row.managerName && preview.leader === `buddy:${row.managerId}`
             ? row.managerName
@@ -266,7 +266,7 @@ function Proposal({
         <div className="ui-row expedition-actions">
           <button
             type="button"
-            className="ui-card ui-control expedition-control-btn expedition-control-btn--primary"
+            className="ui-card ui-control ui-raised expedition-control-btn expedition-control-btn--primary"
             disabled={sending}
             onClick={() => void decide(() => approveExpedition(row.id, proposal.hash))}
           >
@@ -274,7 +274,7 @@ function Proposal({
           </button>
           <button
             type="button"
-            className="ui-card ui-control expedition-control-btn"
+            className="ui-card ui-control ui-raised expedition-control-btn"
             disabled={sending}
             onClick={() => void decide(() => declineExpedition(row.id))}
           >
@@ -396,7 +396,7 @@ export function ExpeditionDetail({
             {canPause && (
               <button
                 type="button"
-                className="ui-card ui-control expedition-control-btn"
+                className="ui-card ui-control ui-raised expedition-control-btn"
                 disabled={controlBusy}
                 onClick={() => void runControl(() => pauseExpedition(row.id))}
               >
@@ -406,7 +406,7 @@ export function ExpeditionDetail({
             {canResume && (
               <button
                 type="button"
-                className="ui-card ui-control expedition-control-btn"
+                className="ui-card ui-control ui-raised expedition-control-btn"
                 disabled={controlBusy}
                 onClick={() => void runControl(() => resumeExpedition(row.id))}
               >
@@ -421,65 +421,100 @@ export function ExpeditionDetail({
           {controlError}
         </p>
       )}
-      <p className="expedition-meta ui-muted ui-row">
-        {showWorkspaceLink && project.workspaceId ? (
-          <Link
-            to={channelsHref(project.workspaceId, { kind: 'expeditions', expeditionId: row.id })}
-          >
-            {project.name}
-          </Link>
-        ) : (
-          <span>{project.name}</span>
-        )}
-        {row.repo && <span title={row.repo}>{shortenHomePath(row.repo)}</span>}
+      <dl className="expedition-stats">
+        <div className="expedition-stat ui-stack">
+          <dt className="ui-section__title">Workspace</dt>
+          <dd className="ui-truncate" title={row.repo ?? undefined}>
+            {showWorkspaceLink && project.workspaceId ? (
+              <Link
+                to={channelsHref(project.workspaceId, {
+                  kind: 'expeditions',
+                  expeditionId: row.id,
+                })}
+              >
+                {project.name}
+              </Link>
+            ) : (
+              project.name
+            )}
+            {row.repo && <span className="ui-muted"> · {shortenHomePath(row.repo)}</span>}
+          </dd>
+        </div>
         {row.managerName && (
-          <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>{row.managerName}</Link>
+          <div className="expedition-stat ui-stack">
+            <dt className="ui-section__title">Leader</dt>
+            <dd className="ui-truncate">
+              <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>{row.managerName}</Link>
+            </dd>
+          </div>
         )}
-        <span>started {formatTimeAgo(new Date(row.at))}</span>
-        {row.updatedAt && <span>updated {formatTimeAgo(new Date(row.updatedAt))}</span>}
-        <span>
-          {formatUsd(row.spend)} / {formatUsd(row.budget.usd)} · {row.budget.hours}h
-        </span>
-        <span>
-          {counts.settled}/{counts.total} steps
-          {counts.running > 0 ? ` · ${counts.running} active` : ''}
-        </span>
-      </p>
+        <div className="expedition-stat ui-stack">
+          <dt className="ui-section__title">Spend</dt>
+          <dd>
+            {formatUsd(row.spend)}{' '}
+            <span className="ui-muted">
+              of {formatUsd(row.budget.usd)} · {row.budget.hours}h
+            </span>
+          </dd>
+        </div>
+        <div className="expedition-stat ui-stack">
+          <dt className="ui-section__title">Steps</dt>
+          <dd>
+            {counts.settled}/{counts.total}
+            {counts.running > 0 && <span className="ui-muted"> · {counts.running} active</span>}
+          </dd>
+        </div>
+        <div className="expedition-stat ui-stack">
+          <dt className="ui-section__title">Started</dt>
+          <dd>{formatTimeAgo(new Date(row.at))}</dd>
+        </div>
+        {row.updatedAt && (
+          <div className="expedition-stat ui-stack">
+            <dt className="ui-section__title">Updated</dt>
+            <dd>{formatTimeAgo(new Date(row.updatedAt))}</dd>
+          </div>
+        )}
+      </dl>
       {row.reason && <p className="expedition-reason ui-muted">{row.reason}</p>}
       {row.questions.map((q) => (
         <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
       ))}
       {chat}
-      <section className="ui-card expedition-steps" aria-label="Steps">
-        {counts.total > 0 && stepTabs.length > 1 && (
-          <div className="expedition-step-filters ui-row" role="tablist" aria-label="Filter steps">
-            {stepTabs.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={stepFilter === tab.id}
-                className="expedition-step-filter ui-control"
-                onClick={() => setStepFilter(tab.id)}
-              >
-                {tab.label} <span className="ui-muted">{tab.count}</span>
-              </button>
-            ))}
-          </div>
-        )}
-        {visibleSteps.length ? (
-          visibleSteps.map((step) => (
-            <StepRow
-              key={step.key}
-              step={step}
-              available={!!step.conversationId && ids.has(step.conversationId)}
-            />
-          ))
-        ) : (
-          <p className="ui-muted expedition-note">
-            {counts.total === 0 ? 'No steps yet.' : 'No matching steps.'}
-          </p>
-        )}
+      <section className="expedition-steps-section ui-stack" aria-label="Steps">
+        <header className="expedition-steps-head ui-row">
+          <h3 className="ui-section__title">Steps</h3>
+          {counts.total > 0 && stepTabs.length > 1 && (
+            <fieldset className="expedition-step-filters ui-row" aria-label="Filter steps">
+              {stepTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-pressed={stepFilter === tab.id}
+                  className="ui-choice expedition-step-filter"
+                  onClick={() => setStepFilter(tab.id)}
+                >
+                  {tab.label}
+                  <span className="ui-muted">{tab.count}</span>
+                </button>
+              ))}
+            </fieldset>
+          )}
+        </header>
+        <div className="expedition-steps ui-card">
+          {visibleSteps.length ? (
+            visibleSteps.map((step) => (
+              <StepRow
+                key={step.key}
+                step={step}
+                available={!!step.conversationId && ids.has(step.conversationId)}
+              />
+            ))
+          ) : (
+            <p className="ui-muted expedition-note">
+              {counts.total === 0 ? 'No steps yet.' : 'No matching steps.'}
+            </p>
+          )}
+        </div>
       </section>
     </div>
   );

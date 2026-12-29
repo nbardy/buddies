@@ -102,6 +102,9 @@ const WorkspaceHome = lazyNamed(() =>
 const AllExpeditionsPage = lazyNamed(() =>
   import('./components/buddies/ExpeditionsView').then((m) => m.AllExpeditionsPage)
 );
+const AllExpeditionsMobile = lazyNamed(() =>
+  import('./mobile/channels/ExpeditionsMobile').then((m) => m.AllExpeditionsMobile)
+);
 
 // Mobile tree
 const ShellMobile = lazyNamed(() =>
@@ -190,7 +193,7 @@ const OUTSIDE_SHELL: Record<DeviceKind, ReactElement | null> = {
   desktop: (
     <>
       <Route path={CHANNELS_PATH} element={<WorkspaceSlack />} />
-      <Route path="/expeditions" element={<AllExpeditionsPage frame="desktop" />} />
+      <Route path="/expeditions" element={<AllExpeditionsPage />} />
       <Route path="/" element={<WorkspaceHome />} />
     </>
   ),
@@ -212,7 +215,7 @@ const INSIDE_SHELL: Record<DeviceKind, ReactElement | null> = {
         path="/expeditions"
         element={
           <Suspense fallback={null}>
-            <AllExpeditionsPage frame="mobile" />
+            <AllExpeditionsMobile />
           </Suspense>
         }
       />

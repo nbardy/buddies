@@ -7,10 +7,10 @@ import { useTimeTick } from '../../hooks/useTimeTick';
 import { loadRouteChunk } from '../../pwa/chunk-reload';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
-import { ConfigDropdown } from '../ConfigDropdown';
 import { BuddySigil, WorkspaceEmblem } from './BuddySigil';
 import { RunningExpeditionsStrip } from './ExpeditionsView';
 import { CHANNEL_BACKSTOP_MS, anyUnread, ownerUnreadTotal, useOwnerUnread } from './owner-unread';
+import { PageNav } from './PageNav';
 import {
   type WorkspaceActivity,
   type WorkspaceHomeRow,
@@ -27,16 +27,10 @@ const WorkspaceTeamForm = lazy(async () => ({
 
 // `/` — every Buddy workspace, the four most recently active as tiles, and
 // "New workspace" from a folder (owner, #channels-feature 2026-09-25; port of
-// 6d04860). Desktop renders it outside the shell, so the page bar below is its
+// 6d04860). Desktop renders it outside the shell, so the page bar (PageNav) is its
 // way to the other top-level pages; phones also keep their tab bar.
 // Restyled on the workspace Home's vocabulary (ChannelLanding.css: aurora hero, display
 // type, cards), and onboarding lands here (owner, #buddies-dev 2026-10-05).
-const DESTINATIONS = [
-  { to: '/expeditions', label: 'Expeditions' },
-  { to: '/chats', label: 'Chats' },
-  { to: '/buddies', label: 'Buddies' },
-] as const;
-
 const channelsPath = (workspaceId: string) =>
   `/buddies/workspaces/${encodeURIComponent(workspaceId)}/channels`;
 
@@ -55,14 +49,7 @@ export function WorkspaceHome() {
 
   return (
     <div className="workspace-home">
-      <nav className="workspace-home-nav ui-row" aria-label="Pages">
-        {DESTINATIONS.map((destination) => (
-          <Link key={destination.to} className="ui-muted" to={destination.to}>
-            {destination.label}
-          </Link>
-        ))}
-        <ConfigDropdown />
-      </nav>
+      <PageNav className="workspace-home-nav" />
       <main className="landing workspace-home-body ui-stack">
         <header className="landing-hero ui-stack">
           <div className="landing-aura" aria-hidden="true" />

@@ -9,17 +9,7 @@
   justify-content: flex-end;
   max-width: 1008px;
   margin: 0 auto;
-  gap: var(--sp-8);
   padding: var(--sp-7) var(--sp-9);
-  font-family: "Inter Variable", Inter, system-ui, sans-serif;
-}
-.workspace-home-nav a {
-  font-size: var(--fs-4);
-  font-weight: 500;
-  text-decoration: none;
-}
-.workspace-home-nav a:hover {
-  color: var(--text-bright);
 }
 /* The Home's hero sits under a rail logo; this page has only the slim bar above. */
 .workspace-home .landing-hero {
