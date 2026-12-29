@@ -21,12 +21,13 @@ use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
 use crate::conversations::{AdoptedRun, SeatBusy};
 use crate::error::{ApiError, ApiResult};
+use crate::error_journal::Severity;
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::error_journal::Severity;
 use crate::turns::{Access, Adopted, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -35,8 +36,9 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, Outcome, Post, PostInput, PostKind,
-    PostQuery, RequestEndpoint, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, Outcome,
+    Post, PostInput, PostKind, PostQuery, RequestEndpoint, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery,
+    Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -46,19 +48,47 @@ const MAX_CONCURRENT_TURNS: usize = 16;
 /// there is one; this covers a turn that is no run's).
 const SEAT_POLL: Duration = Duration::from_secs(1);
 
+/// Lightweight process-lifetime counters for the thread relevance gate.
+#[derive(Debug, Default)]
+pub struct GateCounters {
+    checks: AtomicU64,
+    fast_path: AtomicU64,
+    yes: AtomicU64,
+    no: AtomicU64,
+    rung_fallbacks: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// Point-in-time snapshot of `GateCounters` (emitted in structured logs and asserted in tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateStats {
+    pub checks: u64,
+    pub fast_path: u64,
+    pub yes: u64,
+    pub no: u64,
+    pub rung_fallbacks: u64,
+    pub failures: u64,
+}
+
+impl GateCounters {
+    pub fn snapshot(&self) -> GateStats {
+        GateStats {
+            checks: self.checks.load(Ordering::Relaxed),
+            fast_path: self.fast_path.load(Ordering::Relaxed),
+            yes: self.yes.load(Ordering::Relaxed),
+            no: self.no.load(Ordering::Relaxed),
+            rung_fallbacks: self.rung_fallbacks.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub fn spawn_runner(state: AppState) {
     if !state.config.execution_enabled {
         tracing::info!(reason = state.config.execution_disabled_reason.as_deref().unwrap_or("disabled"), "[buddies-runner] not started");
         return;
     }
-    let runner = Arc::new(Runner {
-        state,
-        holds: Arc::default(),
-        slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
-        sessions: Mutex::default(),
-        reviews: Mutex::default(),
-        waiting: Arc::default(),
-    });
+    let runner = Arc::new(Runner::new(state));
     crate::buddies_memory::spawn_liveness_monitor(runner.state.clone());
     // Pattern: execution-adoption (docs/patterns.md#execution-adoption)
     // Runs whose turns outlived the last backend are held BEFORE the first claim: the gate renews
@@ -85,6 +115,9 @@ struct Hold {
     stopping: bool,
 }
 
+#[cfg(test)]
+type GateRungFn = Arc<dyn Fn(policy::ReviewerRung, &str) -> Result<String, String> + Send + Sync>;
+
 struct Runner {
     state: AppState,
     holds: Holds,
@@ -95,6 +128,30 @@ struct Runner {
     reviews: Mutex<MemoryReviewTrigger>,
     /// Seats a deferred run waits on (`await_seat`).
     waiting: Arc<Mutex<std::collections::HashSet<String>>>,
+    gate: GateCounters,
+    #[cfg(test)]
+    gate_rung: Option<GateRungFn>,
+}
+
+impl Runner {
+    fn new(state: AppState) -> Self {
+        Self {
+            state,
+            holds: Arc::default(),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
+            sessions: Mutex::default(),
+            reviews: Mutex::default(),
+            waiting: Arc::default(),
+            gate: GateCounters::default(),
+            #[cfg(test)]
+            gate_rung: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_stats(&self) -> GateStats {
+        self.gate.snapshot()
+    }
 }
 
 /// A failed run's typed cause, as `settle_run` records it.
@@ -367,25 +424,49 @@ impl Runner {
         self.state.runner_wake.notify_one();
     }
 
+    async fn eval_gate_rung(&self, rung: policy::ReviewerRung, prompt: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(f) = &self.gate_rung {
+            return f(rung, prompt);
+        }
+        run_ephemeral_cli_prompt(
+            rung.provider,
+            Some(rung.model.to_string()),
+            rung.effort.map(str::to_string),
+            prompt.to_string(),
+            Duration::from_millis(GATE_TIMEOUT_MS),
+            Ephemeral::Gate,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     /// The relevance gate: `GATE_MODELS` in order, the next rung on an error, a timeout or an answer
-    /// that is neither `<yes>` nor `<no>`. `Err` carries every rung's failure.
-    async fn ask_gate(&self, prompt: &str) -> Result<bool, String> {
+    /// that is neither `<yes>` nor `<no>`. Returns `(verdict, winning_model)`, or `Err` carrying
+    /// every rung's failure.
+    async fn ask_gate(&self, prompt: &str) -> Result<(bool, &'static str), String> {
         let mut failures = Vec::new();
-        for rung in GATE_MODELS {
-            let answer = run_ephemeral_cli_prompt(
-                rung.provider,
-                Some(rung.model.to_string()),
-                rung.effort.map(str::to_string),
-                prompt.to_string(),
-                Duration::from_millis(GATE_TIMEOUT_MS),
-                Ephemeral::Gate,
-            )
-            .await
-            .map_err(|e| e.to_string());
+        for (idx, rung) in GATE_MODELS.iter().enumerate() {
+            let answer = self.eval_gate_rung(*rung, prompt).await;
             match policy::gate_verdict(answer.as_deref().map_err(Clone::clone)) {
-                Ok(verdict) => return Ok(verdict),
+                Ok(verdict) => return Ok((verdict, rung.model)),
                 Err(error) => {
-                    tracing::warn!(model = rung.model, %error, "[buddies-runner] gate rung failed");
+                    if idx + 1 < GATE_MODELS.len() {
+                        self.gate.rung_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let stats = self.gate.snapshot();
+                    tracing::warn!(
+                        model = rung.model,
+                        rung = idx,
+                        %error,
+                        checks = stats.checks,
+                        fast_path = stats.fast_path,
+                        yes = stats.yes,
+                        no = stats.no,
+                        rung_fallbacks = stats.rung_fallbacks,
+                        failures = stats.failures,
+                        "[buddies-runner] gate rung failed"
+                    );
                     failures.push(format!("{}: {error}", rung.model));
                 }
             }
@@ -393,9 +474,126 @@ impl Runner {
         Err(failures.join("; "))
     }
 
+    /// Apply the thread relevance gate for a claimed run (`Ok(None)` = proceed, `Ok(Some(reason))` =
+    /// skip cleanly, `Err(failure)` = fail visibly with `reply_failed`).
+    async fn evaluate_gate(&self, run: &Run, facts: &RunFacts, gate: Option<ReplyGateDecision>) -> Result<Option<String>, Failure> {
+        let Some(decision) = gate else { return Ok(None) };
+        self.gate.checks.fetch_add(1, Ordering::Relaxed);
+        match decision {
+            ReplyGateDecision::Respond { why } => {
+                self.gate.fast_path.fetch_add(1, Ordering::Relaxed);
+                let stats = self.gate.snapshot();
+                tracing::info!(
+                    run = %run.id,
+                    buddy = %run.buddy_id,
+                    decision = "fast_respond",
+                    why,
+                    checks = stats.checks,
+                    fast_path = stats.fast_path,
+                    yes = stats.yes,
+                    no = stats.no,
+                    rung_fallbacks = stats.rung_fallbacks,
+                    failures = stats.failures,
+                    "[buddies-runner] relevance gate"
+                );
+                Ok(None)
+            }
+            ReplyGateDecision::Skip { reason } => {
+                self.gate.fast_path.fetch_add(1, Ordering::Relaxed);
+                let stats = self.gate.snapshot();
+                tracing::info!(
+                    run = %run.id,
+                    buddy = %run.buddy_id,
+                    decision = "fast_skip",
+                    reason = %reason,
+                    checks = stats.checks,
+                    fast_path = stats.fast_path,
+                    yes = stats.yes,
+                    no = stats.no,
+                    rung_fallbacks = stats.rung_fallbacks,
+                    failures = stats.failures,
+                    "[buddies-runner] relevance gate"
+                );
+                Ok(Some(reason))
+            }
+            ReplyGateDecision::Ask { prompt } => match self.ask_gate(&prompt).await {
+                Ok((true, model)) => {
+                    self.gate.yes.fetch_add(1, Ordering::Relaxed);
+                    let stats = self.gate.snapshot();
+                    tracing::info!(
+                        run = %run.id,
+                        buddy = %run.buddy_id,
+                        decision = "yes",
+                        model,
+                        checks = stats.checks,
+                        fast_path = stats.fast_path,
+                        yes = stats.yes,
+                        no = stats.no,
+                        rung_fallbacks = stats.rung_fallbacks,
+                        failures = stats.failures,
+                        "[buddies-runner] relevance gate"
+                    );
+                    Ok(None)
+                }
+                Ok((false, model)) => {
+                    self.gate.no.fetch_add(1, Ordering::Relaxed);
+                    let stats = self.gate.snapshot();
+                    tracing::info!(
+                        run = %run.id,
+                        buddy = %run.buddy_id,
+                        decision = "no",
+                        model,
+                        checks = stats.checks,
+                        fast_path = stats.fast_path,
+                        yes = stats.yes,
+                        no = stats.no,
+                        rung_fallbacks = stats.rung_fallbacks,
+                        failures = stats.failures,
+                        "[buddies-runner] relevance gate"
+                    );
+                    Ok(Some("the relevance gate said no".into()))
+                }
+                Err(error) => {
+                    self.gate.failures.fetch_add(1, Ordering::Relaxed);
+                    let from_owner = matches!(facts, RunFacts::Delivery { trigger, .. } if trigger.author == Actor::Owner);
+                    let stats = self.gate.snapshot();
+                    tracing::warn!(
+                        run = %run.id,
+                        buddy = %run.buddy_id,
+                        from_owner,
+                        %error,
+                        checks = stats.checks,
+                        fast_path = stats.fast_path,
+                        yes = stats.yes,
+                        no = stats.no,
+                        rung_fallbacks = stats.rung_fallbacks,
+                        failures = stats.failures,
+                        "[buddies-runner] relevance gate failed on all rungs"
+                    );
+                    self.journal_gate_failure(run, &error);
+                    // An owner's message is never dropped silently: the run fails and `fail` posts
+                    // the visible `reply_failed` notice. A Buddy's post only skips, so two Buddies
+                    // can never notify each other about a broken gate.
+                    match from_owner {
+                        true => {
+                            Err(Failure { code: "gate_failed".into(), error: format!("the relevance gate could not be asked: {error}") })
+                        }
+                        false => Ok(Some(format!("the relevance gate could not be asked: {error}"))),
+                    }
+                }
+            },
+        }
+    }
+
     fn journal_gate_failure(&self, run: &Run, error: &str) {
         let message = format!("[buddies-gate] every gate rung failed for run {} (Buddy {}): {error}", run.id, run.buddy_id);
-        let captured = self.state.error_journal.lock().unwrap_or_else(|e| e.into_inner()).capture(Severity::Error, Some("buddies"), &message, None, None);
+        let captured = self.state.error_journal.lock().unwrap_or_else(|e| e.into_inner()).capture(
+            Severity::Error,
+            Some("buddies"),
+            &message,
+            None,
+            None,
+        );
         if let Err(error) = captured {
             tracing::warn!(%error, "[buddies-runner] could not journal a gate failure");
         }
@@ -423,24 +621,8 @@ impl Runner {
         };
         // Pattern: route-at-send (docs/patterns.md#route-at-send): a thread follow-up runs only when
         // the gate says it is relevant; nothing is spawned or placed before that.
-        match gate {
-            Some(ReplyGateDecision::Skip { reason }) => return Ok(Turned::Skipped(reason)),
-            Some(ReplyGateDecision::Ask { prompt }) => match self.ask_gate(&prompt).await {
-                Ok(true) => {}
-                Ok(false) => return Ok(Turned::Skipped("the relevance gate said no".into())),
-                Err(error) => {
-                    let from_owner = matches!(&facts, RunFacts::Delivery { trigger, .. } if trigger.author == Actor::Owner);
-                    self.journal_gate_failure(run, &error);
-                    // An owner's message is never dropped silently: the run fails and `fail` posts
-                    // the visible `reply_failed` notice. A Buddy's post only skips, so two Buddies
-                    // can never notify each other about a broken gate.
-                    return match from_owner {
-                        true => Err(Failure { code: "gate_failed".into(), error: format!("the relevance gate could not be asked: {error}") }),
-                        false => Ok(Turned::Skipped(format!("the relevance gate could not be asked: {error}"))),
-                    };
-                }
-            },
-            Some(ReplyGateDecision::Respond { .. }) | None => {}
+        if let Some(reason) = self.evaluate_gate(run, &facts, gate).await? {
+            return Ok(Turned::Skipped(reason));
         }
         let (content, owner, requires_reply, place, max_runtime_ms) = match policy::decide(run, facts, chrono::Utc::now()) {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
@@ -864,7 +1046,11 @@ fn failure_notice(s: &mut Store, run: &Run, reason: &str) -> unleashd_buddies::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buddies_policy::ReviewerRung;
+    use crate::error_journal::StatusFilter;
     use serde_json::json;
+    use unleashd_buddies::types::{BuddyCreate, ChannelInput, ManagerRef, Mention, Steering, SteeringBoundary, WorkspaceInput};
+    use unleashd_ingest::model::Provider;
 
     // 108 Buddy runs failed "spawn_failed: " with no cause (2026-12-11..14, memory audit Phase A):
     // a spawn failure's cause is in `error`, its `text` empty.
@@ -879,5 +1065,509 @@ mod tests {
         let Outcome::Failed { code, error } = outcome else { panic!("{outcome:?}") };
         assert_eq!(code, "execution_failed");
         assert_eq!(error, "spawn_failed: Couldn't start gemini: the `agy` command was not found on this server's PATH.");
+    }
+
+    struct GateFixture {
+        _dir: tempfile::TempDir,
+        state: AppState,
+        channel: Channel,
+        root: Post,
+        alpha: Buddy,
+        beta: Buddy,
+    }
+
+    impl GateFixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let state = crate::test_support::state_in(&dir).await;
+            let root_path = dir.path().to_string_lossy().to_string();
+            let (channel, root, alpha, beta) = state
+                .buddies_write(move |s| {
+                    let ws =
+                        s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "ws".into(), root_path })?;
+                    let alpha = s.create_buddy(
+                        &Actor::Owner,
+                        BuddyCreate {
+                            workspace_id: ws.id.clone(),
+                            slug: "alpha".into(),
+                            name: "Alpha".into(),
+                            role: "UI engineer".into(),
+                            manager: ManagerRef::Nobody,
+                            provider: Some("gemini".into()),
+                            model: None,
+                            reasoning_effort: None,
+                            key: "hire-alpha".into(),
+                        },
+                    )?;
+                    let beta = s.create_buddy(
+                        &Actor::Owner,
+                        BuddyCreate {
+                            workspace_id: ws.id.clone(),
+                            slug: "beta".into(),
+                            name: "Beta".into(),
+                            role: "Release engineer".into(),
+                            manager: ManagerRef::Nobody,
+                            provider: Some("claude".into()),
+                            model: None,
+                            reasoning_effort: None,
+                            key: "hire-beta".into(),
+                        },
+                    )?;
+                    let channel = s.create_channel(
+                        &Actor::Owner,
+                        ChannelInput { workspace_id: ws.id, name: "ui-design".into(), purpose: "design".into(), key: "ch-ui".into() },
+                    )?;
+                    let ch_ref = ChannelRef::Id { id: channel.id.clone() };
+                    let root = s.post(
+                        &Actor::Owner,
+                        ch_ref.clone(),
+                        PostInput {
+                            kind: PostKind::Inform,
+                            body: "Thread about expeditions".into(),
+                            purpose: None,
+                            evidence: vec![],
+                            reply_to_id: None,
+                            task_id: None,
+                            from_conversation_id: None,
+                            mentions: vec![],
+                            run_config: None,
+                            broadcast: false,
+                            key: "root".into(),
+                        },
+                    )?;
+                    // Both Buddies participate in the thread, reproducing the post_01a2c01a / post_01a2c0d2
+                    // two-Buddy thread state.
+                    for (buddy, body, key) in [(&alpha, "Alpha initial note", "a0"), (&beta, "Beta initial note", "b0")] {
+                        s.post(
+                            &Actor::Buddy { id: buddy.id.clone() },
+                            ch_ref.clone(),
+                            PostInput {
+                                kind: PostKind::Inform,
+                                body: body.into(),
+                                purpose: None,
+                                evidence: vec![],
+                                reply_to_id: Some(root.id.clone()),
+                                task_id: None,
+                                from_conversation_id: None,
+                                mentions: vec![],
+                                run_config: None,
+                                broadcast: false,
+                                key: key.into(),
+                            },
+                        )?;
+                    }
+                    // Clear the follow-up enqueued for Alpha by Beta's seed post so each test starts clean.
+                    while let Some(c) = s.claim_run(policy::run_budgets(), &[])? {
+                        s.settle_run(&c.run.id, &c.lease_token, Outcome::Cancelled { reason: "seed".into() })?;
+                    }
+                    Ok((channel, root, alpha, beta))
+                })
+                .await
+                .unwrap();
+            Self { _dir: dir, state, channel, root, alpha, beta }
+        }
+
+        fn runner(&self, gate_rung: impl Fn(ReviewerRung, &str) -> Result<String, String> + Send + Sync + 'static) -> Arc<Runner> {
+            let mut r = Runner::new(self.state.clone());
+            r.gate_rung = Some(Arc::new(gate_rung));
+            Arc::new(r)
+        }
+
+        async fn post_reply(&self, author: Actor, body: &str, mentions: Vec<Mention>, key: &str) -> Post {
+            let ch = ChannelRef::Id { id: self.channel.id.clone() };
+            let root_id = self.root.id.clone();
+            let body = body.to_string();
+            let key = key.to_string();
+            self.state
+                .buddies_write(move |s| {
+                    s.post(
+                        &author,
+                        ch,
+                        PostInput {
+                            kind: PostKind::Inform,
+                            body,
+                            purpose: None,
+                            evidence: vec![],
+                            reply_to_id: Some(root_id),
+                            task_id: None,
+                            from_conversation_id: None,
+                            mentions,
+                            run_config: None,
+                            broadcast: false,
+                            key,
+                        },
+                    )
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn claim_all(&self) -> Vec<Claim> {
+            self.state
+                .buddies_write(|s| {
+                    let mut out = Vec::new();
+                    while let Some(c) = s.claim_run(policy::run_budgets(), &[])? {
+                        out.push(c);
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap()
+        }
+
+        /// Reserve `run`'s deterministic thread seat so a `<yes>` turn passes the gate, policy,
+        /// conversation placement, binding, and briefing, then returns `Turned::Deferred` without
+        /// spawning a host CLI binary.
+        async fn reserve_seat_for(&self, run: &Run) -> String {
+            let seat =
+                crate::buddies_channels::run_conversation(&self.state, run, policy::TurnPlace::Seat { root_id: self.root.id.clone() })
+                    .await
+                    .unwrap();
+            let _stop = self.state.conversations.reserve_buddy_seat(&seat).await.unwrap();
+            seat
+        }
+
+        async fn thread_posts(&self) -> Vec<Post> {
+            let root_id = self.root.id.clone();
+            self.state.buddies_read(move |s| Ok(s.list_posts(&Actor::Owner, PostQuery::Thread { root_id }, None, 50)?.posts)).await.unwrap()
+        }
+    }
+
+    // Repro: post_01a2c01a / post_01a2c0d2 — two Buddies participate in a thread, owner posts an
+    // untagged reply -> gate runs -> <yes> proceeds past gate & binds seat, <no> skips cleanly.
+    #[tokio::test]
+    async fn multi_buddy_thread_untagged_owner_reply_runs_gate_yes_proceeds_no_skips() {
+        let fx = GateFixture::new().await;
+        let seen = Arc::new(Mutex::new(Vec::<(Provider, &'static str)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let runner = fx.runner(move |rung, prompt| {
+            seen_cb.lock().unwrap().push((rung.provider, rung.model));
+            if prompt.starts_with("You are Alpha") { Ok("<yes>".into()) } else { Ok("<no>".into()) }
+        });
+
+        fx.post_reply(Actor::Owner, "Can Alpha tweak the expedition sidebar spacing?", vec![], "owner-1").await;
+        let claims = fx.claim_all().await;
+        assert_eq!(claims.len(), 2, "both thread participants are queued for the untagged owner reply");
+
+        let alpha_claim = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        let beta_claim = claims.iter().find(|c| c.run.buddy_id == fx.beta.id).unwrap().clone();
+
+        // Reserve Alpha's thread seat so run_turn proves it passed gate -> decide -> seat -> bind -> briefing.
+        let alpha_seat = fx.reserve_seat_for(&alpha_claim.run).await;
+        let alpha_deferred = runner.execute_claimed_run(alpha_claim.clone()).await;
+        assert!(alpha_deferred, "Alpha passed the gate (<yes>) and reached seat reservation");
+        let alpha_run = fx
+            .state
+            .buddies_read({
+                let id = alpha_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(alpha_run.conversation_id.as_deref(), Some(alpha_seat.as_str()));
+
+        let beta_deferred = runner.execute_claimed_run(beta_claim.clone()).await;
+        assert!(!beta_deferred);
+        let beta_run = fx
+            .state
+            .buddies_read({
+                let id = beta_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(beta_run.status, RunStatus::Cancelled);
+        assert_eq!(beta_run.error.as_deref(), Some("the relevance gate said no"));
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Provider::Codex, "gpt-6-luna"), (Provider::Codex, "gpt-6-luna")],
+            "both checks settled on rung 1 (gpt-6-luna)"
+        );
+        assert_eq!(runner.gate_stats(), GateStats { checks: 2, fast_path: 0, yes: 1, no: 1, rung_fallbacks: 0, failures: 0 });
+
+        // Fast path: settle the deferred run first, then an explicit @mention of Alpha skips the
+        // LLM gate and increments `fast_path`.
+        for c in fx.claim_all().await {
+            fx.state
+                .buddies_write(move |s| s.settle_run(&c.run.id, &c.lease_token, Outcome::Cancelled { reason: "seed".into() }))
+                .await
+                .unwrap();
+        }
+        fx.post_reply(
+            Actor::Owner,
+            &format!("[@Alpha](buddy:{}) quick check", fx.alpha.id),
+            vec![Mention { buddy_id: fx.alpha.id.clone(), config: None }],
+            "owner-mention",
+        )
+        .await;
+        let mention_claims = fx.claim_all().await;
+        let alpha_mention = mention_claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        assert!(runner.execute_claimed_run(alpha_mention).await, "explicit @mention proceeds on fast path");
+        assert_eq!(seen.lock().unwrap().len(), 2, "explicit @mention made zero LLM gate calls");
+        assert_eq!(runner.gate_stats(), GateStats { checks: 3, fast_path: 1, yes: 1, no: 1, rung_fallbacks: 0, failures: 0 });
+        fx.state.conversations.release_buddy_seat(&alpha_seat).await;
+    }
+
+    // Rung-1 (gpt-6-luna) failure -> rung-2 (claude-haiku-5-5) fallback succeeds for both <yes>
+    // and <no>, incrementing `rung_fallbacks`.
+    #[tokio::test]
+    async fn gate_rung_one_failure_falls_back_to_haiku_for_yes_and_no() {
+        let fx = GateFixture::new().await;
+        let calls = Arc::new(Mutex::new(Vec::<(Provider, &'static str)>::new()));
+        let calls_cb = Arc::clone(&calls);
+        let runner = fx.runner(move |rung, prompt| {
+            calls_cb.lock().unwrap().push((rung.provider, rung.model));
+            match rung.model {
+                "gpt-6-luna" if prompt.starts_with("You are Alpha") => Err("codex timeout".into()),
+                "gpt-6-luna" => Ok("maybe".into()), // unparseable triggers fallback too
+                "claude-haiku-5-5" if prompt.starts_with("You are Alpha") => Ok("<yes>".into()),
+                "claude-haiku-5-5" => Ok("<no>".into()),
+                other => panic!("unexpected rung {other}"),
+            }
+        });
+
+        fx.post_reply(Actor::Owner, "Alpha, please update the button padding", vec![], "owner-fb").await;
+        let claims = fx.claim_all().await;
+        let alpha_claim = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        let beta_claim = claims.iter().find(|c| c.run.buddy_id == fx.beta.id).unwrap().clone();
+
+        let alpha_seat = fx.reserve_seat_for(&alpha_claim.run).await;
+        assert!(runner.execute_claimed_run(alpha_claim).await, "Haiku <yes> proceeds");
+
+        assert!(!runner.execute_claimed_run(beta_claim.clone()).await);
+        let beta_run = fx
+            .state
+            .buddies_read({
+                let id = beta_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(beta_run.status, RunStatus::Cancelled);
+        assert_eq!(beta_run.error.as_deref(), Some("the relevance gate said no"));
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (Provider::Codex, "gpt-6-luna"),
+                (Provider::Claude, "claude-haiku-5-5"),
+                (Provider::Codex, "gpt-6-luna"),
+                (Provider::Claude, "claude-haiku-5-5"),
+            ]
+        );
+        assert_eq!(runner.gate_stats(), GateStats { checks: 2, fast_path: 0, yes: 1, no: 1, rung_fallbacks: 2, failures: 0 });
+        fx.state.conversations.release_buddy_seat(&alpha_seat).await;
+    }
+
+    // All rungs fail:
+    // - Owner post -> error journal entry + visible `reply_failed` post + `failures` incremented.
+    // - Buddy post -> error journal entry + clean skip (NO `reply_failed` post) + `failures` incremented.
+    #[tokio::test]
+    async fn gate_all_rungs_fail_owner_post_fails_visibly_buddy_post_skips_cleanly() {
+        let fx = GateFixture::new().await;
+        let runner = fx.runner(|rung, _| Err(format!("{} unavailable", rung.model)));
+
+        // Part A: Owner untagged post.
+        fx.post_reply(Actor::Owner, "Who owns this build?", vec![], "owner-fail").await;
+        let claims = fx.claim_all().await;
+        let alpha_owner_claim = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        // Settle beta's claim out of the way so we inspect alpha cleanly.
+        let beta_owner_claim = claims.iter().find(|c| c.run.buddy_id == fx.beta.id).unwrap().clone();
+        fx.state
+            .buddies_write(move |s| {
+                s.settle_run(&beta_owner_claim.run.id, &beta_owner_claim.lease_token, Outcome::Cancelled { reason: "test".into() })
+            })
+            .await
+            .unwrap();
+
+        assert!(!runner.execute_claimed_run(alpha_owner_claim.clone()).await);
+        let failed_run = fx
+            .state
+            .buddies_read({
+                let id = alpha_owner_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(failed_run.status, RunStatus::Failed);
+        assert_eq!(failed_run.error_code.as_deref(), Some("gate_failed"));
+
+        let failed_notices: Vec<Post> =
+            fx.thread_posts().await.into_iter().filter(|p| p.purpose.as_deref() == Some("reply_failed")).collect();
+        assert_eq!(failed_notices.len(), 1, "owner post leaves a visible reply_failed notice");
+        assert_eq!(failed_notices[0].author, Actor::Buddy { id: fx.alpha.id.clone() });
+
+        let journal_after_owner = fx.state.error_journal.lock().unwrap().query(StatusFilter::All, None, 20);
+        assert!(
+            journal_after_owner.iter().any(|g| g.message.contains("[buddies-gate]") && g.message.contains(&alpha_owner_claim.run.id)),
+            "owner gate failure journaled: {journal_after_owner:?}"
+        );
+        assert_eq!(journal_after_owner.iter().filter(|g| g.message.contains("[buddies-gate]")).map(|g| g.count).sum::<u64>(), 1);
+        assert_eq!(runner.gate_stats(), GateStats { checks: 1, fast_path: 0, yes: 0, no: 0, rung_fallbacks: 1, failures: 1 });
+
+        // Part B: Buddy post in the same thread (enqueues follow-up for Alpha).
+        fx.post_reply(Actor::Buddy { id: fx.beta.id.clone() }, "I cut the RC.", vec![], "beta-fail").await;
+        let claims = fx.claim_all().await;
+        assert_eq!(claims.len(), 1);
+        let alpha_buddy_claim = claims.into_iter().next().unwrap();
+        assert_eq!(alpha_buddy_claim.run.buddy_id, fx.alpha.id);
+
+        assert!(!runner.execute_claimed_run(alpha_buddy_claim.clone()).await);
+        let skipped_run = fx
+            .state
+            .buddies_read({
+                let id = alpha_buddy_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(skipped_run.status, RunStatus::Cancelled);
+        assert!(skipped_run.error.as_deref().is_some_and(|e| e.contains("the relevance gate could not be asked")));
+
+        let notices_after_buddy: Vec<Post> =
+            fx.thread_posts().await.into_iter().filter(|p| p.purpose.as_deref() == Some("reply_failed")).collect();
+        assert_eq!(notices_after_buddy.len(), 1, "Buddy post failure must NOT write a reply_failed notice");
+
+        let journal_after_buddy = fx.state.error_journal.lock().unwrap().query(StatusFilter::All, None, 20);
+        assert!(
+            journal_after_buddy.iter().any(|g| g.message.contains("[buddies-gate]") && g.message.contains(&alpha_buddy_claim.run.id)),
+            "Buddy gate failure journaled: {journal_after_buddy:?}"
+        );
+        assert_eq!(journal_after_buddy.iter().filter(|g| g.message.contains("[buddies-gate]")).map(|g| g.count).sum::<u64>(), 2);
+        assert_eq!(runner.gate_stats(), GateStats { checks: 2, fast_path: 0, yes: 0, no: 0, rung_fallbacks: 2, failures: 2 });
+    }
+
+    // Steering-consumed / already-running turn skips gate with zero gate calls.
+    #[tokio::test]
+    async fn steering_consumed_and_already_running_turn_skip_gate_with_zero_calls() {
+        let fx = GateFixture::new().await;
+        let gate_calls = Arc::new(AtomicU64::new(0));
+        let gate_calls_cb = Arc::clone(&gate_calls);
+        let runner = fx.runner(move |_, _| {
+            gate_calls_cb.fetch_add(1, Ordering::Relaxed);
+            Ok("<yes>".into())
+        });
+
+        // Case A: Alpha already has a live running turn in this thread; owner posts an untagged
+        // reply -> Alpha takes steering, replies, settles -> follow-up is fenced `consumed` with
+        // zero gate calls.
+        fx.post_reply(
+            Actor::Owner,
+            &format!("[@Alpha](buddy:{}) start working", fx.alpha.id),
+            vec![Mention { buddy_id: fx.alpha.id.clone(), config: None }],
+            "start-live",
+        )
+        .await;
+        let claims = fx.claim_all().await;
+        let live = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        for other in claims.into_iter().filter(|c| c.run.id != live.run.id) {
+            fx.state
+                .buddies_write(move |s| s.settle_run(&other.run.id, &other.lease_token, Outcome::Cancelled { reason: "seed".into() }))
+                .await
+                .unwrap();
+        }
+        fx.state
+            .buddies_write({
+                let live = live.clone();
+                move |s| {
+                    s.bind_run(&live.run.id, &live.lease_token, "seat-alpha")?;
+                    s.deliver_posts(&live.run.id)?;
+                    s.mark_executing(&live.run.id, &live.lease_token)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        // Untagged owner follow-up arrives mid-turn.
+        fx.post_reply(Actor::Owner, "Also include dark mode", vec![], "mid-steer").await;
+        fx.state
+            .buddies_write({
+                let live = live.clone();
+                let alpha_id = fx.alpha.id.clone();
+                let root_id = fx.root.id.clone();
+                let channel_id = fx.channel.id.clone();
+                move |s| {
+                    let took =
+                        s.take_steering(&Actor::Buddy { id: alpha_id.clone() }, &live.run.id, &root_id, SteeringBoundary::BuddyTool)?;
+                    assert!(matches!(took, Steering::Taken { .. }), "live turn received steering: {took:?}");
+                    s.post(
+                        &Actor::Buddy { id: alpha_id },
+                        ChannelRef::Id { id: channel_id },
+                        PostInput {
+                            kind: PostKind::Inform,
+                            body: "Included dark mode".into(),
+                            purpose: None,
+                            evidence: vec![],
+                            reply_to_id: Some(root_id),
+                            task_id: None,
+                            from_conversation_id: Some("seat-alpha".into()),
+                            mentions: vec![],
+                            run_config: None,
+                            broadcast: false,
+                            key: "reply-after-steer".into(),
+                        },
+                    )?;
+                    s.settle_run(&live.run.id, &live.lease_token, Outcome::Complete { text: "done".into() })?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let remaining = fx.claim_all().await;
+        assert!(
+            remaining.iter().all(|c| c.run.buddy_id != fx.alpha.id),
+            "steering-consumed follow-up for Alpha was fenced and never claimed"
+        );
+        for other in remaining {
+            fx.state
+                .buddies_write(move |s| s.settle_run(&other.run.id, &other.lease_token, Outcome::Cancelled { reason: "seed".into() }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(gate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.gate_stats(), GateStats::default());
+
+        // Case B: A claimed Deliver run whose posts were already consumed (`Delivery::Consumed`)
+        // skips inside `run_turn` with zero gate checks and zero gate calls.
+        let consumed_post = fx.post_reply(Actor::Owner, "Quick sanity check", vec![], "consumed-post").await;
+        let claims = fx.claim_all().await;
+        let alpha_claim = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        for other in claims.into_iter().filter(|c| c.run.id != alpha_claim.run.id) {
+            fx.state
+                .buddies_write(move |s| s.settle_run(&other.run.id, &other.lease_token, Outcome::Cancelled { reason: "seed".into() }))
+                .await
+                .unwrap();
+        }
+        // Advance Alpha's thread_read past the post (e.g. via channel_read / another reply) before
+        // `run_turn` runs `gather`.
+        fx.state
+            .buddies_write({
+                let alpha_id = fx.alpha.id.clone();
+                let root_id = fx.root.id.clone();
+                let post_id = consumed_post.id.clone();
+                move |s| {
+                    let moved = s.mark_thread_read(&Actor::Buddy { id: alpha_id }, &root_id, &post_id)?;
+                    assert!(moved, "Alpha's thread_read cursor advanced past the trigger post");
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert!(!runner.execute_claimed_run(alpha_claim.clone()).await);
+        let settled = fx
+            .state
+            .buddies_read({
+                let id = alpha_claim.run.id.clone();
+                move |s| s.get_run(&id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(settled.status, RunStatus::Cancelled);
+        assert_eq!(gate_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.gate_stats(), GateStats::default());
     }
 }

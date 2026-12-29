@@ -4,9 +4,12 @@
 //! - `thread_read` is purely a read cursor `(reader, root_id, last_ord)` — never a cross-thread
 //!   subscription table. A `Deliver` run (`delivery_scope = 'thread'`) strictly covers ONE thread:
 //!   `post.root()`. No query here can ever pull posts from a second thread.
-//! - Explicit `@mentions` (any author, minus self), owner 1:1 DM posts, and deterministic owner
-//!   thread replies (task owner, direct reply to a Buddy, or sole active Buddy in a public thread)
-//!   enqueue a `Deliver` run targeting that thread's deterministic seat (`buddies_channels`).
+//! - Explicit `@mentions` (any author, minus self) and owner 1:1 DM posts enqueue a `Deliver` run
+//!   directly via `wake`. Any other reply in a public or task thread (Owner or Buddy, excluding
+//!   `WAKES_NOBODY`) enqueues follow-ups via `follow_ups` for every other active Buddy participating
+//!   in the thread (plus the task owner in a Task channel); the runner's relevance gate
+//!   (`buddies_policy::should_reply_in_channel` + the fast Luna→Haiku `GATE_MODELS` ladder) decides
+//!   which ones open that thread's deterministic seat (`buddies_channels`).
 //! - Worker request returns (answers, failures, parent↔worker messages) live in `messages.rs` via
 //!   `post.return_conversation_id` + `RunInput::Message` so spawning workers never subscribes a
 //!   conversation to foreign DM threads.

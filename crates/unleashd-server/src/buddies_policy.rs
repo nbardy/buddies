@@ -18,8 +18,8 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use unleashd_buddies::docs::{LONG_TERM_MAX_CHARS, WORKING_MAX_CHARS};
 use unleashd_buddies::types::{
-    Actor, AddressedMessage, Buddy, BuddyStatus, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput, RunStatus, Task,
-    TaskStatus, Workspace,
+    Actor, AddressedMessage, Buddy, BuddyStatus, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput,
+    RunStatus, Task, TaskStatus, Workspace,
 };
 use unleashd_ingest::model::Provider;
 
@@ -528,10 +528,16 @@ pub const MEMORY_REFINE_TIMEOUT_MS: u64 = 600_000;
 /// What the gate decided for one thread delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyGateDecision {
-    Respond { why: &'static str },
-    Skip { reason: String },
+    Respond {
+        why: &'static str,
+    },
+    Skip {
+        reason: String,
+    },
     /// No deterministic answer: ask the gate ladder this prompt (`<yes>` or `<no>`).
-    Ask { prompt: String },
+    Ask {
+        prompt: String,
+    },
 }
 
 /// What the gate reads. `thread`: the replies under the trigger's root, newest first.
@@ -568,7 +574,7 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
         ChannelKind::Public { name, .. } => format!("#{name}"),
         ChannelKind::Task { .. } => channel.id.clone(),
     };
-    let talk: Vec<&Post> = thread.iter().filter(|p| p.purpose.as_deref() != Some("reply_failed")).collect();
+    let talk: Vec<&Post> = thread.iter().filter(|p| !matches!(p.purpose.as_deref(), Some("reply_failed" | "host_command"))).collect();
     if talk.first().map(|p| p.id.as_str()) != Some(trigger.id.as_str()) {
         return ReplyGateDecision::Skip { reason: "a newer post in the thread is gated instead".into() };
     }
@@ -1029,13 +1035,26 @@ mod tests {
         let root = post("p0", Actor::Owner, None, "root");
         let roster = vec![buddy(), Buddy { id: "b2".into(), name: "Other b2".into(), ..buddy() }];
         let newer = post("p10", Actor::Owner, Some("p0"), "also");
+        let reply_failed =
+            Post { purpose: Some("reply_failed".into()), ..post("p11", Actor::Buddy { id: "b2".into() }, Some("p0"), "err") };
+        let host_command = Post { purpose: Some("host_command".into()), ..post("p12", Actor::Owner, Some("p0"), "pause") };
         let input = |thread: &[Post]| {
-            should_reply_in_channel(&GateInput { run: &r, trigger: &trigger, channel: &public(), root: &root, thread, roster: &roster, owns_task: false })
+            should_reply_in_channel(&GateInput {
+                run: &r,
+                trigger: &trigger,
+                channel: &public(),
+                root: &root,
+                thread,
+                roster: &roster,
+                owns_task: false,
+            })
         };
         assert!(matches!(input(&[newer, trigger.clone()]), ReplyGateDecision::Skip { .. }));
-        let ReplyGateDecision::Ask { prompt } = input(&[trigger.clone(), post("p1", Actor::Buddy { id: "b2".into() }, Some("p0"), "hi")]) else {
-            panic!("asks")
-        };
+        // WAKES_NOBODY posts (`reply_failed`, `host_command`) newer than the trigger are ignored
+        // and must never suppress a real reply as stale burst.
+        let b2_reply = post("p1", Actor::Buddy { id: "b2".into() }, Some("p0"), "hi");
+        assert!(matches!(input(&[host_command, reply_failed, trigger.clone(), b2_reply.clone()]), ReplyGateDecision::Ask { .. }));
+        let ReplyGateDecision::Ask { prompt } = input(&[trigger.clone(), b2_reply]) else { panic!("asks") };
         assert!(prompt.contains("@mentions another team member and does not ask for your input, answer no"), "{prompt}");
         assert!(prompt.contains("Do not reply just to acknowledge or agree"));
     }
