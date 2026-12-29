@@ -204,12 +204,7 @@ each only if a trigger still holds; after that the Buddy waits for a write or a 
 buys a try when the last delay ends and one retry 16 minutes later (`rearm`). A write inside a delay
 starts nothing at once; the look at the end of the delay sees it. Soul is never touched, by the refine or any model here.
 
-*The one server check.* A long_term write by a refine that lacks an open `OWNER:` line (one that
-was in the previous long_term or in the evicted batch and has no `OWNER (answered ...)` line
-repeating its question) is refused as `owner_line_dropped`, with the reason, so the model retries;
-a refine that ends without it is a failed rung, so the next model runs on the same batch. A refine
-whose last long_term write was refused for any reason (the cap, a placeholder, a conflict) is a
-failed rung too: it never consumes evicted entries it did not save.
+*The one server check.* A long_term write by a refine that lacks a recent open `OWNER:` line (newly evicted from working, or carried continuously in `long_term` for at most 7 days, `OWNER_LINE_MAX_AGE_DAYS`, with no `OWNER (answered ...)`, `OWNER (superseded ...)` or `OWNER (dismissed ...)` line repeating its question) is refused as `owner_line_dropped`, with the reason, so the model retries; stale unanswered `OWNER:` lines older than 7 days age out so refine can drop them (`fresh_owner_lines`). A refine that ends without a required recent line is a failed rung, so the next model runs on the same batch. A refine whose last long_term write was refused for any reason (the cap, a placeholder, a conflict) is a failed rung too: it never consumes evicted entries it did not save.
 
 *A turn review's rungs.* Each rung is told the memory as it is when the rung starts, and the turn
 review's grant appends only entries working has not held since the review began (whitespace

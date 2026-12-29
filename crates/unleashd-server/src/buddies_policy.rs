@@ -328,7 +328,7 @@ runs: scoped slim rows with waiting reasons, plus get/cancel. schedule: scoped c
 expedition: propose {file} checks a plan and asks the owner; only the owner starts it. A run's manager Buddy may continue, stop or rewrite through the tool; list and status read.
 Never edit the Buddies database or files to change Buddy state. A denied tool is an authority boundary; do not route around it.
 Do not copy task status into memory; save shared work in files, linked from posts. Workers: post a one-line progress note on the Task at each milestone; the final answer carries evidence paths (commits, files, test names), not prose.
-Owner-needed action: request it in the owner DM ({direct:[\"owner\"]}), naming the action and risk; act only after an explicit answer.";
+Owner-needed action: an explicit owner instruction in a channel, thread or DM authorizes the work it asks for—act directly without opening a second DM approval loop. Only when an action truly needs fresh owner sign-off (live money/orders, unpublished releases, or unasked-for high spend), ask once in the owner DM ({direct:[\"owner\"]}), naming the action and risk.";
 
 const SOUL_MAX: usize = 10_000;
 const TASKS_MAX: usize = 4_000;
@@ -704,41 +704,90 @@ pub const MEMORY_REFINE_INSTRUCTIONS: &str = "You are refining one Buddy's long-
 - Promote only what is durable: decisions (who decided, when), owner preferences and directions, lessons, and facts with a pointer. Discard finished, merged, stopped, superseded and transient entries: receipts, check-in logs, per-turn state.
 - Merge duplicates. Correct a stale fact with its source: check it against the workspace (EVIDENCE_JSON.recentCommits and recentNotes list what changed lately; read a note or run read-only git). The newest evidence wins.
 - Replace evidence, tables, derivations and prose with one line pointing at a file that exists. Drop model names and model policies: the soul and the catalog own them.
-- Keep every unanswered line that starts `OWNER:` exactly as written (the owner's open question). A write that drops one is refused with the reason; fix it and write again. An answered question becomes one line `OWNER (answered ...)` folded into the fact it settles.
+- Keep every recent unanswered `OWNER:` line (under 7 days old) exactly as written, unless answered, superseded or dismissed. Drop stale unanswered `OWNER:` lines (over 7 days old) or ones superseded by newer work (list them under `DISCARDED:`). An answered question becomes one line `OWNER (answered ...)` folded into the fact it settles; a recent superseded or dismissed one may be replaced by `OWNER (superseded ...)` or `OWNER (dismissed ...)` (repeating the question) and dropped on the next pass.
 - EVIDENCE_JSON.memory.longTerm.aim, when present, is the length to end at or under, so the doc has room before the next refine. Every earlier revision stays in the doc's history, so cut boldly.
 3. Finish with a short report: one line `PROMOTED: <the evicted entry's first words> -> <what long_term now says>` per promoted entry, one line `DISCARDED: <first words> (<why>)` per discarded entry, then long_term's characters before and after, or NONE if nothing needed to change.";
 
+/// Unanswered `OWNER:` questions already in `long_term` stay server-pinned for this many days
+/// before refine may drop them as stale (2026-12-29 audit: indefinite pinning kept 15-day-old
+/// approval prompts priming Buddies into waiting mode).
+pub const OWNER_LINE_MAX_AGE_DAYS: i64 = 7;
+
+fn collapse_ws(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn bare_owner_line(line: &str) -> String {
+    line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '•')).trim().to_string()
+}
+
+fn is_owner_closure(line: &str) -> bool {
+    line.starts_with("OWNER (answered") || line.starts_with("OWNER (superseded") || line.starts_with("OWNER (dismissed")
+}
+
 // Owner, 2026-12-16: the one thing the server checks about a refine's long_term is that an open
 // question for the owner survives it. A line starting `OWNER:` is open until a line starting
-// `OWNER (answered` repeats its question. Guard: tests/memory_fifo.rs (the dropped-OWNER case).
+// `OWNER (answered`, `OWNER (superseded` or `OWNER (dismissed` repeats its question.
+// Fix-guard (2026-12-29 basketball audit): pinning unanswered `OWNER:` lines forever left
+// multi-week stale approval prompts priming Buddies to stall. `fresh_owner_lines` pins newly
+// evicted questions and `long_term` questions up to `OWNER_LINE_MAX_AGE_DAYS` old, then lets
+// refine drop stale ones. Guards: `owner_lines_expire_after_max_age_and_close_on_superseded_or_dismissed`,
+// tests/memory_fifo.rs.
 /// The open owner questions of `docs` (lines starting `OWNER:` after list markers), whitespace
-/// collapsed, each once, minus those a `OWNER (answered ...)` line in `answers` repeats.
+/// collapsed, each once, minus those closed (`answered`/`superseded`/`dismissed`) in `answers`.
 pub fn open_owner_lines(docs: &[&str], answers: &[&str]) -> Vec<String> {
-    let collapse = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bare = |line: &str| {
-        line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '•')).trim().to_string()
-    };
-    let answered = |question: &str| {
+    let closed = |question: &str| {
         answers
             .iter()
             .flat_map(|doc| doc.lines())
-            .map(bare)
-            .any(|line| line.starts_with("OWNER (answered") && collapse(&line).contains(question))
+            .map(bare_owner_line)
+            .any(|line| is_owner_closure(&line) && collapse_ws(&line).contains(question))
     };
     let mut out: Vec<String> = Vec::new();
-    for line in docs.iter().flat_map(|doc| doc.lines()).map(bare).filter(|line| line.starts_with("OWNER:")) {
-        let line = collapse(&line);
+    for line in docs.iter().flat_map(|doc| doc.lines()).map(bare_owner_line).filter(|line| line.starts_with("OWNER:")) {
+        let line = collapse_ws(&line);
         let question = line.trim_start_matches("OWNER:").trim().to_string();
-        if !out.contains(&line) && !answered(&question) {
+        if !out.contains(&line) && !closed(&question) {
             out.push(line);
         }
     }
     out
 }
 
-/// The required open owner questions that `new` neither keeps verbatim nor answers.
+/// The open owner questions a refine must preserve: every open question newly evicted from working
+/// memory, plus any open question in the current `long_term` whose uninterrupted presence in
+/// `long_term_revisions` (oldest first: `(content, created_at)`) is within `OWNER_LINE_MAX_AGE_DAYS`.
+pub fn fresh_owner_lines(long_term_revisions: &[(&str, &str)], evicted: &str, answers: &[&str], now: DateTime<Utc>) -> Vec<String> {
+    let max_age = chrono::TimeDelta::days(OWNER_LINE_MAX_AGE_DAYS);
+    let mut out: Vec<String> = Vec::new();
+    if let Some((latest_content, latest_at)) = long_term_revisions.last() {
+        for line in open_owner_lines(&[latest_content], answers) {
+            let mut first_seen = *latest_at;
+            for (content, created_at) in long_term_revisions.iter().rev() {
+                if open_owner_lines(&[content], &[]).contains(&line) {
+                    first_seen = *created_at;
+                } else {
+                    break;
+                }
+            }
+            let stale =
+                DateTime::parse_from_rfc3339(first_seen).ok().is_some_and(|at| now.signed_duration_since(at.with_timezone(&Utc)) > max_age);
+            if !stale && !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    for line in open_owner_lines(&[evicted], answers) {
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// The required open owner questions that `new` neither keeps verbatim nor closes.
 pub fn lost_owner_lines(required: &[String], new: &str) -> Vec<String> {
-    let kept = new.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept = collapse_ws(new);
     required
         .iter()
         .filter(|line| !kept.contains(line.as_str()) && !open_owner_lines(&[line.as_str()], &[new]).is_empty())
@@ -1245,5 +1294,44 @@ mod tests {
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "5");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
+    }
+
+    #[test]
+    fn owner_lines_expire_after_max_age_and_close_on_superseded_or_dismissed() {
+        let t_now = DateTime::parse_from_rfc3339("2026-12-29T12:00:00Z").unwrap().with_timezone(&Utc);
+        let stale_q = "OWNER: approve B200 Tranche 1?";
+        let fresh_q = "OWNER: stage Tokyo bucket?";
+        let readded_q = "OWNER: re-asked question?";
+        let evicted_q = "OWNER: newly evicted ask?";
+        // rev 1 (15d ago): stale_q + readded_q
+        // rev 2 (10d ago): stale_q only (readded_q absent)
+        // rev 3 (2d ago): stale_q (still carried continuously for 15d) + fresh_q + readded_q (re-added 2d ago)
+        let revisions = [
+            (format!("- {stale_q}\n- {readded_q}"), "2026-12-14T12:00:00Z"),
+            (format!("- {stale_q}"), "2026-12-19T12:00:00Z"),
+            (format!("- {stale_q}\n- {fresh_q}\n- {readded_q}"), "2026-12-27T12:00:00Z"),
+        ];
+        let rev_refs: Vec<(&str, &str)> = revisions.iter().map(|(c, ts)| (c.as_str(), *ts)).collect();
+        let required = fresh_owner_lines(&rev_refs, &format!("- {evicted_q}"), &[], t_now);
+        assert!(!required.contains(&stale_q.to_string()), "15d-old OWNER line must expire: {required:?}");
+        assert!(required.contains(&fresh_q.to_string()), "2d-old OWNER line stays pinned: {required:?}");
+        assert!(required.contains(&readded_q.to_string()), "re-added 2d-old OWNER line stays pinned: {required:?}");
+        assert!(required.contains(&evicted_q.to_string()), "newly evicted OWNER line stays pinned: {required:?}");
+
+        // Superseded and dismissed closures satisfy lost_owner_lines without forcing verbatim retention.
+        let closed_doc = "OWNER (superseded 2026-12-29): stage Tokyo bucket?\nOWNER (dismissed 2026-12-29): re-asked question?\nOWNER (answered 2026-12-29): newly evicted ask? yes";
+        assert!(lost_owner_lines(&required, closed_doc).is_empty(), "all closures accepted");
+        assert!(
+            fresh_owner_lines(&rev_refs, &format!("- {evicted_q}"), &[closed_doc], t_now).is_empty(),
+            "closed lines are not required on subsequent passes"
+        );
+    }
+
+    #[test]
+    fn buddy_tool_guide_authorizes_direct_owner_instructions() {
+        assert!(
+            BUDDY_TOOL_GUIDE.contains("explicit owner instruction in a channel, thread or DM authorizes the work it asks for"),
+            "tool guide must prevent bouncing direct owner instructions back to a DM approval loop"
+        );
     }
 }

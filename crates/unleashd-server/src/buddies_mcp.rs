@@ -1358,7 +1358,7 @@ async fn reviewer_call(
                         let lost = policy::lost_owner_lines(owner_lines, &write.content);
                         if !lost.is_empty() {
                             return tool_error(format!(
-                                "[owner_line_dropped] this long_term loses unanswered owner question(s): {}. Keep each `OWNER:` line exactly as written; only an `OWNER (answered ...)` line that repeats the question may replace it",
+                                "[owner_line_dropped] this long_term loses recent unanswered owner question(s): {}. Keep each recent `OWNER:` line verbatim, or close it with `OWNER (answered ...)`, `OWNER (superseded ...)` or `OWNER (dismissed ...)` repeating the question",
                                 lost.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
                             ));
                         }

@@ -592,7 +592,18 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         Subject::Turn { .. } => (None, Vec::new()),
         Subject::Refine { .. } => {
             let buddy_id = job.buddy_id.clone();
-            let Pending { consumed, evicted, .. } = match state.buddies_read(move |s| pending(s, &buddy_id)).await {
+            let lt_doc_id = before.long_term.as_ref().map(|d| d.id.clone());
+            let (Pending { consumed, evicted, .. }, lt_revisions) = match state
+                .buddies_read(move |s| {
+                    let pend = pending(s, &buddy_id)?;
+                    let revs = match lt_doc_id {
+                        Some(id) => s.doc_revisions(&Actor::Buddy { id: buddy_id }, &id)?,
+                        None => Vec::new(),
+                    };
+                    Ok((pend, revs))
+                })
+                .await
+            {
                 Ok(read) => read,
                 Err(error) => return skip(receipt, format!("the pending evicted entries are unreadable: {error}")),
             };
@@ -600,7 +611,16 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
             let (long_term, working) =
                 (before.long_term.as_ref().map_or("", |d| d.content.as_str()), before.working.as_ref().map_or("", |d| d.content.as_str()));
             let evicted_text = batch.entries.join("\n");
-            let owner_lines = policy::open_owner_lines(&[long_term, evicted_text.as_str()], &[long_term, evicted_text.as_str(), working]);
+            let rev_refs: Vec<(&str, &str)> = match (lt_revisions.is_empty(), before.long_term.as_ref()) {
+                (true, Some(doc)) => vec![(doc.content.as_str(), doc.updated_at.as_str())],
+                _ => lt_revisions.iter().map(|r| (r.content.as_str(), r.created_at.as_str())).collect(),
+            };
+            let owner_lines = policy::fresh_owner_lines(
+                &rev_refs,
+                evicted_text.as_str(),
+                &[long_term, evicted_text.as_str(), working],
+                chrono::Utc::now(),
+            );
             (Some(batch), owner_lines)
         }
     };
