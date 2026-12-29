@@ -70,6 +70,32 @@ struct KokoroCatalogTests {
         #expect(VoiceEngineStatus.downloading(progress: -0.5).statusLabel == "Downloading 0%")
         #expect(VoiceEngineStatus.downloading(progress: 1.5).statusLabel == "Downloading 100%")
 
+        let fspSnapshot = DownloadProgressSnapshot(
+            fraction: 0.42,
+            bytesDownloaded: 260 * 1_048_576,
+            totalBytes: 622 * 1_048_576,
+            bytesPerSecond: 24.3 * 1_048_576,
+            isCompiling: false
+        )
+        let fspLabel = VoiceEngineStatus.downloading(progress: 0.42).statusLabel(
+            modelName: ParakeetModelChoice.fluidSpeechPro.shortDisplayName,
+            downloadProgress: fspSnapshot
+        )
+        #expect(fspLabel == "Downloading Fluid Speech Pro (42% · 260 MB / 622 MB · 24.3 MB/s)…")
+        #expect(!fspLabel.contains("Parakeet"))
+
+        let compileLabel = VoiceEngineStatus.loading.preparingLabel(
+            modelName: ParakeetModelChoice.fluidSpeechPro.shortDisplayName
+        )
+        #expect(compileLabel == "Compiling Fluid Speech Pro…")
+        #expect(!compileLabel.contains("Parakeet"))
+
+        let fallbackLabel = VoiceEngineStatus.downloading(progress: 0.15).preparingLabel(
+            modelName: ParakeetModelChoice.fluidSpeechPro.shortDisplayName
+        )
+        #expect(fallbackLabel == "Downloading Fluid Speech Pro (15%)…")
+        #expect(!fallbackLabel.contains("Parakeet"))
+
         #expect(!VoiceEngineStatus.loading.isReady)
         #expect(VoiceEngineStatus.loading.statusLabel == "Loading model...")
 
@@ -109,6 +135,11 @@ struct KokoroCatalogTests {
     func parakeetModelChoices() {
         #expect(ParakeetModelChoice.allCases == [.fluidSpeechPro, .ultra, .redux, .v3, .v2])
         #expect(ParakeetModelChoice.fluidSpeechPro.rawValue == "fluid-speech-pro")
+        #expect(ParakeetModelChoice.fluidSpeechPro.shortDisplayName == "Fluid Speech Pro")
+        #expect(ParakeetModelChoice.ultra.shortDisplayName == "Parakeet Ultra")
+        #expect(ParakeetModelChoice.redux.shortDisplayName == "Parakeet Redux")
+        #expect(ParakeetModelChoice.v3.shortDisplayName == "Parakeet v3")
+        #expect(ParakeetModelChoice.v2.shortDisplayName == "Parakeet v2")
         #expect(ParakeetModelChoice.fluidSpeechPro.asrModelVersion == .ultra)
         #expect(ParakeetModelChoice.ultra.asrModelVersion == .ultra)
         #expect(ParakeetModelChoice.redux.asrModelVersion == .redux)

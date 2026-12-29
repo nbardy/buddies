@@ -1,7 +1,9 @@
 import { useAtomValue } from 'jotai';
 import { Link, Outlet, matchPath, useLocation } from 'react-router-dom';
 import { rowFamily } from '../../atoms/conversations';
+import { expeditionsResource, isSettled } from '../../components/buddies/expedition-data';
 import { anyUnread, ownerUnreadTotal, useOwnerUnread } from '../../components/buddies/owner-unread';
+import { usePolledFetch } from '../../hooks/usePolledFetch';
 import {
   type MobilePrimarySection,
   mobilePrimarySectionForPath,
@@ -34,6 +36,13 @@ type TabDef = {
 const TABS: readonly TabDef[] = [
   { section: 'chats', label: 'Home', to: '/', icon: '◈', ariaLabel: 'Home' },
   { section: 'channels', label: 'Channels', to: '/channels', icon: '#', ariaLabel: 'Channels' },
+  {
+    section: 'expeditions',
+    label: 'Expeditions',
+    to: '/expeditions',
+    icon: '◎',
+    ariaLabel: 'Expeditions',
+  },
   { section: 'search', label: 'Search', to: '/search', icon: '⌕', ariaLabel: 'Search' },
 ] as const;
 
@@ -58,6 +67,9 @@ export function ShellMobile() {
     : mobilePrimarySectionForPath(pathname);
   const fixedPane = isPaneRoute;
   const channelsUnread = anyUnread(ownerUnreadTotal(useOwnerUnread().data, null));
+  const expeditionsLive = (usePolledFetch(expeditionsResource(), 10_000).data ?? []).some(
+    (row) => !isSettled(row)
+  );
 
   return (
     // data-device scopes the colocated device tweaks in view CSS
@@ -94,7 +106,11 @@ export function ShellMobile() {
             <span
               className="mobile-tab__icon"
               aria-hidden="true"
-              data-unread={(tab.section === 'channels' && channelsUnread) || undefined}
+              data-unread={
+                (tab.section === 'channels' && channelsUnread) ||
+                (tab.section === 'expeditions' && expeditionsLive) ||
+                undefined
+              }
             >
               {tab.icon}
             </span>

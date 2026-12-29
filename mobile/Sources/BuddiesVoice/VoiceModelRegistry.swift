@@ -5,8 +5,9 @@ import Foundation
 /// Buddies Cloudflare R2 CDN mirror by default, while honoring explicit
 /// environment overrides (`REGISTRY_URL` / `MODEL_REGISTRY_URL`).
 public enum VoiceModelRegistry {
-    /// Production Cloudflare Worker + R2 mirror for allowlisted `FluidInference/*` models.
-    public static let defaultMirrorBaseURL = "https://buddies-voice-models.nicholasbardy.workers.dev"
+    /// Production Cloudflare Worker custom domain + R2 Global CDN mirror for allowlisted models.
+    /// (`*.workers.dev` remains live for older builds; custom domain enables Cloudflare edge caching.)
+    public static let defaultMirrorBaseURL = "https://models.nicholasbardy.com"
 
     /// Ensures `ModelRegistry.baseURL` points at the fast R2 mirror unless the
     /// caller explicitly configured an environment override. Safe to call repeatedly.

@@ -43,6 +43,21 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var id: String { rawValue }
 
+    public var shortDisplayName: String {
+        switch self {
+        case .fluidSpeechPro:
+            return "Fluid Speech Pro"
+        case .ultra:
+            return "Parakeet Ultra"
+        case .redux:
+            return "Parakeet Redux"
+        case .v3:
+            return "Parakeet v3"
+        case .v2:
+            return "Parakeet v2"
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .fluidSpeechPro:
@@ -102,11 +117,11 @@ public enum ParakeetSTTError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notPrepared:
-            return "Parakeet speech recognition model is not loaded."
+            return "Speech recognition model is not loaded."
         case .alreadyStreaming:
             return "A dictation session is already active."
         case .modelLoadFailed(let reason):
-            return "Failed to load Parakeet model: \(reason)"
+            return "Failed to load speech recognition model: \(reason)"
         }
     }
 }
@@ -115,11 +130,35 @@ public enum ParakeetSTTError: LocalizedError, Sendable {
 public protocol STTTranscribing: Sendable {
     func status() async -> VoiceEngineStatus
     func prepare(version: ParakeetModelChoice, onProgress: (@Sendable (Double) -> Void)?) async throws
+    func prepare(
+        version: ParakeetModelChoice,
+        onProgress: (@Sendable (Double) -> Void)?,
+        onSnapshot: (@Sendable (DownloadProgressSnapshot) -> Void)?
+    ) async throws
     func startSession() async throws -> AsyncStream<TranscriptionUpdate>
     func feedAudio(_ buffer: AVAudioPCMBuffer) async
     func finishSession() async throws -> String
     func cancelSession() async
     func unload() async
+}
+
+public extension STTTranscribing {
+    func prepare(
+        version: ParakeetModelChoice,
+        onProgress: (@Sendable (Double) -> Void)?,
+        onSnapshot: (@Sendable (DownloadProgressSnapshot) -> Void)?
+    ) async throws {
+        try await prepare(version: version) { progress in
+            onProgress?(progress)
+            onSnapshot?(DownloadProgressSnapshot(
+                fraction: progress,
+                bytesDownloaded: 0,
+                totalBytes: 0,
+                bytesPerSecond: nil,
+                isCompiling: progress >= 1.0
+            ))
+        }
+    }
 }
 
 /// On-device streaming speech-to-text engine backed by FluidAudio v0.18.8 Parakeet CoreML.
@@ -147,6 +186,14 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
         version: ParakeetModelChoice,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
+        try await prepare(version: version, onProgress: onProgress, onSnapshot: nil)
+    }
+
+    public func prepare(
+        version: ParakeetModelChoice,
+        onProgress: (@Sendable (Double) -> Void)? = nil,
+        onSnapshot: (@Sendable (DownloadProgressSnapshot) -> Void)? = nil
+    ) async throws {
         if loadedModels != nil, loadedVersion == version, currentStatus == .ready {
             return
         }
@@ -162,7 +209,16 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
 
         let progressHandler: ProgressHandler = { [weak self] progress in
             let normalized = Self.normalizedDownloadProgress(for: progress)
+            let isCompiling: Bool
+            if case .compiling = progress.phase { isCompiling = true } else { isCompiling = false }
             onProgress?(normalized)
+            onSnapshot?(DownloadProgressSnapshot(
+                fraction: normalized,
+                bytesDownloaded: 0,
+                totalBytes: 0,
+                bytesPerSecond: nil,
+                isCompiling: isCompiling
+            ))
             Task { [weak self] in
                 await self?.applyProgress(progress, generation: generation)
             }
@@ -172,13 +228,16 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
             VoiceModelRegistry.configureDefaultMirrorIfNeeded()
             let models: AsrModels
             if version == .fluidSpeechPro {
-                models = try await FluidSpeechProLoader.downloadAndLoad { [weak self] progress in
-                    let clamped = min(max(progress, 0), 1)
-                    onProgress?(clamped)
-                    Task { [weak self] in
-                        await self?.applyNormalizedProgress(clamped, generation: generation)
-                    }
-                }
+                models = try await FluidSpeechProLoader.downloadAndLoad(
+                    onProgress: { [weak self] progress in
+                        let clamped = min(max(progress, 0), 1)
+                        onProgress?(clamped)
+                        Task { [weak self] in
+                            await self?.applyNormalizedProgress(clamped, generation: generation)
+                        }
+                    },
+                    onSnapshot: onSnapshot
+                )
             } else {
                 models = try await AsrModels.downloadAndLoad(
                     version: version.asrModelVersion,

@@ -50,6 +50,7 @@ import {
 import { channelLinkPath } from './channel-link';
 import { plainChannelText } from './channel-text';
 import { type ChannelsView, channelsHref, channelsView } from './channels-view';
+import { ExpeditionsWorkspacePane, useExpeditionsScope } from './ExpeditionsView';
 import { HighlightRow } from './HighlightRow';
 import { NewChannelForm } from './NewChannelForm';
 import { TaskFilter } from './TaskFilter';
@@ -323,9 +324,11 @@ function ChannelPane({
 function WorkspaceSwitcher({
   workspaceId,
   workspaceName,
+  activeExpeditions,
 }: {
   workspaceId: string;
   workspaceName: string;
+  activeExpeditions: number;
 }) {
   const workspaces = useBuddyOverview().data ?? [];
   const [open, setOpen] = useState(false);
@@ -387,6 +390,13 @@ function WorkspaceSwitcher({
               </li>
             ))}
           </ul>
+          {item(
+            '/expeditions',
+            'channel-browser-switcher-activity',
+            activeExpeditions > 0
+              ? `All expeditions (${activeExpeditions} running)`
+              : 'All expeditions'
+          )}
           {item(
             `/buddies/workspaces/${encodeURIComponent(workspaceId)}`,
             'channel-browser-switcher-activity',
@@ -468,6 +478,12 @@ export function ChannelBrowser({
   const dmBuddyId = rowBuddy(useAtomValue(rowFamily(dm ?? '')))?.buddyId;
   const current = view.kind === 'workers' ? view.buddyId : dmBuddyId;
   const buddies = useBuddyCreation(openDm, workspaceId, directory.activeMembers);
+  const { counts: expeditionCounts, globalCounts: globalExpeditionCounts } = useExpeditionsScope({
+    kind: 'workspace',
+    workspaceId,
+    workspaceName: directory.workspaceName,
+    rootPath: directory.rootPath,
+  });
   const base = {
     workspaceId,
     directory,
@@ -482,7 +498,11 @@ export function ChannelBrowser({
       <nav className="channel-browser-rail ui-stack">
         <header className="channel-browser-rail-header ui-stack">
           <div className="channel-browser-rail-header-row ui-row">
-            <WorkspaceSwitcher workspaceId={workspaceId} workspaceName={directory.workspaceName} />
+            <WorkspaceSwitcher
+              workspaceId={workspaceId}
+              workspaceName={directory.workspaceName}
+              activeExpeditions={globalExpeditionCounts.active}
+            />
             <AppSettingsDropdown />
           </div>
         </header>
@@ -507,6 +527,33 @@ export function ChannelBrowser({
                 title="Threads you started or replied in"
               >
                 {railLabel('≡', 'Threads')}
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                aria-current={view.kind === 'expeditions' ? 'page' : undefined}
+                onClick={() => setParams({ view: 'expeditions' })}
+                title="Expeditions in this workspace"
+              >
+                {railLabel('◎', 'Expeditions')}
+                {expeditionCounts.needsAttention > 0 ? (
+                  <span
+                    className="channel-browser-badge"
+                    role="img"
+                    aria-label={`${expeditionCounts.needsAttention} expeditions waiting on you`}
+                  >
+                    {expeditionCounts.needsAttention}
+                  </span>
+                ) : expeditionCounts.active > 0 ? (
+                  <span
+                    className="expeditions-rail-count"
+                    role="img"
+                    aria-label={`${expeditionCounts.active} active expeditions`}
+                  >
+                    {expeditionCounts.active}
+                  </span>
+                ) : null}
               </button>
             </li>
           </ul>
@@ -665,6 +712,15 @@ export function ChannelBrowser({
         );
       case 'threads':
         return <ThreadsPane key={workspaceId} {...base} />;
+      case 'expeditions':
+        return (
+          <ExpeditionsWorkspacePane
+            key={workspaceId}
+            workspaceId={workspaceId}
+            workspaceName={directory.workspaceName}
+            rootPath={directory.rootPath}
+          />
+        );
       case 'task':
         return (
           <TaskPage

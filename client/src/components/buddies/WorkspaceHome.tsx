@@ -9,6 +9,7 @@ import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ConfigDropdown } from '../ConfigDropdown';
 import { BuddySigil, WorkspaceEmblem } from './BuddySigil';
+import { RunningExpeditionsStrip } from './ExpeditionsView';
 import { CHANNEL_BACKSTOP_MS, anyUnread, ownerUnreadTotal, useOwnerUnread } from './owner-unread';
 import {
   type WorkspaceActivity,
@@ -31,6 +32,7 @@ const WorkspaceTeamForm = lazy(async () => ({
 // Restyled on the workspace Home's vocabulary (ChannelLanding.css: aurora hero, display
 // type, cards), and onboarding lands here (owner, #buddies-dev 2026-10-05).
 const DESTINATIONS = [
+  { to: '/expeditions', label: 'Expeditions' },
   { to: '/chats', label: 'Chats' },
   { to: '/buddies', label: 'Buddies' },
 ] as const;
@@ -105,6 +107,7 @@ export function WorkspaceHome() {
         {overview.data === null && overview.kind !== 'failed' && (
           <p className="ui-muted">Loading…</p>
         )}
+        <RunningExpeditionsStrip />
         {recent.length > 0 && (
           <section className="landing-section ui-stack" aria-label="Recent">
             <div className="landing-section-head ui-row">

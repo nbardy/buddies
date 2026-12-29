@@ -1,0 +1,411 @@
+import BuddiesCore
+import BuddiesWire
+import SwiftUI
+
+/// Scope selector for the flat-density Expeditions list.
+public enum ExpeditionScope: String, CaseIterable, Hashable, Sendable, Identifiable {
+    case running
+    case thisProject
+    case all
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .running: "Running"
+        case .thisProject: "This Project"
+        case .all: "All"
+        }
+    }
+}
+
+/// Shared color, label, and rail styling helpers for flat-density Expedition rows and headers.
+enum ExpeditionStyle {
+    static func label(for state: ExpeditionState) -> String {
+        switch state {
+        case .proposed: "Needs approval"
+        case .declined: "Declined"
+        case .running: "Running"
+        case .waiting: "Needs input"
+        case .paused: "Paused"
+        case .held: "Held"
+        case .done: "Done"
+        case .stopped: "Stopped"
+        case .unknown: "Unknown"
+        }
+    }
+
+    static func railColor(for state: ExpeditionState, theme: ResolvedTheme) -> Color {
+        switch state {
+        case .running:
+            return theme.success
+        case .waiting, .proposed:
+            return theme.queue
+        case .paused, .held, .unknown:
+            return theme.warning
+        case .done, .declined:
+            return theme.textMuted
+        case .stopped:
+            return theme.danger
+        }
+    }
+
+    static func textColor(for state: ExpeditionState, theme: ResolvedTheme) -> Color {
+        switch state {
+        case .running:
+            return theme.success
+        case .waiting, .proposed:
+            return theme.queueBright
+        case .paused, .held, .unknown:
+            return theme.warningBright
+        case .done, .declined:
+            return theme.textMuted
+        case .stopped:
+            return theme.danger
+        }
+    }
+
+    static func stepRailColor(for stepState: String, theme: ResolvedTheme) -> Color {
+        switch stepState {
+        case "running":
+            return theme.success
+        case "passed":
+            return theme.success.opacity(0.65)
+        case "failed", "errored":
+            return theme.danger
+        case "queued":
+            return theme.borderEmphasis
+        default:
+            return theme.textMuted
+        }
+    }
+
+    static func stepTextColor(for stepState: String, theme: ResolvedTheme) -> Color {
+        switch stepState {
+        case "running":
+            return theme.success
+        case "passed":
+            return theme.textSecondary
+        case "failed", "errored":
+            return theme.danger
+        case "queued":
+            return theme.textMuted
+        default:
+            return theme.textSecondary
+        }
+    }
+
+    static func progressSummary(for steps: [ExpeditionStep]) -> String? {
+        guard !steps.isEmpty else { return nil }
+        let progress = ExpeditionsStore.stepProgress(for: steps)
+        var text = "\(progress.completed)/\(progress.total) steps"
+        if progress.failed > 0 {
+            text += " · \(progress.failed) failed"
+        }
+        return text
+    }
+}
+
+/// Flat-density Expeditions list matching the Threads inbox aesthetic:
+/// full-bleed rows, `0.5pt` hairline dividers, and a `3pt` flush-left status rail.
+public struct ExpeditionsListView: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
+
+    private let connection: AppConnectionStore
+    @State private var scope: ExpeditionScope
+
+    public init(connection: AppConnectionStore, initialScope: ExpeditionScope = .running) {
+        self.connection = connection
+        _scope = State(initialValue: initialScope)
+    }
+
+    private var store: ExpeditionsStore {
+        connection.expeditionsStore
+    }
+
+    private var activeWorkspaceId: String {
+        connection.selectedWorkspace?.id ?? ""
+    }
+
+    private var visibleRows: [ExpeditionRow] {
+        switch scope {
+        case .running:
+            return store.runningExpeditions
+        case .thisProject:
+            guard !activeWorkspaceId.isEmpty else { return [] }
+            return store.expeditions(for: activeWorkspaceId, workspaces: connection.workspaces)
+        case .all:
+            return store.allExpeditions
+        }
+    }
+
+    private var showProjectBadge: Bool {
+        scope != .thisProject
+    }
+
+    public var body: some View {
+        let rows = visibleRows
+
+        VStack(spacing: 0) {
+            scopeBar
+            hairlineDivider
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if let error = store.lastError {
+                        Button {
+                            Task { await refresh() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(theme.warning)
+                                Text("Couldn't refresh expeditions: \(error). Tap to retry.")
+                                    .font(.footnote)
+                                    .foregroundStyle(theme.warning)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .overlay(alignment: .bottom) { hairlineDivider }
+                    }
+
+                    if rows.isEmpty && (store.isLoading || connection.isConnecting) {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                    } else if rows.isEmpty && store.lastError == nil {
+                        emptyState
+                            .padding(.vertical, 36)
+                    } else {
+                        ForEach(rows) { row in
+                            ExpeditionListRow(
+                                row: row,
+                                projectLabel: showProjectBadge
+                                    ? ExpeditionsStore.projectLabel(for: row, workspaces: connection.workspaces)
+                                    : nil
+                            )
+                        }
+                    }
+                }
+            }
+            .refreshable {
+                await refresh()
+            }
+        }
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
+        .buddiesPane(.center)
+        .navigationTitle("Expeditions")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            await refresh()
+        }
+        .onChange(of: connection.connectionState) { _, state in
+            if state == .connected && scenePhase == .active {
+                Task { await refresh() }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await refresh() }
+            }
+        }
+    }
+
+    private var scopeBar: some View {
+        HStack(spacing: 0) {
+            ForEach(ExpeditionScope.allCases) { item in
+                let isSelected = scope == item
+                let count = countForScope(item)
+                Button {
+                    scope = item
+                } label: {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 5) {
+                            Text(item.title)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? theme.textBright : theme.textSecondary)
+                                .lineLimit(1)
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? theme.primaryBright : theme.textMuted)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+
+                        Rectangle()
+                            .fill(isSelected ? theme.primary : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var emptyState: some View {
+        let (title, message): (String, String) = switch scope {
+        case .running:
+            ("No running expeditions", "Active runs and runs waiting on your input will appear here.")
+        case .thisProject:
+            ("No expeditions in this project", "Proposed or completed expeditions for this workspace will appear here.")
+        case .all:
+            ("No expeditions yet", "When a Buddy proposes a plan or you start one, it will appear here.")
+        }
+        return EmptyStateView(
+            icon: "flag.2.crossed",
+            title: title,
+            message: message
+        )
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(theme.borderSubtle)
+            .frame(height: 0.5)
+    }
+
+    private func countForScope(_ item: ExpeditionScope) -> Int {
+        switch item {
+        case .running:
+            return store.runningExpeditions.count
+        case .thisProject:
+            guard !activeWorkspaceId.isEmpty else { return 0 }
+            return store.expeditions(for: activeWorkspaceId, workspaces: connection.workspaces).count
+        case .all:
+            return store.allExpeditions.count
+        }
+    }
+
+    private func refresh() async {
+        await store.refreshAll(workspaces: connection.workspaces)
+    }
+}
+
+private struct ExpeditionListRow: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    let row: ExpeditionRow
+    let projectLabel: String?
+
+    private var largeText: Bool {
+        typeSize.isAccessibilitySize
+    }
+
+    var body: some View {
+        let state = row.displayState
+        let needsAttention = ExpeditionsStore.needsAttention(row)
+        let isSettled = ExpeditionsStore.isSettled(row)
+        let railColor = ExpeditionStyle.railColor(for: state, theme: theme)
+        let statusColor = ExpeditionStyle.textColor(for: state, theme: theme)
+        let progress = ExpeditionStyle.progressSummary(for: row.steps)
+        let activityDate = row.updatedDate ?? (row.at > 0 ? row.atDate : nil)
+        let costLabel = "\(ExpeditionsStore.formatUSD(row.spend))/\(ExpeditionsStore.formatUSD(row.budget.usd))"
+
+        NavigationLink(value: AppRoute.expedition(id: row.id)) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(row.goal)
+                        .font(.callout.weight(needsAttention ? .bold : (isSettled ? .regular : .semibold)))
+                        .foregroundStyle(isSettled ? theme.textSecondary : theme.textBright)
+                        .lineLimit(largeText ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    if needsAttention {
+                        Circle()
+                            .fill(theme.queue)
+                            .frame(width: 7, height: 7)
+                            .accessibilityLabel("Needs your attention")
+                    }
+                }
+
+                let metaLayout = largeText
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                    : AnyLayout(HStackLayout(spacing: 8))
+
+                metaLayout {
+                    HStack(spacing: 5) {
+                        Text(ExpeditionStyle.label(for: state))
+                            .fontWeight(needsAttention || state == .running ? .semibold : .medium)
+                            .foregroundStyle(statusColor)
+
+                        if let projectLabel {
+                            Text("·")
+                                .foregroundStyle(theme.textMuted)
+                            Text(projectLabel)
+                                .foregroundStyle(theme.primaryBright)
+                                .lineLimit(largeText ? nil : 1)
+                        }
+                    }
+
+                    if !largeText {
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 8) {
+                        if let progress {
+                            Text(progress)
+                        }
+                        if row.budget.usd > 0 {
+                            Text(costLabel)
+                        }
+                        if let activityDate {
+                            RelativeTimestampText(date: activityDate, style: .compact)
+                        }
+                    }
+                    .monospacedDigit()
+                    .foregroundStyle(theme.textSecondary)
+                }
+                .font(.footnote)
+
+                if let question = row.questions.first, state == .waiting {
+                    Text(question.question)
+                        .font(.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(largeText ? nil : 1)
+                } else if let reason = row.reason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(largeText ? nil : 1)
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.leading, 14)
+            .padding(.trailing, 12)
+            .padding(.vertical, 10)
+            .background(needsAttention ? theme.queue.opacity(0.045) : Color.clear)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(railColor)
+                    .frame(width: 3)
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(theme.borderSubtle)
+                    .frame(height: 0.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens expedition details")
+    }
+}

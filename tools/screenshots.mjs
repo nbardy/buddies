@@ -765,6 +765,8 @@ export function buildScreens(found, focus) {
       ),
     },
     { name: 'landing', missing: null, views: onBoth(`${channels}?view=home`) },
+    { name: 'expeditions-workspace', missing: null, views: onBoth(`${channels}?view=expeditions`) },
+    { name: 'expeditions-all', missing: null, views: onBoth('/expeditions') },
     {
       name: 'expedition',
       missing: found.expeditionLive ? null : 'no unfinished expedition',

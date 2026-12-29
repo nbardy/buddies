@@ -34,6 +34,7 @@ import {
 } from '../../components/buddies/channel-data';
 import { channelLinkPath } from '../../components/buddies/channel-link';
 import { channelsHref, channelsView } from '../../components/buddies/channels-view';
+import { useExpeditionsScope } from '../../components/buddies/ExpeditionsView';
 import { HighlightRow } from '../../components/buddies/HighlightRow';
 import { NewChannelForm } from '../../components/buddies/NewChannelForm';
 import { TaskFilter } from '../../components/buddies/TaskFilter';
@@ -50,6 +51,7 @@ import { mobileConversationRouteState } from '../../utils/conversation-route-sta
 import { MobileEmptyPanel, MobilePage, MobileSection } from '../components/MobileUI';
 import { ChannelComposerMobile, MobileChannelComposeFrame } from './ChannelComposerMobile';
 import { Row, type RowContext, ScreenHeader, useChannelsDm } from './ChannelRowsMobile';
+import { ExpeditionsScreen } from './ExpeditionsMobile';
 import { ThreadsScreen } from './ThreadsMobile';
 
 // Channels on a phone, following Slack's mobile app: one screen at a time (Home with the tab
@@ -92,6 +94,10 @@ export function ChannelsMobile() {
       );
     case 'threads':
       return <ThreadsScreen key={workspaceId} workspaceId={workspaceId} directory={directory} />;
+    case 'expeditions':
+      return (
+        <ExpeditionsScreen key={workspaceId} workspaceId={workspaceId} directory={directory} />
+      );
     case 'channel':
       return <ChannelScreen key={view.channelId} channelId={view.channelId} s={s} />;
     case 'thread':
@@ -164,6 +170,12 @@ function ChannelsHome({ s }: { s: Screen }) {
   const [switching, setSwitching] = useState(false);
   const [creating, setCreating] = useState(false);
   const { workspaceId, directory } = s;
+  const { counts: expeditionCounts } = useExpeditionsScope({
+    kind: 'workspace',
+    workspaceId,
+    workspaceName: directory.workspaceName,
+    rootPath: directory.rootPath,
+  });
   const inbox = s.inbox.data;
   const href = (view: Parameters<typeof channelsHref>[1]) => channelsHref(workspaceId, view);
   // The workspace name IS the switcher, as on desktop's rail (owner, 2026-10-12).
@@ -229,6 +241,28 @@ function ChannelsHome({ s }: { s: Screen }) {
             to={href({ kind: 'threads' })}
           >
             {label('≡', 'Threads')}
+          </Link>
+        </li>
+        <li>
+          <Link className="mobile-channels-row ui-row" to={href({ kind: 'expeditions' })}>
+            {label('◎', 'Expeditions')}
+            {expeditionCounts.needsAttention > 0 ? (
+              <span
+                className="channel-browser-badge"
+                role="img"
+                aria-label={`${expeditionCounts.needsAttention} expeditions waiting on you`}
+              >
+                {expeditionCounts.needsAttention}
+              </span>
+            ) : expeditionCounts.active > 0 ? (
+              <span
+                className="expeditions-rail-count"
+                role="img"
+                aria-label={`${expeditionCounts.active} active expeditions`}
+              >
+                {expeditionCounts.active}
+              </span>
+            ) : null}
           </Link>
         </li>
       </ul>

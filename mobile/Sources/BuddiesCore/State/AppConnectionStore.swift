@@ -50,6 +50,7 @@ public final class AppConnectionStore {
     public let channelsStore: ChannelsStore
     public let conversationsStore: ConversationsStore
     public let searchStore: SearchStore
+    public let expeditionsStore: ExpeditionsStore
 
     @ObservationIgnored private let credentials: any CredentialStoring
     @ObservationIgnored private var stateTask: Task<Void, Never>?
@@ -62,12 +63,14 @@ public final class AppConnectionStore {
         credentials: any CredentialStoring = KeychainStore(),
         channelsStore: ChannelsStore = ChannelsStore(),
         conversationsStore: ConversationsStore = ConversationsStore(),
-        searchStore: SearchStore = SearchStore()
+        searchStore: SearchStore = SearchStore(),
+        expeditionsStore: ExpeditionsStore = ExpeditionsStore()
     ) {
         self.credentials = credentials
         self.channelsStore = channelsStore
         self.conversationsStore = conversationsStore
         self.searchStore = searchStore
+        self.expeditionsStore = expeditionsStore
     }
 
     // MARK: - Lifecycle & Profile Management
@@ -128,6 +131,7 @@ public final class AppConnectionStore {
         channelsStore.attach(httpClient: http)
         conversationsStore.attach(httpClient: http, wsClient: ws)
         searchStore.attach(httpClient: http)
+        expeditionsStore.attach(httpClient: http)
 
         // Subscribe before calling connect() so the initial state transitions and .hello are never missed.
         let stateStream = await ws.states
@@ -252,6 +256,7 @@ public final class AppConnectionStore {
         channelsStore.attach(httpClient: nil)
         conversationsStore.attach(httpClient: nil, wsClient: nil)
         searchStore.attach(httpClient: nil)
+        expeditionsStore.attach(httpClient: nil)
         resetServerData()
 
         if let previousWS {
@@ -497,6 +502,7 @@ public final class AppConnectionStore {
         channelsStore.clearAll()
         conversationsStore.clearAll()
         searchStore.clear()
+        expeditionsStore.clearAll()
     }
 
     // MARK: - Profile Persistence Helpers

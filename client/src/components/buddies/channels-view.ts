@@ -17,6 +17,7 @@ export type ChannelsView =
   | { kind: 'home' }
   | { kind: 'landing' }
   | { kind: 'threads' }
+  | { kind: 'expeditions'; expeditionId?: string }
   | { kind: 'channel'; channelId: string }
   | { kind: 'thread'; channelId: string; rootId: string; linkedPostId: string | null }
   | { kind: 'task'; channelId: string; taskId: string }
@@ -34,6 +35,10 @@ export function channelsView(search: string): ChannelsView {
   if (dm) return { kind: 'dm', conversationId: dm };
   if (params.get('view') === 'home') return { kind: 'landing' };
   if (params.get('view') === 'threads') return { kind: 'threads' };
+  if (params.get('view') === 'expeditions') {
+    const expeditionId = params.get('expedition') ?? undefined;
+    return expeditionId ? { kind: 'expeditions', expeditionId } : { kind: 'expeditions' };
+  }
   if (channelId && rootId)
     return { kind: 'thread', channelId, rootId, linkedPostId: params.get('post') };
   if (taskId) return { kind: 'task', channelId: channelId ?? '', taskId };
@@ -50,6 +55,10 @@ export function channelsHref(workspaceId: string, screen: ChannelsView): string 
       return `${base}?view=home`;
     case 'threads':
       return `${base}?view=threads`;
+    case 'expeditions':
+      return screen.expeditionId
+        ? `${base}?view=expeditions&expedition=${encodeURIComponent(screen.expeditionId)}`
+        : `${base}?view=expeditions`;
     case 'channel':
       return `${base}?channel=${encodeURIComponent(screen.channelId)}`;
     case 'thread': {
