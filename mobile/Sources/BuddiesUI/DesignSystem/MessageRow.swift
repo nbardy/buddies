@@ -196,7 +196,7 @@ struct MessageSpeakButton: View {
                         .font(.caption2.weight(.semibold))
                 }
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(BuddiesTheme.captionFont)
             .foregroundStyle(isSpeaking ? theme.primary : theme.textMuted.opacity(0.85))
             .padding(.vertical, 2)
             .padding(.horizontal, isSpeaking ? 7 : 0)

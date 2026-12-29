@@ -470,7 +470,7 @@ public struct PostRowView: View {
                     openDestination(.conversation(id: conversationId))
                 } label: {
                     Image(systemName: "eye")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(BuddiesTheme.captionFont)
                         .foregroundStyle(theme.textMuted.opacity(0.85))
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
@@ -485,7 +485,7 @@ public struct PostRowView: View {
                     onReply()
                 } label: {
                     Text("Reply")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(BuddiesTheme.captionFont)
                         .foregroundStyle(theme.textMuted.opacity(0.85))
                         .padding(.vertical, 2)
                 }
@@ -510,25 +510,23 @@ public struct PostRowView: View {
         } label: {
             HStack(spacing: 7) {
                 Text(stat.replies == 1 ? "1 reply" : "\(stat.replies) replies")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(theme.user)
                     .monospacedDigit()
 
                 Text("·")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.caption.bold())
                     .foregroundStyle(theme.textMuted.opacity(0.75))
 
                 RelativeTimestampText(isoString: stat.lastReplyAt)
                     .foregroundStyle(theme.textMuted)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(theme.textMuted)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .buddiesElevation(.level1, cornerRadius: 8, showBorder: true, borderColor: theme.borderSubtle)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)
