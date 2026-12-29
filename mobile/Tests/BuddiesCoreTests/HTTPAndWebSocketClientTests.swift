@@ -1,4 +1,4 @@
-import BuddiesCore
+@testable import BuddiesCore
 import BuddiesWire
 import Foundation
 import os
@@ -204,7 +204,7 @@ struct HTTPAndWebSocketClientTests {
 
     // MARK: - Multipart Uploads
 
-    @Test("uploadChannelMedia uses 'files' field and uploadAttachment puts 'conversationId' before 'files'")
+    @Test("Image-only messages use the conversation upload route, with the ID before the files")
     func multipartUploads() async throws {
         let host = "http-upload-\(UUID().uuidString.lowercased()).buddies.local"
         let baseURL = try #require(URL(string: "https://\(host)"))
@@ -243,21 +243,11 @@ struct HTTPAndWebSocketClientTests {
         let client = BuddiesHTTPClient(baseURL: baseURL, authToken: "tok", session: session)
         let bytes = Data([0x89, 0x50, 0x4E, 0x47])
 
-        let chResult = try await client.uploadChannelMedia(
-            channelId: "ch_9",
-            filename: "shot.png",
-            mimeType: "image/png",
-            data: bytes
-        )
-        #expect(chResult.files.count == 1)
-
-        let attResult = try await client.uploadAttachment(
-            conversationId: "conv_42",
-            filename: "note.txt",
-            mimeType: "text/plain",
-            data: Data("hello".utf8)
-        )
-        #expect(attResult.files.count == 1)
+        let image = MediaAttachmentUpload(filename: "shot.png", mimeType: "image/png", data: bytes)
+        let post = try await client.attach([image], to: "See this", in: .channel("ch_9"))
+        let dm = try await client.attach([image], to: "", in: .conversation("conv_42"))
+        #expect(dm == "![shot.png](/tmp/uploads/shot.png)")
+        #expect(post == "See this\n\n" + dm)
 
         let calls = captured.withLock { $0 }
         #expect(calls.count == 2)
@@ -268,9 +258,23 @@ struct HTTPAndWebSocketClientTests {
 
         #expect(calls[1].path == "/api/upload")
         let convIdx = try #require(calls[1].bodyString.range(of: "name=\"conversationId\"")?.lowerBound)
-        let fileIdx = try #require(calls[1].bodyString.range(of: "name=\"files\"; filename=\"note.txt\"")?.lowerBound)
+        let fileIdx = try #require(calls[1].bodyString.range(of: "name=\"files\"; filename=\"shot.png\"")?.lowerBound)
         #expect(convIdx < fileIdx)
         #expect(calls[1].bodyString.contains("conv_42"))
+    }
+
+    @Test("A correlated config patch finishes the command, a conflict patch does not")
+    func configAcknowledgement() throws {
+        let state = ConversationConfigState(
+            config: .defaultConfig(provider: "codex"), revision: 2,
+            resolution: .resolved(catalogRevision: "v", value: .init(provider: "codex", modelId: "model"))
+        )
+        let patch = ServerFrame.patch(id: "dm", patch: .config(state: state, commandId: "apply"))
+        let decoded = try BuddiesWebSocketClient.decodeFrameData(JSONEncoder().encode(patch))
+        #expect(decoded.commandResult?.0 == "apply")
+        #expect(decoded.commandResult?.1 == .accepted)
+        let conflict = ServerFrame.patch(id: "dm", patch: .config(state: state, commandId: nil))
+        #expect(conflict.commandResult == nil)
     }
 
     // MARK: - mediaURL & authenticatedURL

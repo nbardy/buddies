@@ -53,6 +53,7 @@ public final class ConversationsStore {
     public private(set) var messagesByConversation: [String: [ConversationMessage]] = [:]
     /// Live streaming delta text per conversation; never mutates `messagesByConversation` mid-stream.
     public private(set) var streamingText: [String: String] = [:]
+    public private(set) var uploading: Set<String> = []
     public private(set) var inFlightCommands: Set<String> = []
     public var lastError: String?
 
@@ -172,38 +173,32 @@ public final class ConversationsStore {
 
     // MARK: - Outbound WebSocket Commands
 
-    public func sendMessage(conversationId: String, content: String) async throws {
-        guard let wsClient else {
-            let error = ConversationCommandError.notConnected
-            lastError = error.localizedDescription
-            throw error
+    // Pattern: one-write-path (docs/patterns.md#one-write-path)
+    // Both Send and Interrupt dropped image-only drafts. Guard: multipartUploads.
+    public func sendMessage(
+        conversationId: String,
+        content: String,
+        attachments: [MediaAttachmentUpload] = [],
+        interrupt: Bool = false
+    ) async throws {
+        guard let wsClient else { throw ConversationCommandError.notConnected }
+        let body: String
+        if attachments.isEmpty {
+            body = content
+        } else {
+            guard let httpClient else { throw ConversationCommandError.notConnected }
+            uploading.insert(conversationId)
+            defer { uploading.remove(conversationId) }
+            body = try await httpClient.attach(attachments, to: content, in: .conversation(conversationId))
+            guard self.wsClient === wsClient else { throw ConversationCommandError.notConnected }
         }
         let commandId = UUID().uuidString
         inFlightCommands.insert(conversationId)
         defer { inFlightCommands.remove(conversationId) }
-
-        let result = try await wsClient.sendCommand(
-            .queueMessage(commandId: commandId, conversationId: conversationId, content: content),
-            commandId: commandId
-        )
-        try handleAckResult(result)
-    }
-
-    public func interruptAndSend(conversationId: String, content: String) async throws {
-        guard let wsClient else {
-            let error = ConversationCommandError.notConnected
-            lastError = error.localizedDescription
-            throw error
-        }
-        let commandId = UUID().uuidString
-        inFlightCommands.insert(conversationId)
-        defer { inFlightCommands.remove(conversationId) }
-
-        let result = try await wsClient.sendCommand(
-            .interruptAndSend(commandId: commandId, conversationId: conversationId, content: content),
-            commandId: commandId
-        )
-        try handleAckResult(result)
+        let message: ClientMessage = interrupt
+            ? .interruptAndSend(commandId: commandId, conversationId: conversationId, content: body)
+            : .queueMessage(commandId: commandId, conversationId: conversationId, content: body)
+        try handleAckResult(await wsClient.sendCommand(message, commandId: commandId))
     }
 
     public func stopConversation(id: String) async throws {
@@ -261,29 +256,29 @@ public final class ConversationsStore {
         try await wsClient.send(.clearQueue(conversationId: conversationId))
     }
 
-    public func updateConfig(conversationId: String, patch: ConversationConfigPatch) async throws {
-        guard let wsClient else {
-            let error = ConversationCommandError.notConnected
-            lastError = error.localizedDescription
-            throw error
+    /// Returns the conversation to show. Only a confirmed owner DM can advance the Buddy's chain.
+    public func applyConfig(_ config: ConversationConfig, to conversationId: String) async throws -> String {
+        guard let detail = details[conversationId] else {
+            throw ConversationCommandError.missingConversationState(conversationId: conversationId)
         }
-
-        let expectedRevision: Int
-        if let loaded = details[conversationId] {
-            expectedRevision = loaded.config.revision
-        } else if let httpClient {
-            let detail = try await httpClient.fetchConversationDetail(id: conversationId)
-            details[conversationId] = detail
-            if let row = detail.row {
-                upsertRows([row])
+        let current = detail.config.config
+        guard config != current else { return conversationId }
+        // Pattern: fix-guards (docs/patterns.md#fix-guards)
+        // Updating a started DM in place hit provider_locked. A thread seat is also a Buddy row,
+        // so check the actual chain before creating a chat. Guard: directModelChange.
+        if config.provider != current.provider || config.model != current.model,
+           case let .buddy(buddyId, _, .foreground) = (rowById[conversationId] ?? detail.row)?.kind {
+            guard let httpClient else { throw ConversationCommandError.notConnected }
+            let chain = try await httpClient.fetchDirectChain(buddyId: buddyId)
+            guard self.httpClient === httpClient else { throw ConversationCommandError.notConnected }
+            if chain.generations.contains(conversationId) {
+                let next = try await httpClient.newBuddyDirectChat(buddyId: buddyId, config: config)
+                guard self.httpClient === httpClient else { throw ConversationCommandError.notConnected }
+                return next.conversationId
             }
-            expectedRevision = detail.config.revision
-        } else {
-            let error = ConversationCommandError.missingConversationState(conversationId: conversationId)
-            lastError = error.localizedDescription
-            throw error
         }
 
+        guard let wsClient else { throw ConversationCommandError.notConnected }
         let commandId = UUID().uuidString
         inFlightCommands.insert(conversationId)
         defer { inFlightCommands.remove(conversationId) }
@@ -292,12 +287,13 @@ public final class ConversationsStore {
             .setConversationConfig(
                 commandId: commandId,
                 conversationId: conversationId,
-                expectedRevision: expectedRevision,
-                patch: patch
+                expectedRevision: detail.config.revision,
+                patch: .replace(config: config)
             ),
             commandId: commandId
         )
         try handleAckResult(result)
+        return conversationId
     }
 
     @discardableResult
@@ -357,6 +353,7 @@ public final class ConversationsStore {
         streamingText = [:]
         epochs = [:]
         messageTotals = [:]
+        uploading = []
         inFlightCommands = []
         lastError = nil
     }

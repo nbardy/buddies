@@ -26,6 +26,76 @@ struct StoresStateTests {
 
     // MARK: - ConversationsStore
 
+    @Test("A DM model change opens a new chat with the pick and never resends the owner's message")
+    @MainActor
+    func directModelChange() async throws {
+        let host = "dm-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let requests = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let json: String
+            switch request.url!.path {
+            case "/api/conversations/dm":
+                json = """
+                {
+                  "id":"dm","sessionId":"started",
+                  "row":{"id":"dm","kind":{"t":"buddy","visibility":"foreground","buddyId":"b","workspaceId":"w"},
+                         "provider":"codex","cwd":"/repo","label":"DM","createdAt":1,"activityAt":2,"messageCount":1,"run":"idle","done":false},
+                  "config":{"config":{"provider":"codex","model":{"mode":"default"},"reasoning":{"mode":"default"}},
+                            "revision":1,"resolution":{"status":"resolved","catalogRevision":"v",
+                            "value":{"provider":"codex","modelId":"original"}}},
+                  "queue":[],"subAgents":[],"latestTurn":{}
+                }
+                """
+            case "/api/conversations/dm/messages":
+                json = #"{"epoch":1,"total":0,"afterSeq":-1,"messages":[]}"#
+            case "/api/buddies/b/direct/chain":
+                json = #"{"buddyId":"b","generations":["dm"]}"#
+            case "/api/buddies/b/direct/new-chat":
+                let body = CoreMockURLProtocol.readBodyData(from: request)
+                requests.withLock { $0.append(body) }
+                json = #"{"conversationId":"next"}"#
+            default: throw URLError(.badURL)
+            }
+            return (response, Data(json.utf8))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+        let store = ConversationsStore()
+        store.attach(httpClient: BuddiesHTTPClient(baseURL: baseURL, session: session), wsClient: nil)
+        await store.openConversation(id: "dm")
+        let current = try #require(store.details["dm"]?.config.config)
+        let unchanged = try await store.applyConfig(current, to: "dm")
+        #expect(unchanged == "dm")
+        var effort = current
+        effort.reasoning = .disabled
+        // An effort change stays on the socket. This fixture deliberately has none.
+        await #expect(throws: ConversationCommandError.notConnected) {
+            _ = try await store.applyConfig(effort, to: "dm")
+        }
+        let picks = [
+            ConversationConfig(provider: "codex", model: .explicit(modelId: "another")),
+            ConversationConfig(provider: "claude", model: .explicit(modelId: "opus"), reasoning: .explicit(effort: "high")),
+        ]
+        for pick in picks {
+            let next = try await store.applyConfig(pick, to: "dm")
+            #expect(next == "next")
+        }
+        let bodies = requests.withLock { $0 }
+        #expect(bodies.count == picks.count)
+        for (data, pick) in zip(bodies, picks) {
+            let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let config = try #require(body["config"])
+            #expect(try JSONDecoder().decode(ConversationConfig.self, from: JSONSerialization.data(withJSONObject: config)) == pick)
+            #expect(body["message"] == nil)
+            #expect(body["key"] as? String != nil)
+        }
+        #expect(store.details["dm"]?.sessionId == "started")
+    }
+
     @Test("ConversationsStore hello orders newest-first by activityAt and id")
     @MainActor
     func conversationsHelloOrdering() async {
