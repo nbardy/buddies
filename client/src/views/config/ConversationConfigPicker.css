@@ -24,22 +24,14 @@
   margin-bottom: 4px;
 }
 
-.config-picker__group--provider {
-  flex-wrap: nowrap;
-  gap: var(--sp-3);
-}
-
+/* Let provider labels set their wrap width too. Seven equal columns squeezed
+   75px labels into 52px in the new-conversation screenshot. */
 .config-picker__option {
   flex: 1 1 auto;
   min-width: 100px;
   position: relative;
   justify-content: center;
   white-space: nowrap;
-}
-
-.config-picker__group--provider .config-picker__option {
-  flex: 1 1 0;
-  min-width: 0;
 }
 
 /* Visually hidden, still focusable: arrow keys move through each radiogroup. */

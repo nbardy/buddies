@@ -613,7 +613,17 @@ export function buildScreens(found, focus) {
       name: 'new-conversation',
       missing: null,
       views: {
-        desktop: { path: '/chats', prepare: clickThen('.sidebar-new-btn', '.new-conv-modal') },
+        desktop: {
+          path: '/chats',
+          prepare: clickThen('.sidebar-new-btn', '.new-conv-modal'),
+          verify: prep(`
+  const labels = [...document.querySelectorAll('.new-conv-modal .config-picker__group--provider label')];
+  if (!labels.length) throw new Error('Provider choices missing');
+  for (const label of labels) {
+    if (label.scrollWidth > label.clientWidth + 1) throw new Error('Provider label overflows: ' + label.innerText);
+  }
+  return labels.length;`),
+        },
         mobile: { path: '/chats', prepare: clickThen('.mobile-ui-header-action', '.ui-sheet') },
       },
     },
