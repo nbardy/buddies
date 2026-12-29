@@ -189,11 +189,20 @@ struct FollowedThreadRow: View {
         }
     }
 
-    private var needsReply: Bool {
-        guard case .direct(let members) = thread.channel.kind, members.contains(.owner) else { return false }
-        return [thread.root, thread.latestReply].compactMap { $0 }.contains {
-            $0.request == .awaiting && !$0.author.isOwner
-        }
+    private func preview(_ reply: Post, channel: String) -> some View {
+        let sender = ChannelFeedHelpers.authorName(for: reply.author, connection: connection)
+        let project = connection.workspace(for: thread.channel.workspaceId)?.name ?? ""
+        let name = sender.hasPrefix(project + " ") ? String(sender.dropFirst(project.count + 1)) : sender
+        let body = ChannelFeedHelpers.plainSnippet(from: reply.body)
+        // Inline attribution lets the second line return to the full left margin.
+        var prefix = AttributedString(channel == sender ? "" : "\(name) · ")
+        prefix.font = .footnote.weight(.semibold)
+        return Text(prefix + AttributedString(body))
+            .font(.footnote)
+            .foregroundStyle(theme.textSecondary)
+            .lineLimit(largeText ? nil : (thread.isUnread || thread.needsOwnerReply ? 2 : 1))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel("\(sender). \(body)")
     }
 
     var body: some View {
@@ -201,17 +210,21 @@ struct FollowedThreadRow: View {
         let subject = ChannelFeedHelpers.plainSnippet(from: thread.root.body, topic: true)
         let status = Self.status(thread)
         let replying = connection.channelsStore.replyingRoots.contains(thread.root.id)
+        let silence = connection.channelsStore.silentMinutes[thread.root.id]
+        let needsReply = thread.needsOwnerReply
         let emphasized = thread.isUnread || needsReply
         let activity = thread.latestReply?.createdDate ?? thread.root.createdDate
         let quiet = !emphasized && !replying && (activity?.timeIntervalSinceNow ?? 0) <= -86_400
-        let reply = thread.latestReply.map { post in
-            (author: ChannelFeedHelpers.authorName(for: post.author, connection: connection),
-             text: ChannelFeedHelpers.plainSnippet(from: post.body))
-        }
         NavigationLink(value: AppRoute.thread(
             channelId: thread.channel.id, rootPostId: thread.root.id, workspaceId: thread.channel.workspaceId
         )) {
             VStack(alignment: .leading, spacing: 3) {
+                Text(subject)
+                    .font(.callout.weight(emphasized ? .bold : .medium))
+                    .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
+                    .lineLimit(largeText ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 let layout = largeText
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
                     : AnyLayout(HStackLayout(spacing: 8))
@@ -230,10 +243,12 @@ struct FollowedThreadRow: View {
                     HStack(spacing: 10) {
                         if needsReply {
                             Text("Needs reply").bold().foregroundStyle(theme.queueBright)
+                        } else if let silence {
+                            Text("Silent \(silence)m").bold().foregroundStyle(theme.warningBright)
                         } else if replying {
                             Text("Replying…").bold().foregroundStyle(theme.success)
                         }
-                        if thread.isUnread || (!needsReply && !replying) {
+                        if thread.isUnread || (!needsReply && !replying && silence == nil) {
                             Text(status)
                                 .fontWeight(thread.isUnread ? .bold : .regular)
                                 .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
@@ -251,29 +266,7 @@ struct FollowedThreadRow: View {
                 .font(.footnote)
                 .foregroundStyle(theme.textSecondary)
 
-                Text(subject)
-                    .font(.callout.weight(emphasized ? .bold : .medium))
-                    .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
-                    .lineLimit(largeText ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let reply {
-                    let replyLayout = largeText
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-                        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
-                    replyLayout {
-                        Text(reply.author + " ·")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: largeText ? nil : 138, alignment: .leading)
-                            .fixedSize(horizontal: !largeText, vertical: true)
-                        Text(reply.text)
-                            .lineLimit(largeText ? nil : (emphasized ? 2 : 1))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(largeText ? nil : 1)
-                }
+                if let reply = thread.latestReply { preview(reply, channel: channel) }
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)

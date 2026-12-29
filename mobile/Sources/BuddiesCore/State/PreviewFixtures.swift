@@ -437,7 +437,7 @@ public enum PreviewFixtures {
         let direct = Channel(id: "dm_owner", workspaceId: workspaceId, kind: .direct(members: [.owner, .buddy(id: buddyReleaseId)]),
                              createdBy: .owner, createdAt: iso(minutesAgo: 800))
         var request = row(direct, "Which specimen should we publish?", "The two proofs are in the folder.",
-                          66, 2, .buddy(id: buddyReleaseId))
+                          690, 2, .buddy(id: buddyReleaseId))
         request.root.author = .buddy(id: buddyReleaseId)
         request.root.request = .awaiting
         return [

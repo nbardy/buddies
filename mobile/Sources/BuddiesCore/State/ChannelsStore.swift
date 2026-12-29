@@ -70,6 +70,7 @@ public final class ChannelsStore {
     @ObservationIgnored private var followedRequests: [ThreadScope: UUID] = [:]
     public private(set) var needsProjectFanout = false
     public private(set) var replyingRoots: Set<String> = []
+    public private(set) var silentMinutes: [String: Int] = [:]
     @ObservationIgnored private var inboxRefresh: Task<Void, Never>?
     @ObservationIgnored private var respondingRequest: UUID?
     @ObservationIgnored private var supportsResponding = true
@@ -330,6 +331,7 @@ public final class ChannelsStore {
     // Both scopes read the same pages. UUIDv7 ord, not the root's date, orders recent activity.
     public func followedThreads(in scopes: [ThreadScope]) -> [FollowedThread] {
         scopes.flatMap { followedPages[$0]?.threads ?? [] }.sorted { lhs, rhs in
+            if lhs.needsOwnerReply != rhs.needsOwnerReply { return lhs.needsOwnerReply }
             if lhs.isUnread != rhs.isUnread { return lhs.isUnread }
             let a = lhs.latestReply?.ord ?? lhs.root.ord
             let b = rhs.latestReply?.ord ?? rhs.root.ord
@@ -379,10 +381,17 @@ public final class ChannelsStore {
         do {
             let entries = try await httpClient.fetchResponding()
             guard request == respondingRequest, !Task.isCancelled else { return }
-            replyingRoots = Set(entries.filter { $0.state == .replying }.map(\.threadRootId))
+            // A stalled provider is still classified as replying by the transport. Preserve the
+            // server's silence notice so a stale turn never earns a green live indicator.
+            let running = entries.filter { $0.state == .replying }
+            replyingRoots = Set(running.filter { $0.silence == nil }.map(\.threadRootId))
+            silentMinutes = Dictionary(running.compactMap { entry in
+                entry.silence.map { (entry.threadRootId, $0.minutes) }
+            }, uniquingKeysWith: max)
         } catch {
             guard request == respondingRequest, !Task.isCancelled else { return }
             replyingRoots = []
+            silentMinutes = [:]
             if case BuddiesHTTPError.notFound = error { supportsResponding = false }
             else { lastError = error.localizedDescription }
         }
@@ -690,6 +699,7 @@ public final class ChannelsStore {
         inboxRefresh = nil
         respondingRequest = nil
         replyingRoots.removeAll()
+        silentMinutes.removeAll()
         needsProjectFanout = false
         followedPages.removeAll()
         followedErrors.removeAll()

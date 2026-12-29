@@ -487,6 +487,17 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    /// Awaiting on an outgoing request means the Buddy owes the answer, not the owner.
+    public var needsOwnerReply: Bool {
+        guard case .direct(let members) = channel.kind, members.contains(.owner) else { return false }
+        if root.request == .awaiting && !root.author.isOwner { return true }
+        switch tail {
+        case .unread(_, let posts), .caughtUp(_, let posts):
+            return posts.contains { $0.request == .awaiting && !$0.author.isOwner }
+        case .unknown: return false
+        }
+    }
+
     public var isUnread: Bool {
         if case .unread = tail { return true }
         return false
@@ -597,6 +608,11 @@ public enum LiveReach: Codable, Sendable, Equatable, Hashable {
 
 /// Response element from `GET /api/buddies/channels/:channelId/responding`.
 public struct ChannelResponse: Codable, Sendable, Equatable, Hashable {
+    public struct Silence: Codable, Sendable, Equatable, Hashable {
+        public var minutes: Int
+    }
+
+    public var silence: Silence?
     public var channelId: String
     public var threadRootId: String
     public var buddyId: String

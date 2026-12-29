@@ -319,7 +319,7 @@ struct StoresStateTests {
             paths.withLock { $0.append(url.path) }
             let response = HTTPURLResponse(url: url, statusCode: code.withLock { $0 }, httpVersion: nil, headerFields: nil)!
             if url.path == "/api/buddies/responding" {
-                return (response, Data(#"[{"channelId":"ch_1","threadRootId":"root","buddyId":"b","startedAt":"2026-12-29T00:00:00Z","state":"replying"}]"#.utf8))
+                return (response, Data(#"[{"channelId":"ch_1","threadRootId":"root","buddyId":"b","startedAt":"2026-12-29T00:00:00Z","state":"replying"},{"channelId":"ch_1","threadRootId":"stalled","buddyId":"b2","startedAt":"2026-12-29T00:00:00Z","state":"replying","silence":{"minutes":35,"conversationId":"c"}}]"#.utf8))
             }
             if url.path == "/api/buddies/read" { return (response, Data(#"{"ok":true}"#.utf8)) }
             let channel = Channel(id: "ch_1", workspaceId: "ws", kind: .public(name: "general", purpose: ""),
@@ -342,6 +342,7 @@ struct StoresStateTests {
         #expect(paths.withLock { $0 } == ["/api/buddies/threads", "/api/buddies/responding"])
         #expect(store.followedPages[.all]?.threads.first?.unread == 31)
         #expect(store.replyingRoots == ["root"])
+        #expect(store.silentMinutes["stalled"] == 35)
         await store.loadFollowedThreads(.project("ws"))
         #expect(await store.markThreadRead(rootId: "root", postId: "last"))
         #expect(store.followedPages[.all]?.threads.first?.unread == 0)

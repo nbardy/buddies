@@ -28,6 +28,11 @@ struct MarkdownBlockParserTests {
         row.unread = 0
         row.tail = .caughtUp(hidden: 29, posts: [post, post])
         #expect(FollowedThreadRow.status(row) == "31 replies")
+        row.channel.kind = .direct(members: [.owner, .buddy(id: "b")])
+        row.root.request = .awaiting
+        #expect(!row.needsOwnerReply)
+        row.root.author = .buddy(id: "b")
+        #expect(row.needsOwnerReply)
     }
 
     @Test("Returns empty array for empty input")
