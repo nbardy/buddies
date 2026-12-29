@@ -488,7 +488,7 @@ impl Fold {
                 if s(v, "event") == Some("usage") {
                     self.agy_usage(&v["usage"]);
                 }
-                agy(v, &mut out)
+                agy(v, &self.text, &mut out)
             }
         }
         out
@@ -708,7 +708,7 @@ fn opencode(v: &Value, out: &mut Vec<CliEvent>) {
     }
 }
 
-fn agy(v: &Value, out: &mut Vec<CliEvent>) {
+fn agy(v: &Value, text: &str, out: &mut Vec<CliEvent>) {
     match s(v, "event") {
         Some("acp_update") => {
             let update = &v["update"];
@@ -740,7 +740,25 @@ fn agy(v: &Value, out: &mut Vec<CliEvent>) {
             let result = &v["result"];
             let message = s(result, "error").unwrap_or("Antigravity turn failed");
             out.push(match (s(result, "status"), result["sessionGone"] == json!(true)) {
-                (Some("SUCCESS"), _) => CliEvent::Complete,
+                // agy 1.6.5 ended a nine-helper run with end_turn and a quota warning. Reporting
+                // success hid the cause behind "without a channel post". Guard: agy_quota_ends_the_turn.
+                (Some("SUCCESS"), _) => {
+                    const QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
+                    let reset = text
+                        .trim_end()
+                        .lines()
+                        .next_back()
+                        .and_then(|line| line.strip_prefix(QUOTA))
+                        .and_then(|time| time.strip_suffix('.'))
+                        .filter(|time| {
+                            time.starts_with(|c: char| c.is_ascii_digit())
+                                && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's'))
+                        });
+                    match reset {
+                        Some(time) => failed(format!("Gemini individual quota reached. Resets in {time}.")),
+                        None => CliEvent::Complete,
+                    }
+                }
                 (_, true) => CliEvent::Failed { message: message.to_string(), kind: FailKind::SessionGone },
                 _ => failed(message),
             });
@@ -1894,6 +1912,21 @@ mod tests {
         assert_eq!((termination, termination.attempt()), (Termination::ProviderIdle, ("failed", "provider_idle_timeout")));
         assert_eq!(termination.as_str(), "provider_idle_timeout");
         assert!(error.is_some_and(|e| e.contains("240 min")));
+    }
+
+    #[test]
+    fn agy_quota_ends_the_turn() {
+        let quota = r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h31m27s.\n"}}}"#;
+        let done = r#"{"event":"result","result":{"status":"SUCCESS"}}"#;
+        let mut fold = Fold::new(Harness::Agy);
+        fold.line(quota);
+        fold.line(done);
+        let (reason, message) = conclude(Ended::Exited, &fold, "agy", "0", "", Duration::ZERO);
+        assert_eq!(reason, Termination::Error);
+        assert_eq!(message.as_deref(), Some("Gemini individual quota reached. Resets in 1h31m27s."));
+        let more =
+            r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"That was an earlier warning."}}}"#;
+        assert_eq!(ended_as(Harness::Agy, &[quota, more, done], ""), Termination::Success);
     }
 
     #[test]
