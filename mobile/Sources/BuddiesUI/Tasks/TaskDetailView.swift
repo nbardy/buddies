@@ -27,6 +27,7 @@ public struct TaskDetailView: View {
 
     @State private var replyTo: ReplyTarget?
     @State private var draftText = ""
+    @State private var attachments: [MediaAttachmentUpload] = []
     @State private var mentionPicks: [String: ConversationConfig] = [:]
     @State private var isSending = false
     @State private var composerError: String?
@@ -739,8 +740,10 @@ public struct TaskDetailView: View {
                 mode: .thread,
                 buddies: workspaceBuddies,
                 voice: activeVoice,
+                attachments: $attachments,
                 isSending: isSending,
                 onSend: { sendComment(taskChannelId: detail.channel.id) },
+                onAttachmentError: { composerError = $0 },
                 mentionPicks: $mentionPicks,
                 catalog: connection.providerCatalog
             )
@@ -772,7 +775,8 @@ public struct TaskDetailView: View {
 
     private func sendComment(taskChannelId: String) {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending else { return }
+        let staged = attachments
+        guard !trimmed.isEmpty || !staged.isEmpty, !isSending else { return }
 
         let targetChannelId = replyTo?.channelId ?? taskChannelId
         let targetRootId = replyTo?.rootId
@@ -788,9 +792,12 @@ public struct TaskDetailView: View {
                     channelId: targetChannelId,
                     body: trimmed,
                     replyToId: targetRootId,
+                    attachments: staged,
                     mentionConfigs: configs
                 )
                 draftText = ""
+                let sent = Set(staged.map(\.id))
+                attachments.removeAll { sent.contains($0.id) }
                 mentionPicks = [:]
                 store.recordCreatedPost(post, forTaskId: taskId)
                 await store.loadTaskPosts(taskId: taskId, refresh: true)

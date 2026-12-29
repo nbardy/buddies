@@ -178,7 +178,7 @@ struct ModelConfigSheet: View {
                         }
                         .listRowBackground(theme.elevSurface1)
                     } else {
-                        TextField("Provider ID", text: providerSelection)
+                        TextField("Provider ID", text: $selectedProviderId)
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
