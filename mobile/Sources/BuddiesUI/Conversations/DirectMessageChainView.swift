@@ -26,7 +26,7 @@ public struct DirectMessageChainView: View {
     @State private var composerText: String = ""
     @State private var attachments: [MediaAttachmentUpload] = []
     @State private var optimisticSendingText: String?
-    @State private var lightboxItem: ChannelFeedLightboxItem?
+    @State private var lightboxItem: ImageLightboxItem?
 
     public init(buddyId: String, connection: AppConnectionStore, voice: VoiceCoordinator) {
         self.buddyId = buddyId
@@ -139,19 +139,18 @@ public struct DirectMessageChainView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xl) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         if isLoadingChain && visibleGenerations.isEmpty {
-                            VStack(spacing: BuddiesTheme.Spacing.md) {
-                                SkeletonRowView(showsAvatar: false, lineCount: 2)
-                                SkeletonRowView(showsAvatar: true, lineCount: 3)
-                            }
-                            .padding(.top, BuddiesTheme.Spacing.md)
+                            FeedSkeletonView(count: 3, showsAvatar: true)
                         } else if let chainError, visibleGenerations.isEmpty {
                             InlineErrorCard(message: chainError, retryTitle: "Retry") {
                                 Task { await loadChain() }
                             }
+                            .padding(.horizontal, BuddiesTheme.Spacing.lg)
                             .padding(.top, BuddiesTheme.Spacing.md)
                         } else {
+                            let buddyNames = ChannelFeedHelpers.allBuddyNames(connection: connection)
+
                             if hiddenEarlierCount > 0 {
                                 Button {
                                     Haptics.impact(.light)
@@ -180,6 +179,8 @@ public struct DirectMessageChainView: View {
                                     }
                                 }
                                 .buttonStyle(.plain)
+                                .padding(.horizontal, BuddiesTheme.Spacing.lg)
+                                .padding(.vertical, BuddiesTheme.Spacing.sm)
                             }
 
                             ForEach(Array(visibleGenerations.enumerated()), id: \.element) { idx, genId in
@@ -194,18 +195,26 @@ public struct DirectMessageChainView: View {
                                     messages: store.messagesByConversation[genId] ?? [],
                                     conversationId: genId,
                                     author: .init(id: buddyId, name: buddyName),
+                                    authorBuddy: buddy,
+                                    tappableBuddyId: buddyId,
+                                    buddyNames: buddyNames,
                                     voice: voice,
                                     resolveMediaURL: { connection.mediaURL(for: $0) },
-                                    onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
+                                    onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
                             }
 
-                            if !activeStreamingText.isEmpty {
-                                LiveStreamingBubble(text: activeStreamingText)
-                                    .id("dm-stream")
-                            } else if isRunning {
-                                ThinkingIndicatorRow(runState: activeRow?.run ?? .running)
-                                    .id("dm-thinking")
+                            if !activeStreamingText.isEmpty || isRunning {
+                                LiveResponseRow(
+                                    streamingText: activeStreamingText,
+                                    runState: activeRow?.run ?? .running,
+                                    author: .init(id: buddyId, name: buddyName),
+                                    authorBuddy: buddy,
+                                    buddyNames: buddyNames,
+                                    resolveMediaURL: { connection.mediaURL(for: $0) },
+                                    onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
+                                )
+                                .id(activeStreamingText.isEmpty ? "dm-thinking" : "dm-stream")
                             } else if activeMessages.isEmpty && visibleGenerations.count == 1 {
                                 EmptyStateView(
                                     icon: "bubble.left.and.bubble.right",
@@ -220,10 +229,9 @@ public struct DirectMessageChainView: View {
                             .frame(height: 1)
                             .id("dm-bottom")
                     }
-                    .frame(maxWidth: 820)
+                    .frame(maxWidth: 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                    .padding(.vertical, BuddiesTheme.Spacing.md)
+                    .padding(.vertical, BuddiesTheme.Spacing.sm)
                 }
                 .background(theme.paneCenter)
                 .onChange(of: activeMessages.count) { _, newCount in
@@ -395,7 +403,7 @@ public struct DirectMessageChainView: View {
             }
         }
         .sheet(item: $lightboxItem) { item in
-            ChannelFeedImageLightboxSheet(item: item)
+            ImageLightboxSheet(item: item)
         }
         .sheet(isPresented: $isPresentingModelSheet) {
             let fallbackProvider = providers.first(where: { $0.supportsRequiredMcp })?.id
@@ -515,16 +523,17 @@ public struct DirectMessageChainView: View {
         let label = dividerLabel(current: currentConfig, previous: previousConfig)
 
         HStack(spacing: 8) {
-            Rectangle().fill(theme.borderSubtle).frame(height: 1)
+            HairlineDivider(thickness: 1)
             Text(label)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(theme.textMuted)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Rectangle().fill(theme.borderSubtle).frame(height: 1)
+            HairlineDivider(thickness: 1)
         }
-        .padding(.vertical, BuddiesTheme.Spacing.xs)
+        .padding(.horizontal, BuddiesTheme.Spacing.lg)
+        .padding(.vertical, BuddiesTheme.Spacing.sm)
     }
 
     private func dividerLabel(current: ConversationConfig?, previous: ConversationConfig?) -> String {

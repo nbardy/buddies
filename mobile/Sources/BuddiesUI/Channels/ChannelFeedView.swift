@@ -834,6 +834,7 @@ enum ChannelFeedHelpers {
             isContinuation: isContinuation,
             threadStat: threadStat,
             isInThread: isInThread,
+            showsRequestBadge: post.request != .none,
             host: PostRowHost(workspaceId: workspaceId, connection: connection),
             resolveMediaURL: { connection.mediaURL(for: $0) },
             isSpeaking: isSpeaking,
