@@ -97,8 +97,11 @@ public struct VoiceDictationSurface: View {
             .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
             .background {
                 VoiceWaveformBackdrop(
-                    level: voice.audioLevel,
-                    state: voice.dictationState
+                    features: voice.audioFeatures,
+                    style: voice.waveformStyle,
+                    state: voice.dictationState,
+                    commitPulseCount: voice.commitPulseCount,
+                    confidence: voice.transcriptConfidence
                 )
                 .allowsHitTesting(false)
             }
@@ -419,15 +422,17 @@ private enum VoiceWaveformShaderSupport {
     }()
 }
 
-/// Full-bleed acoustic aurora-silk waveform backdrop driven by normalized RMS audio level (`0...1`).
-/// Renders via the runtime-compiled `voiceWaveformFragment` Metal GPU shader at 60fps with zero
-/// SwiftUI body invalidation per frame, and falls back cleanly to a matching Canvas when headless.
-private struct VoiceWaveformBackdrop: View {
+/// Full-bleed audio-reactive Metal waveform backdrop driven by noise-gated spectral telemetry
+/// (`VoiceAudioFeatures`) and neural commit pulses, with a Canvas fallback when headless.
+struct VoiceWaveformBackdrop: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let level: Float
+    let features: VoiceAudioFeatures
+    let style: VoiceWaveformStyle
     let state: DictationState
+    let commitPulseCount: UInt64
+    let confidence: Float
 
     private var groundColor: Color {
         if theme.isLight {
@@ -439,8 +444,11 @@ private struct VoiceWaveformBackdrop: View {
     var body: some View {
         let params = VoiceWaveformShaderParameters.make(
             theme: theme,
-            level: level,
+            features: features,
+            style: style,
             state: state,
+            commitPulseCount: commitPulseCount,
+            confidence: confidence,
             reduceMotion: reduceMotion
         )
 
@@ -449,7 +457,7 @@ private struct VoiceWaveformBackdrop: View {
                 VoiceWaveformMetalView(params: params)
             } else {
                 fallbackCanvas(
-                    energy: Double(params.targetEnergy),
+                    energy: Double(params.features.rms),
                     active: Double(params.activeFactor)
                 )
             }

@@ -261,6 +261,93 @@ public enum DictationState: Sendable, Equatable {
     case error(String)
 }
 
+/// Visual shader preset for the unified dictation composer waveform.
+public enum VoiceWaveformStyle: String, CaseIterable, Sendable, Codable, Identifiable {
+    case chromaticSilk = "chromatic-silk"
+    case resonantPrism = "resonant-prism"
+    case liquidVelvet = "liquid-velvet"
+    case harmonicEmbers = "harmonic-embers"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .chromaticSilk: "Chromatic Silk"
+        case .resonantPrism: "Resonant Prism"
+        case .liquidVelvet: "Liquid Velvet"
+        case .harmonicEmbers: "Harmonic Embers"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .chromaticSilk: "Interwoven multi-band prismatic ribbons"
+        case .resonantPrism: "8-band spectral borealis curtain"
+        case .liquidVelvet: "Domain-warped iridescent liquid folds"
+        case .harmonicEmbers: "Twin chromatic strings with bokeh sparks"
+        }
+    }
+
+    /// Integer index passed to `VoiceWaveformUniforms.styleIndex`.
+    public var shaderIndex: Int32 {
+        switch self {
+        case .chromaticSilk: 0
+        case .resonantPrism: 1
+        case .liquidVelvet: 2
+        case .harmonicEmbers: 3
+        }
+    }
+}
+
+/// Noise-gated, multi-band spectral audio telemetry computed from live microphone PCM buffers.
+public struct VoiceAudioFeatures: Sendable, Equatable {
+    public let rms: Float
+    public let low: Float
+    public let mid: Float
+    public let high: Float
+    public let flux: Float
+    /// Eight log-spaced spectral band energies (90 Hz ... 6400 Hz), normalized to `0...1`.
+    public let bands: [Float]
+
+    public static let silent = VoiceAudioFeatures(
+        rms: 0,
+        low: 0,
+        mid: 0,
+        high: 0,
+        flux: 0,
+        bands: [0, 0, 0, 0, 0, 0, 0, 0]
+    )
+
+    public init(
+        rms: Float,
+        low: Float,
+        mid: Float,
+        high: Float,
+        flux: Float,
+        bands: [Float]
+    ) {
+        self.rms = Self.clamp01(rms)
+        self.low = Self.clamp01(low)
+        self.mid = Self.clamp01(mid)
+        self.high = Self.clamp01(high)
+        self.flux = Self.clamp01(flux)
+        if bands.count == 8 {
+            self.bands = bands.map(Self.clamp01)
+        } else {
+            var padded = Array(repeating: Float(0), count: 8)
+            for i in 0..<min(8, bands.count) {
+                padded[i] = Self.clamp01(bands[i])
+            }
+            self.bands = padded
+        }
+    }
+
+    private static func clamp01(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return max(0, min(1, value))
+    }
+}
+
 /// Mono float32 PCM audio chunk delivered by a TTS engine.
 public struct AudioPCMChunk: Sendable, Equatable {
     public let samples: [Float]

@@ -98,7 +98,7 @@ public struct SettingsView: View {
             .tint(theme.primary)
         }
         .sheet(isPresented: $showDictationTest) {
-            DictationTestSheet(voice: voice)
+            DictationTestSheet(voice: voice, waveformStyle: waveformStyleBinding)
                 .environment(\.buddiesTheme, theme)
                 .preferredColorScheme(theme.colorScheme)
                 .tint(theme.primary)
@@ -143,6 +143,9 @@ public struct SettingsView: View {
                 voice.playbackSpeed = preferences.kokoroSpeed
                 if let choice = ParakeetModelChoice(rawValue: preferences.parakeetModelVersion) {
                     voice.parakeetVersion = choice
+                }
+                if let style = VoiceWaveformStyle(rawValue: preferences.voiceWaveformStyle) {
+                    voice.waveformStyle = style
                 }
                 triggerHaptic()
             }
@@ -527,6 +530,12 @@ public struct SettingsView: View {
                 }
             }
 
+            Picker("Waveform Style", selection: waveformStyleBinding) {
+                ForEach(VoiceWaveformStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+
             Toggle("Use On-Device Speech-to-Text", isOn: $bindablePrefs.useOnDeviceSTT)
 
             engineLifecycleButton(
@@ -739,6 +748,16 @@ public struct SettingsView: View {
         )
     }
 
+    private var waveformStyleBinding: Binding<VoiceWaveformStyle> {
+        Binding(
+            get: { VoiceWaveformStyle(rawValue: preferences.voiceWaveformStyle) ?? voice.waveformStyle },
+            set: { newValue in
+                preferences.voiceWaveformStyle = newValue.rawValue
+                voice.waveformStyle = newValue
+            }
+        )
+    }
+
     private func resolvedWebURL(for path: String) -> URL? {
         guard let base = connection.activeProfile?.baseURL else { return nil }
         let normalized = path.hasPrefix("/") ? path : "/\(path)"
@@ -896,6 +915,7 @@ private struct VoicePickerSheet: View {
 
 private struct DictationTestSheet: View {
     let voice: VoiceCoordinator
+    @Binding var waveformStyle: VoiceWaveformStyle
 
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -929,19 +949,46 @@ private struct DictationTestSheet: View {
                 }
                 .padding(.top, 12)
 
-                // Live audio input level meter.
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(theme.borderSubtle)
-                        Capsule()
-                            .fill(voice.dictationState == .listening ? theme.danger : theme.primary)
-                            .frame(width: proxy.size.width * CGFloat(min(max(voice.audioLevel, 0), 1)))
-                            .animation(.easeOut(duration: 0.08), value: voice.audioLevel)
+                // Live Metal waveform preview + instant preset switcher.
+                VStack(spacing: 10) {
+                    VoiceWaveformBackdrop(
+                        features: voice.audioFeatures,
+                        style: waveformStyle,
+                        state: voice.dictationState == .idle ? .listening : voice.dictationState,
+                        commitPulseCount: voice.commitPulseCount,
+                        confidence: voice.transcriptConfidence
+                    )
+                    .frame(height: 88)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(theme.borderDefault, lineWidth: 1)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(VoiceWaveformStyle.allCases) { style in
+                                let selected = waveformStyle == style
+                                Button {
+                                    Haptics.selection()
+                                    waveformStyle = style
+                                } label: {
+                                    Text(style.displayName)
+                                        .font(.caption.weight(selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? theme.textOnAccent : theme.textSecondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            selected ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
-                .frame(height: 10)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 20)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {

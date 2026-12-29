@@ -222,6 +222,9 @@ public struct RootTabView: View {
         .onChange(of: preferences.parakeetModelVersion) { _, _ in
             syncPreferencesToVoice()
         }
+        .onChange(of: preferences.voiceWaveformStyle) { _, _ in
+            syncPreferencesToVoice()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             handleScenePhaseChange(newPhase)
         }
@@ -734,6 +737,9 @@ public struct RootTabView: View {
         voice.playbackSpeed = preferences.kokoroSpeed
         if let choice = ParakeetModelChoice(rawValue: preferences.parakeetModelVersion) {
             voice.parakeetVersion = choice
+        }
+        if let style = VoiceWaveformStyle(rawValue: preferences.voiceWaveformStyle) {
+            voice.waveformStyle = style
         }
     }
 

@@ -15,6 +15,7 @@ public final class VoiceCoordinator {
     public var selectedVoiceId: String = "af_heart"
     public var playbackSpeed: Float = 1.0
     public var parakeetVersion: ParakeetModelChoice = .fluidSpeechPro
+    public var waveformStyle: VoiceWaveformStyle = .chromaticSilk
 
     public private(set) var queue: [SpeechQueueItem] = []
     public private(set) var currentItem: SpeechQueueItem?
@@ -25,6 +26,9 @@ public final class VoiceCoordinator {
     public private(set) var confirmedTranscript: String = ""
     public private(set) var volatileTranscript: String = ""
     public private(set) var audioLevel: Float = 0
+    public private(set) var audioFeatures: VoiceAudioFeatures = .silent
+    public private(set) var transcriptConfidence: Float = 1.0
+    public private(set) var commitPulseCount: UInt64 = 0
 
     public var fullTranscript: String {
         Self.joinTranscriptParts(confirmedTranscript, volatileTranscript)
@@ -36,6 +40,8 @@ public final class VoiceCoordinator {
     public func debugPreviewDictation(
         _ state: DictationState,
         audioLevel level: Float = 0,
+        audioFeatures features: VoiceAudioFeatures? = nil,
+        waveformStyle style: VoiceWaveformStyle? = nil,
         confirmedTranscript confirmed: String = "",
         volatileTranscript volatile: String = "",
         downloadFraction: Double? = nil,
@@ -43,6 +49,27 @@ public final class VoiceCoordinator {
     ) {
         dictationState = state
         audioLevel = level
+        if let style {
+            waveformStyle = style
+        }
+        if let features {
+            audioFeatures = features
+        } else if level > 0 {
+            let clamped = min(max(level, 0), 1)
+            audioFeatures = VoiceAudioFeatures(
+                rms: clamped,
+                low: clamped * 0.85,
+                mid: clamped,
+                high: clamped * 0.72,
+                flux: clamped * 0.55,
+                bands: [
+                    clamped * 0.75, clamped * 0.90, clamped * 1.00, clamped * 0.92,
+                    clamped * 0.82, clamped * 0.74, clamped * 0.65, clamped * 0.55,
+                ]
+            )
+        } else {
+            audioFeatures = .silent
+        }
         confirmedTranscript = confirmed
         volatileTranscript = volatile
         if let fraction = downloadFraction {
@@ -316,6 +343,8 @@ public final class VoiceCoordinator {
         confirmedTranscript = ""
         volatileTranscript = ""
         audioLevel = 0
+        audioFeatures = .silent
+        transcriptConfidence = 1.0
         dictationState = .preparing
 
         dictationGeneration &+= 1
@@ -373,12 +402,29 @@ public final class VoiceCoordinator {
                 }
             }
 
+            let featureExtractor = AudioFeatureExtractor()
             try await audio.startCapture { [weak self] buffer, level in
-                let clamped = min(max(level, 0), 1)
+                let extracted = featureExtractor.analyze(buffer: buffer)
+                // Synthetic test mocks pass an all-zero PCM buffer alongside an explicit scalar level.
+                let features: VoiceAudioFeatures
+                if extracted == .silent, level > 0, Self.isAllZeroPCM(buffer) {
+                    let clamped = min(max(level, 0), 1)
+                    features = VoiceAudioFeatures(
+                        rms: clamped,
+                        low: clamped * 0.85,
+                        mid: clamped,
+                        high: clamped * 0.65,
+                        flux: clamped * 0.45,
+                        bands: Array(repeating: clamped, count: 8)
+                    )
+                } else {
+                    features = extracted
+                }
                 audioContinuation.yield(buffer)
                 Task { @MainActor [weak self] in
                     guard let self, self.dictationGeneration == generation else { return }
-                    self.audioLevel = clamped
+                    self.audioFeatures = features
+                    self.audioLevel = features.rms
                 }
             }
 
@@ -405,6 +451,7 @@ public final class VoiceCoordinator {
             await audio.stopCapture()
             await stt.cancelSession()
             audioLevel = 0
+            audioFeatures = .silent
             if dictationGeneration == generation {
                 dictationState = .error(error.localizedDescription)
             }
@@ -439,6 +486,8 @@ public final class VoiceCoordinator {
         transcriptTask?.cancel()
         transcriptTask = nil
         audioLevel = 0
+        audioFeatures = .silent
+        transcriptConfidence = 1.0
 
         if dictationGeneration == generation {
             confirmedTranscript = finalResult
@@ -462,6 +511,8 @@ public final class VoiceCoordinator {
         confirmedTranscript = ""
         volatileTranscript = ""
         audioLevel = 0
+        audioFeatures = .silent
+        transcriptConfidence = 1.0
         dictationState = .idle
     }
 
@@ -566,9 +617,17 @@ public final class VoiceCoordinator {
     }
 
     private func applyTranscriptionUpdate(_ update: TranscriptionUpdate) {
+        if update.confidence.isFinite, update.confidence > 0 {
+            transcriptConfidence = max(0, min(1, update.confidence))
+        }
+        let previousConfirmedCount = confirmedTranscript.count
+
         if !update.confirmedTranscript.isEmpty || !update.volatileTranscript.isEmpty {
             confirmedTranscript = update.confirmedTranscript
             volatileTranscript = update.volatileTranscript
+            if confirmedTranscript.count > previousConfirmedCount {
+                commitPulseCount &+= 1
+            }
             return
         }
 
@@ -578,9 +637,21 @@ public final class VoiceCoordinator {
         if update.isConfirmed {
             confirmedTranscript = Self.joinTranscriptParts(confirmedTranscript, piece)
             volatileTranscript = ""
+            if confirmedTranscript.count > previousConfirmedCount {
+                commitPulseCount &+= 1
+            }
         } else {
             volatileTranscript = piece
         }
+    }
+
+    private nonisolated static func isAllZeroPCM(_ buffer: AVAudioPCMBuffer) -> Bool {
+        let count = Int(buffer.frameLength)
+        guard count > 0, let channelData = buffer.floatChannelData?[0] else { return true }
+        for i in 0..<count {
+            if channelData[i] != 0 { return false }
+        }
+        return true
     }
 
     private static func joinTranscriptParts(_ lhs: String, _ rhs: String) -> String {

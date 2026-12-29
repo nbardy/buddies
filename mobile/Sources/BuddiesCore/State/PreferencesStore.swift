@@ -29,6 +29,7 @@ public final class PreferencesStore {
     public static let defaultKokoroSpeed: Float = 1.0
     public static let defaultAutoReadReplies = false
     public static let defaultParakeetModelVersion = "fluid-speech-pro"
+    public static let defaultVoiceWaveformStyle = "chromatic-silk"
     public static let defaultUseOnDeviceSTT = true
     public static let defaultColorScheme: AppColorSchemePreference = .system
     public static let defaultHapticsEnabled = true
@@ -44,6 +45,7 @@ public final class PreferencesStore {
         static let kokoroSpeed = "buddies.preferences.kokoroSpeed"
         static let autoReadReplies = "buddies.preferences.autoReadReplies"
         static let parakeetModelVersion = "buddies.preferences.parakeetModelVersion"
+        static let voiceWaveformStyle = "buddies.preferences.voiceWaveformStyle"
         static let useOnDeviceSTT = "buddies.preferences.useOnDeviceSTT"
         static let colorScheme = "buddies.preferences.colorScheme"
         static let hapticsEnabled = "buddies.preferences.hapticsEnabled"
@@ -98,6 +100,12 @@ public final class PreferencesStore {
     public var parakeetModelVersion: String {
         didSet {
             defaults.set(parakeetModelVersion, forKey: Keys.parakeetModelVersion)
+        }
+    }
+
+    public var voiceWaveformStyle: String {
+        didSet {
+            defaults.set(voiceWaveformStyle, forKey: Keys.voiceWaveformStyle)
         }
     }
 
@@ -176,6 +184,7 @@ public final class PreferencesStore {
             ? defaults.bool(forKey: Keys.autoReadReplies)
             : Self.defaultAutoReadReplies
         self.parakeetModelVersion = defaults.string(forKey: Keys.parakeetModelVersion) ?? Self.defaultParakeetModelVersion
+        self.voiceWaveformStyle = defaults.string(forKey: Keys.voiceWaveformStyle) ?? Self.defaultVoiceWaveformStyle
         self.useOnDeviceSTT = defaults.object(forKey: Keys.useOnDeviceSTT) != nil
             ? defaults.bool(forKey: Keys.useOnDeviceSTT)
             : Self.defaultUseOnDeviceSTT
@@ -308,6 +317,7 @@ public final class PreferencesStore {
         kokoroSpeed = Self.defaultKokoroSpeed
         autoReadReplies = Self.defaultAutoReadReplies
         parakeetModelVersion = Self.defaultParakeetModelVersion
+        voiceWaveformStyle = Self.defaultVoiceWaveformStyle
         useOnDeviceSTT = Self.defaultUseOnDeviceSTT
         colorScheme = Self.defaultColorScheme
         hapticsEnabled = Self.defaultHapticsEnabled
