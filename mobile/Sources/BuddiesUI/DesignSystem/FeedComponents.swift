@@ -334,19 +334,49 @@ struct FeedSkeletonView: View {
     }
 }
 
-/// Dismissible error card shown directly above a composer bar.
+/// Keep the failure visible alongside a restored draft. At accessibility sizes a full
+/// server error exceeded the remaining viewport and left the chat gallery blank.
 struct ComposerErrorBanner: View {
     @Environment(\.buddiesTheme) private var theme
-
+    @State private var showingDetails = false
     @Binding var message: String?
     var paneTier: BuddiesPaneTier = .center
 
     var body: some View {
         if let message {
-            InlineErrorCard(message: message, retryTitle: "Dismiss") {
-                self.message = nil
+            HStack(spacing: 4) {
+                Button {
+                    showingDetails = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                        Text(message)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "info.circle")
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityHint("Show full error")
+                .alert("Message error", isPresented: $showingDetails) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(message)
+                }
+
+                Button { self.message = nil } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Dismiss error")
             }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
+            .buttonStyle(.plain)
+            .font(.footnote)
+            .foregroundStyle(theme.dangerBright)
+            .padding(.leading, BuddiesTheme.Spacing.lg)
+            .padding(.trailing, BuddiesTheme.Spacing.xs)
             .padding(.vertical, BuddiesTheme.Spacing.xs)
             .background(theme.paneColor(for: paneTier))
         }

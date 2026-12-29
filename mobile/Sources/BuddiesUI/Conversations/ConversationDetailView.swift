@@ -395,8 +395,7 @@ public struct ConversationDetailView: View {
                 isPresentingOutOfTokensRetry = true
             }
         }
-        ConversationQueue(id: conversationId, store: store, sending: optimisticSendingText)
-        ComposerErrorBanner(message: $actionError, paneTier: .center)
+        ConversationQueue(id: conversationId, store: store, sending: optimisticSendingText, error: $actionError)
     }
 
     // MARK: - Toolbar Controls
