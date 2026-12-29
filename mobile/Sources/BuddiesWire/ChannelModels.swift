@@ -610,6 +610,14 @@ public enum LiveReach: Codable, Sendable, Equatable, Hashable {
 public struct ChannelResponse: Codable, Sendable, Equatable, Hashable {
     public struct Silence: Codable, Sendable, Equatable, Hashable {
         public var minutes: Int
+        public var waitingOn: String?
+        public var conversationId: String?
+
+        public init(minutes: Int, waitingOn: String? = nil, conversationId: String? = nil) {
+            self.minutes = minutes
+            self.waitingOn = waitingOn
+            self.conversationId = conversationId
+        }
     }
 
     public var silence: Silence?
@@ -628,7 +636,8 @@ public struct ChannelResponse: Codable, Sendable, Equatable, Hashable {
         startedAt: String,
         state: ResponseState,
         waiting: RunWaiting? = nil,
-        reach: LiveReach? = nil
+        reach: LiveReach? = nil,
+        silence: Silence? = nil
     ) {
         self.channelId = channelId
         self.threadRootId = threadRootId
@@ -637,6 +646,7 @@ public struct ChannelResponse: Codable, Sendable, Equatable, Hashable {
         self.state = state
         self.waiting = waiting
         self.reach = reach
+        self.silence = silence
     }
 
     public var startedDate: Date? {

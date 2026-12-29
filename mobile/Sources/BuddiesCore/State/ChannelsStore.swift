@@ -79,6 +79,8 @@ public final class ChannelsStore {
 
     private var loadingChannels: Set<String> = []
     private var loadingThreads: Set<String> = []
+    private var channelRefreshErrors: [String: String] = [:]
+    private var threadRefreshErrors: [String: String] = [:]
     private var seatsByRoot: [String: ThreadSeatsState] = [:]
 
     // Debounce bookkeeping (not read by views)
@@ -164,6 +166,14 @@ public final class ChannelsStore {
         loadingThreads.contains(rootPostId)
     }
 
+    public func channelRefreshError(for channelId: String) -> String? {
+        channelRefreshErrors[channelId]
+    }
+
+    public func threadRefreshError(for rootPostId: String) -> String? {
+        threadRefreshErrors[rootPostId]
+    }
+
     public func hasMorePosts(for channelId: String) -> Bool {
         nextCursorByChannel[channelId] != nil
     }
@@ -225,10 +235,12 @@ public final class ChannelsStore {
                 nextCursorByChannel[channelId] = page.next
             }
             mergeThreadStats(page.threads, into: channelId)
+            channelRefreshErrors[channelId] = nil
         } catch is CancellationError {
             return
         } catch {
             guard generation == storeGeneration else { return }
+            channelRefreshErrors[channelId] = error.localizedDescription
             lastError = error.localizedDescription
         }
     }
@@ -259,10 +271,12 @@ public final class ChannelsStore {
             postsByChannel[channelId] = Self.mergeOldestFirst(existing: existing, incoming: page.posts)
             nextCursorByChannel[channelId] = page.next
             mergeThreadStats(page.threads, into: channelId)
+            channelRefreshErrors[channelId] = nil
         } catch is CancellationError {
             return
         } catch {
             guard generation == storeGeneration else { return }
+            channelRefreshErrors[channelId] = error.localizedDescription
             lastError = error.localizedDescription
         }
     }
@@ -299,10 +313,12 @@ public final class ChannelsStore {
                 threadRepliesByPost[rootPostId] = freshOldestFirst
                 threadNextCursorByPost[rootPostId] = page.next
             }
+            threadRefreshErrors[rootPostId] = nil
         } catch is CancellationError {
             return
         } catch {
             guard generation == storeGeneration else { return }
+            threadRefreshErrors[rootPostId] = error.localizedDescription
             lastError = error.localizedDescription
         }
     }
@@ -633,14 +649,20 @@ public final class ChannelsStore {
         }
     }
 
-    public func markChannelRead(channelId: String, postId: String) async {
-        guard let httpClient else { return }
+    @discardableResult
+    public func markChannelRead(channelId: String, postId: String) async -> Bool {
+        guard let httpClient else { return false }
+        let generation = storeGeneration
         do {
-            try await httpClient.markChannelRead(channelId: channelId, postId: postId)
+            let result = try await httpClient.markChannelRead(channelId: channelId, postId: postId)
+            return generation == storeGeneration && result.ok
         } catch is CancellationError {
-            return
+            return false
         } catch {
-            lastError = error.localizedDescription
+            if generation == storeGeneration {
+                lastError = error.localizedDescription
+            }
+            return false
         }
     }
 
@@ -727,6 +749,8 @@ public final class ChannelsStore {
         responsesByChannel.removeAll()
         loadingChannels.removeAll()
         loadingThreads.removeAll()
+        channelRefreshErrors.removeAll()
+        threadRefreshErrors.removeAll()
         lastError = nil
     }
 

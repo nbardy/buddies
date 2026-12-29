@@ -504,4 +504,64 @@ struct WireDecodingTests {
         #expect(rowPatch == .unknown(t: "future_patch"))
         #expect(try roundTrip(rowPatch) == rowPatch)
     }
+
+    @Test("ChannelResponse decodes silence waitingOn/conversationId, waiting/reach, and unknown variants without failing the list")
+    func channelResponseSilenceAndUnknowns() throws {
+        let json = """
+        [
+          {
+            "channelId": "ch_1",
+            "threadRootId": "r_1",
+            "buddyId": "b_1",
+            "startedAt": "2026-12-29T10:00:00Z",
+            "state": "replying",
+            "silence": {
+              "minutes": 20,
+              "waitingOn": "find ~/Downloads",
+              "conversationId": "conv_9"
+            }
+          },
+          {
+            "channelId": "ch_1",
+            "threadRootId": "r_1",
+            "buddyId": "b_1",
+            "startedAt": "2026-12-29T10:01:00Z",
+            "state": "queued",
+            "waiting": { "kind": "conversation_busy" },
+            "reach": { "kind": "buddy_tool_only", "harness": "codex" }
+          },
+          {
+            "channelId": "ch_1",
+            "threadRootId": "r_2",
+            "buddyId": "b_2",
+            "startedAt": "2026-12-29T10:02:00Z",
+            "state": "queued",
+            "waiting": { "kind": "pool_full", "active": 5, "max": 5 }
+          },
+          {
+            "channelId": "ch_1",
+            "threadRootId": "r_3",
+            "buddyId": "b_3",
+            "startedAt": "2026-12-29T10:03:00Z",
+            "state": "future_state",
+            "waiting": { "kind": "future_wait", "extra": true },
+            "reach": { "kind": "future_reach" }
+          }
+        ]
+        """
+        let rows = try decode([ChannelResponse].self, json: json)
+        #expect(rows.count == 4)
+        #expect(rows[0].silence == ChannelResponse.Silence(
+            minutes: 20,
+            waitingOn: "find ~/Downloads",
+            conversationId: "conv_9"
+        ))
+        #expect(rows[1].waiting == .conversationBusy)
+        #expect(rows[1].reach == .buddyToolOnly(harness: "codex"))
+        #expect(rows[2].waiting == .poolFull(active: 5, max: 5))
+        #expect(rows[3].state == .unknown("future_state"))
+        #expect(rows[3].waiting == .unknown("future_wait"))
+        #expect(rows[3].reach == .unknown("future_reach"))
+        #expect(try roundTrip(rows) == rows)
+    }
 }

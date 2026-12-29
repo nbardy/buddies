@@ -10,6 +10,7 @@ import SwiftUI
 /// inline editing, image lightbox, and Kokoro read-aloud.
 public struct ChannelFeedView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     public let channel: Channel
     public let workspaceId: String
@@ -33,6 +34,8 @@ public struct ChannelFeedView: View {
     @State private var hasPerformedInitialScroll = false
     @State private var lastObservedPostId: String?
     @State private var lastMarkedReadPostId: String?
+    @State private var visibleEnd: String?
+    @State private var markingPostId: String?
     @State private var unreadBelowCount = 0
 
     public init(
@@ -61,8 +64,17 @@ public struct ChannelFeedView: View {
         channelsStore.threadStats(for: channel.id)
     }
 
-    private var respondingEntries: [Responding] {
-        channelsStore.responding(for: channel.id)
+    private var channelResponses: [ChannelResponse] {
+        channelsStore.channelResponses(for: channel.id)
+    }
+
+    private var responsesByRoot: [String: [ChannelResponse]] {
+        ChannelRespondingFormatter.groupByRoot(channelResponses)
+    }
+
+    private var unmatchedResponses: [ChannelResponse] {
+        let visibleRootIds = Set(posts.map(\.id))
+        return channelResponses.filter { !visibleRootIds.contains($0.threadRootId) }
     }
 
     private var isLoading: Bool {
@@ -178,6 +190,18 @@ public struct ChannelFeedView: View {
             .refreshable {
                 await refreshChannel()
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task { await refreshChannel() }
+                    markVisibleLatest()
+                }
+            }
+            .onChange(of: connection.connectionState) { _, state in
+                if state == .connected && scenePhase == .active {
+                    Task { await refreshChannel() }
+                }
+            }
+            .onDisappear { visibleEnd = nil }
             .sheet(item: $editingPost) { post in
                 ChannelFeedEditPostSheet(post: post) { updatedBody in
                     try await channelsStore.editPost(
@@ -208,9 +232,17 @@ public struct ChannelFeedView: View {
                     loadOlderButton(proxy: proxy)
                 }
 
+                if !posts.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) {
+                    InlineErrorCard(message: "Posts could not refresh: \(error)", retryTitle: "Retry") {
+                        Task { await refreshChannel() }
+                    }
+                    .padding(.horizontal, BuddiesTheme.Spacing.md)
+                    .padding(.top, BuddiesTheme.Spacing.sm)
+                }
+
                 if posts.isEmpty && isLoading {
                     loadingSkeleton
-                } else if posts.isEmpty, let error = channelsStore.lastError {
+                } else if posts.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) ?? channelsStore.lastError {
                     InlineErrorCard(message: error) {
                         Task { await refreshChannel() }
                     }
@@ -281,11 +313,37 @@ public struct ChannelFeedView: View {
                             }
                         )
                         .id(post.id)
+
+                        // Per-root responding status inline beneath the root (and "Open thread" when
+                        // the root has 0 replies yet), matching web ChannelRows ThreadSummary.
+                        if let rootResponses = responsesByRoot[post.id], !rootResponses.isEmpty {
+                            ChannelFeedThreadRespondingRow(
+                                responses: rootResponses,
+                                showOpenThread: (threadStats[post.id]?.replies ?? 0) == 0,
+                                connection: connection,
+                                onOpenThread: { onOpenThread(post) }
+                            )
+                        }
                     }
                 }
 
+                // Tie read-mark visibility to the newest post so scrolled-up history or background
+                // loads never advance the channel's read cursor (matching ThreadView.markVisibleReply).
+                if let last = posts.last {
+                    Color.clear
+                        .frame(height: 12)
+                        .onScrollVisibilityChange(threshold: 0.1) { visible in
+                            if visible {
+                                visibleEnd = last.id
+                                markVisibleLatest()
+                            } else if visibleEnd == last.id {
+                                visibleEnd = nil
+                            }
+                        }
+                        .id("end-\(last.id)")
+                }
                 Color.clear
-                    .frame(height: 12)
+                    .frame(height: 1)
                     .id(Self.bottomAnchorID)
             }
             .frame(maxWidth: 820, alignment: .leading)
@@ -362,9 +420,9 @@ public struct ChannelFeedView: View {
                 .background(theme.paneCenter)
             }
 
-            if !respondingEntries.isEmpty {
+            if !unmatchedResponses.isEmpty {
                 ChannelFeedRespondingStrip(
-                    entries: respondingEntries,
+                    responses: unmatchedResponses,
                     connection: connection,
                     paneTier: .center
                 )
@@ -391,6 +449,8 @@ public struct ChannelFeedView: View {
         hasPerformedInitialScroll = false
         lastObservedPostId = nil
         lastMarkedReadPostId = nil
+        visibleEnd = nil
+        markingPostId = nil
         unreadBelowCount = 0
         isNearBottom = true
         composerError = nil
@@ -403,19 +463,17 @@ public struct ChannelFeedView: View {
 
         if !posts.isEmpty {
             scrollToBottom(proxy: proxy, animated: false)
-            hasPerformedInitialScroll = true
             lastObservedPostId = posts.last?.id
-            await markLatestPostReadIfNeeded()
-        } else {
-            hasPerformedInitialScroll = true
         }
+        hasPerformedInitialScroll = true
+        markVisibleLatest()
     }
 
     private func refreshChannel() async {
         async let postsTask: Void = channelsStore.loadChannelPosts(channelId: channel.id, refresh: true)
         async let respondingTask: Void = channelsStore.loadResponding(channelId: channel.id)
         _ = await (postsTask, respondingTask)
-        await markLatestPostReadIfNeeded()
+        markVisibleLatest()
     }
 
     private func handleLatestPostChange(oldId: String?, newId: String?, proxy: ScrollViewProxy) {
@@ -425,7 +483,6 @@ public struct ChannelFeedView: View {
             scrollToBottom(proxy: proxy, animated: false)
             hasPerformedInitialScroll = true
             lastObservedPostId = newId
-            Task { await markLatestPostReadIfNeeded() }
             return
         }
 
@@ -436,7 +493,6 @@ public struct ChannelFeedView: View {
         let newestIsOwner = posts.last?.author.isOwner ?? false
         if isNearBottom || newestIsOwner {
             scrollToBottom(proxy: proxy, animated: true)
-            Task { await markLatestPostReadIfNeeded() }
         } else {
             unreadBelowCount += 1
         }
@@ -454,11 +510,22 @@ public struct ChannelFeedView: View {
         }
     }
 
-    private func markLatestPostReadIfNeeded() async {
-        guard let latest = posts.last else { return }
-        guard latest.id != lastMarkedReadPostId else { return }
-        lastMarkedReadPostId = latest.id
-        await channelsStore.markChannelRead(channelId: channel.id, postId: latest.id)
+    private func markVisibleLatest() {
+        guard scenePhase == .active,
+              let targetId = visibleEnd,
+              targetId == posts.last?.id,
+              targetId != lastMarkedReadPostId,
+              markingPostId == nil else { return }
+        markingPostId = targetId
+        Task {
+            let saved = await channelsStore.markChannelRead(channelId: channel.id, postId: targetId)
+            markingPostId = nil
+            if saved {
+                lastMarkedReadPostId = targetId
+                await connection.refreshUnread()
+            }
+            if visibleEnd != targetId { markVisibleLatest() }
+        }
     }
 
     private func sendMessage() {
@@ -483,7 +550,14 @@ public struct ChannelFeedView: View {
                 attachments = []
                 mentionPicks = [:]
                 lastMarkedReadPostId = created.id
-                await channelsStore.markChannelRead(channelId: channel.id, postId: created.id)
+                let saved = await channelsStore.markChannelRead(channelId: channel.id, postId: created.id)
+                if saved {
+                    await connection.refreshUnread()
+                }
+                // Mentioning a Buddy opens the thread its reply (or why not) will land in.
+                if !MentionParser.mentionedIds(in: created.body).isEmpty {
+                    onOpenThread(created)
+                }
             } catch {
                 composerError = error.localizedDescription
             }
@@ -745,96 +819,299 @@ struct TypingDotsView: View {
     }
 }
 
-// MARK: - Live Responding Indicator Strip
+// MARK: - Live Responding Formatting & Indicator Views
+
+/// Formatted responding status and optional silence notice matching
+/// `client/src/components/buddies/channel-data.ts` (`respondingText`).
+public struct ChannelRespondingNote: Sendable, Equatable {
+    public struct SilenceNotice: Sendable, Equatable {
+        public let text: String
+        public let conversationId: String?
+
+        public init(text: String, conversationId: String?) {
+            self.text = text
+            self.conversationId = conversationId
+        }
+    }
+
+    public let text: String
+    public let hasRunning: Bool
+    public let silence: SilenceNotice?
+
+    public init(text: String, hasRunning: Bool, silence: SilenceNotice? = nil) {
+        self.text = text
+        self.hasRunning = hasRunning
+        self.silence = silence
+    }
+}
+
+public enum ChannelRespondingFormatter {
+    public static func reachVerb(_ reach: LiveReach) -> String {
+        switch reach {
+        case .buddyToolOnly(let harness):
+            return "on \(harness): reads new messages at its next Buddy tool call or after this turn…"
+        case .modelPick:
+            return "answering on your picked model after this turn…"
+        case .turnNotLive:
+            return "answering after its current turn ends…"
+        case .unknown:
+            return "answering after its current turn ends…"
+        }
+    }
+
+    public static func waitingVerb(_ waiting: RunWaiting, reach: LiveReach?) -> String {
+        switch waiting {
+        case .conversationBusy:
+            return reach.map(reachVerb) ?? "answering after its current turn ends…"
+        case .poolFull(let active, let max):
+            return "queued at the run limit (\(active)/\(max))…"
+        case .notBefore:
+            return "waiting for its scheduled time…"
+        case .taskPaused:
+            return "waiting for the Task to resume…"
+        case .buddyArchived:
+            return "waiting while archived…"
+        case .unknown:
+            return "queued…"
+        }
+    }
+
+    public static func verb(for response: ChannelResponse) -> String {
+        switch response.state {
+        case .replying:
+            return "replying…"
+        case .queued, .unknown:
+            return response.waiting.map { waitingVerb($0, reach: response.reach) } ?? "queued…"
+        }
+    }
+
+    public static func silenceText(for silence: ChannelResponse.Silence) -> String {
+        if let waitingOn = silence.waitingOn?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !waitingOn.isEmpty {
+            return "no output for \(silence.minutes) min — waiting on `\(waitingOn)`"
+        }
+        return "no output for \(silence.minutes) min"
+    }
+
+    public static func joinNames(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default: return "\(names.dropLast().joined(separator: ", ")) and \(names[names.count - 1])"
+        }
+    }
+
+    /// Groups deliveries by `(verb, buddyId)` — never ORing `running` across a Buddy's rows —
+    /// so 1 running + 1 queued reads `"UI Engineer is replying… · UI Engineer is queued…"`,
+    /// never `"UI Engineer ×2 is responding"`.
+    public static func note(
+        for responses: [ChannelResponse],
+        buddyName: (String) -> String
+    ) -> ChannelRespondingNote? {
+        guard !responses.isEmpty else { return nil }
+
+        var verbOrder: [String] = []
+        var countsByVerb: [String: (order: [String], counts: [String: Int])] = [:]
+        var hasRunning = false
+        var longestSilence: ChannelResponse.Silence?
+
+        for response in responses {
+            if response.state == .replying {
+                hasRunning = true
+            }
+            if let silence = response.silence {
+                if longestSilence == nil || silence.minutes >= (longestSilence?.minutes ?? 0) {
+                    longestSilence = silence
+                }
+            }
+
+            let v = verb(for: response)
+            if countsByVerb[v] == nil {
+                verbOrder.append(v)
+                countsByVerb[v] = (order: [], counts: [:])
+            }
+            var group = countsByVerb[v]!
+            if group.counts[response.buddyId] == nil {
+                group.order.append(response.buddyId)
+            }
+            group.counts[response.buddyId, default: 0] += 1
+            countsByVerb[v] = group
+        }
+
+        let lines = verbOrder.compactMap { v -> String? in
+            guard let group = countsByVerb[v], !group.order.isEmpty else { return nil }
+            let named = group.order.map { buddyId -> String in
+                let name = buddyName(buddyId)
+                let count = group.counts[buddyId] ?? 1
+                return count == 1 ? name : "\(name) (\(count) posts)"
+            }
+            let agreement = group.order.count == 1 ? "is" : "are"
+            return "\(joinNames(named)) \(agreement) \(v)"
+        }
+
+        let silenceNotice = longestSilence.map { silence in
+            ChannelRespondingNote.SilenceNotice(
+                text: silenceText(for: silence),
+                conversationId: silence.conversationId.flatMap { $0.isEmpty ? nil : $0 }
+            )
+        }
+
+        return ChannelRespondingNote(
+            text: lines.joined(separator: " · "),
+            hasRunning: hasRunning,
+            silence: silenceNotice
+        )
+    }
+
+    public static func groupByRoot(_ responses: [ChannelResponse]) -> [String: [ChannelResponse]] {
+        Dictionary(grouping: responses, by: \.threadRootId)
+    }
+}
+
+struct ChannelFeedSilenceLink: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
+
+    let silence: ChannelRespondingNote.SilenceNotice
+
+    var body: some View {
+        if let conversationId = silence.conversationId {
+            Button {
+                Haptics.selection()
+                openDestination(.conversation(id: conversationId))
+            } label: {
+                Text("· \(silence.text)")
+                    .font(BuddiesTheme.captionFont.italic())
+                    .foregroundStyle(theme.warningBright)
+                    .underline()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the stalled conversation")
+        } else {
+            Text("· \(silence.text)")
+                .font(BuddiesTheme.captionFont.italic())
+                .foregroundStyle(theme.warningBright)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+    }
+}
+
+/// Inline per-root responding status beneath a channel post, plus an "Open thread" button when
+/// the root has no replies yet (matching web `ChannelRows.tsx` `ThreadSummary`).
+struct ChannelFeedThreadRespondingRow: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let responses: [ChannelResponse]
+    let showOpenThread: Bool
+    let connection: AppConnectionStore
+    let onOpenThread: () -> Void
+
+    var body: some View {
+        if let note = ChannelRespondingFormatter.note(
+            for: responses,
+            buddyName: { connection.buddy(for: $0)?.name ?? $0 }
+        ) {
+            let indicatorTint = note.hasRunning
+                ? (note.silence != nil ? theme.warningBright : theme.primary)
+                : theme.warning
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if showOpenThread {
+                        Button {
+                            Haptics.selection()
+                            onOpenThread()
+                        } label: {
+                            Text("Open thread")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(theme.user)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 6) {
+                        TypingDotsView(size: .sm, tint: indicatorTint)
+                        Text(note.text)
+                            .font(BuddiesTheme.captionFont.italic())
+                            .foregroundStyle(note.hasRunning ? theme.textSecondary : theme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let silence = note.silence {
+                    ChannelFeedSilenceLink(silence: silence)
+                }
+            }
+            // Align with PostRowView message column (16px horizontal padding + 36px avatar + 12px gap).
+            .padding(.leading, 64)
+            .padding(.trailing, 16)
+            .padding(.bottom, 6)
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
 
 struct ChannelFeedRespondingStrip: View {
     @Environment(\.buddiesTheme) private var theme
 
-    let entries: [Responding]
+    let responses: [ChannelResponse]
     let connection: AppConnectionStore
     var paneTier: BuddiesPaneTier = .center
 
-    private struct AggregatedResponder: Identifiable {
+    private struct AvatarEntry: Identifiable {
         let id: String
         let name: String
-        let count: Int
         let isRunning: Bool
     }
 
-    private var aggregated: [AggregatedResponder] {
+    private var avatars: [AvatarEntry] {
         var order: [String] = []
-        var counts: [String: Int] = [:]
-        var runningFlags: [String: Bool] = [:]
-
-        for entry in entries {
-            if counts[entry.buddyId] == nil {
-                order.append(entry.buddyId)
-                counts[entry.buddyId] = 0
-                runningFlags[entry.buddyId] = false
+        var runningIds: Set<String> = []
+        for response in responses {
+            if !order.contains(response.buddyId) {
+                order.append(response.buddyId)
             }
-            counts[entry.buddyId, default: 0] += 1
-            if entry.running {
-                runningFlags[entry.buddyId] = true
+            if response.state == .replying {
+                runningIds.insert(response.buddyId)
             }
         }
-
         return order.map { buddyId in
-            let name = connection.buddy(for: buddyId)?.name ?? buddyId
-            return AggregatedResponder(
+            AvatarEntry(
                 id: buddyId,
-                name: name,
-                count: counts[buddyId] ?? 1,
-                isRunning: runningFlags[buddyId] ?? false
+                name: connection.buddy(for: buddyId)?.name ?? buddyId,
+                isRunning: runningIds.contains(buddyId)
             )
         }
     }
 
-    private var summaryText: String {
-        let items = aggregated
-        guard !items.isEmpty else { return "" }
-
-        let activeItems = items.filter(\.isRunning)
-        let queuedItems = items.filter { !$0.isRunning }
-
-        func formatList(_ list: [AggregatedResponder]) -> String {
-            list.map { item in
-                item.count > 1 ? "\(item.name) ×\(item.count)" : item.name
-            }
-            .joined(separator: ", ")
-        }
-
-        if !activeItems.isEmpty && !queuedItems.isEmpty {
-            return "\(formatList(activeItems)) responding · \(formatList(queuedItems)) queued"
-        } else if !activeItems.isEmpty {
-            let verb = activeItems.count == 1 ? "is" : "are"
-            return "\(formatList(activeItems)) \(verb) responding"
-        } else {
-            let verb = queuedItems.count == 1 ? "is" : "are"
-            return "\(formatList(queuedItems)) \(verb) queued"
-        }
-    }
-
     var body: some View {
-        let items = aggregated
-        if !items.isEmpty {
-            let hasRunning = items.contains(where: \.isRunning)
-            let indicatorTint = hasRunning ? theme.primary : theme.warning
+        if let note = ChannelRespondingFormatter.note(
+            for: responses,
+            buddyName: { connection.buddy(for: $0)?.name ?? $0 }
+        ) {
+            let indicatorTint = note.hasRunning
+                ? (note.silence != nil ? theme.warningBright : theme.primary)
+                : theme.warning
             let baseColor = theme.paneColor(for: paneTier)
 
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
+            HStack(alignment: .top, spacing: BuddiesTheme.Spacing.sm) {
                 HStack(spacing: -5) {
-                    ForEach(items.prefix(3)) { item in
+                    ForEach(avatars.prefix(3)) { item in
                         AvatarView(
                             id: item.id,
                             name: item.name,
                             size: 18,
                             shape: .squircle,
                             status: nil,
-                            isActive: item.isRunning
+                            isActive: item.isRunning && note.silence == nil
                         )
                         .shadow(
-                            color: item.isRunning ? theme.primary.opacity(0.45) : .clear,
-                            radius: item.isRunning ? 4 : 0,
+                            color: (item.isRunning && note.silence == nil) ? theme.primary.opacity(0.45) : .clear,
+                            radius: (item.isRunning && note.silence == nil) ? 4 : 0,
                             x: 0,
                             y: 0
                         )
@@ -844,15 +1121,22 @@ struct ChannelFeedRespondingStrip: View {
                         }
                     }
                 }
+                .padding(.top, 1)
 
-                Text(summaryText)
-                    .font(BuddiesTheme.captionFont.italic())
-                    .foregroundStyle(hasRunning ? theme.textSecondary : theme.textMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(note.text)
+                            .font(BuddiesTheme.captionFont.italic())
+                            .foregroundStyle(note.hasRunning ? theme.textSecondary : theme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                TypingDotsView(size: .sm, tint: indicatorTint)
-                    .padding(.leading, 1)
+                        TypingDotsView(size: .sm, tint: indicatorTint)
+                    }
+
+                    if let silence = note.silence {
+                        ChannelFeedSilenceLink(silence: silence)
+                    }
+                }
 
                 Spacer(minLength: 0)
             }

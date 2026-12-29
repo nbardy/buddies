@@ -25,7 +25,14 @@ public struct OpenBuddiesDestination: Sendable {
     }
 }
 
+private struct OpenBuddiesDestinationKey: EnvironmentKey {
+    static let defaultValue = OpenBuddiesDestination { _ in }
+}
+
 extension EnvironmentValues {
     /// Unset, a tap does nothing; every screen that shows posts must provide it.
-    @Entry public var openDestination = OpenBuddiesDestination { _ in }
+    public var openDestination: OpenBuddiesDestination {
+        get { self[OpenBuddiesDestinationKey.self] }
+        set { self[OpenBuddiesDestinationKey.self] = newValue }
+    }
 }

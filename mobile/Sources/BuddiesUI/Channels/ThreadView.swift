@@ -62,8 +62,8 @@ public struct ThreadView: View {
         channelsStore.threadReplies(for: rootPostId)
     }
 
-    private var threadRespondingEntries: [Responding] {
-        channelsStore.responding(for: channelId).filter { $0.threadRootId == rootPostId }
+    private var threadRespondingEntries: [ChannelResponse] {
+        channelsStore.channelResponses(for: channelId).filter { $0.threadRootId == rootPostId }
     }
 
     private var isLoading: Bool {
@@ -126,6 +126,14 @@ public struct ThreadView: View {
                         .id(Self.topAnchorID)
 
                     if let rootPost {
+                        if let error = channelsStore.threadRefreshError(for: rootPostId) {
+                            InlineErrorCard(message: "Thread could not refresh: \(error)", retryTitle: "Retry") {
+                                Task { await refreshThread() }
+                            }
+                            .padding(.horizontal, BuddiesTheme.Spacing.md)
+                            .padding(.top, BuddiesTheme.Spacing.sm)
+                        }
+
                         postRow(for: rootPost)
                             .padding(.vertical, 4)
                             .background(theme.elevSurface1.opacity(theme.isLight ? 0.55 : 0.36))
@@ -385,7 +393,7 @@ public struct ThreadView: View {
 
             if !threadRespondingEntries.isEmpty {
                 ChannelFeedRespondingStrip(
-                    entries: threadRespondingEntries,
+                    responses: threadRespondingEntries,
                     connection: connection,
                     paneTier: .raised
                 )
