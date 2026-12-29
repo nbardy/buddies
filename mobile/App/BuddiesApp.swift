@@ -111,8 +111,18 @@ private struct DebugGalleryRootView: View {
                 PairingOnboardingView(connection: connection)
             }
 
-        case .home, .channels, .threads, .projectThreads:
+        case .home, .channels, .threads, .projectThreads, .dictationHome:
             RootTabView(connection: connection, preferences: preferences, voice: voice)
+                .onAppear {
+                    if config.screen == .dictationHome {
+                        voice.debugPreviewDictation(
+                            .listening,
+                            audioLevel: 0.64,
+                            confirmedTranscript: "Unify the voice composer with a full-bleed shader waveform",
+                            volatileTranscript: "and send straight from dictation"
+                        )
+                    }
+                }
 
         case .channel:
             NavigationStack {
@@ -136,10 +146,15 @@ private struct DebugGalleryRootView: View {
                 )
             }
             .onAppear {
-                // Dictation screens: inject the strip's state; the real engines never start.
+                // Dictation screens: inject the composer's dictation state; the real engines never start.
                 switch config.screen {
                 case .dictationListening:
-                    voice.debugPreviewDictation(.listening, audioLevel: 0.55)
+                    voice.debugPreviewDictation(
+                        .listening,
+                        audioLevel: 0.62,
+                        confirmedTranscript: "Let's ship the unified voice composer so one tap sends",
+                        volatileTranscript: "without needing insert first"
+                    )
                 case .dictationDownloading:
                     voice.debugPreviewDictation(.preparing, downloadFraction: 0.14, totalBytes: 622_000_000)
                 default:

@@ -1,0 +1,168 @@
+@preconcurrency import AVFoundation
+import BuddiesUI
+import BuddiesVoice
+import Foundation
+import Metal
+import Testing
+
+@Suite("Unified Voice Dictation Composer")
+struct VoiceDictationComposerTests {
+    @Test("Merges dictated text cleanly into empty, trailing-space, and non-empty drafts")
+    func mergeDictatedTextSpacing() {
+        #expect(DictationDraftComposer.merge(existing: "", dictated: "  hello world \n") == "hello world")
+        #expect(DictationDraftComposer.merge(existing: "Draft:", dictated: "next sentence") == "Draft: next sentence")
+        #expect(DictationDraftComposer.merge(existing: "Draft: ", dictated: "next sentence") == "Draft: next sentence")
+        #expect(DictationDraftComposer.merge(existing: "Draft:\n", dictated: "next line") == "Draft:\nnext line")
+        #expect(DictationDraftComposer.merge(existing: "Existing draft", dictated: "   \n ") == "Existing draft")
+    }
+
+    @Test("One-tap send from dictation dispatches only when merged content is valid and ready")
+    func autoSendDecisionRules() {
+        #expect(
+            DictationDraftComposer.shouldAutoSend(
+                mergedText: "ship this now",
+                hasAttachments: false,
+                hasForeignMentions: false,
+                isSending: false
+            )
+        )
+        #expect(
+            DictationDraftComposer.shouldAutoSend(
+                mergedText: "   ",
+                hasAttachments: true,
+                hasForeignMentions: false,
+                isSending: false
+            )
+        )
+        #expect(
+            !DictationDraftComposer.shouldAutoSend(
+                mergedText: "   ",
+                hasAttachments: false,
+                hasForeignMentions: false,
+                isSending: false
+            )
+        )
+        #expect(
+            !DictationDraftComposer.shouldAutoSend(
+                mergedText: "@Ghost check this",
+                hasAttachments: false,
+                hasForeignMentions: true,
+                isSending: false
+            )
+        )
+        #expect(
+            !DictationDraftComposer.shouldAutoSend(
+                mergedText: "ship this now",
+                hasAttachments: false,
+                hasForeignMentions: false,
+                isSending: true
+            )
+        )
+        #expect(
+            !DictationDraftComposer.shouldAutoSend(
+                mergedText: "ship this now",
+                hasAttachments: false,
+                hasForeignMentions: false,
+                isSending: false,
+                hasTarget: false
+            )
+        )
+    }
+
+    @Test("Embedded Metal waveform shader compiles cleanly on the system GPU with both entry points")
+    func metalWaveformShaderCompiles() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return
+        }
+        let library = try device.makeLibrary(source: VoiceWaveformMetalSource.shaderSource, options: nil)
+        #expect(library.makeFunction(name: VoiceWaveformMetalSource.vertexFunctionName) != nil)
+        #expect(library.makeFunction(name: VoiceWaveformMetalSource.fragmentFunctionName) != nil)
+    }
+
+    @Test("Formats elapsed timer durations cleanly")
+    func durationFormatting() {
+        #expect(DictationDraftComposer.formatDuration(-5) == "0:00")
+        #expect(DictationDraftComposer.formatDuration(0) == "0:00")
+        #expect(DictationDraftComposer.formatDuration(7) == "0:07")
+        #expect(DictationDraftComposer.formatDuration(65) == "1:05")
+    }
+
+    @Test("Stop-and-send flow finalizes dictation, merges into existing draft, and triggers send once")
+    @MainActor
+    func stopAndSendFlowWithVoiceCoordinator() async {
+        let stt = StubDictationSTT(finalText: "ship the unified composer")
+        let audio = StubDictationAudio()
+        let coordinator = VoiceCoordinator(tts: StubDictationTTS(), stt: stt, audio: audio)
+
+        await coordinator.startDictation()
+        #expect(coordinator.dictationState == .listening)
+
+        var draft = "Hey @Lead"
+        var sentPayloads: [String] = []
+
+        let finalized = await coordinator.stopDictation()
+        draft = DictationDraftComposer.merge(existing: draft, dictated: finalized)
+        if DictationDraftComposer.shouldAutoSend(
+            mergedText: draft,
+            hasAttachments: false,
+            hasForeignMentions: false,
+            isSending: false
+        ) {
+            sentPayloads.append(draft)
+        }
+
+        #expect(coordinator.dictationState == .idle)
+        #expect(draft == "Hey @Lead ship the unified composer")
+        #expect(sentPayloads == ["Hey @Lead ship the unified composer"])
+    }
+}
+
+private actor StubDictationTTS: TTSSynthesizing {
+    func status() async -> VoiceEngineStatus { .ready }
+    func prepare(defaultVoice: String) async throws {}
+    func unload() async {}
+    nonisolated func synthesizeStream(text: String, voice: String, speed: Float) -> AsyncThrowingStream<AudioPCMChunk, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+private actor StubDictationSTT: STTTranscribing {
+    let finalText: String
+
+    init(finalText: String) {
+        self.finalText = finalText
+    }
+
+    func status() async -> VoiceEngineStatus { .ready }
+    func prepare(version: ParakeetModelChoice, onProgress: (@Sendable (Double) -> Void)?) async throws {}
+    func unload() async {}
+    func startSession() async throws -> AsyncStream<TranscriptionUpdate> {
+        AsyncStream { continuation in
+            continuation.yield(
+                TranscriptionUpdate(
+                    text: finalText,
+                    isConfirmed: false,
+                    confidence: 1.0,
+                    confirmedTranscript: "",
+                    volatileTranscript: finalText
+                )
+            )
+            continuation.finish()
+        }
+    }
+    nonisolated func feedAudio(_ buffer: AVAudioPCMBuffer) async {}
+    func finishSession() async throws -> String { finalText }
+    func cancelSession() async {}
+}
+
+private actor StubDictationAudio: AudioPlaybackControlling, AudioCaptureControlling {
+    func preparePlayback() async throws {}
+    func scheduleChunk(_ chunk: AudioPCMChunk) async throws {}
+    func waitUntilDrained() async {}
+    func pausePlayback() async {}
+    func resumePlayback() async {}
+    func stopPlayback() async {}
+    func requestMicrophonePermission() async -> Bool { true }
+    func startCapture(onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) async throws {}
+    func stopCapture() async {}
+}

@@ -259,12 +259,7 @@ public struct NativeComposerBar: View {
                 .padding(.top, 8)
             }
 
-            // 2. Parakeet live voice dictation bar
-            VoiceInputBar(voice: voice) { dictated in
-                appendDictatedText(dictated)
-            }
-
-            // 3. Staged attachments strip
+            // 2. Staged attachments strip
             if !attachments.isEmpty {
                 attachmentStrip
                     .padding(.top, 8)
@@ -438,78 +433,99 @@ public struct NativeComposerBar: View {
     }
 
     private var composerCard: some View {
-        let isElevated = isFocused || voice.dictationState == .listening
+        let isDictating = voice.dictationState != .idle
+        let isElevated = isFocused || isDictating
+        let cardCornerRadius: CGFloat = isEmbeddedHero ? BuddiesTheme.Radius.lg : 12
 
-        return VStack(spacing: 0) {
-            ExpandingTextView(
-                text: $text,
-                placeholder: placeholderText,
-                minHeight: isEmbeddedHero ? 54 : 38,
-                maxHeight: 152,
-                isFocused: $isFocused,
-                onSubmit: handleSubmit,
-                onPasteAttachments: { attachments.append(contentsOf: $0) }
-            )
-            .padding(.horizontal, 14)
-            .padding(.top, isEmbeddedHero ? 10 : 6)
-
-            HStack(spacing: 4) {
-                AttachmentPicker(attachments: $attachments, loading: $loadingAttachments, onError: onAttachmentError)
-                    .disabled(loadingAttachments || isSending)
-
-                if allowsMentions && !buddies.isEmpty {
-                    Button {
-                        Haptics.selection()
-                        if text.isEmpty || text.last?.isWhitespace == true {
-                            text += "@"
-                        } else {
-                            text += " @"
-                        }
-                        isFocused = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("@")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                .frame(width: 20, height: 20)
-                                .background(theme.rawTextBright.withAlpha(0.08).color, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .strokeBorder(theme.borderSubtle, lineWidth: 0.75)
-                                )
-                            // The chips need the row's width once someone is mentioned.
-                            if mentioned.isEmpty {
-                                Text("Mention")
-                                    .font(.system(size: 12.5, weight: .medium))
-                            }
-                        }
-                        .foregroundStyle(theme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 36)
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        return Group {
+            if isDictating {
+                VoiceDictationSurface(
+                    voice: voice,
+                    existingText: text,
+                    minHeight: isEmbeddedHero ? 104 : 96,
+                    cornerRadius: cardCornerRadius,
+                    canSendImmediately: hasTargetChannel && !isSending && !loadingAttachments && foreignMentions.isEmpty,
+                    isSending: isSending,
+                    onInsert: { dictated in
+                        appendDictatedText(dictated)
+                    },
+                    onStopAndSend: { dictated in
+                        stopDictationAndSend(dictated)
                     }
-                    .buttonStyle(PressScaleButtonStyle())
-                    .accessibilityLabel("Mention a Buddy")
-                }
+                )
+            } else {
+                VStack(spacing: 0) {
+                    ExpandingTextView(
+                        text: $text,
+                        placeholder: placeholderText,
+                        minHeight: isEmbeddedHero ? 54 : 38,
+                        maxHeight: 152,
+                        isFocused: $isFocused,
+                        onSubmit: handleSubmit,
+                        onPasteAttachments: { attachments.append(contentsOf: $0) }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, isEmbeddedHero ? 10 : 6)
 
-                if case let .workspaceHome(channelName) = mode, !channelName.isEmpty, mentioned.isEmpty {
-                    workspaceChannelSelector(currentName: channelName)
-                }
+                    HStack(spacing: 4) {
+                        AttachmentPicker(attachments: $attachments, loading: $loadingAttachments, onError: onAttachmentError)
+                            .disabled(loadingAttachments || isSending)
 
-                if mentioned.isEmpty {
-                    Spacer(minLength: 4)
-                } else {
-                    mentionChips
-                }
+                        if allowsMentions && !buddies.isEmpty {
+                            Button {
+                                Haptics.selection()
+                                if text.isEmpty || text.last?.isWhitespace == true {
+                                    text += "@"
+                                } else {
+                                    text += " @"
+                                }
+                                isFocused = true
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text("@")
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .frame(width: 20, height: 20)
+                                        .background(theme.rawTextBright.withAlpha(0.08).color, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(theme.borderSubtle, lineWidth: 0.75)
+                                        )
+                                    // The chips need the row's width once someone is mentioned.
+                                    if mentioned.isEmpty {
+                                        Text("Mention")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                    }
+                                }
+                                .foregroundStyle(theme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .frame(minHeight: 36)
+                                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(PressScaleButtonStyle())
+                            .accessibilityLabel("Mention a Buddy")
+                        }
 
-                micButton
-                trailingActionButtons
+                        if case let .workspaceHome(channelName) = mode, !channelName.isEmpty, mentioned.isEmpty {
+                            workspaceChannelSelector(currentName: channelName)
+                        }
+
+                        if mentioned.isEmpty {
+                            Spacer(minLength: 4)
+                        } else {
+                            mentionChips
+                        }
+
+                        micButton
+                        trailingActionButtons
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, isEmbeddedHero ? 8 : 4)
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, isEmbeddedHero ? 8 : 4)
         }
         .buddiesElevation(
             isElevated ? .level3 : .level2,
-            cornerRadius: isEmbeddedHero ? BuddiesTheme.Radius.lg : 12,
+            cornerRadius: cardCornerRadius,
             showBorder: true,
             borderColor: composerBorderColor,
             specularTop: true
@@ -694,20 +710,29 @@ public struct NativeComposerBar: View {
     }
 
     private func appendDictatedText(_ dictated: String) {
-        let trimmed = dictated.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if text.isEmpty {
-            text = trimmed
-        } else if let last = text.last, last.isWhitespace {
-            text += trimmed
-        } else {
-            text += " \(trimmed)"
+        text = DictationDraftComposer.merge(existing: text, dictated: dictated)
+    }
+
+    private func stopDictationAndSend(_ dictated: String) {
+        let merged = DictationDraftComposer.merge(existing: text, dictated: dictated)
+        text = merged
+        let mergedForeign = allowsMentions
+            ? MentionParser.resolveReferences(in: merged, buddies: buddies).foreign
+            : []
+        if DictationDraftComposer.shouldAutoSend(
+            mergedText: merged,
+            hasAttachments: !attachments.isEmpty,
+            hasForeignMentions: !mergedForeign.isEmpty,
+            isSending: isSending || loadingAttachments,
+            hasTarget: hasTargetChannel
+        ) {
+            onSend()
         }
     }
 
     private var micAccessibilityLabel: String {
         switch voice.dictationState {
-        case .listening: "Stop dictation and insert"
+        case .listening: "Pause dictation and insert"
         case .preparing: "Preparing dictation"
         case .finalizing: "Finalizing dictation"
         case .idle, .error: "Start voice dictation"
@@ -715,13 +740,16 @@ public struct NativeComposerBar: View {
     }
 
     private var composerBorderColor: Color {
-        if voice.dictationState == .listening {
-            return theme.danger.opacity(0.6)
+        switch voice.dictationState {
+        case .listening:
+            return theme.primary.opacity(theme.isLight ? 0.52 : 0.48)
+        case .error:
+            return theme.warning.opacity(0.58)
+        case .preparing, .finalizing:
+            return theme.borderDefault
+        case .idle:
+            return isFocused ? theme.primary.opacity(0.6) : theme.borderSubtle
         }
-        if isFocused {
-            return theme.primary.opacity(0.6)
-        }
-        return theme.borderSubtle
     }
 }
 

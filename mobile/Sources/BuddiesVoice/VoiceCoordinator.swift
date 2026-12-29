@@ -32,15 +32,19 @@ public final class VoiceCoordinator {
 
     #if DEBUG
     /// Gallery-only seam (`--debug-gallery dictation*`): `dictationState` is `private(set)`, and the
-    /// strip's layout at large text must be shot in states that need a mic or a 622 MB download.
+    /// unified composer's dictation surface must be shot in states that need a mic or a 622 MB download.
     public func debugPreviewDictation(
         _ state: DictationState,
         audioLevel level: Float = 0,
+        confirmedTranscript confirmed: String = "",
+        volatileTranscript volatile: String = "",
         downloadFraction: Double? = nil,
         totalBytes: Int64 = 0
     ) {
         dictationState = state
         audioLevel = level
+        confirmedTranscript = confirmed
+        volatileTranscript = volatile
         if let fraction = downloadFraction {
             sttStatus = .downloading(progress: fraction)
             sttDownloadProgress = DownloadProgressSnapshot(

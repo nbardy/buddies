@@ -18,10 +18,12 @@ public enum DebugGalleryScreen: String, CaseIterable, Sendable {
     case projectThreads = "projectthreads"
     case chat
     case settings
-    /// Thread view with the dictation strip open: listening at a fixed audio level.
+    /// Thread view with the unified dictation composer open: listening with live transcript.
     case dictationListening = "dictationlistening"
-    /// Thread view with the dictation strip open: Fluid Speech Pro downloading, 14% of 622 MB.
+    /// Thread view with the unified dictation composer open: Fluid Speech Pro downloading, 14% of 622 MB.
     case dictationDownloading = "dictationdownloading"
+    /// Home hero composer with the unified dictation surface open: verifies exact width parity.
+    case dictationHome = "dictationhome"
 }
 
 /// Parsed command-line launch arguments for screenshot gallery mode.
