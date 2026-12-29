@@ -8,37 +8,44 @@
 .expedition-toggle > .ui-truncate {
   max-width: 40ch;
 }
-/* Narrow (the chip's modal, a workspace pane, phones): one column, the chat lifted above the
-   steps. Wide (an inspector of 820px or more): the chat is a full-height second column. */
-.expedition-detail {
+/* One small header, then the chat filling the pane with its composer always in view; stats and
+   steps sit behind Details (owner, 2026-12-30). A desktop board gives the pane its height; the
+   chip's modal and phones grow with the page, so their chat is bounded (60vh) instead. */
+.expedition-detail,
+.expedition-detail-info {
   display: flex;
   flex-direction: column;
 }
-.expedition-detail-main {
-  display: contents;
-}
 .expedition-detail,
-.expedition-detail-main,
+.expedition-detail-info,
 .expedition-proposal {
-  gap: var(--sp-7);
+  gap: var(--sp-6);
 }
-@container expedition-detail (min-width: 820px) {
-  .expedition-detail {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(360px, 0.9fr);
-    flex: 1;
-    min-height: 0;
-  }
-  .expedition-detail-main {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    overflow-y: auto;
-  }
-  .expedition-chat-scroll {
-    flex: 1;
-    max-height: none;
-  }
+.expedition-detail-info[hidden] {
+  display: none;
+}
+[data-frame='desktop'] .expedition-detail {
+  flex: 1;
+  min-height: 0;
+}
+[data-frame='desktop'] .expedition-detail-info {
+  flex: none;
+  max-height: 45%;
+  overflow-y: auto;
+}
+[data-frame='desktop'] :is(.expedition-chat, .expedition-chat-scroll) {
+  flex: 1;
+  max-height: none;
+}
+.expedition-details-toggle {
+  padding: var(--sp-2) var(--sp-5);
+  border: 1px solid var(--landing-line);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-3);
+}
+.expedition-details-toggle:is(:hover, [aria-expanded='true']) {
+  color: var(--text-bright);
 }
 .expedition-detail-top {
   flex-wrap: wrap;
@@ -178,7 +185,6 @@
   min-width: 0;
 }
 .expedition-steps-section {
-  order: 1; /* after the chat when .expedition-detail-main is display: contents */
   gap: var(--sp-5);
 }
 .expedition-steps-head {
@@ -248,6 +254,9 @@
 }
 [data-device='mobile'] .expedition-step-who {
   display: none;
+}
+[data-device='mobile'] .expedition-chat-scroll {
+  max-height: 45dvh; /* the composer above the tab bar under the page title */
 }
 .expedition-proposal :is(p, dd) {
   margin: 0;

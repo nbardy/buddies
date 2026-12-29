@@ -142,34 +142,26 @@
   }
 }
 .expeditions-inspector {
-  container: expedition-detail / inline-size;
   min-height: 0;
-  padding: var(--sp-8) var(--sp-9);
+  padding: var(--sp-6) var(--sp-8);
   border: 1px solid var(--landing-line);
   border-radius: var(--landing-radius);
   background: var(--landing-card);
 }
 .expeditions-inspector-body {
-  gap: var(--sp-7);
+  gap: var(--sp-5);
 }
-@container expedition-detail (min-width: 820px) {
-  .expeditions-inspector-body {
-    height: 100%;
-  }
+/* The chat fills the pane: see ExpeditionStarted.css. */
+.expeditions-board[data-frame='desktop'] .expeditions-inspector-body {
+  height: 100%;
 }
 .expeditions-inspector-goal {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
   flex: none;
   color: var(--text-bright);
   font-family: var(--landing-display);
-  font-size: var(--fs-7);
+  font-size: var(--fs-6);
   font-weight: 700;
   line-height: 1.35;
-  letter-spacing: -0.01em;
-  text-wrap: pretty;
 }
 .expeditions-back {
   align-self: flex-start;

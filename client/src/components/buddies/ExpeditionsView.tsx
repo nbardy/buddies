@@ -138,7 +138,7 @@ function LiveSelectedDetail({
   };
   return (
     <div className="expeditions-inspector-body ui-stack">
-      <h2 className="expeditions-inspector-goal" title={row.goal || undefined}>
+      <h2 className="expeditions-inspector-goal ui-truncate" title={row.goal || undefined}>
         {row.goal || row.id}
       </h2>
       {(live.kind === 'failed' || live.kind === 'stale') && (

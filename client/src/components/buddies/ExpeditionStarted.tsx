@@ -1,6 +1,6 @@
 import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
-import { type FormEvent, useMemo, useState } from 'react';
+import { type FormEvent, useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
@@ -337,6 +337,8 @@ export function ExpeditionDetail({
 }) {
   const ids = useAtomValue(listField('idSet'));
   const [stepFilter, setStepFilter] = useState<StepFilter>('all');
+  const [showDetails, setShowDetails] = useState(false);
+  const detailsId = useId();
   const [controlBusy, setControlBusy] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
   const state = expeditionState(row);
@@ -365,7 +367,7 @@ export function ExpeditionDetail({
   if (row.proposal) {
     return (
       <div className="expedition-detail">
-        <div className="expedition-detail-main">
+        <div className="expedition-detail-info">
           <Proposal
             row={row}
             proposal={row.proposal}
@@ -390,45 +392,57 @@ export function ExpeditionDetail({
       : []),
   ];
 
-  // The chat is the run's second column when the pane is wide and comes right after the stats
-  // when it is not (ExpeditionStarted.css), never below the steps: owner, 2026-12-30, the chat sat
-  // "in a little bottom right stuffed corner".
+  // The chat is the page: one small header, the stats and steps behind Details, and the chat
+  // filling the rest with its composer always in view. Owner, 2026-12-30: "make the chat the
+  // vertical full space, small header always, hide all that info" (the composer had scrolled away).
   return (
     <div className="expedition-detail">
-      <div className="expedition-detail-main">
-        <div className="expedition-detail-top ui-row">
-          <ExpeditionStateBadge row={row} />
-          <span className="expedition-detail-id ui-muted">{row.id}</span>
-          {(canPause || canResume) && (
-            <div className="expedition-detail-controls ui-row">
-              {canPause && (
-                <button
-                  type="button"
-                  className="ui-card ui-control ui-raised expedition-control-btn"
-                  disabled={controlBusy}
-                  onClick={() => void runControl(() => pauseExpedition(row.id))}
-                >
-                  Pause
-                </button>
-              )}
-              {canResume && (
-                <button
-                  type="button"
-                  className="ui-card ui-control ui-raised expedition-control-btn"
-                  disabled={controlBusy}
-                  onClick={() => void runControl(() => resumeExpedition(row.id))}
-                >
-                  Resume
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-        {controlError && (
-          <p className="expedition-control-error" role="alert">
-            {controlError}
-          </p>
+      <div className="expedition-detail-top ui-row">
+        <ExpeditionStateBadge row={row} />
+        <button
+          type="button"
+          className="expedition-details-toggle ui-control"
+          aria-expanded={showDetails}
+          aria-controls={detailsId}
+          onClick={() => setShowDetails((open) => !open)}
+        >
+          {showDetails ? 'Hide details' : 'Details'}
+        </button>
+        {(canPause || canResume) && (
+          <div className="expedition-detail-controls ui-row">
+            {canPause && (
+              <button
+                type="button"
+                className="ui-card ui-control ui-raised expedition-control-btn"
+                disabled={controlBusy}
+                onClick={() => void runControl(() => pauseExpedition(row.id))}
+              >
+                Pause
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className="ui-card ui-control ui-raised expedition-control-btn"
+                disabled={controlBusy}
+                onClick={() => void runControl(() => resumeExpedition(row.id))}
+              >
+                Resume
+              </button>
+            )}
+          </div>
         )}
+      </div>
+      {controlError && (
+        <p className="expedition-control-error" role="alert">
+          {controlError}
+        </p>
+      )}
+      {row.questions.map((q) => (
+        <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
+      ))}
+      <div id={detailsId} className="expedition-detail-info" hidden={!showDetails}>
+        <span className="expedition-detail-id ui-muted">{row.id}</span>
         <dl className="expedition-stats">
           <div className="expedition-stat ui-stack">
             <dt className="ui-section__title">Workspace</dt>
@@ -484,9 +498,6 @@ export function ExpeditionDetail({
           )}
         </dl>
         {row.reason && <p className="expedition-reason ui-muted">{row.reason}</p>}
-        {row.questions.map((q) => (
-          <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
-        ))}
         <section className="expedition-steps-section ui-stack" aria-label="Steps">
           <header className="expedition-steps-head ui-row">
             <h3 className="ui-section__title">Steps</h3>
