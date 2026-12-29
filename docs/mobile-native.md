@@ -63,7 +63,8 @@ the eligible unanswered owner text and leaves any new draft alone.
 
 Chats and Buddy DMs share `ConversationComposer`. Keep the queue and recovery actions inside
 the scrolling transcript. The queue opens from one row and counts only waiting messages.
-Only the input is pinned. Typing and dictation share that space. Starting dictation resigns
+The input and a two-line error, when present, stay together. Typing and dictation share
+the same space. Starting dictation resigns
 keyboard focus and Insert leaves the keyboard closed until the owner taps the draft.
 
 In the iPhone `chat` gallery, stage a photo and a multiline draft while a turn runs. Check the

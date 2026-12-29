@@ -30,8 +30,18 @@ struct ConversationComposer: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            // The lazy transcript can clip a newly inserted error when a long draft
+            // returns. Keep the two-line explanation with the draft at every text size.
+            ComposerErrorBanner(message: $error)
+                .frame(maxWidth: 820)
+            input.layoutPriority(1)
+        }
+    }
+
+    private var input: some View {
         let busy = drafts[id]?.sending != nil || store.uploading.contains(id)
-        NativeComposerBar(
+        return NativeComposerBar(
             text: draft.text,
             mode: .conversation(isRunning: store.hasActiveTurn(conversationId: id) || busy),
             voice: voice,
@@ -91,7 +101,6 @@ struct ConversationQueue: View {
     let id: String
     let store: ConversationsStore
     let sending: String?
-    @Binding var error: String?
     @State private var showingQueue = false
     @State private var actionError: String?
 
@@ -110,16 +119,6 @@ struct ConversationQueue: View {
     private var summary: Summary { Summary(store.details[id]?.queue ?? [], sending: sending) }
 
     var body: some View {
-        // A single measured row keeps lazy scrolling anchored when a failure
-        // restores the draft and resizes the viewport at the same time.
-        VStack(spacing: 0) {
-            queueButton
-            ComposerErrorBanner(message: $error)
-        }
-    }
-
-    @ViewBuilder
-    private var queueButton: some View {
         let queue = summary
         if !queue.isEmpty {
             Button { showingQueue = true } label: {

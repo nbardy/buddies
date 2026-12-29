@@ -243,7 +243,7 @@ public struct DirectMessageChainView: View {
                             // Expanded queue rows used to push Send under the keyboard. Only the
                             // composer stays pinned. The rest of the conversation can scroll.
                             if let id = viewedConversationId {
-                                ConversationQueue(id: id, store: store, sending: drafts[id]?.sending, error: $chainError)
+                                ConversationQueue(id: id, store: store, sending: drafts[id]?.sending)
                             } else {
                                 ComposerErrorBanner(message: $chainError)
                             }
