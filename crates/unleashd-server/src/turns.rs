@@ -23,6 +23,8 @@ use tokio::sync::oneshot;
 use unleashd_ingest::model::Provider;
 use unleashd_ingest::records::ProviderTurnUsage;
 
+mod cursor;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
     /// `Termination::as_str`: success | error | out_of_tokens | user_stop | max_runtime_timeout
@@ -107,22 +109,27 @@ impl Termination {
 pub enum Harness {
     Claude,
     Codex,
+    Cursor,
     Opencode,
     Pi,
     Agy,
 }
 
 impl Harness {
-    /// The CLI a conversation's provider runs on. Cursor and Muse have no harness here.
+    /// The CLI a conversation's provider runs on. Muse has no harness here.
     pub fn for_provider(provider: Provider) -> Option<Self> {
         match provider {
             Provider::Claude => Some(Self::Claude),
             Provider::Codex => Some(Self::Codex),
+            // Pattern: fix-guards (docs/patterns.md#fix-guards)
+            // Two mentions failed before launch because the catalog advertised Cursor but the
+            // native runner rejected it. Guard: tests/cursor_mcp.rs.
+            Provider::Cursor => Some(Self::Cursor),
             Provider::Opencode => Some(Self::Opencode),
             Provider::Pi => Some(Self::Pi),
             // agent-cli maps `agy` and the gemini aliases onto one harness.
             Provider::Gemini => Some(Self::Agy),
-            Provider::Cursor | Provider::Muse => None,
+            Provider::Muse => None,
         }
     }
 
@@ -130,6 +137,7 @@ impl Harness {
         match self {
             Self::Claude => Provider::Claude,
             Self::Codex => Provider::Codex,
+            Self::Cursor => Provider::Cursor,
             Self::Opencode => Provider::Opencode,
             Self::Pi => Provider::Pi,
             Self::Agy => Provider::Gemini,
@@ -140,6 +148,7 @@ impl Harness {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Cursor => "agent",
             Self::Opencode => "opencode",
             Self::Pi => "sol-pi",
             Self::Agy => "agy",
@@ -290,6 +299,13 @@ pub fn invocation(spec: &TurnSpec) -> Invocation {
                 }
             }
             args.push("-".into());
+        }
+        Harness::Cursor => {
+            // Print mode reads stdin without a positional prompt. Keep the briefing out of
+            // argv and the journal. Effort and Fast are part of the selected Cursor model id.
+            args.extend(strs(&["--print", "--output-format", "stream-json", "--stream-partial-output", "--force"]));
+            flag(&mut args, "--model", &spec.model);
+            flag(&mut args, "--resume", &spec.resume_session_id);
         }
         Harness::Opencode => {
             args.extend(strs(&["run", "--format", "json", "--auto"]));
@@ -470,6 +486,7 @@ impl Fold {
         match self.harness {
             Harness::Claude => self.claude(v, &mut out),
             Harness::Codex => codex(v, &mut out),
+            Harness::Cursor => self.cursor(v, &mut out),
             Harness::Opencode => {
                 // Every step_finish is one request, tool_calls steps included (agent-cli
                 // parsers/opencode.ts `openCodeUsageEvents`): cache hits are outside `input`.
@@ -1054,7 +1071,16 @@ const STDERR_TAIL: usize = 4096;
 pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver<()>, on_session: OnSession<'_>) -> TurnOutcome {
     let mut attempt = Attempt::new(ctx, &spec.execution_id, &spec.conversation_id, spec.queue_message_id.as_deref());
     attempt.record("starting", None, None);
-    let call = invocation(&spec);
+    let mut call = invocation(&spec);
+    if let (Harness::Cursor, Some(mcp)) = (spec.harness, &spec.mcp) {
+        match cursor::plugin(&ctx.executions_dir, &spec.execution_id, mcp).await {
+            Ok(path) => call.args.extend(["--plugin-dir".into(), path.to_string_lossy().into_owned(), "--approve-mcps".into()]),
+            Err(error) => {
+                let message = format!("Couldn't start Cursor with {MCP_SERVER}: {error}");
+                return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
+            }
+        }
+    }
     // Fix-guard (execution adoption, CLAUDE.md "A running turn survives any backend exit"): the
     // provider writes to FILES beside its journal, never to pipes this process holds. With piped
     // stdout a SIGKILLed backend left the CLI writing into a closed pipe (SIGPIPE / EPIPE), so
@@ -1066,8 +1092,7 @@ pub async fn run_turn(ctx: &TurnContext, spec: TurnSpec, stop: oneshot::Receiver
         (Ok(out), Ok(err)) => (out, err),
         (Err(error), _) | (_, Err(error)) => {
             // Never leave the half that was created: no journal names it, so nothing would remove it.
-            let _ = std::fs::remove_file(&out_path);
-            let _ = std::fs::remove_file(&err_path);
+            remove_execution_files(&ctx.executions_dir, &spec.execution_id).await;
             let message = format!("Couldn't start {}: its output files could not be created: {error}", spec.harness.provider().as_str());
             return settle(&mut attempt, Termination::SpawnFailed, Fold::new(spec.harness), Some(message));
         }
@@ -1318,11 +1343,12 @@ impl Look {
     }
 }
 
-/// A turn's journal, its two output files and its grant file.
+/// A turn's journal, output files, grant and any per-turn Cursor plugin.
 pub async fn remove_execution_files(dir: &Path, execution_id: &str) {
     for extension in ["json", "out", "err", "grant"] {
         let _ = tokio::fs::remove_file(dir.join(format!("{execution_id}.{extension}"))).await;
     }
+    cursor::remove_plugin(dir, execution_id).await;
 }
 
 /// Why a process did not start, in words the owner can act on (old runner.ts `missingCommand`).
@@ -1760,7 +1786,7 @@ fn restricted(mut call: Invocation, spec: &TurnSpec, tools: &str) -> Invocation 
                 *launch = agy_launch(spec, crate::agy_acp::Permissions::ReadOnly);
             }
         }
-        Harness::Opencode | Harness::Pi => {}
+        Harness::Cursor | Harness::Opencode | Harness::Pi => {}
     }
     call
 }
@@ -1861,7 +1887,7 @@ mod tests {
         assert_eq!(seconds(""), None);
     }
 
-    fn spec(harness: Harness) -> TurnSpec {
+    pub(super) fn spec(harness: Harness) -> TurnSpec {
         TurnSpec {
             execution_id: "ex1".into(),
             conversation_id: "c1".into(),

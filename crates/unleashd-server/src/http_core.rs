@@ -151,7 +151,12 @@ fn which_in(binary: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// A stat walk of the search dirs, never a `which` subprocess: it runs on every dependencies poll.
 pub(crate) fn which(binary: &str) -> Option<PathBuf> {
-    which_in(binary, &search_dirs())
+    let dirs = search_dirs();
+    // Cursor ships both names. Audit and launch must agree on a legacy-only installation.
+    which_in(binary, &dirs).or_else(|| match binary {
+        "agent" => which_in("cursor-agent", &dirs),
+        _ => None,
+    })
 }
 
 /// The program a turn spawns. Fix-guard (2026-12-14): the dependency check searched

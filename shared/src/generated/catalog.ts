@@ -1,5 +1,5 @@
 // DO NOT EDIT - generated from catalog.jsonc
-// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-12-15.gpt-6.3-astra)
+// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-12-29.cursor-helium)
 // Generator: shared/scripts/gen-catalog.ts
 // Run: pnpm --filter @unleashd/shared gen:catalog
 
@@ -448,6 +448,19 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
         }
       },
       {
+        "id": "gemini-helium",
+        "displayName": "Gemini Helium",
+        "reasoning": {
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "defaultEffort": "medium"
+        }
+      },
+      {
         "id": "gemini-4-hydrogen",
         "displayName": "Gemini 4 Hydrogen",
         "reasoning": {
@@ -501,6 +514,62 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
         "displayName": "Grok 4.7 Low"
       },
       {
+        "id": "grok-4.7-xhigh-fast",
+        "displayName": "Grok 4.7 Extra High Fast"
+      },
+      {
+        "id": "grok-4.7-high-fast",
+        "displayName": "Grok 4.7 High Fast"
+      },
+      {
+        "id": "grok-4.7-medium-fast",
+        "displayName": "Grok 4.7 Medium Fast"
+      },
+      {
+        "id": "grok-4.7-low-fast",
+        "displayName": "Grok 4.7 Low Fast"
+      },
+      {
+        "id": "claude-sonnet-5-6-max",
+        "displayName": "Sonnet 5.6 Max"
+      },
+      {
+        "id": "claude-sonnet-5-6-xhigh",
+        "displayName": "Sonnet 5.6 Extra High"
+      },
+      {
+        "id": "claude-sonnet-5-6-high",
+        "displayName": "Sonnet 5.6 High"
+      },
+      {
+        "id": "claude-sonnet-5-6-medium",
+        "displayName": "Sonnet 5.6 Medium"
+      },
+      {
+        "id": "claude-sonnet-5-6-low",
+        "displayName": "Sonnet 5.6 Low"
+      },
+      {
+        "id": "claude-opus-5-6-max",
+        "displayName": "Opus 5.6 Max"
+      },
+      {
+        "id": "claude-opus-5-6-xhigh",
+        "displayName": "Opus 5.6 Extra High"
+      },
+      {
+        "id": "claude-opus-5-6-high",
+        "displayName": "Opus 5.6 High"
+      },
+      {
+        "id": "claude-opus-5-6-medium",
+        "displayName": "Opus 5.6 Medium"
+      },
+      {
+        "id": "claude-opus-5-6-low",
+        "displayName": "Opus 5.6 Low"
+      },
+      {
         "id": "cursor-grok-4.5-high",
         "displayName": "Grok 4.5 High"
       },
@@ -521,7 +590,9 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
       "composer-2-fast": "composer-2.5",
       "composer-2.5-fast": "composer-2.5",
       "grok-4.5": "cursor-grok-4.5-high",
-      "grok-4.7": "grok-4.7-high"
+      "grok-4.7": "grok-4.7-high",
+      "claude-sonnet-5-6": "claude-sonnet-5-6-high",
+      "claude-opus-5-6": "claude-opus-5-6-high"
     }
   },
   {

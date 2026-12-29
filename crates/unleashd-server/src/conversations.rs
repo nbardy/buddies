@@ -2755,12 +2755,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::test_support::state_in(&dir).await;
         let mut bus = state.events.subscribe_ws();
-        // Cursor has no harness here: the turn fails before any process starts (no CLI is run).
+        // Muse has no harness here: the turn fails before any process starts (no CLI is run).
         let cmd = CreateConversation {
             command_id: "k1".into(),
             conversation_id: "c1".into(),
             working_directory: dir.path().to_string_lossy().into_owned(),
-            config: config(Provider::Cursor, ModelSelection::Default),
+            config: config(Provider::Muse, ModelSelection::Default),
             initial_message: None,
             kind: CreateKind::Chat,
         };
@@ -2780,7 +2780,7 @@ mod tests {
         );
         let system = frames.iter().find(|f| f["role"] == "system").expect("system message");
         assert_eq!(system["conversationId"], "c1");
-        assert!(system["body"]["text"].as_str().is_some_and(|t| t.contains("cursor")));
+        assert!(system["body"]["text"].as_str().is_some_and(|t| t.contains("muse")));
         let complete = frames.iter().position(|f| f["type"] == "message_complete").expect("message_complete");
         let system_at = frames.iter().position(|f| f["role"] == "system").unwrap();
         assert!(complete < system_at, "message_complete commits the streamed reply before the system line");
@@ -2919,7 +2919,7 @@ mod tests {
             command_id: "k1".into(),
             conversation_id: "c1".into(),
             working_directory: dir.path().to_string_lossy().into_owned(),
-            config: config(Provider::Cursor, ModelSelection::Default),
+            config: config(Provider::Muse, ModelSelection::Default),
             initial_message: None,
             kind: CreateKind::Chat,
         };
@@ -2931,7 +2931,7 @@ mod tests {
         assert_eq!(page.total, 2);
         assert_eq!(shown[0], ("user", &json!("hello there")), "the owner's message is echoed when the spawn failed");
         assert_eq!(shown[1].0, "system");
-        assert!(shown[1].1.as_str().is_some_and(|t| t.contains("cursor")), "{shown:?}");
+        assert!(shown[1].1.as_str().is_some_and(|t| t.contains("muse")), "{shown:?}");
         // Paging past the first note returns only the second.
         let rest = state.conversations.page("c1", PageAt::After(0), 50).await.unwrap().unwrap();
         assert_eq!(rest.messages.len(), 1);
