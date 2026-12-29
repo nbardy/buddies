@@ -1096,7 +1096,9 @@ async fn channel_read(state: &AppState, seat: &Seat, a: ChannelReadArgs) -> ApiR
             if let (None, Some(newest)) = (&before, page.posts.first()) {
                 match &query {
                     PostQuery::Channel { channel_id } => s.mark_read(&actor, channel_id, &newest.id)?,
-                    PostQuery::Thread { root_id } => s.mark_thread_read(&actor, root_id, &newest.id)?,
+                    PostQuery::Thread { root_id } => {
+                        let _ = s.mark_thread_read(&actor, root_id, &newest.id)?;
+                    }
                 }
             }
             Ok(page)

@@ -62,7 +62,11 @@ export class WireError extends Error {
 // schema generated from the Rust type that wrote it; a mismatch is a `WireError` in the error
 // journal (`client.wire-parse`) and the resource's failed/stale state, never a value a view
 // crashes on. The raw value is returned, so fields a newer server added survive.
-export function checkWire<T>(url: string, schema: z.ZodType<T>, raw: unknown): T {
+export function checkWire<T>(
+  url: string,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  raw: unknown
+): T {
   const parsed = schema.safeParse(raw);
   if (parsed.success) return raw as T;
   const issues = parsed.error.issues
@@ -75,7 +79,7 @@ export function checkWire<T>(url: string, schema: z.ZodType<T>, raw: unknown): T
 }
 
 /** A URL whose JSON must match `schema` (a generated `XSchema`) before any view reads it. */
-export const wire = <T>(url: string, schema: z.ZodType<T>): Resource<T> => ({
+export const wire = <T>(url: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Resource<T> => ({
   key: url,
   load: async (signal) => checkWire(url, schema, await fetchJson<unknown>(url, signal)),
 });

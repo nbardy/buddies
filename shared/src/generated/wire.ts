@@ -1064,14 +1064,17 @@ export interface FollowedThread {
   channel: Channel;
   root: Post;
   replies: number;
+  /** Exact count of unread replies by others after the actor's `thread_read` cursor (0 when caught up). */
+  unread: number;
   /** Distinct authors, root author first. */
   participants: Actor[];
   tail: ThreadTail;
 }
-export const FollowedThreadSchema: z.ZodType<FollowedThread> = z.object({
+export const FollowedThreadSchema: z.ZodType<FollowedThread, z.ZodTypeDef, unknown> = z.object({
   channel: ChannelSchema,
   root: PostSchema,
   replies: z.number().int(),
+  unread: z.number().int().default(0),
   participants: z.array(ActorSchema),
   tail: ThreadTailSchema,
 });
@@ -1081,7 +1084,7 @@ export interface FollowedThreads {
   threads: FollowedThread[];
   more: boolean;
 }
-export const FollowedThreadsSchema: z.ZodType<FollowedThreads> = z.object({
+export const FollowedThreadsSchema: z.ZodType<FollowedThreads, z.ZodTypeDef, unknown> = z.object({
   threads: z.array(FollowedThreadSchema),
   more: z.boolean(),
 });
