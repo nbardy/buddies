@@ -85,7 +85,7 @@ struct ConversationTranscriptGroupingTests {
         )
     }
 
-    @Test("Four consecutive tool-call assistant rows collapse into one card with one tool group")
+    @Test("Four consecutive tool-call assistant rows collapse into one reply with one tool group")
     func consecutiveToolCallAssistantMessagesGroupIntoSingleCard() {
         let messages = (1...4).map { i in
             ConversationMessage(
@@ -110,7 +110,7 @@ struct ConversationTranscriptGroupingTests {
         #expect(tools.map(\.displayText) == ["cmd 1", "cmd 2", "cmd 3", "cmd 4"])
     }
 
-    @Test("Interleaved prose and tool calls remain in one assistant card in order")
+    @Test("Interleaved prose and tool calls remain in one assistant reply in order")
     func interleavedProseAndToolCallsStayInOneAssistantCard() {
         let messages: [ConversationMessage] = [
             ConversationMessage(role: .assistant, body: .parts([.tool(name: "exec", input: nil, displayText: "t1", status: nil)]), timestamp: ts(1)),
@@ -128,6 +128,32 @@ struct ConversationTranscriptGroupingTests {
         #expect(group.segments.count == 4)
         #expect(group.proseForSpeech == "Found it\n\nDone")
         #expect(group.timestamp == ts(5))
+    }
+
+    @Test("A busy DM shows one activity summary and preserves the order of calls, prose and receipts")
+    func busyDMActivity() throws {
+        let runs = ContentPart.tool(name: "mcp__unleashd_buddy__runs", input: .object(["scope": .string("workspace")]), displayText: "raw", status: "completed")
+        let helper = ContentPart.tool(name: "invoke_subagent", input: nil, displayText: nil, status: nil)
+        let failed = ContentPart.tool(name: "run_command", input: nil, displayText: nil, status: "failed")
+        let messages = [
+            ConversationMessage(role: .assistant, body: .parts(Array(repeating: runs, count: 21) + [failed]), timestamp: ts(1)),
+            ConversationMessage(role: .assistant, body: .text("Checking"), timestamp: ts(2)),
+            ConversationMessage(role: .assistant, body: .parts(Array(repeating: helper, count: 10) + [.expedition(id: "e1")]), timestamp: ts(3)),
+            ConversationMessage(role: .user, body: .text("Continue"), timestamp: ts(4)),
+            ConversationMessage(role: .assistant, body: .text("Done"), timestamp: ts(5)),
+        ]
+        let groups = ConversationTranscriptPresentation.groupMessages(messages)
+        try #require(groups.count == 3)
+        guard case let .assistant(first) = groups[0], case let .assistant(last) = groups[2] else {
+            Issue.record("Expected a separate reply on either side of the owner message")
+            return
+        }
+        #expect(first.activitySummary == "32 tool calls · 10 subagent requests · 1 failed")
+        #expect(last.activitySummary == nil)
+        try #require(first.segments.count == 4)
+        #expect(first.segments[1] == .content(.text("Checking")))
+        #expect(first.segments[3] == .content(.expedition(id: "e1")))
+        #expect(first.proseForSpeech == "Checking")
     }
 
     @Test("User and system rows split assistant groups and whitespace-only assistant text is omitted")
