@@ -126,14 +126,13 @@ function isSafeRevision(rev: string): boolean {
 }
 
 function rewriteLinkHeader(link: string, workerOrigin: string): string {
-  return link
-    .replaceAll(UPSTREAM_ORIGIN, workerOrigin)
-    .replaceAll('https://hf.co', workerOrigin);
+  return link.replaceAll(UPSTREAM_ORIGIN, workerOrigin).replaceAll('https://hf.co', workerOrigin);
 }
 
 function encodeRFC3986(value: string): string {
-  return encodeURIComponent(value).replace(/[!'()*]/g, (c) =>
-    `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
   );
 }
 
@@ -417,7 +416,13 @@ async function handleTreeRequest(
       headers: { 'User-Agent': 'Buddies-ModelMirror/1.1' },
     });
     const headers = new Headers();
-    copyIfPresent(upstream.headers, headers, ['content-type', 'content-length', 'etag', 'last-modified', 'link']);
+    copyIfPresent(upstream.headers, headers, [
+      'content-type',
+      'content-length',
+      'etag',
+      'last-modified',
+      'link',
+    ]);
     const link = headers.get('link');
     if (link) headers.set('link', rewriteLinkHeader(link, url.origin));
     headers.set('X-Cache', 'MISS');
@@ -486,7 +491,10 @@ async function handleTreeRequest(
   try {
     const parsed = JSON.parse(bodyText);
     if (!Array.isArray(parsed)) {
-      return Response.json({ error: 'Upstream tree response was not a JSON array' }, { status: 502 });
+      return Response.json(
+        { error: 'Upstream tree response was not a JSON array' },
+        { status: 502 }
+      );
     }
   } catch {
     return Response.json({ error: 'Upstream returned invalid JSON' }, { status: 502 });
@@ -559,7 +567,12 @@ async function handleResolveRequest(
   const cdnUrl = cdnURLForKey(env, key);
   if (cdnUrl) {
     const cdnHeaders = new Headers();
-    copyIfPresent(request.headers, cdnHeaders, ['range', 'if-range', 'if-none-match', 'if-modified-since']);
+    copyIfPresent(request.headers, cdnHeaders, [
+      'range',
+      'if-range',
+      'if-none-match',
+      'if-modified-since',
+    ]);
     try {
       const cdnResp = await fetch(cdnUrl, { method: request.method, headers: cdnHeaders });
       if (cdnResp.status !== 404) {
@@ -574,7 +587,10 @@ async function handleResolveRequest(
           'cf-cache-status',
         ]);
         outHeaders.set('Cache-Control', cacheControl);
-        outHeaders.set('X-Cache', cdnResp.headers.get('cf-cache-status') === 'HIT' ? 'CDN-HIT' : 'CDN');
+        outHeaders.set(
+          'X-Cache',
+          cdnResp.headers.get('cf-cache-status') === 'HIT' ? 'CDN-HIT' : 'CDN'
+        );
         if (!outHeaders.has('accept-ranges')) outHeaders.set('Accept-Ranges', 'bytes');
         return new Response(request.method === 'HEAD' ? null : cdnResp.body, {
           status: cdnResp.status,

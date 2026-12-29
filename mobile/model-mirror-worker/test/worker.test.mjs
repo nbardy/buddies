@@ -82,28 +82,42 @@ function makeEnv(objects = new Map(), opts = {}) {
 
 test('rejects disallowed repo, invalid path, malformed encoding, and POST', async () => {
   const { env, ctx } = makeEnv();
-  const postResp = await worker.fetch(new Request('https://models.test/health', { method: 'POST' }), env, ctx);
+  const postResp = await worker.fetch(
+    new Request('https://models.test/health', { method: 'POST' }),
+    env,
+    ctx
+  );
   assert.equal(postResp.status, 405);
 
-  const forbidden = await worker.fetch(new Request('https://models.test/evil/repo/resolve/main/file.bin'), env, ctx);
+  const forbidden = await worker.fetch(
+    new Request('https://models.test/evil/repo/resolve/main/file.bin'),
+    env,
+    ctx
+  );
   assert.equal(forbidden.status, 403);
 
   const traversal = await worker.fetch(
-    new Request('https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/foo%5Cbar'),
+    new Request(
+      'https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/foo%5Cbar'
+    ),
     env,
     ctx
   );
   assert.equal(traversal.status, 400);
 
   const encodedDotDot = await worker.fetch(
-    new Request('https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/a%2F..%2Fb'),
+    new Request(
+      'https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/a%2F..%2Fb'
+    ),
     env,
     ctx
   );
   assert.equal(encodedDotDot.status, 400);
 
   const badPct = await worker.fetch(
-    new Request('https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/%E0%A4%A'),
+    new Request(
+      'https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/%E0%A4%A'
+    ),
     env,
     ctx
   );
@@ -118,7 +132,11 @@ test('handles R2 byte ranges, 416 on unsatisfiable/zero-suffix, and If-Range mis
   const { env, ctx } = makeEnv(objects);
   const url = 'https://models.test/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/test.bin';
 
-  const partial = await worker.fetch(new Request(url, { headers: { Range: 'bytes=2-5' } }), env, ctx);
+  const partial = await worker.fetch(
+    new Request(url, { headers: { Range: 'bytes=2-5' } }),
+    env,
+    ctx
+  );
   assert.equal(partial.status, 206);
   assert.equal(partial.headers.get('content-range'), 'bytes 2-5/16');
   assert.equal(await partial.text(), '2345');
@@ -128,7 +146,11 @@ test('handles R2 byte ranges, 416 on unsatisfiable/zero-suffix, and If-Range mis
   assert.equal(suffix.headers.get('content-range'), 'bytes 12-15/16');
   assert.equal(await suffix.text(), 'CDEF');
 
-  const zeroSuffix = await worker.fetch(new Request(url, { headers: { Range: 'bytes=-0' } }), env, ctx);
+  const zeroSuffix = await worker.fetch(
+    new Request(url, { headers: { Range: 'bytes=-0' } }),
+    env,
+    ctx
+  );
   assert.equal(zeroSuffix.status, 416);
   assert.equal(zeroSuffix.headers.get('content-range'), 'bytes */16');
 
@@ -151,14 +173,19 @@ test('handles R2 byte ranges, 416 on unsatisfiable/zero-suffix, and If-Range mis
   );
   assert.equal(weakMismatch.status, 200);
 
-  const notMod = await worker.fetch(new Request(url, { headers: { 'If-None-Match': '"abc-1"' } }), env, ctx);
+  const notMod = await worker.fetch(
+    new Request(url, { headers: { 'If-None-Match': '"abc-1"' } }),
+    env,
+    ctx
+  );
   assert.equal(notMod.status, 304);
 });
 
 test('stitches chunked >512 MiB objects cleanly for full GET, HEAD, cross-boundary Range, and 416', async () => {
   const part0 = new TextEncoder().encode('AAAAABBBBB');
   const part1 = new TextEncoder().encode('CCCCCDDDDD');
-  const prefix = 'hf-chunks/FluidVoice-Labs/fluid-speech-pro-coreml/main/Encoder.mlmodelc/weights/weight.bin';
+  const prefix =
+    'hf-chunks/FluidVoice-Labs/fluid-speech-pro-coreml/main/Encoder.mlmodelc/weights/weight.bin';
   const manifest = {
     version: 1,
     sourceEtag: '"src-etag-1"',
@@ -190,13 +217,21 @@ test('stitches chunked >512 MiB objects cleanly for full GET, HEAD, cross-bounda
   assert.equal(full.headers.get('content-length'), '20');
   assert.equal(await full.text(), 'AAAAABBBBBCCCCCDDDDD');
 
-  const cross = await worker.fetch(new Request(url, { headers: { Range: 'bytes=7-13' } }), env, ctx);
+  const cross = await worker.fetch(
+    new Request(url, { headers: { Range: 'bytes=7-13' } }),
+    env,
+    ctx
+  );
   assert.equal(cross.status, 206);
   assert.equal(cross.headers.get('content-range'), 'bytes 7-13/20');
   assert.equal(cross.headers.get('content-length'), '7');
   assert.equal(await cross.text(), 'BBBCCCC');
 
-  const badRange = await worker.fetch(new Request(url, { headers: { Range: 'bytes=25-30' } }), env, ctx);
+  const badRange = await worker.fetch(
+    new Request(url, { headers: { Range: 'bytes=25-30' } }),
+    env,
+    ctx
+  );
   assert.equal(badRange.status, 416);
   assert.equal(badRange.headers.get('content-range'), 'bytes */20');
 });
@@ -214,7 +249,8 @@ test('HEAD on tree listing uses R2 head without reading JSON body, and rewrites 
     ],
   ]);
   const { env, ctx } = makeEnv(objects);
-  const url = 'https://models.test/api/models/FluidVoice-Labs/fluid-speech-pro-coreml/tree/main?recursive=true&limit=1000';
+  const url =
+    'https://models.test/api/models/FluidVoice-Labs/fluid-speech-pro-coreml/tree/main?recursive=true&limit=1000';
 
   const head = await worker.fetch(new Request(url, { method: 'HEAD' }), env, ctx);
   assert.equal(head.status, 200);
