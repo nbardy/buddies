@@ -4,6 +4,15 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-28",
   "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "models.nicholasbardy.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "CDN_ORIGIN": "https://r2-models.nicholasbardy.com"
+  },
   "observability": {
     "enabled": true,
     "traces": {
