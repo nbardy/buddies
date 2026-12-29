@@ -125,7 +125,7 @@ private struct DebugGalleryRootView: View {
                 )
             }
 
-        case .thread:
+        case .thread, .dictationListening, .dictationDownloading:
             NavigationStack {
                 ThreadView(
                     channelId: PreviewFixtures.channelDesignId,
@@ -134,6 +134,17 @@ private struct DebugGalleryRootView: View {
                     connection: connection,
                     voice: voice
                 )
+            }
+            .onAppear {
+                // Dictation screens: inject the strip's state; the real engines never start.
+                switch config.screen {
+                case .dictationListening:
+                    voice.debugPreviewDictation(.listening, audioLevel: 0.55)
+                case .dictationDownloading:
+                    voice.debugPreviewDictation(.preparing, downloadFraction: 0.14, totalBytes: 622_000_000)
+                default:
+                    break
+                }
             }
 
         case .chat:

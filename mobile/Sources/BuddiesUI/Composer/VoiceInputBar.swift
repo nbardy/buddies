@@ -259,7 +259,8 @@ public struct VoiceInputBar: View {
                     Text(placeholderText)
                         .font(.footnote)
                         .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
+                        // At accessibility sizes one line cut "Downloading Flui…" before the percent.
+                        .lineLimit(compactActions ? 3 : 1)
                         .truncationMode(.tail)
 
                     if voice.dictationState == .preparing,

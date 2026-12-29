@@ -30,6 +30,28 @@ public final class VoiceCoordinator {
         Self.joinTranscriptParts(confirmedTranscript, volatileTranscript)
     }
 
+    #if DEBUG
+    /// Gallery-only seam (`--debug-gallery dictation*`): `dictationState` is `private(set)`, and the
+    /// strip's layout at large text must be shot in states that need a mic or a 622 MB download.
+    public func debugPreviewDictation(
+        _ state: DictationState,
+        audioLevel level: Float = 0,
+        downloadFraction: Double? = nil,
+        totalBytes: Int64 = 0
+    ) {
+        dictationState = state
+        audioLevel = level
+        if let fraction = downloadFraction {
+            sttStatus = .downloading(progress: fraction)
+            sttDownloadProgress = DownloadProgressSnapshot(
+                fraction: fraction,
+                bytesDownloaded: Int64(Double(totalBytes) * fraction),
+                totalBytes: totalBytes
+            )
+        }
+    }
+    #endif
+
     // MARK: - Dependencies
 
     private let tts: any TTSSynthesizing

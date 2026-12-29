@@ -18,6 +18,10 @@ public enum DebugGalleryScreen: String, CaseIterable, Sendable {
     case projectThreads = "projectthreads"
     case chat
     case settings
+    /// Thread view with the dictation strip open: listening at a fixed audio level.
+    case dictationListening = "dictationlistening"
+    /// Thread view with the dictation strip open: Fluid Speech Pro downloading, 14% of 622 MB.
+    case dictationDownloading = "dictationdownloading"
 }
 
 /// Parsed command-line launch arguments for screenshot gallery mode.
@@ -275,7 +279,7 @@ public enum PreviewFixtures {
 
     public static func channel(for screen: DebugGalleryScreen) -> Channel {
         switch screen {
-        case .channel, .thread:
+        case .channel, .thread, .dictationListening, .dictationDownloading:
             return channelDesign
         default:
             return channelGeneral
