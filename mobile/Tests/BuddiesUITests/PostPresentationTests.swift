@@ -1,5 +1,5 @@
 import BuddiesCore
-import BuddiesUI
+@testable import BuddiesUI
 import BuddiesWire
 import Foundation
 import Testing
@@ -141,6 +141,33 @@ struct PostPresentationTests {
         let ranked = EmojiCatalog.rank(query: "", usage: ["🚀": 5, "🔥": 2], limit: 3)
         #expect(ranked.first?.emoji == "🚀")
         #expect(ranked.dropFirst().first?.emoji == "🔥")
+    }
+
+    @MainActor
+    @Test("A completed post clears only submitted attachments and the matching text and model choices")
+    func draftEditedDuringUpload() {
+        let image = MediaAttachmentUpload(filename: "photo.png", mimeType: "image/png", data: Data([1]))
+        let pasted = MediaAttachmentUpload(filename: "photo.png", mimeType: "image/png", data: Data([1]))
+        let submitted = PostSubmission(text: "Hi @Iris", attachments: [image], mentionPicks: [
+            "iris": ConversationConfig(provider: "gemini")
+        ])
+        var edited = submitted
+        edited.text += " please call"
+        edited.attachments.append(pasted)
+        edited.acknowledge(submitted)
+        #expect(edited.text == "Hi @Iris please call")
+        #expect(edited.mentionPicks == submitted.mentionPicks)
+        #expect(edited.attachments.map(\.id) == [pasted.id])
+
+        var switched = submitted
+        switched.mentionPicks["iris"] = ConversationConfig(provider: "codex")
+        switched.acknowledge(submitted)
+        #expect(switched.text == submitted.text)
+        #expect(switched.mentionPicks["iris"]?.provider == "codex")
+
+        var sent = submitted
+        sent.acknowledge(submitted)
+        #expect(sent.text.isEmpty && sent.mentionPicks.isEmpty && sent.attachments.isEmpty)
     }
 
     @Test("PostSubmission resolves typed mentions, preserves mentionConfigs, and rejects foreign mentions")

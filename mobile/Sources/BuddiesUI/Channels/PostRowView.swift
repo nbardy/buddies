@@ -198,9 +198,13 @@ public struct PostRowView: View {
             )
         } header: {
             if !isContinuation {
-                headerRow
+                MessageHeader(name: authorName, buddyId: isOwner ? nil : post.author.buddyId,
+                              time: RelativeTimestampText(isoString: post.createdAt)) {
+                    if let id = post.conversationId { instanceTag(conversationId: id) }
+                    postMetadata
+                }
             } else if isEdited || showBroadcastMeta || purposeLabel != nil {
-                continuationMetaRow
+                HStack(spacing: 7) { postMetadata }
             }
         } body: {
             postBodyContent
@@ -283,7 +287,7 @@ public struct PostRowView: View {
     @ViewBuilder
     private var postBodyContent: some View {
         if let workerParentRunId = post.workerParentRunId {
-            WorkersStartedCard(
+            WorkerActivity(
                 parentRunId: workerParentRunId,
                 label: post.body,
                 statuses: post.workerStatuses
@@ -345,49 +349,16 @@ public struct PostRowView: View {
 
     // MARK: - Header
 
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            MessageAuthorLabel(authorName, tappableBuddyId: isOwner ? nil : post.author.buddyId)
-
-            if let conversationId = post.conversationId {
-                instanceTag(conversationId: conversationId)
-            }
-
-            RelativeTimestampText(isoString: post.createdAt)
-
-            if isEdited {
-                editedMark
-            }
-
-            if showBroadcastMeta {
-                broadcastMetaButton
-            }
-
-            if let purposeLabel {
-                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
-            }
-
-            if showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
-                let tint = requestTint(for: badge)
-                StatusPill(text: badge.label, tint: tint, background: tint.opacity(0.15), monospaced: true, shape: .rounded(4))
-            }
-
-            Spacer(minLength: 0)
+    @ViewBuilder
+    private var postMetadata: some View {
+        if isEdited { editedMark }
+        if showBroadcastMeta { broadcastMetaButton }
+        if let purposeLabel {
+            StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
         }
-    }
-
-    private var continuationMetaRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            if isEdited {
-                editedMark
-            }
-            if showBroadcastMeta {
-                broadcastMetaButton
-            }
-            if let purposeLabel {
-                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
-            }
-            Spacer(minLength: 0)
+        if !isContinuation, showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
+            let tint = requestTint(for: badge)
+            StatusPill(text: badge.label, tint: tint, background: tint.opacity(0.15), monospaced: true, shape: .rounded(4))
         }
     }
 
@@ -568,11 +539,11 @@ public struct PostRowView: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        Button {
-            copyText(post.body, feedback: "Copied")
-        } label: {
-            Label("Copy Text", systemImage: "doc.on.doc")
-        }
+        MessageTextContextMenuItems(
+            text: post.body, isSpeaking: isSpeaking,
+            onCopy: { copyText(post.body, feedback: "Copied") },
+            onToggleSpeak: onSpeak
+        )
 
         if let host {
             Button {
@@ -587,17 +558,6 @@ public struct PostRowView: View {
                 openDestination(.conversation(id: conversationId))
             } label: {
                 Label("Open Conversation", systemImage: "eye")
-            }
-        }
-
-        if let onSpeak {
-            Button {
-                onSpeak()
-            } label: {
-                Label(
-                    isSpeaking ? "Stop Reading" : "Read Aloud",
-                    systemImage: isSpeaking ? "speaker.slash" : "speaker.wave.2"
-                )
             }
         }
 

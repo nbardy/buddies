@@ -218,6 +218,88 @@ struct LoadOlderButton: View {
     }
 }
 
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// Every streamed token used to drag DMs away from older messages. Only scrolling
+// changes follow mode. Growing Markdown, images and the composer resize around it.
+enum FeedAnchor: Hashable { case bottom }
+
+struct FeedScroll<Last: Equatable>: ViewModifier {
+    @Environment(\.buddiesTheme) private var theme
+    let proxy: ScrollViewProxy
+    let latest: Last?
+    let isOwner: Bool
+    var countArrivals = false
+
+    @State private var following = true
+    @State private var dragging = false
+    @State private var unread = 0
+
+    func body(content: Content) -> some View {
+        content
+            .defaultScrollAnchor(latest == nil ? nil : .bottom, for: .initialOffset)
+            .defaultScrollAnchor(following && !dragging && latest != nil ? .bottom : nil, for: .sizeChanges)
+            .onScrollPhaseChange { old, phase, context in
+                switch phase {
+                case .interacting, .decelerating:
+                    dragging = true
+                case .idle:
+                    guard dragging || old == .animating else { return }
+                    dragging = false
+                    let geo = context.geometry
+                    let distance = geo.contentSize.height + geo.contentInsets.bottom - geo.contentOffset.y - geo.containerSize.height
+                    following = distance < 120
+                    if following { unread = 0 }
+                case .tracking, .animating:
+                    break
+                }
+            }
+            .onChange(of: latest) { previous, current in
+                guard current != nil else { return }
+                if !dragging && (following || isOwner) {
+                    jump(animated: previous != nil)
+                } else if countArrivals {
+                    unread += 1
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !following && !dragging {
+                    Button {
+                        Haptics.impact(.light)
+                        jump(animated: true)
+                    } label: {
+                        Label(jumpLabel, systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.textOnAccent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(theme.primary, in: Capsule())
+                            .shadow(color: Color.black.opacity(theme.keyShadowOpacity), radius: 8, x: 0, y: 3)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, BuddiesTheme.Spacing.xs)
+                }
+            }
+    }
+
+    private var jumpLabel: String {
+        switch unread {
+        case 0: "Jump to latest"
+        case 1: "1 new message"
+        default: "\(unread) new messages"
+        }
+    }
+
+    private func jump(animated: Bool) {
+        following = true
+        unread = 0
+        withAnimation(animated ? .easeOut(duration: 0.22) : nil) {
+            proxy.scrollTo(FeedAnchor.bottom, anchor: .bottom)
+        }
+    }
+}
+
 /// Shared skeleton placeholder stack while feeds or transcripts hydrate.
 struct FeedSkeletonView: View {
     let count: Int
@@ -438,11 +520,81 @@ struct PressScaleButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Shared Post Submission Preparation
+// MARK: - Shared Post Submission
 
-/// Canonical mention-resolution + foreign-mention guard + `mentionConfigs` assembly shared by
-/// Channel, Thread, Task, and Workspace Home composers.
-public enum PostSubmission {
+// Pattern: one-write-path (docs/patterns.md#one-write-path)
+/// Channel, thread, task and Home share a composer snapshot and one acknowledged send.
+public struct PostSubmission {
+    var text = ""
+    var attachments: [MediaAttachmentUpload] = []
+    var mentionPicks: [String: ConversationConfig] = [:]
+    var isSending = false
+
+    @MainActor
+    static func send(
+        _ draft: Binding<Self>,
+        using store: ChannelsStore,
+        channelId: String,
+        replyToId: String? = nil,
+        buddies: [Buddy],
+        draftKey: String? = nil,
+        errorMessage: Binding<String?>,
+        haptics: Bool = false,
+        onSent: @escaping @MainActor (Post) async -> Void
+    ) {
+        let submitted = draft.wrappedValue
+        guard !submitted.isSending else { return }
+        let prepared: Prepared
+        switch prepare(
+            rawText: submitted.text, hasAttachments: !submitted.attachments.isEmpty,
+            buddies: buddies, mentionPicks: submitted.mentionPicks
+        ) {
+        case .empty: return
+        case let .foreignMention(message):
+            errorMessage.wrappedValue = message
+            return
+        case let .ready(ready): prepared = ready
+        }
+
+        draft.wrappedValue.isSending = true
+        errorMessage.wrappedValue = nil
+        if haptics { Haptics.impact(.light) }
+        Task {
+            defer { draft.wrappedValue.isSending = false }
+            do {
+                let post = try await store.sendPost(
+                    channelId: channelId, body: prepared.body, replyToId: replyToId,
+                    attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                )
+                draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
+                if haptics { Haptics.notification(.success) }
+                await onSent(post)
+            } catch {
+                errorMessage.wrappedValue = error.localizedDescription
+                if haptics { Haptics.notification(.error) }
+            }
+        }
+    }
+
+    // Four composers erased edits made during uploads. Text and its mention choices
+    // form a single draft. A new attachment always has a fresh ID. Guard: draftEditedDuringUpload.
+    @MainActor
+    mutating func acknowledge(_ submitted: Self, draftKey: String? = nil) {
+        let sent = Set(submitted.attachments.map(\.id))
+        attachments.removeAll { sent.contains($0.id) }
+        guard text == submitted.text, mentionPicks == submitted.mentionPicks else { return }
+        text = ""
+        mentionPicks = [:]
+
+        // The owner may already have reopened this feed and edited its saved draft.
+        guard let draftKey else { return }
+        let saved = ComposerDraftStore.shared.load(for: draftKey)
+        if saved.text == submitted.text, saved.mentionConfigs.count == submitted.mentionPicks.count,
+           saved.mentionConfigs.allSatisfy({ submitted.mentionPicks[$0.buddyId] == $0.config }) {
+            ComposerDraftStore.shared.clear(for: draftKey)
+        }
+    }
+
     public struct Prepared: Equatable, Sendable {
         public let body: String
         public let mentionConfigs: [OwnerPostMentionConfig]

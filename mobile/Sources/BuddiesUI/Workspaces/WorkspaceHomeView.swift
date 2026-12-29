@@ -18,11 +18,8 @@ public struct WorkspaceHomeView: View {
     private let onOpenConversation: (String) -> Void
     private let onOpenSettings: () -> Void
 
-    @State private var heroDraftText = ""
-    @State private var heroAttachments: [MediaAttachmentUpload] = []
-    @State private var heroMentionPicks: [String: ConversationConfig] = [:]
+    @State private var draft = PostSubmission()
     @State private var selectedHeroChannelId: String?
-    @State private var isSendingHero = false
     @State private var isInitialLoading = false
     @State private var openingBuddyId: String?
     @State private var actionError: String?
@@ -247,15 +244,15 @@ public struct WorkspaceHomeView: View {
             .padding(.top, isCompactLayout ? 16 : 36)
 
             NativeComposerBar(
-                text: $heroDraftText,
+                text: $draft.text,
                 mode: .workspaceHome(channelName: targetName),
                 buddies: activeBuddies,
                 voice: voice,
-                attachments: $heroAttachments,
-                isSending: isSendingHero,
+                attachments: $draft.attachments,
+                isSending: draft.isSending,
                 onSend: sendFromHero,
                 onAttachmentError: { actionError = $0 },
-                mentionPicks: $heroMentionPicks,
+                mentionPicks: $draft.mentionPicks,
                 catalog: connection.providerCatalog,
                 targetChannels: publicChannels,
                 selectedTargetChannelId: defaultPostChannel?.id,
@@ -658,49 +655,12 @@ public struct WorkspaceHomeView: View {
     // MARK: - Actions
 
     private func sendFromHero() {
-        let staged = heroAttachments
-        guard !isSendingHero, let targetChannel = defaultPostChannel else { return }
-        let prepared: PostSubmission.Prepared
-        switch PostSubmission.prepare(
-            rawText: heroDraftText,
-            hasAttachments: !staged.isEmpty,
-            buddies: activeBuddies,
-            mentionPicks: heroMentionPicks
-        ) {
-        case .empty:
-            return
-        case .foreignMention(let message):
-            actionError = message
-            return
-        case .ready(let ready):
-            prepared = ready
-        }
-
-        isSendingHero = true
-        actionError = nil
-        Haptics.impact(.light)
-
-        Task {
-            defer { isSendingHero = false }
-            do {
-                _ = try await connection.channelsStore.sendPost(
-                    channelId: targetChannel.id,
-                    body: prepared.body,
-                    replyToId: nil,
-                    kind: .inform,
-                    attachments: staged,
-                    mentionConfigs: prepared.mentionConfigs
-                )
-                heroDraftText = ""
-                let sent = Set(staged.map(\.id))
-                heroAttachments.removeAll { sent.contains($0.id) }
-                heroMentionPicks = [:]
-                Haptics.notification(.success)
-                onOpenChannel(targetChannel)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
+        guard let targetChannel = defaultPostChannel else { return }
+        PostSubmission.send(
+            $draft, using: connection.channelsStore, channelId: targetChannel.id,
+            buddies: activeBuddies, errorMessage: $actionError, haptics: true
+        ) { _ in
+            onOpenChannel(targetChannel)
         }
     }
 

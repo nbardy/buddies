@@ -159,7 +159,11 @@ public enum PostGrouping {
         guard let prevDate = previous.createdDate, let currDate = current.createdDate else {
             return false
         }
-        return currDate.timeIntervalSince(prevDate) < windowSeconds
+        return isContinuation(from: prevDate, to: currDate)
+    }
+
+    static func isContinuation(from previous: Date, to current: Date) -> Bool {
+        (0..<windowSeconds).contains(current.timeIntervalSince(previous))
     }
 }
 

@@ -50,13 +50,7 @@ struct ReplyStatusCard: View {
                     .textSelection(.enabled)
             }
             if !isBusy && (onRetry != nil || onPickModel != nil) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: BuddiesTheme.Spacing.lg) { actions }
-                    VStack(alignment: .leading, spacing: 0) { actions }
-                }
-                .buttonStyle(.borderless)
-                .fontWeight(.semibold)
-                .tint(theme.primary)
+                MessageRetryActions { actions }
             }
         }
         .font(.subheadline)
@@ -101,11 +95,8 @@ struct ReplyStatusCard: View {
     }
 }
 
-/// Pill button and status sheet for posts that launched background workers
-/// (`workerParentRunId` / `workerStatuses`), matching `client/src/components/buddies/WorkersStarted.tsx`.
-struct WorkersStartedCard: View {
-    @Environment(\.buddiesTheme) private var theme
-
+/// Same activity line as a DM. The detail sheet keeps the worker breakdown.
+struct WorkerActivity: View {
     let parentRunId: String
     let label: String
     let statuses: [RunStatus]?
@@ -117,42 +108,12 @@ struct WorkersStartedCard: View {
     }
 
     var body: some View {
-        Button {
-            Haptics.selection()
-            isPresented = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(theme.aiBright)
-
-                Text(summary.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-
-                if let breakdown = summary.breakdown {
-                    Text(breakdown)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.textMuted)
+        let status = summary
+        let title = [status.title, status.breakdown].compactMap { $0 }.joined(separator: " · ")
+        MessageActivity(title: title) { isPresented = true }
+            .sheet(isPresented: $isPresented) {
+                WorkersStartedDetailSheet(parentRunId: parentRunId, label: label, summary: status)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.md, showBorder: true, borderColor: theme.borderSubtle)
-            .contentShape(RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .sheet(isPresented: $isPresented) {
-            WorkersStartedDetailSheet(parentRunId: parentRunId, label: label, summary: summary)
-        }
     }
 }
 

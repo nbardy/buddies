@@ -20,21 +20,14 @@ public struct ThreadView: View {
     public let voice: VoiceCoordinator
 
     private static let topAnchorID = "thread-top"
-    private static let bottomAnchorID = "thread-bottom"
     private static let maxQueuedReplies = 12
 
-    @State private var draftText = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
-    @State private var mentionPicks: [String: ConversationConfig] = [:]
-    @State private var isSending = false
+    @State private var draft = PostSubmission()
     @State private var composerError: String?
 
     @State private var editingPost: Post?
     @State private var lightboxItem: ImageLightboxItem?
 
-    @State private var isNearBottom = true
-    @State private var hasPerformedInitialScroll = false
-    @State private var lastObservedReplyId: String?
     @State private var lastMarkedReadPostId: String?
     @State private var visibleEnd: String?
     @State private var markingPostId: String?
@@ -207,19 +200,15 @@ public struct ThreadView: View {
                             }
                             .id("end-\(last.id)")
                     }
-                    Color.clear.frame(height: 1).id(Self.bottomAnchorID)
+                    Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                 }
                 .frame(maxWidth: 820, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .buddiesPane(.raised)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
-                return distanceFromBottom < 120
-            } action: { _, nearBottom in
-                isNearBottom = nearBottom
-            }
+            .modifier(FeedScroll(proxy: proxy, latest: replies.last?.id, isOwner: replies.last?.author.isOwner == true))
+            .id(rootPostId)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomChrome
             }
@@ -270,10 +259,7 @@ public struct ThreadView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .task(id: rootPostId) {
-                await loadInitial(proxy: proxy)
-            }
-            .onChange(of: replies.last?.id) { oldId, newId in
-                handleLatestReplyChange(oldId: oldId, newId: newId, proxy: proxy)
+                await loadInitial()
             }
             .refreshable {
                 await refreshThread()
@@ -363,15 +349,15 @@ public struct ThreadView: View {
             }
 
             NativeComposerBar(
-                text: $draftText,
+                text: $draft.text,
                 mode: .thread,
                 buddies: workspaceBuddies,
                 voice: voice,
-                attachments: $attachments,
-                isSending: isSending,
+                attachments: $draft.attachments,
+                isSending: draft.isSending,
                 onSend: sendReply,
                 onAttachmentError: { composerError = $0 },
-                mentionPicks: $mentionPicks,
+                mentionPicks: $draft.mentionPicks,
                 catalog: connection.providerCatalog,
                 seats: channelsStore.seats(for: rootPostId),
                 loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } },
@@ -385,54 +371,19 @@ public struct ThreadView: View {
 
     // MARK: - Actions & Lifecycle
 
-    private func loadInitial(proxy: ScrollViewProxy) async {
-        hasPerformedInitialScroll = false
-        lastObservedReplyId = nil
+    private func loadInitial() async {
         lastMarkedReadPostId = nil
-        isNearBottom = true
         composerError = nil
 
-        async let threadTask: Void = channelsStore.loadThread(rootPostId: rootPostId, refresh: true)
-        async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
-        _ = await (threadTask, respondingTask)
-
-        guard !Task.isCancelled else { return }
-
-        if !replies.isEmpty {
-            lastObservedReplyId = replies.last?.id
-            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-        }
-        hasPerformedInitialScroll = true
-        markVisibleReply()
+        await refreshThread()
     }
 
     private func refreshThread() async {
         async let threadTask: Void = channelsStore.loadThread(rootPostId: rootPostId, refresh: true)
         async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
         _ = await (threadTask, respondingTask)
+        guard !Task.isCancelled else { return }
         markVisibleReply()
-    }
-
-    private func handleLatestReplyChange(oldId: String?, newId: String?, proxy: ScrollViewProxy) {
-        guard let newId, newId != oldId else { return }
-
-        if !hasPerformedInitialScroll {
-            hasPerformedInitialScroll = true
-            lastObservedReplyId = newId
-            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-            return
-        }
-
-        let previous = lastObservedReplyId
-        lastObservedReplyId = newId
-        guard newId != previous else { return }
-
-        let newestIsOwner = replies.last?.author.isOwner ?? false
-        if isNearBottom || newestIsOwner {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-            }
-        }
     }
 
     private func markVisibleReply() {
@@ -451,51 +402,14 @@ public struct ThreadView: View {
     }
 
     private func sendReply() {
-        let staged = attachments
-        guard !isSending else { return }
-        let prepared: PostSubmission.Prepared
-        switch PostSubmission.prepare(
-            rawText: draftText,
-            hasAttachments: !staged.isEmpty,
-            buddies: workspaceBuddies,
-            mentionPicks: mentionPicks
-        ) {
-        case .empty:
-            return
-        case .foreignMention(let message):
-            composerError = message
-            return
-        case .ready(let ready):
-            prepared = ready
-        }
-        let draftKey = ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId)
-
-        isSending = true
-        composerError = nil
-
-        Task {
-            do {
-                let created = try await channelsStore.sendPost(
-                    channelId: channelId,
-                    body: prepared.body,
-                    replyToId: rootPostId,
-                    kind: .inform,
-                    attachments: staged,
-                    mentionConfigs: prepared.mentionConfigs
-                )
-                draftText = ""
-                // Only what was sent: an image pasted while sending stays staged.
-                let sent = Set(staged.map(\.id))
-                attachments.removeAll { sent.contains($0.id) }
-                mentionPicks = [:]
-                ComposerDraftStore.shared.clear(for: draftKey)
-                lastMarkedReadPostId = created.id
-                // Posting already advances the author's cursor on the server.
-                await connection.refreshUnread()
-            } catch {
-                composerError = error.localizedDescription
-            }
-            isSending = false
+        PostSubmission.send(
+            $draft, using: channelsStore, channelId: channelId, replyToId: rootPostId, buddies: workspaceBuddies,
+            draftKey: ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId),
+            errorMessage: $composerError
+        ) { created in
+            lastMarkedReadPostId = created.id
+            // Posting already advances the author's cursor on the server.
+            await connection.refreshUnread()
         }
     }
 

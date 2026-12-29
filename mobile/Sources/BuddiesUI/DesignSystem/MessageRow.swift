@@ -157,7 +157,7 @@ struct MessageAuthorLabel: View {
 
     var body: some View {
         let text = Text(name)
-            .font(.system(size: 15, weight: .bold))
+            .font(.subheadline.bold())
             .foregroundStyle(theme.textBright)
             .lineLimit(1)
 
@@ -228,7 +228,7 @@ struct MessageTextContextMenuItems: View {
     let text: String
     let isSpeaking: Bool
     let onCopy: () -> Void
-    let onToggleSpeak: () -> Void
+    let onToggleSpeak: (() -> Void)?
 
     private var hasText: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -239,19 +239,79 @@ struct MessageTextContextMenuItems: View {
             Button(action: onCopy) {
                 Label("Copy Text", systemImage: "doc.on.doc")
             }
-            Button(action: onToggleSpeak) {
-                Label(
-                    isSpeaking ? "Stop Reading" : "Read Aloud",
-                    systemImage: isSpeaking ? "speaker.slash" : "speaker.wave.2"
-                )
+            if let onToggleSpeak {
+                Button(action: onToggleSpeak) {
+                    Label(
+                        isSpeaking ? "Stop Reading" : "Read Aloud",
+                        systemImage: isSpeaking ? "speaker.slash" : "speaker.wave.2"
+                    )
+                }
             }
         }
     }
 }
 
-// MARK: - Day Separator Pill (Matches desktop .channel-browser-day)
+/// A post and a transcript entry get the same author, clock, and baseline.
+struct MessageHeader<Metadata: View>: View {
+    let name: String
+    let buddyId: String?
+    let time: RelativeTimestampText
+    @ViewBuilder let metadata: Metadata
 
-/// Centered elevated date pill over a hairline rule, shared by Channels, Threads, and DMs.
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            MessageAuthorLabel(name, tappableBuddyId: buddyId)
+            time
+            metadata
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// Keep buttons together at normal sizes and stack them before either title wraps.
+struct MessageRetryActions<Actions: View>: View {
+    @Environment(\.buddiesTheme) private var theme
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: BuddiesTheme.Spacing.lg) { actions }
+            VStack(alignment: .leading, spacing: 0) { actions }
+        }
+        .buttonStyle(.borderless)
+        .fontWeight(.semibold)
+        .tint(theme.primary)
+    }
+}
+
+/// Activity is subordinate to the message it belongs to, including worker launches.
+struct MessageActivity: View {
+    @Environment(\.buddiesTheme) private var theme
+    let title: String
+    var expanded = false
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            Haptics.selection()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.bold()).frame(width: 12)
+                Text(title).font(.footnote).multilineTextAlignment(.leading)
+            }
+            .foregroundStyle(theme.textSecondary)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Day separator
+
+/// The feed clock uses the same date break across surfaces.
 struct DaySeparatorView: View {
     @Environment(\.buddiesTheme) private var theme
     let date: Date
@@ -270,17 +330,15 @@ struct DaySeparatorView: View {
     }
 
     var body: some View {
-        ZStack {
+        HStack(spacing: 12) {
             HairlineDivider(thickness: 1)
-
             Text(label)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.pill)
+                .fixedSize(horizontal: true, vertical: false)
+            HairlineDivider(thickness: 1)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
     }
 }

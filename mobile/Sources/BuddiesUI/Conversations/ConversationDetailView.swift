@@ -79,7 +79,7 @@ public struct ConversationDetailView: View {
     private var buddyNamesById: [String: String] { ChannelFeedHelpers.allBuddyNames(connection: connection) }
 
     private var retryMessage: String? {
-        guard let row, let detail, detail.queue.isEmpty, streamingText.isEmpty,
+        guard store.historyErrors[conversationId] == nil, let row, let detail, detail.queue.isEmpty, streamingText.isEmpty,
               !store.inFlightCommands.contains(conversationId), !store.uploading.contains(conversationId),
               retriedAttempt != detail.latestAttempt?.attemptId else { return nil }
         return ConversationTranscriptPresentation.retryMessage(row: row, attempt: detail.latestAttempt, messages: messages)
@@ -99,13 +99,25 @@ public struct ConversationDetailView: View {
     private var screen: some View {
         VStack(spacing: 0) {
             statusHeaderStrip
+            if let error = store.historyErrors[conversationId] {
+                HStack(spacing: 12) {
+                    Label("Couldn’t load messages. \(error)", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(theme.danger)
+                    Spacer(minLength: 0)
+                    Button("Retry") { Task { await loadHistory() } }
+                        .disabled(isLoadingInitial)
+                        .frame(minHeight: 44)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, MessageRowMetrics.horizontalPadding)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if isLoadingInitial && messages.isEmpty && streamingText.isEmpty {
                             FeedSkeletonView(count: 3, showsAvatar: true)
-                        } else if messages.isEmpty && streamingText.isEmpty && !isRunning {
+                        } else if messages.isEmpty && streamingText.isEmpty && !isRunning && store.historyErrors[conversationId] == nil {
                             EmptyStateView(
                                 icon: "text.bubble",
                                 title: "Start the Conversation",
@@ -127,6 +139,7 @@ public struct ConversationDetailView: View {
 
                             if !streamingText.isEmpty || isRunning {
                                 LiveResponseRow(
+                                    isContinuation: messages.last?.role == .assistant,
                                     streamingText: streamingText,
                                     runState: row?.run ?? .running,
                                     author: assistantAuthor,
@@ -138,11 +151,12 @@ public struct ConversationDetailView: View {
                                 .id(streamingText.isEmpty ? "live-thinking" : "live-stream")
                             } else if let retryMessage {
                                 retryActions(for: retryMessage)
-                                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
+                                    .padding(.leading, MessageRowMetrics.contentLeadingInset)
+                                    .padding(.trailing, MessageRowMetrics.horizontalPadding)
                             }
                         }
 
-                        Color.clear.frame(height: 1).id("bottom-anchor")
+                        Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                     }
                     .frame(maxWidth: 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
@@ -150,16 +164,8 @@ public struct ConversationDetailView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(theme.paneCenter)
-                .onChange(of: retryMessage != nil) { _, visible in
-                    if visible { scrollToBottom(proxy: proxy, animated: true) }
-                }
-                .onChange(of: messages.count) { _, _ in scrollToBottom(proxy: proxy, animated: true) }
-                .onChange(of: streamingText) { _, newValue in
-                    if !newValue.isEmpty { scrollToBottom(proxy: proxy, animated: false) }
-                }
-                .onChange(of: isLoadingInitial) { _, loading in
-                    if !loading { scrollToBottom(proxy: proxy, animated: false) }
-                }
+                .modifier(FeedScroll(proxy: proxy, latest: messages.last?.timestamp, isOwner: messages.last?.role == .user))
+                .id(conversationId)
             }
         }
         .buddiesPane(.center)
@@ -262,10 +268,14 @@ public struct ConversationDetailView: View {
             Text("This removes the conversation and its transcript from the server.")
         }
         .task(id: conversationId) {
-            isLoadingInitial = messages.isEmpty
-            await store.openConversation(id: conversationId)
-            isLoadingInitial = false
+            await loadHistory()
         }
+    }
+
+    private func loadHistory() async {
+        isLoadingInitial = true
+        await store.openConversation(id: conversationId)
+        if !Task.isCancelled { isLoadingInitial = false }
     }
 
     // MARK: - Toolbar Controls
@@ -393,15 +403,14 @@ public struct ConversationDetailView: View {
                 )
                 .foregroundStyle(theme.danger)
             }
-            HStack(spacing: BuddiesTheme.Spacing.lg) {
+            MessageRetryActions {
                 Button { retryLastMessage(text) } label: {
-                    Label("Retry last message", systemImage: "arrow.clockwise")
+                    Label("Retry last message", systemImage: "arrow.clockwise").frame(minHeight: 44)
                 }
-                Button("Change model…") { isPresentingConfig = true }
+                Button { isPresentingConfig = true } label: {
+                    Text("Change model…").frame(minHeight: 44)
+                }
             }
-            .buttonStyle(.borderless)
-            .fontWeight(.semibold)
-            .frame(minHeight: 44)
         }
         .font(.subheadline)
     }
@@ -434,13 +443,6 @@ public struct ConversationDetailView: View {
         }
     }
 
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
-        } else {
-            proxy.scrollTo("bottom-anchor", anchor: .bottom)
-        }
-    }
 }
 
 // MARK: - Unified Transcript Rows (Same MessageRowView as Channels/Threads)
@@ -471,195 +473,95 @@ struct ConversationTranscriptRows: View {
             case let .single(msgIndex, message):
                 switch message.role {
                 case .user:
-                    UserMessageRow(
-                        message: message,
-                        messageKey: "\(conversationId):\(msgIndex)",
-                        isContinuation: isContinuation,
-                        buddyNames: buddyNames,
-                        voice: voice,
-                        resolveMediaURL: resolveMediaURL,
-                        onOpenImage: onOpenImage
-                    )
-                    .id(group.id)
+                    let key = group.key(conversationId: conversationId, firstTimestamp: messages[msgIndex].timestamp)
+                    let text = message.body.plainText
+                    TranscriptEntry(
+                        key: key, avatar: MessageAvatarView(isOwner: true, fallbackId: "owner", fallbackName: "You"),
+                        continuation: isContinuation, date: group.date, reason: nil, prose: text, voice: voice
+                    ) {
+                        MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
+                    }
+                    .id(key)
                 case .system:
-                    Label(message.body.plainText, systemImage: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(theme.textSecondary)
+                    let quota = ConversationTranscriptPresentation.isQuotaNotice(message)
+                    Label(message.body.plainText, systemImage: quota ? "exclamationmark.circle" : "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(quota ? theme.danger : theme.textSecondary)
                         .textSelection(.enabled)
                         .padding(.leading, MessageRowMetrics.contentLeadingInset)
                         .padding(.trailing, MessageRowMetrics.horizontalPadding)
                         .padding(.vertical, 6)
-                        .id(group.id)
                 case .assistant:
                     EmptyView()
                 }
             case let .assistant(reply):
-                AssistantMessageRow(
-                    group: reply,
-                    messageKey: "\(conversationId):\(reply.firstIndex)",
-                    author: author,
-                    authorBuddy: authorBuddy,
-                    tappableBuddyId: tappableBuddyId,
-                    buddyNames: buddyNames,
-                    voice: voice,
-                    resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage
-                )
-                .id(group.id)
+                let key = group.key(conversationId: conversationId, firstTimestamp: messages[reply.firstIndex].timestamp)
+                TranscriptEntry(
+                    key: key, avatar: MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name, tappableBuddyId: tappableBuddyId),
+                    continuation: false, date: group.date, reason: reply.completionReason, prose: reply.proseForSpeech, voice: voice
+                ) {
+                    ReplyContent(group: reply, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+                }
+                .id(key)
             }
         }
     }
 }
 
-private struct UserMessageRow: View {
-    let message: ConversationMessage
-    let messageKey: String
-    let isContinuation: Bool
-    let buddyNames: [String: String]
-    let voice: VoiceCoordinator
-    let resolveMediaURL: (String) -> URL?
-    let onOpenImage: (URL, String) -> Void
-
-    @State private var didCopy = false
-
-    private var text: String { message.body.plainText }
-    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
-
-    var body: some View {
-        MessageRowView(isContinuation: isContinuation) {
-            MessageAvatarView(isOwner: true, fallbackId: "owner", fallbackName: "You")
-        } header: {
-            if !isContinuation {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    MessageAuthorLabel("You")
-                    RelativeTimestampText(date: message.timestamp.date, style: .compact)
-                    Spacer(minLength: 0)
-                }
-            }
-        } body: {
-            MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
-        } footer: {
-            if didCopy || isSpeaking {
-                HStack(spacing: 14) {
-                    if isSpeaking { MessageSpeakButton(isSpeaking: true) { voice.stopSpeaking() } }
-                    if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 1)
-            }
-        }
-        .contextMenu {
-            MessageTextContextMenuItems(
-                text: text,
-                isSpeaking: isSpeaking,
-                onCopy: {
-                    ClipboardHelper.copy(text)
-                    Haptics.notification(.success)
-                    didCopy = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        didCopy = false
-                    }
-                },
-                onToggleSpeak: {
-                    if isSpeaking { voice.stopSpeaking() }
-                    else { voice.speak(text: text, sourceId: messageKey, authorName: "You") }
-                }
-            )
-        }
-    }
-}
-
-private struct AssistantMessageRow: View {
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// One copy, read-aloud and header implementation for either side of a conversation.
+private struct TranscriptEntry<Content: View>: View {
     @Environment(\.buddiesTheme) private var theme
-
-    let group: ConversationTranscriptPresentation.AssistantGroup
-    let messageKey: String
-    let author: ConversationTranscriptPresentation.AuthorIdentity
-    let authorBuddy: Buddy?
-    let tappableBuddyId: String?
-    let buddyNames: [String: String]
+    let key: String
+    let avatar: MessageAvatarView
+    let continuation: Bool
+    let date: Date
+    let reason: CompletionReason?
+    let prose: String
     let voice: VoiceCoordinator
-    let resolveMediaURL: (String) -> URL?
-    let onOpenImage: (URL, String) -> Void
-
-    @State private var showsActivity = false
+    @ViewBuilder let content: Content
     @State private var didCopy = false
 
-    private var prose: String { group.proseForSpeech }
-    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
+    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == key }
 
     var body: some View {
-        MessageRowView {
-            MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name, tappableBuddyId: tappableBuddyId)
+        MessageRowView(isContinuation: continuation) {
+            avatar
         } header: {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                MessageAuthorLabel(author.name, tappableBuddyId: tappableBuddyId)
-                RelativeTimestampText(date: group.timestamp.date, style: .compact)
-                if let reason = group.completionReason, reason != .success { completionPill(reason) }
-                Spacer(minLength: 0)
+            if !continuation {
+                MessageHeader(name: avatar.fallbackName, buddyId: avatar.tappableBuddyId, time: RelativeTimestampText(date: date)) {
+                    if let reason, reason != .success { completionPill(reason) }
+                }
             }
         } body: {
-            if let summary = group.activitySummary {
-                Button {
-                    Haptics.impact(.light)
-                    withAnimation(.easeInOut(duration: 0.18)) { showsActivity.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showsActivity ? "chevron.down" : "chevron.right")
-                            .font(.caption2.bold())
-                            .frame(width: 12)
-                        Text(summary).font(.footnote)
-                    }
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(showsActivity ? "Hide tool activity" : "Show tool activity")
-            }
-
-            ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
-                switch segment {
-                case let .content(part):
-                    ContentPartView(part: part, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
-                case let .toolCalls(tools):
-                    if showsActivity {
-                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in ToolCallRow(tool: tool) }
-                    }
-                }
-            }
+            content
         } footer: {
-            if !prose.isEmpty || didCopy {
+            if didCopy || isSpeaking || (!avatar.isOwner && !prose.isEmpty) {
                 HStack(spacing: 14) {
-                    if !prose.isEmpty { MessageSpeakButton(isSpeaking: isSpeaking, action: toggleSpeak) }
+                    if isSpeaking || (!avatar.isOwner && !prose.isEmpty) {
+                        MessageSpeakButton(isSpeaking: isSpeaking, action: toggleSpeak)
+                    }
                     if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
-                    Spacer(minLength: 0)
                 }
-                .padding(.top, 1)
             }
         }
         .contextMenu {
-            MessageTextContextMenuItems(
-                text: prose,
-                isSpeaking: isSpeaking,
-                onCopy: {
-                    ClipboardHelper.copy(prose)
-                    Haptics.notification(.success)
-                    didCopy = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        didCopy = false
-                    }
-                },
-                onToggleSpeak: toggleSpeak
-            )
+            MessageTextContextMenuItems(text: prose, isSpeaking: isSpeaking, onCopy: {
+                ClipboardHelper.copy(prose)
+                Haptics.notification(.success)
+                didCopy = true
+            }, onToggleSpeak: toggleSpeak)
+        }
+        .task(id: didCopy) {
+            guard didCopy else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { didCopy = false }
         }
     }
 
     private func toggleSpeak() {
         if isSpeaking { voice.stopSpeaking() }
-        else { voice.speak(text: prose, sourceId: messageKey, authorName: author.name) }
+        else { voice.speak(text: prose, sourceId: key, authorName: avatar.fallbackName) }
     }
 
     private func completionPill(_ reason: CompletionReason) -> some View {
@@ -670,6 +572,31 @@ private struct AssistantMessageRow: View {
         case .killed: ("Stopped", theme.warning)
         }
         return StatusPill(text: label, tint: tint, borderOpacity: 0.30)
+    }
+}
+
+private struct ReplyContent: View {
+    let group: ConversationTranscriptPresentation.AssistantGroup
+    let buddyNames: [String: String]
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
+    @State private var showsActivity = false
+
+    var body: some View {
+        if let summary = group.activitySummary {
+            MessageActivity(title: summary, expanded: showsActivity) { showsActivity.toggle() }
+                .accessibilityHint(showsActivity ? "Hide tool activity" : "Show tool activity")
+        }
+        ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
+            switch segment {
+            case let .content(part):
+                ContentPartView(part: part, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+            case let .toolCalls(tools):
+                if showsActivity {
+                    ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in ToolCallRow(tool: tool) }
+                }
+            }
+        }
     }
 }
 
@@ -693,15 +620,15 @@ private struct ContentPartView: View {
         case let .question(question):
             AskUserQuestionView(question: question)
         case let .expedition(id):
-            ExpeditionReceiptChip(id: id)
+            ExpeditionReceiptLine(id: id)
         case let .buddyBuilderResult(event):
             BuddyBuilderReceiptRow(event: event)
         case let .buddyWorkerThread(thread):
-            ReceiptChip(icon: "arrow.branch", tint: theme.primary, text: thread.label)
+            ReceiptLine(icon: "arrow.branch", tint: theme.primary, text: thread.label)
         case let .swarmLaunch(command):
-            ReceiptChip(icon: "square.grid.2x2.fill", tint: theme.meta, text: command, monospaced: true)
+            ReceiptLine(icon: "square.grid.2x2.fill", tint: theme.meta, text: command, monospaced: true)
         case let .unknown(kind):
-            ReceiptChip(icon: "questionmark.square.dashed", tint: theme.textMuted, text: "Part: \(kind)", monospaced: true)
+            ReceiptLine(icon: "questionmark.square.dashed", tint: theme.textMuted, text: "Part: \(kind)", monospaced: true)
         }
     }
 }
@@ -797,14 +724,12 @@ private struct AskUserQuestionView: View {
     }
 }
 
-private struct ReceiptChip: View {
+private struct ReceiptLine: View {
     @Environment(\.buddiesTheme) private var theme
     let icon: String
     let tint: Color
     let text: String
     var detail: String? = nil
-    var background: Color? = nil
-    var borderColor: Color? = nil
     var monospaced = false
 
     var body: some View {
@@ -818,14 +743,11 @@ private struct ReceiptChip: View {
                 Text(detail).font(.caption2.monospaced()).foregroundStyle(theme.textSecondary).lineLimit(1)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(background ?? theme.elevSurface1, in: Capsule())
-        .overlay { Capsule().strokeBorder(borderColor ?? theme.borderSubtle, lineWidth: 1) }
+        .padding(.vertical, 4)
     }
 }
 
-private struct ExpeditionReceiptChip: View {
+private struct ExpeditionReceiptLine: View {
     @Environment(\.buddiesTheme) private var theme
     let id: String
     @State private var copied = false
@@ -841,13 +763,11 @@ private struct ExpeditionReceiptChip: View {
                 copied = false
             }
         } label: {
-            ReceiptChip(
+            ReceiptLine(
                 icon: copied ? "checkmark" : "map.fill",
                 tint: tint,
                 text: "Expedition",
-                detail: id,
-                background: copied ? theme.successSoft : theme.primarySoft,
-                borderColor: tint.opacity(0.32)
+                detail: id
             )
         }
         .buttonStyle(.plain)
@@ -891,6 +811,7 @@ private struct BuddyBuilderReceiptRow: View {
 
 private struct LiveResponseRow: View {
     @Environment(\.buddiesTheme) private var theme
+    let isContinuation: Bool
     let streamingText: String
     let runState: RunState
     let author: ConversationTranscriptPresentation.AuthorIdentity
@@ -900,11 +821,11 @@ private struct LiveResponseRow: View {
     let onOpenImage: (URL, String) -> Void
 
     var body: some View {
-        MessageRowView {
+        MessageRowView(isContinuation: isContinuation) {
             MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name)
         } header: {
             HStack(spacing: 7) {
-                MessageAuthorLabel(author.name)
+                if !isContinuation { MessageAuthorLabel(author.name) }
                 if !streamingText.isEmpty {
                     TypingDotsView(size: .sm, tint: theme.aiBright)
                     Text("Writing…").font(BuddiesTheme.captionFont.italic()).foregroundStyle(theme.aiBright)
