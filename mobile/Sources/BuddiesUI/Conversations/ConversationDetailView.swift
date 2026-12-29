@@ -247,6 +247,11 @@ public struct ConversationDetailView: View {
                     if count > 0 { store.markMessagesSeen(conversationId: conversationId) }
                 }
             }
+
+            ConversationComposer(
+                id: conversationId, store: store, voice: voice, drafts: $drafts, error: $actionError, editing: $editing
+            )
+            .id(conversationId)
         }
         .buddiesPane(.center)
         .navigationTitle(displayTitle)
@@ -260,12 +265,6 @@ public struct ConversationDetailView: View {
                     actionsMenu
                 }
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            ConversationComposer(
-                id: conversationId, store: store, voice: voice, drafts: $drafts, error: $actionError, editing: $editing
-            )
-            .id(conversationId)
         }
         .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
         .sheet(isPresented: $isPresentingConfig, onDismiss: {

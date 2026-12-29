@@ -675,7 +675,7 @@ public struct NativeComposerBar: View {
                 if isSending {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(theme.textOnAccent)
+                        .tint(theme.textPrimary)
                 } else {
                     Text(isConversationRunning ? "Queue" : "Send")
                         .font(.system(size: 13, weight: .semibold))

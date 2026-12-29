@@ -264,6 +264,13 @@ public struct DirectMessageChainView: View {
                 }
                 .id(viewedConversationId)
             }
+
+            if let id = viewedConversationId {
+                ConversationComposer(
+                    id: id, store: store, voice: voice, drafts: $drafts, error: $chainError, editing: $editing
+                )
+                .id(id)
+            }
         }
         .buddiesPane(.center)
         .navigationTitle(buddyName)
@@ -343,14 +350,6 @@ public struct DirectMessageChainView: View {
                     }
                     .accessibilityLabel("Direct message actions")
                 }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let id = viewedConversationId {
-                ConversationComposer(
-                    id: id, store: store, voice: voice, drafts: $drafts, error: $chainError, editing: $editing
-                )
-                .id(id)
             }
         }
         .sheet(item: $lightboxItem) { item in

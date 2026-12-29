@@ -239,6 +239,14 @@ struct FeedScroll<Last: Equatable>: ViewModifier {
         content
             .defaultScrollAnchor(latest == nil || linkedPostId != nil ? nil : .bottom, for: .initialOffset)
             .defaultScrollAnchor(following && !dragging && latest != nil ? .bottom : nil, for: .sizeChanges)
+            // Keyboard and attachment changes can shrink the viewport without a new
+            // post. In the chat gallery this hid the entire failed-upload row.
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.containerSize.height - geometry.contentInsets.bottom
+            } action: { _, _ in
+                guard following, !dragging, latest != nil else { return }
+                proxy.scrollTo(FeedAnchor.bottom, anchor: .bottom)
+            }
             .onScrollPhaseChange { old, phase, context in
                 switch phase {
                 case .interacting, .decelerating:

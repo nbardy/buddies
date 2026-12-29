@@ -244,7 +244,9 @@ public struct VoiceDictationSurface: View {
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
-                        .padding(.leading, 6)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(theme.elevSurface1, in: Capsule())
                         .accessibilityLabel("Elapsed time \(elapsed) seconds")
                 }
             }
@@ -255,6 +257,8 @@ public struct VoiceDictationSurface: View {
                 Image(systemName: "xmark")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(theme.textPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(theme.elevSurface1, in: Circle())
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -304,10 +308,7 @@ public struct VoiceDictationSurface: View {
                         if isSending {
                             ProgressView().controlSize(.small)
                         } else {
-                            ViewThatFits(in: .horizontal) {
-                                Text(queuesMessage ? "Queue" : "Send").fixedSize()
-                                Image(systemName: queuesMessage ? "clock" : "arrow.up")
-                            }
+                            Text(queuesMessage ? "Queue" : "Send").fixedSize()
                         }
                     }
                     .font(.subheadline.weight(.semibold))

@@ -76,7 +76,7 @@ struct ConversationComposer: View {
                 restored.restore(submitted)
                 drafts[id] = restored
                 ComposerDraftStore.shared.save(ComposerDraft(text: restored.text), for: key)
-                self.error = error.localizedDescription
+                self.error = "Couldn’t send. \(error.localizedDescription)"
                 Haptics.notification(.error)
             }
         }
