@@ -1,35 +1,16 @@
+import BuddiesCore
 import BuddiesVoice
 import BuddiesWire
+import ImageIO
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
-
-/// Staged file or image attachment held by the composer before upload.
-public struct ComposerAttachment: Sendable, Identifiable, Equatable {
-    public let id: UUID
-    public let filename: String
-    public let mimeType: String
-    public let data: Data
-    public let isImage: Bool
-
-    public init(
-        id: UUID = UUID(),
-        filename: String,
-        mimeType: String,
-        data: Data,
-        isImage: Bool
-    ) {
-        self.id = id
-        self.filename = filename
-        self.mimeType = mimeType
-        self.data = data
-        self.isImage = isImage
-    }
-}
 
 /// Context-specific mode controlling placeholder copy, `@mention` availability,
 /// and Send / Queue / Stop / Interrupt controls.
@@ -50,12 +31,14 @@ public struct NativeComposerBar: View {
     public let mode: ComposerMode
     public let buddies: [Buddy]
     public let voice: VoiceCoordinator
-    @Binding public var attachments: [ComposerAttachment]
+    @Binding public var attachments: [MediaAttachmentUpload]
     public let isSending: Bool
     public let onSend: () -> Void
     public let onInterruptAndSend: (() -> Void)?
     public let onStop: (() -> Void)?
-    public let onPickAttachment: (() -> Void)?
+    public let onAttachmentError: (String) -> Void
+
+    @State private var loadingAttachments = false
 
     @State private var isFocused: Bool = false
 
@@ -64,12 +47,12 @@ public struct NativeComposerBar: View {
         mode: ComposerMode,
         buddies: [Buddy] = [],
         voice: VoiceCoordinator,
-        attachments: Binding<[ComposerAttachment]> = .constant([]),
+        attachments: Binding<[MediaAttachmentUpload]>,
         isSending: Bool = false,
         onSend: @escaping () -> Void,
         onInterruptAndSend: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
-        onPickAttachment: (() -> Void)? = nil
+        onAttachmentError: @escaping (String) -> Void
     ) {
         self._text = text
         self.mode = mode
@@ -80,7 +63,7 @@ public struct NativeComposerBar: View {
         self.onSend = onSend
         self.onInterruptAndSend = onInterruptAndSend
         self.onStop = onStop
-        self.onPickAttachment = onPickAttachment
+        self.onAttachmentError = onAttachmentError
     }
 
     private var activeMention: (query: String, range: Range<String.Index>)? {
@@ -225,22 +208,8 @@ public struct NativeComposerBar: View {
             .padding(.top, 6)
 
             HStack(spacing: 4) {
-                if let onPickAttachment {
-                    Button {
-                        Haptics.impact(.light)
-                        onPickAttachment()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.textSecondary)
-                            .frame(width: 28, height: 28)
-                            .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
-                            .frame(width: 36, height: 36)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(ComposerPressStyle())
-                    .accessibilityLabel("Attach file")
-                }
+                AttachmentPicker(attachments: $attachments, loading: $loadingAttachments, onError: onAttachmentError)
+                    .disabled(loadingAttachments || isSending)
 
                 if allowsMentions && !buddies.isEmpty {
                     Button {
@@ -350,7 +319,7 @@ public struct NativeComposerBar: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(ComposerPressStyle())
-                    .disabled(isSending)
+                    .disabled(isSending || loadingAttachments)
                     .accessibilityLabel("Interrupt and send immediately")
                 }
 
@@ -403,14 +372,14 @@ public struct NativeComposerBar: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(ComposerPressStyle())
-        .disabled(!hasDraftContent || isSending)
+        .disabled(!hasDraftContent || isSending || loadingAttachments)
         .padding(.leading, 2)
         .padding(.trailing, 2)
         .accessibilityLabel(accessibilityLabel)
     }
 
     private func handleSubmit() {
-        guard hasDraftContent, !isSending else { return }
+        guard hasDraftContent, !isSending, !loadingAttachments else { return }
         Haptics.impact(.light)
         onSend()
     }
@@ -473,7 +442,7 @@ private struct ComposerPressStyle: ButtonStyle {
 
 private struct AttachmentChip: View {
     @Environment(\.buddiesTheme) private var theme
-    let attachment: ComposerAttachment
+    let attachment: MediaAttachmentUpload
     let onRemove: () -> Void
 
     var body: some View {
@@ -528,5 +497,140 @@ private struct AttachmentChip: View {
         #else
         nil
         #endif
+    }
+}
+
+// MARK: - Shared photo and file picker
+
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// A separate opt-in button left conversation composers without attachments. All three modes own it.
+private struct AttachmentPicker: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Binding var attachments: [MediaAttachmentUpload]
+    @Binding var loading: Bool
+    let onError: (String) -> Void
+    @State private var showAttachmentMenu = false
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+
+    var body: some View {
+        Button {
+            Haptics.impact(.light)
+            showAttachmentMenu = true
+        } label: {
+            Group {
+                if loading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
+            .frame(width: 44, height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerPressStyle())
+        .accessibilityLabel("Attach photo or file")
+        .confirmationDialog(
+            "Add Attachment",
+            isPresented: $showAttachmentMenu,
+            titleVisibility: .visible
+        ) {
+            Button("Photo Library") {
+                showPhotoPicker = true
+            }
+            Button("Choose File") {
+                showFileImporter = true
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 10,
+            matching: .images,
+            preferredItemEncoding: .compatible
+        )
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            selectedPhotoItems = []
+            loading = true
+            Task {
+                defer { loading = false }
+                await loadPhotoItems(newItems)
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                loading = true
+                Task {
+                    defer { loading = false }
+                    await loadFileURLs(urls)
+                }
+            case .failure(let error):
+                onError(error.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor
+    private func loadPhotoItems(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    onError("Couldn’t load the selected photo.")
+                    continue
+                }
+                // Compatible export can change HEIC to JPEG. Label the bytes that were actually loaded.
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let identifier = CGImageSourceGetType(source),
+                      let type = UTType(identifier as String),
+                      let ext = type.preferredFilenameExtension, let mimeType = type.preferredMIMEType else {
+                    onError("Couldn’t identify the selected photo.")
+                    continue
+                }
+                attachments.append(MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).\(ext)", mimeType: mimeType, data: data))
+            } catch {
+                onError("Failed to load photo: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @MainActor
+    private func loadFileURLs(_ urls: [URL]) async {
+        for url in urls {
+            do {
+                let attachment = try await Task.detached(priority: .userInitiated) {
+                    try Self.readFileAttachment(from: url)
+                }.value
+                attachments.append(attachment)
+            } catch {
+                onError("Failed to attach \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private nonisolated static func readFileAttachment(from url: URL) throws -> MediaAttachmentUpload {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let data = try Data(contentsOf: url)
+        let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+        let utType = UTType(filenameExtension: url.pathExtension)
+        let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
+        return MediaAttachmentUpload(filename: filename, mimeType: mimeType, data: data)
     }
 }

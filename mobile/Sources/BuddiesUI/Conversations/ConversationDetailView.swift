@@ -12,11 +12,14 @@ public struct ConversationDetailView: View {
     public let conversationId: String
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
+    private let onOpenConversation: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var composerText: String = ""
-    @State private var isSending: Bool = false
+    @State private var attachments: [MediaAttachmentUpload] = []
+    @State private var lightboxItem: ChannelFeedLightboxItem?
+    @State private var nextChat: String?
     @State private var isPresentingConfig: Bool = false
     @State private var isConfirmingDelete: Bool = false
     @State private var actionError: String?
@@ -25,8 +28,10 @@ public struct ConversationDetailView: View {
     public init(
         conversationId: String,
         connection: AppConnectionStore,
-        voice: VoiceCoordinator
+        voice: VoiceCoordinator,
+        onOpenConversation: @escaping (String) -> Void = { _ in }
     ) {
+        self.onOpenConversation = onOpenConversation
         self.conversationId = conversationId
         self.connection = connection
         self.voice = voice
@@ -116,14 +121,6 @@ public struct ConversationDetailView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.md) {
-                        if let errorMessage = actionError {
-                            InlineErrorCard(
-                                message: errorMessage,
-                                retryTitle: "Dismiss",
-                                onRetry: { actionError = nil }
-                            )
-                        }
-
                         if isLoadingInitial && messages.isEmpty && streamingText.isEmpty {
                             VStack(spacing: BuddiesTheme.Spacing.md) {
                                 SkeletonRowView(showsAvatar: false, lineCount: 2)
@@ -146,7 +143,9 @@ public struct ConversationDetailView: View {
                                         message: message,
                                         messageKey: "\(conversationId):\(index)",
                                         author: assistantAuthor,
-                                        voice: voice
+                                        voice: voice,
+                                        resolveMediaURL: { connection.mediaURL(for: $0) },
+                                        onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
                                     )
                                     .id(group.id)
                                 case let .assistant(assistantGroup):
@@ -229,6 +228,7 @@ public struct ConversationDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Configure provider and model")
+                    .disabled(detail == nil)
 
                     Menu {
                         Button {
@@ -273,6 +273,10 @@ public struct ConversationDetailView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
+                if let actionError {
+                    InlineErrorCard(message: actionError, retryTitle: "Dismiss") { self.actionError = nil }
+                        .padding(.horizontal, BuddiesTheme.Spacing.md)
+                }
                 if !queuedMessages.isEmpty {
                     QueuedMessagesStrip(
                         messages: queuedMessages,
@@ -287,17 +291,29 @@ public struct ConversationDetailView: View {
                     mode: .conversation(isRunning: isRunning, queueCount: queuedMessages.count),
                     buddies: [],
                     voice: voice,
-                    isSending: isSending,
-                    onSend: sendDraft,
-                    onInterruptAndSend: interruptAndSendDraft,
-                    onStop: stopRunningTurn
+                    attachments: $attachments,
+                    isSending: store.uploading.contains(conversationId),
+                    onSend: { sendDraft(interrupt: false) },
+                    onInterruptAndSend: { sendDraft(interrupt: true) },
+                    onStop: stopRunningTurn,
+                    onAttachmentError: { actionError = $0 }
                 )
             }
         }
-        .sheet(isPresented: $isPresentingConfig) {
+        .sheet(item: $lightboxItem) { item in
+            ChannelFeedImageLightboxSheet(item: item)
+        }
+        .sheet(isPresented: $isPresentingConfig, onDismiss: {
+            // Push after the sheet closes so Back returns to the original chat, including its draft.
+            if let nextChat {
+                self.nextChat = nil
+                onOpenConversation(nextChat)
+            }
+        }) {
             ConversationConfigSheet(
                 conversationId: conversationId,
-                connection: connection
+                connection: connection,
+                onNewChat: { nextChat = $0 }
             )
             .environment(\.buddiesTheme, theme)
             .preferredColorScheme(theme.colorScheme)
@@ -358,40 +374,24 @@ public struct ConversationDetailView: View {
 
     // MARK: - Actions
 
-    private func sendDraft() {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending else { return }
-        isSending = true
+    private func sendDraft(interrupt: Bool) {
+        let draft = composerText
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let staged = attachments
+        guard !trimmed.isEmpty || !staged.isEmpty else { return }
+        // Clear before awaiting admission. On rejection restore this send without erasing later edits.
+        composerText = ""
+        attachments = []
         actionError = nil
-
         Task {
             do {
-                try await store.sendMessage(conversationId: conversationId, content: trimmed)
-                composerText = ""
-                isSending = false
+                try await store.sendMessage(
+                    conversationId: conversationId, content: trimmed, attachments: staged, interrupt: interrupt
+                )
                 Haptics.notification(.success)
             } catch {
-                isSending = false
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func interruptAndSendDraft() {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending else { return }
-        isSending = true
-        actionError = nil
-
-        Task {
-            do {
-                try await store.interruptAndSend(conversationId: conversationId, content: trimmed)
-                composerText = ""
-                isSending = false
-                Haptics.notification(.success)
-            } catch {
-                isSending = false
+                composerText = [draft, composerText].filter { !$0.isEmpty }.joined(separator: "\n")
+                attachments.insert(contentsOf: staged, at: 0)
                 actionError = error.localizedDescription
                 Haptics.notification(.error)
             }
@@ -492,6 +492,10 @@ private struct ConversationMessageRow: View {
     let messageKey: String
     let author: ConversationTranscriptPresentation.AuthorIdentity
     let voice: VoiceCoordinator
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
 
     var body: some View {
         switch message.role {
@@ -508,7 +512,14 @@ private struct ConversationMessageRow: View {
         HStack {
             Spacer(minLength: 36)
             VStack(alignment: .trailing, spacing: 4) {
-                Text(message.body.plainText)
+                Group {
+                    let text = message.body.plainText
+                    if text.contains("![") {
+                        MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+                    } else {
+                        Text(text)
+                    }
+                }
                     .font(BuddiesTheme.postBodyFont)
                     .foregroundStyle(theme.textBright)
                     .textSelection(.enabled)
@@ -1608,10 +1619,11 @@ private struct ConversationConfigSheet: View {
     @Environment(\.buddiesTheme) private var theme
     let conversationId: String
     let connection: AppConnectionStore
+    let onNewChat: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedProviderId: String = "claude"
+    @State private var selectedProviderId: String = ""
     @State private var selectedModelId: String = ""
     @State private var reasoningMode: ReasoningModeChoice = .default
     @State private var selectedEffort: String = ""
@@ -1636,6 +1648,18 @@ private struct ConversationConfigSheet: View {
 
     private var providers: [CatalogProvider] {
         connection.providerCatalog?.providers ?? []
+    }
+
+    // Reset dependent choices only for a user edit. Hydrating a non-Claude DM used to clear
+    // its saved model and effort on the first render.
+    private var providerSelection: Binding<String> {
+        Binding(get: { selectedProviderId }, set: { provider in
+            guard provider != selectedProviderId else { return }
+            selectedProviderId = provider
+            selectedModelId = ""
+            reasoningMode = .default
+            selectedEffort = ""
+        })
     }
 
     private var activeProvider: CatalogProvider? {
@@ -1679,20 +1703,15 @@ private struct ConversationConfigSheet: View {
 
                 Section {
                     if !providers.isEmpty {
-                        Picker("Provider", selection: $selectedProviderId) {
+                        Picker("Provider", selection: providerSelection) {
                             ForEach(providers) { provider in
                                 Text(provider.displayName).tag(provider.id)
                             }
                         }
                         .foregroundStyle(theme.textPrimary)
-                        .onChange(of: selectedProviderId) { _, _ in
-                            selectedModelId = ""
-                            reasoningMode = .default
-                            selectedEffort = ""
-                        }
                         .listRowBackground(theme.elevSurface1)
                     } else {
-                        TextField("Provider ID", text: $selectedProviderId)
+                        TextField("Provider ID", text: providerSelection)
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -1745,6 +1764,10 @@ private struct ConversationConfigSheet: View {
                     Text("MODEL")
                         .font(BuddiesTheme.sectionLabelFont)
                         .foregroundStyle(theme.textSecondary)
+                } footer: {
+                    if case .buddy(_, _, .foreground) = (store.rowById[conversationId] ?? store.details[conversationId]?.row)?.kind {
+                        Text("Changing the model or provider in a direct message starts a new chat. Go back to see this one.")
+                    }
                 }
 
                 Section {
@@ -1825,6 +1848,7 @@ private struct ConversationConfigSheet: View {
             .onAppear {
                 loadInitialSelection()
             }
+            .interactiveDismissDisabled(isSaving)
         }
         .environment(\.buddiesTheme, theme)
         .preferredColorScheme(theme.colorScheme)
@@ -1833,15 +1857,7 @@ private struct ConversationConfigSheet: View {
     }
 
     private func loadInitialSelection() {
-        guard let config = currentState?.config else {
-            if let provider = store.rowById[conversationId]?.provider, !provider.isEmpty {
-                selectedProviderId = provider
-            } else if let first = providers.first {
-                selectedProviderId = first.id
-            }
-            return
-        }
-
+        guard let config = currentState?.config else { return }
         selectedProviderId = config.provider
 
         switch config.model {
@@ -1870,9 +1886,13 @@ private struct ConversationConfigSheet: View {
 
         let trimmedProvider = selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = selectedModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelSelection: ModelSelection = trimmedModel.isEmpty
-            ? .default
-            : .explicit(modelId: trimmedModel)
+        let modelSelection: ModelSelection
+        if let current = currentState?.config, current.provider == trimmedProvider,
+           case .explicit(let saved, _) = current.model, saved == trimmedModel {
+            modelSelection = current.model
+        } else {
+            modelSelection = trimmedModel.isEmpty ? .default : .explicit(modelId: trimmedModel)
+        }
 
         let reasoningSelection: ReasoningSelection
         switch reasoningMode {
@@ -1893,7 +1913,8 @@ private struct ConversationConfigSheet: View {
 
         Task {
             do {
-                try await store.updateConfig(conversationId: conversationId, patch: .replace(config: newConfig))
+                let target = try await store.applyConfig(newConfig, to: conversationId)
+                if target != conversationId { onNewChat(target) }
                 isSaving = false
                 Haptics.notification(.success)
                 dismiss()

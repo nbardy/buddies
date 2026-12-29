@@ -8,8 +8,9 @@ public enum ThreadScope: Hashable, Sendable {
     case project(String)
 }
 
-/// Pending local file or image upload to attach to a channel or thread post.
-public struct MediaAttachmentUpload: Sendable, Equatable {
+/// A file staged in a native composer. Two selections of the same file are separate chips.
+public struct MediaAttachmentUpload: Sendable, Equatable, Identifiable {
+    public let id = UUID()
     public let filename: String
     public let mimeType: String
     public let data: Data
@@ -440,29 +441,7 @@ public final class ChannelsStore {
         let generation = storeGeneration
         let idempotencyKey = UUID().uuidString
 
-        var composedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !attachments.isEmpty {
-            var markdownLinks: [String] = []
-            for attachment in attachments {
-                let uploaded = try await httpClient.uploadChannelMedia(
-                    channelId: channelId,
-                    filename: attachment.filename,
-                    mimeType: attachment.mimeType,
-                    data: attachment.data
-                )
-                for file in uploaded.files {
-                    let safeName = file.originalName
-                        .replacingOccurrences(of: "[", with: "(")
-                        .replacingOccurrences(of: "]", with: ")")
-                    let isImage = file.mimeType.lowercased().hasPrefix("image/")
-                    markdownLinks.append(isImage ? "![\(safeName)](\(file.absolutePath))" : "[\(safeName)](\(file.absolutePath))")
-                }
-            }
-            if !markdownLinks.isEmpty {
-                let linksBlock = markdownLinks.joined(separator: "\n")
-                composedBody = composedBody.isEmpty ? linksBlock : "\(composedBody)\n\n\(linksBlock)"
-            }
-        }
+        let composedBody = try await httpClient.attach(attachments, to: body, in: .channel(channelId))
 
         do {
             let post = try await httpClient.createPost(

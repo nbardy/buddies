@@ -446,30 +446,54 @@ public actor BuddiesHTTPClient {
         return try await send(method: "POST", path: "/api/buddies/read", body: payload)
     }
 
-    /// Uploads a file to `/api/buddies/channels/{channelId}/media` via multipart/form-data.
-    public func uploadChannelMedia(
-        channelId: String,
-        filename: String,
-        mimeType: String,
-        data: Data
-    ) async throws -> BuddyMediaResult {
-        let boundary = "Buddies-\(UUID().uuidString)"
-        let multipart = Self.buildMultipartBody(
-            boundary: boundary,
-            files: [(fieldName: "files", filename: filename, mimeType: mimeType, data: data)]
-        )
-        let url = try buildURL(
-            path: "/api/buddies/channels/\(encodePathSegment(channelId))/media",
-            queryItems: []
-        )
-        let request = makeRequest(
-            url: url,
-            method: "POST",
-            body: multipart,
-            contentType: "multipart/form-data; boundary=\(boundary)"
-        )
-        let responseData = try await execute(request)
-        return try decode(BuddyMediaResult.self, from: responseData)
+    // Pattern: one-write-path (docs/patterns.md#one-write-path)
+    enum UploadTarget {
+        case channel(String)
+        case conversation(String)
+    }
+
+    /// DMs use the conversation upload route but share the channel composer's Markdown.
+    /// A missing descriptor must fail the send, especially when the image is the whole message.
+    func attach(_ attachments: [MediaAttachmentUpload], to body: String, in target: UploadTarget) async throws -> String {
+        var text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attachments.isEmpty else { return text }
+        let path: String
+        let fields: [(name: String, value: String)]
+        switch target {
+        case .channel(let id):
+            path = "/api/buddies/channels/\(encodePathSegment(id))/media"
+            fields = []
+        case .conversation(let id):
+            path = "/api/upload"
+            // The server streams parts to disk, so conversationId must precede the files.
+            fields = [("conversationId", id)]
+        }
+        var links: [String] = []
+        for attachment in attachments {
+            let boundary = "Buddies-\(UUID().uuidString)"
+            let multipart = Self.buildMultipartBody(
+                boundary: boundary,
+                fields: fields,
+                files: [("files", attachment.filename, attachment.mimeType, attachment.data)]
+            )
+            let request = makeRequest(
+                url: try buildURL(path: path, queryItems: []),
+                method: "POST",
+                body: multipart,
+                contentType: "multipart/form-data; boundary=\(boundary)"
+            )
+            let result = try decode(BuddyMediaResult.self, from: await execute(request))
+            guard result.files.count == 1, let file = result.files.first, file.absolutePath.hasPrefix("/") else {
+                throw BuddiesHTTPError.invalidResponse
+            }
+            let name = file.originalName
+                .replacingOccurrences(of: "[", with: "(")
+                .replacingOccurrences(of: "]", with: ")")
+            let prefix = file.mimeType.lowercased().hasPrefix("image/") ? "!" : ""
+            links.append("\(prefix)[\(name)](\(file.absolutePath))")
+        }
+        if !text.isEmpty { text += "\n\n" }
+        return text + links.joined(separator: "\n")
     }
 
     public func openBuddyDirect(buddyId: String) async throws -> DirectOpenResponse {
@@ -542,31 +566,6 @@ public actor BuddiesHTTPClient {
             queryItems: query,
             useETag: true
         )
-    }
-
-    /// Uploads a conversation attachment via `POST /api/upload`.
-    /// `conversationId` is placed BEFORE `files` because the server streams files straight to disk.
-    public func uploadAttachment(
-        conversationId: String,
-        filename: String,
-        mimeType: String,
-        data: Data
-    ) async throws -> BuddyMediaResult {
-        let boundary = "Buddies-\(UUID().uuidString)"
-        let multipart = Self.buildMultipartBody(
-            boundary: boundary,
-            fields: [(name: "conversationId", value: conversationId)],
-            files: [(fieldName: "files", filename: filename, mimeType: mimeType, data: data)]
-        )
-        let url = try buildURL(path: "/api/upload", queryItems: [])
-        let request = makeRequest(
-            url: url,
-            method: "POST",
-            body: multipart,
-            contentType: "multipart/form-data; boundary=\(boundary)"
-        )
-        let responseData = try await execute(request)
-        return try decode(BuddyMediaResult.self, from: responseData)
     }
 
     // MARK: - Search & Expeditions

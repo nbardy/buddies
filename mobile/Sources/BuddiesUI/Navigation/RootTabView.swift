@@ -448,7 +448,8 @@ public struct RootTabView: View {
             ConversationDetailView(
                 conversationId: conversationId,
                 connection: connection,
-                voice: voice
+                voice: voice,
+                onOpenConversation: { push(.conversation(id: $0), on: tab) }
             )
         }
     }

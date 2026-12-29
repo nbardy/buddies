@@ -1,7 +1,6 @@
 import BuddiesCore
 import BuddiesVoice
 import BuddiesWire
-import PhotosUI
 import SwiftUI
 
 /// Thread detail view showing the root post, chronological replies, thread-filtered
@@ -21,14 +20,9 @@ public struct ThreadView: View {
     private static let maxQueuedReplies = 12
 
     @State private var draftText = ""
-    @State private var attachments: [ComposerAttachment] = []
+    @State private var attachments: [MediaAttachmentUpload] = []
     @State private var isSending = false
     @State private var composerError: String?
-
-    @State private var showAttachmentMenu = false
-    @State private var showPhotoPicker = false
-    @State private var showFileImporter = false
-    @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     @State private var editingPost: Post?
     @State private var lightboxItem: ChannelFeedLightboxItem?
@@ -271,16 +265,6 @@ public struct ThreadView: View {
             .sheet(item: $lightboxItem) { item in
                 ChannelFeedImageLightboxSheet(item: item)
             }
-            .modifier(
-                ChannelFeedAttachmentModifier(
-                    showAttachmentMenu: $showAttachmentMenu,
-                    showPhotoPicker: $showPhotoPicker,
-                    showFileImporter: $showFileImporter,
-                    selectedPhotoItems: $selectedPhotoItems,
-                    attachments: $attachments,
-                    onError: { message in composerError = message }
-                )
-            )
         }
     }
 
@@ -414,7 +398,7 @@ public struct ThreadView: View {
                 attachments: $attachments,
                 isSending: isSending,
                 onSend: sendReply,
-                onPickAttachment: { showAttachmentMenu = true }
+                onAttachmentError: { composerError = $0 }
             )
         }
     }
@@ -494,10 +478,6 @@ public struct ThreadView: View {
         isSending = true
         composerError = nil
 
-        let uploads = staged.map {
-            MediaAttachmentUpload(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
-        }
-
         Task {
             do {
                 let created = try await channelsStore.sendPost(
@@ -505,7 +485,7 @@ public struct ThreadView: View {
                     body: body,
                     replyToId: rootPostId,
                     kind: .inform,
-                    attachments: uploads
+                    attachments: staged
                 )
                 draftText = ""
                 attachments = []

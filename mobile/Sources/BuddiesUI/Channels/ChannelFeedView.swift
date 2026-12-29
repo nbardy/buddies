@@ -1,9 +1,7 @@
 import BuddiesCore
 import BuddiesVoice
 import BuddiesWire
-import PhotosUI
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Channel Feed View
 
@@ -23,14 +21,9 @@ public struct ChannelFeedView: View {
     private static let bottomAnchorID = "channel-feed-bottom"
 
     @State private var draftText = ""
-    @State private var attachments: [ComposerAttachment] = []
+    @State private var attachments: [MediaAttachmentUpload] = []
     @State private var isSending = false
     @State private var composerError: String?
-
-    @State private var showAttachmentMenu = false
-    @State private var showPhotoPicker = false
-    @State private var showFileImporter = false
-    @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     @State private var editingPost: Post?
     @State private var lightboxItem: ChannelFeedLightboxItem?
@@ -197,16 +190,6 @@ public struct ChannelFeedView: View {
             .sheet(item: $lightboxItem) { item in
                 ChannelFeedImageLightboxSheet(item: item)
             }
-            .modifier(
-                ChannelFeedAttachmentModifier(
-                    showAttachmentMenu: $showAttachmentMenu,
-                    showPhotoPicker: $showPhotoPicker,
-                    showFileImporter: $showFileImporter,
-                    selectedPhotoItems: $selectedPhotoItems,
-                    attachments: $attachments,
-                    onError: { message in composerError = message }
-                )
-            )
             .animation(.easeInOut(duration: 0.2), value: unreadBelowCount)
         }
     }
@@ -394,7 +377,7 @@ public struct ChannelFeedView: View {
                 attachments: $attachments,
                 isSending: isSending,
                 onSend: sendMessage,
-                onPickAttachment: { showAttachmentMenu = true }
+                onAttachmentError: { composerError = $0 }
             )
         }
     }
@@ -483,10 +466,6 @@ public struct ChannelFeedView: View {
         isSending = true
         composerError = nil
 
-        let uploads = staged.map {
-            MediaAttachmentUpload(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
-        }
-
         Task {
             do {
                 let created = try await channelsStore.sendPost(
@@ -494,7 +473,7 @@ public struct ChannelFeedView: View {
                     body: body,
                     replyToId: nil,
                     kind: .inform,
-                    attachments: uploads
+                    attachments: staged
                 )
                 draftText = ""
                 attachments = []
@@ -875,127 +854,6 @@ struct ChannelFeedRespondingStrip: View {
             }
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
-    }
-}
-
-// MARK: - Attachment Picker Modifier (PhotosPicker + File Importer)
-
-struct ChannelFeedAttachmentModifier: ViewModifier {
-    @Binding var showAttachmentMenu: Bool
-    @Binding var showPhotoPicker: Bool
-    @Binding var showFileImporter: Bool
-    @Binding var selectedPhotoItems: [PhotosPickerItem]
-    @Binding var attachments: [ComposerAttachment]
-    let onError: (String) -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .confirmationDialog(
-                "Add Attachment",
-                isPresented: $showAttachmentMenu,
-                titleVisibility: .visible
-            ) {
-                Button("Photo Library") {
-                    showPhotoPicker = true
-                }
-                Button("Choose File") {
-                    showFileImporter = true
-                }
-                Button("Cancel", role: .cancel) {}
-            }
-            .photosPicker(
-                isPresented: $showPhotoPicker,
-                selection: $selectedPhotoItems,
-                maxSelectionCount: 10,
-                matching: .images
-            )
-            .onChange(of: selectedPhotoItems) { _, newItems in
-                guard !newItems.isEmpty else { return }
-                let itemsToLoad = newItems
-                selectedPhotoItems = []
-                Task {
-                    await loadPhotoItems(itemsToLoad)
-                }
-            }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    Task {
-                        await loadFileURLs(urls)
-                    }
-                case .failure(let error):
-                    onError(error.localizedDescription)
-                }
-            }
-    }
-
-    @MainActor
-    private func loadPhotoItems(_ items: [PhotosPickerItem]) async {
-        for item in items {
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    continue
-                }
-                let contentType = item.supportedContentTypes.first
-                let ext = contentType?.preferredFilenameExtension ?? "jpg"
-                let mimeType = contentType?.preferredMIMEType ?? "image/jpeg"
-                let safeBase = (item.itemIdentifier ?? UUID().uuidString)
-                    .replacingOccurrences(of: "/", with: "-")
-                let filename = safeBase.hasSuffix(".\(ext)") ? safeBase : "\(safeBase).\(ext)"
-                let isImage = mimeType.lowercased().hasPrefix("image/") || (contentType?.conforms(to: .image) ?? true)
-
-                attachments.append(
-                    ComposerAttachment(
-                        filename: filename,
-                        mimeType: mimeType,
-                        data: data,
-                        isImage: isImage
-                    )
-                )
-            } catch {
-                onError("Failed to load photo: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    @MainActor
-    private func loadFileURLs(_ urls: [URL]) async {
-        for url in urls {
-            do {
-                let attachment = try await Task.detached(priority: .userInitiated) {
-                    try Self.readFileAttachment(from: url)
-                }.value
-                attachments.append(attachment)
-            } catch {
-                onError("Failed to attach \(url.lastPathComponent): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private nonisolated static func readFileAttachment(from url: URL) throws -> ComposerAttachment {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        let data = try Data(contentsOf: url)
-        let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
-        let utType = UTType(filenameExtension: url.pathExtension)
-        let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
-        let isImage = mimeType.lowercased().hasPrefix("image/") || (utType?.conforms(to: .image) ?? false)
-
-        return ComposerAttachment(
-            filename: filename,
-            mimeType: mimeType,
-            data: data,
-            isImage: isImage
-        )
     }
 }
 

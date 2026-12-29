@@ -9,6 +9,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
 impl Store {
+    /// The same folder resolution as registration, without scanning every workspace per turn.
+    pub fn get_workspace(&self, id: &str) -> Result<Workspace> {
+        get_workspace(&self.conn, id)
+    }
+
     /// Registers a folder, preserving workspace identity when its checkout moves.
     // Pattern: one-write-path (docs/patterns.md#one-write-path)
     // Fix-guard: the 2026-10-14 rename duplicated the workspace and stranded Buddy turns.

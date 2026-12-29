@@ -207,7 +207,7 @@ public actor BuddiesWebSocketClient {
 
     // MARK: - Sending
 
-    /// Sends a correlated command as a JSON text frame and awaits its matching `.ack`.
+    /// Awaits the correlated acknowledgement, including the config patch for settings changes.
     public func sendCommand(
         _ message: ClientMessage,
         commandId: String,
@@ -452,7 +452,7 @@ public actor BuddiesWebSocketClient {
             return
         }
 
-        if case let .ack(commandId, result) = frame {
+        if let (commandId, result) = frame.commandResult {
             resolvePendingAck(commandId: commandId, with: .success(result))
         }
 
@@ -785,5 +785,18 @@ public actor BuddiesWebSocketClient {
             return true
         }
         return false
+    }
+}
+
+extension ServerFrame {
+    // Pattern: fix-guards (docs/patterns.md#fix-guards)
+    // A successful config save sends only a patch. Waiting for another ack timed out after 15s.
+    // Uncorrelated conflict patches must leave the rejection pending. Guard: configAcknowledgement.
+    var commandResult: (String, AckResult)? {
+        switch self {
+        case let .ack(id, result): (id, result)
+        case let .patch(_, .config(_, id?)): (id, .accepted)
+        default: nil
+        }
     }
 }
