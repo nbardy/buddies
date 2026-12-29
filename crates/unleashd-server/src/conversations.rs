@@ -1848,6 +1848,19 @@ impl Core {
         let provider = record.config.provider;
         let harness = Harness::for_provider(provider)
             .ok_or_else(|| ApiError::bad_request(format!("{} turns cannot run on this server", provider.as_str())))?;
+        // Pattern: fix-guards (docs/patterns.md#fix-guards)
+        // A reopened DM kept the vanished checkout from its creation record and failed every spawn.
+        // Resolve the registered workspace at launch, including retries. Guard: dm_follows_a_renamed_checkout.
+        let cwd = match &record.kind {
+            ConversationKind::Buddy { context, .. } => {
+                let app = self.app.get().ok_or_else(|| ApiError::Internal("Buddy workspace store unavailable".into()))?;
+                let workspace = context.workspace_id.clone();
+                app.buddies_read(move |st| Ok(PathBuf::from(st.get_workspace(&workspace)?.root_path))).await?
+            }
+            ConversationKind::Chat | ConversationKind::Builder | ConversationKind::Worker { .. } => {
+                record.working_directory.as_ref().map_or_else(|| self.config.default_cwd.clone(), PathBuf::from)
+            }
+        };
         let (effective, note) = effective_config(&record.kind, &record.config);
         if effective != record.config {
             tracing::info!(conversation = %id, from = ?record.config.model, to = ?effective.model, "turn runs its family's newest model");
@@ -1877,7 +1890,7 @@ impl Core {
             queue_message_id,
             harness,
             prompt,
-            cwd: record.working_directory.map_or_else(|| self.config.default_cwd.clone(), PathBuf::from),
+            cwd,
             model: Some(resolved.model_id).filter(|m| m != DEFAULT_MODEL_ID),
             effort: resolved.reasoning_effort,
             resume_session_id,

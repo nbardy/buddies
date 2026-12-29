@@ -43,6 +43,37 @@ async fn connect_hello_create_and_a_done_patch() {
     ws.close().await;
 }
 
+/// The owner can send straight to an old DM without opening it again after a workspace move.
+#[tokio::test]
+async fn dm_follows_a_renamed_checkout() {
+    let stores = Stores::new();
+    let old = stores.workspace();
+    let new = old.with_file_name("renamed");
+    for args in
+        [vec!["init", "-q"], vec!["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "root", "--allow-empty"]]
+    {
+        assert!(tokio::process::Command::new("git").current_dir(&old).args(args).status().await.unwrap().success());
+    }
+    stores.write_bin("claude", "#!/bin/sh\npwd -P > \"$FAKE_DIR/cwd\"\necho '{\"type\":\"result\",\"subtype\":\"success\"}'\n");
+    let backend = Backend::start(&stores, &Options::default().executing());
+    let workspace = create_workspace(&backend, &stores, "before");
+    let buddy = hire(&backend, &workspace, "lead");
+    let (status, dm) = backend.api("POST", &format!("/api/buddies/{buddy}/direct"), None);
+    assert_eq!(status, 200, "{dm}");
+    std::fs::rename(&old, &new).unwrap();
+    let (status, moved) = backend.api("POST", "/api/buddies/workspaces", Some(json!({ "rootPath": new })));
+    assert_eq!(status, 201, "{moved}");
+    assert_eq!(moved["id"], workspace);
+
+    let mut ws = Ws::open(&backend).await;
+    ws.hello().await;
+    ws.send(json!({ "type": "queue_message", "conversationId": dm["conversationId"], "commandId": "send", "content": "hello" })).await;
+    let ack = ws.until("send", |f| f["commandId"] == "send").await;
+    assert_eq!(ack["result"]["t"], "accepted", "{ack}");
+    ws.until("turn settled", |f| f["type"] == "message_complete" && f["conversationId"] == dm["conversationId"]).await;
+    assert_eq!(stores.read_marker("cwd").trim(), new.canonicalize().unwrap().to_str().unwrap(), "{}", backend.log());
+}
+
 /// A hello at or above 16 KB is ONE gzip binary frame (axum's tungstenite has no
 /// permessage-deflate; the 729 KB hello went out raw on every connect). The client inflates it.
 #[tokio::test]

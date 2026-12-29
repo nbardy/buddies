@@ -17,7 +17,7 @@ use crate::state::AppState;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::{LazyLock, PoisonError};
-use unleashd_buddies::types::{Actor, Buddy, BuddyStatus, ChannelRef, Post, PostQuery, Run, RunConfig, Workspace};
+use unleashd_buddies::types::{Actor, Buddy, BuddyStatus, ChannelRef, Post, PostQuery, Run, RunConfig};
 use unleashd_buddies::{CoreError, Store};
 use unleashd_ingest::model::Provider;
 use unleashd_ingest::records::store::Records;
@@ -185,12 +185,6 @@ fn profile_config(buddy: &Buddy) -> ApiResult<ConversationConfig> {
     })
 }
 
-/// Turns use the newest registered folder that exists, else the root path.
-fn workspace_folder(w: Workspace) -> String {
-    let folders = w.folders.unwrap_or_default();
-    folders.into_iter().rev().find(|f| std::path::Path::new(f).is_dir()).unwrap_or(w.root_path)
-}
-
 // ---- the owner's DM chat ----------------------------------------------------------------------
 
 /// Where a new DM generation's config comes from. Only the owner's own pick is held to the
@@ -210,18 +204,17 @@ struct Direct {
 
 async fn direct(state: &AppState, buddy_id: &str, admit: bool) -> ApiResult<Direct> {
     let id = buddy_id.to_string();
-    let (buddy, workspace, refused) = state
+    let (buddy, folder, refused) = state
         .buddies_read(move |st| {
             let buddy = st.get_buddy(&id)?;
             let refused = if admit { ineligible(st, &id, &buddy.workspace_id)? } else { None };
-            let workspace = st.list_workspaces()?.into_iter().find(|w| w.id == buddy.workspace_id);
-            Ok((buddy, workspace, refused))
+            let folder = st.get_workspace(&buddy.workspace_id)?.root_path;
+            Ok((buddy, folder, refused))
         })
         .await?;
     if let Some(reason) = refused {
         return Err(ApiError::bad_request(reason));
     }
-    let folder = workspace_folder(workspace.ok_or_else(|| ApiError::not_found(format!("workspace {}", buddy.workspace_id)))?);
     let (workspace_id, owner) = (buddy.workspace_id.clone(), buddy.id.clone());
     let seats = with_records(state, move |r| Slots::new(r).scan(|g| direct_conversation_id(&workspace_id, &owner, g))).await?;
     Ok(Direct { buddy, folder, seats })
@@ -520,14 +513,13 @@ async fn reconfigure(state: &AppState, conversation_id: &str, pick: Conversation
 /// tests/copied_store.rs (the opted-in control boot launches its CLI) and tests/run_lease.rs.
 async fn open_run_conversation(state: &AppState, buddy_id: &str, conversation_id: &str, pick: Option<ConversationConfig>) -> ApiResult<()> {
     let id = buddy_id.to_string();
-    let (buddy, workspace) = state
+    let (buddy, folder) = state
         .buddies_read(move |st| {
             let buddy = st.get_buddy(&id)?;
-            let workspace = st.list_workspaces()?.into_iter().find(|w| w.id == buddy.workspace_id);
-            Ok((buddy, workspace))
+            let folder = st.get_workspace(&buddy.workspace_id)?.root_path;
+            Ok((buddy, folder))
         })
         .await?;
-    let folder = workspace_folder(workspace.ok_or_else(|| ApiError::not_found(format!("workspace {}", buddy.workspace_id)))?);
     // The owner's pick is held to the catalog as given; the profile degrades to a runnable one.
     let (config, provenance) = match pick {
         Some(pick) => match crate::conversations::catalog_error(&pick) {

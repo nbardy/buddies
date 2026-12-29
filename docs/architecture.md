@@ -396,7 +396,9 @@ Registration is the single owner-only write path for workspace folders. Both the
 install bootstrap and New workspace resolve the real path and supply the same Git
 identity: sorted root commits plus the repository-relative folder. The crate
 records the folder list durably and resolves `rootPath` to its newest existing
-folder on reads. Buddy turns already consume that resolved root on every turn.
+folder on reads. At launch, Buddy turns read that root by workspace ID, even for
+an existing DM whose creation record still names a missing checkout. Plain chats
+keep their chosen working directory.
 
 A new path reuses a workspace only when exactly one matching workspace has no
 remaining folders. Active clones and separate subprojects stay separate;
@@ -408,6 +410,6 @@ Existing roots seed the folder list when the addon opens; registration enriches
 Git identity while the folder still exists. A folder lost before identity was
 recorded cannot be identified automatically. Non-Git/unborn repositories remain
 path-keyed. Shallow history or rewritten roots can change the Git identity, so
-history matching is intentionally conservative. Regression coverage uses real
-renames, Git repositories, addon persistence and bootstrap in
-`server/test/workspace-registration.test.ts`.
+history matching is intentionally conservative. The dm_follows_a_renamed_checkout
+test in crates/unleashd-server/tests/websocket.rs renames a Git checkout and
+checks the provider's working directory when sending to the original DM.
