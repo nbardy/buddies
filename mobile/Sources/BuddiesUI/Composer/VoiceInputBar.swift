@@ -89,6 +89,9 @@ public struct VoiceInputBar: View {
                 actionButtons
                     .fixedSize()
             }
+            // The row is chrome, so it is capped like a toolbar; uncapped at AX3 the timer crowded out the waveform.
+            // `compactActions` reads the environment outside this cap, so icon-only buttons still switch at AX sizes.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
 
             transcriptPreview
         }
