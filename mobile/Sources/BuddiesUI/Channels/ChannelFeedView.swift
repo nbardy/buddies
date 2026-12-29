@@ -626,13 +626,22 @@ enum ChannelFeedHelpers {
             .replacingOccurrences(of: #"!\[([^\]]*)\]\([^\n]*?\)"#, with: " $1 ", options: .regularExpression)
         let plain = String(MarkdownBlockParser.renderInline(cleaned).characters)
             .replacingOccurrences(of: "**", with: "")
-        let collapsed = plain.split(whereSeparator: \.isWhitespace).map { word -> String in
+        // The gallery URL took 25 characters before "Icon dataset". Keep shortened links
+        // when there is no other title. Guard: threadTopicPrefersTextAfterLinks.
+        var topicStart: Int?
+        let words = plain.split(whereSeparator: \.isWhitespace).enumerated().map { index, word -> String in
             guard word.hasPrefix("https://") || word.hasPrefix("http://"),
-                  let url = URL(string: String(word)), let host = url.host else { return String(word) }
+                  let url = URL(string: String(word)), let host = url.host else {
+                if topic && topicStart == nil && (index == 0 || !word.allSatisfy(\.isPunctuation)) {
+                    topicStart = index
+                }
+                return String(word)
+            }
             let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
             let path = url.path
             return domain + (path.count > 40 ? "/…" + String(path.suffix(24)) : path)
-        }.joined(separator: " ")
+        }
+        let collapsed = words.dropFirst(topicStart ?? 0).joined(separator: " ")
         if collapsed.isEmpty { return markdown.contains("![") ? "Image" : "Attachment" }
         guard collapsed.count > maxLength else { return collapsed }
         let idx = collapsed.index(collapsed.startIndex, offsetBy: maxLength)
