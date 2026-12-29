@@ -386,6 +386,7 @@ def archive(number, *, signed, auth):
         *signing_args,
         *auth,
         "CURRENT_PROJECT_VERSION=" + number,
+        "SWIFT_COMPILATION_MODE=singlefile",
         "archive",
     )
     verify(path, signed=signed, expected=number)
