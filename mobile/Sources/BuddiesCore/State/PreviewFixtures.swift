@@ -223,12 +223,12 @@ public enum PreviewFixtures {
     )
 
     public static let research = WorkspaceRoster(
-        id: "ws_fonts", name: "Type Lab", rootPath: "/Users/dev/git/fonts",
+        id: "ws_fonts", name: "Icon Foundry", rootPath: "/Users/dev/git/fonts",
         createdAt: iso(minutesAgo: 52_000), buddies: [], taskCounts: []
     )
 
     public static let unread = [
-        OwnerUnread(workspaceId: workspaceId, requests: 0, unreadChannels: 2, unreadThreads: 2),
+        OwnerUnread(workspaceId: workspaceId, requests: 1, unreadChannels: 2, unreadThreads: 2),
         OwnerUnread(workspaceId: research.id, requests: 0, unreadChannels: 0, unreadThreads: 1),
     ]
 
@@ -434,18 +434,25 @@ public enum PreviewFixtures {
                                   tail: unread > 0 ? .unread(hidden: count - shown, posts: posts)
                                                    : .caughtUp(hidden: count - shown, posts: posts))
         }
+        let direct = Channel(id: "dm_owner", workspaceId: workspaceId, kind: .direct(members: [.owner, .buddy(id: buddyReleaseId)]),
+                             createdBy: .owner, createdAt: iso(minutesAgo: 800))
+        var request = row(direct, "Which specimen should we publish?", "The two proofs are in the folder.",
+                          66, 2, .buddy(id: buddyReleaseId))
+        request.root.author = .buddy(id: buddyReleaseId)
+        request.root.request = .awaiting
         return [
             row(fonts, "Which fonts are ready for training?", "**Yes**, all 42 families passed the export checks.",
                 5, 10, .buddy(id: buddyVisualMathId), unread: 2),
             row(channelDesign, "Can we fit more threads on a phone?", "I’ve added a compact layout for review.",
                 9, 31, .buddy(id: buddyUIId), unread: 1),
+            request,
             row(channelDev, "Sync the desktop palette with iOS", "The Mac and phone now use the same colors.",
                 42, 4, .buddy(id: buddyDevLeadId), unread: 3),
             row(data, "https://www.figma.com/community/icons?utm_source=test Icon dataset",
                 "Check the licensing notes before upload.", 25, 10, .owner),
             row(fonts, "[@Chief Scientist](buddy:buddy_b2fa-59c1) Resume training at step 16,000",
                 "**All fonts** passed. I’m checking the SVG set.", 27, 31, .buddy(id: buddyVisualMathId)),
-            row(channelReleases, "TestFlight checklist for the next build", "The archive is ready for review.",
+            row(channelReleases, "TestFlight checklist for the next build", "![Build screenshot](/files/release.png)",
                 62, 2, .buddy(id: buddyReleaseId)),
             row(channelGeneral, "Voice notes in channel replies", "I tested dictation with the phone offline.",
                 121, 6, .buddy(id: buddyUIId)),
@@ -732,7 +739,7 @@ public enum PreviewFixtures {
 
         // Hydrate channels, posts, threads, responding indicators, and the showcase conversation.
         await connection.channelsStore.loadChannels(workspaceId: workspaceId)
-        await connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        await connection.channelsStore.loadFollowedThreads(.project(workspaceId))
         await connection.channelsStore.loadChannelPosts(channelId: channelDesignId, refresh: true)
         await connection.channelsStore.loadChannelPosts(channelId: channelGeneralId, refresh: true)
         await connection.channelsStore.loadResponding(channelId: channelDesignId)
@@ -999,6 +1006,14 @@ public final class PreviewLoopbackServer: @unchecked Sendable {
         }
         if path.hasSuffix("/channels") {
             return encode(PreviewFixtures.channels)
+        }
+        if path == "/api/buddies/threads" {
+            return encode(FollowedThreads(threads: PreviewFixtures.followedThreads, more: false))
+        }
+        if path == "/api/buddies/responding" {
+            return encode([ChannelResponse(channelId: "ch_data", threadRootId: "root_25",
+                                           buddyId: PreviewFixtures.buddyUIId,
+                                           startedAt: PreviewFixtures.workspace.createdAt, state: .replying)])
         }
         if path.hasSuffix("/threads") {
             let rows = PreviewFixtures.followedThreads.filter { path.contains("/\($0.channel.workspaceId)/") }

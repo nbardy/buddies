@@ -304,16 +304,16 @@ public final class AppConnectionStore {
         do {
             let rows = try await httpClient.fetchUnread()
             guard request == unreadRequest, self.httpClient === httpClient, !Task.isCancelled else { return }
-            let previous = unreadByWorkspace
             unreadByWorkspace = Dictionary(uniqueKeysWithValues: rows.map { ($0.workspaceId, $0) })
-            // A new follow may be in a channel absent from every loaded page.
-            let changed = rows.compactMap { row -> String? in
-                guard let old = previous[row.workspaceId], old.unreadThreads != row.unreadThreads,
-                      let page = channelsStore.followedPages[row.workspaceId],
-                      page.threads.count(where: \.isUnread) != row.unreadThreads else { return nil }
-                return row.workspaceId
+            // Reconcile even after a missed socket event. A truncated unread-only page cannot
+            // contain more than its loaded limit, regardless of the server badge.
+            let changed = rows.compactMap { row -> ThreadScope? in
+                let scope = ThreadScope.project(row.workspaceId)
+                guard let page = channelsStore.followedPages[scope] else { return nil }
+                let expected = page.more ? min(row.unreadThreads, page.threads.count) : row.unreadThreads
+                return page.threads.count(where: \.isUnread) == expected ? nil : scope
             }
-            await channelsStore.loadFollowedThreads(workspaceIds: changed)
+            await channelsStore.loadFollowedThreads(scopes: changed)
         } catch {
             guard request == unreadRequest, self.httpClient === httpClient, !Task.isCancelled else { return }
             if case BuddiesHTTPError.unauthorized = error {

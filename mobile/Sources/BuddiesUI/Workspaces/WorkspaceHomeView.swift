@@ -373,10 +373,11 @@ public struct WorkspaceHomeView: View {
             .animation(.spring(response: 0.28, dampingFraction: 0.86), value: voice.dictationState != .idle)
 
             // Quiet "Working now" live chip strip (matches desktop .landing-working)
-            let runningChats = connection.conversationsStore.rows.filter {
-                $0.run == .running || $0.run == .streaming
+            let runningBuddies = connection.conversationsStore.rows.filter { row in
+                guard case let .buddy(_, projectId, _) = row.kind, projectId == activeWorkspaceId else { return false }
+                return row.run == .running || row.run == .streaming
             }
-            if !runningChats.isEmpty {
+            if !runningBuddies.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         HStack(spacing: 6) {
@@ -390,7 +391,7 @@ public struct WorkspaceHomeView: View {
                         }
                         .padding(.trailing, 2)
 
-                        ForEach(runningChats.prefix(4)) { row in
+                        ForEach(runningBuddies.prefix(4)) { row in
                             Button {
                                 Haptics.selection()
                                 onOpenConversation(row.id)
@@ -643,7 +644,7 @@ public struct WorkspaceHomeView: View {
                 }
                 if isInitialLoading && followedThreads.isEmpty {
                     SkeletonRowView(showsAvatar: false, lineCount: 2)
-                } else if connection.channelsStore.followedErrors[workspaceId] != nil {
+                } else if connection.channelsStore.followedErrors[.project(workspaceId)] != nil {
                     Text("Couldn’t refresh threads. Open Show all to retry.")
                         .font(.subheadline).foregroundStyle(theme.textSecondary)
                 } else if followedThreads.isEmpty {
@@ -1057,7 +1058,7 @@ public struct WorkspaceHomeView: View {
         isInitialLoading = true
         defer { isInitialLoading = false }
         async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-        async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
         _ = await (channels, threads)
     }
 
@@ -1068,7 +1069,7 @@ public struct WorkspaceHomeView: View {
         _ = await (overview, unread, themeSync)
         if let workspaceId = activeWorkspaceId {
             async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-            async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+            async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
             _ = await (channels, threads)
         }
     }

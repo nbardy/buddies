@@ -477,6 +477,8 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
     public var replies: Int
     public var participants: [Actor]
     public var tail: ThreadTail
+    /// Older servers omit the exact count and send at most 20 unread replies in the tail.
+    public var unread: Int?
 
     public var latestReply: Post? {
         switch tail {
@@ -495,13 +497,15 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
         root: Post,
         replies: Int,
         participants: [Actor],
-        tail: ThreadTail
+        tail: ThreadTail,
+        unread: Int? = nil
     ) {
         self.channel = channel
         self.root = root
         self.replies = replies
         self.participants = participants
         self.tail = tail
+        self.unread = unread
     }
 }
 

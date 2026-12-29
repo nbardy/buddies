@@ -22,6 +22,10 @@ struct MarkdownBlockParserTests {
         #expect(FollowedThreadRow.status(row) == "1 unread")
         row.tail = .unread(hidden: 11, posts: Array(repeating: post, count: 20))
         #expect(FollowedThreadRow.status(row) == "20+ unread")
+        row.unread = 24
+        #expect(FollowedThreadRow.status(row) == "24 unread")
+        #expect(ChannelFeedHelpers.plainSnippet(from: markdown, topic: true) == "Resume step 16,000 figma.com/community/icons")
+        row.unread = 0
         row.tail = .caughtUp(hidden: 29, posts: [post, post])
         #expect(FollowedThreadRow.status(row) == "31 replies")
     }

@@ -285,11 +285,11 @@ struct StoresStateTests {
 
         let store = ChannelsStore()
         store.attach(httpClient: BuddiesHTTPClient(baseURL: baseURL, session: session))
-        let ids = ["a", "b", "broken"]
-        await store.loadFollowedThreads(workspaceIds: ids)
+        let ids: [ThreadScope] = [.project("a"), .project("b"), .project("broken")]
+        await store.loadFollowedThreads(scopes: ids)
         #expect(store.followedThreads(in: ids).map(\.root.id) == ["b", "a", "c"])
-        #expect(store.followedThreads(in: ["a"]).map(\.channel.workspaceId) == ["a"])
-        #expect(store.followedErrors["broken"] != nil)
+        #expect(store.followedThreads(in: [.project("a")]).map(\.channel.workspaceId) == ["a"])
+        #expect(store.followedErrors[.project("broken")] != nil)
         #expect(await store.markThreadRead(rootId: "a", postId: "old"))
         #expect(store.followedThreads(for: "a").first?.isUnread == true)
         await store.handleBuddyFrame(.channelChanged(channelId: "channel_a", threads: .ids([])))
@@ -299,12 +299,61 @@ struct StoresStateTests {
         }
         #expect(store.followedThreads(in: ids).map(\.root.id) == ["b", "c", "a"])
         #expect(calls.withLock { $0.filter { $0.contains("/b/") }.count } == 1)
-        await store.loadFollowedThreads(workspaceId: "b")
-        #expect(store.followedErrors["b"] != nil)
+        await store.loadFollowedThreads(.project("b"))
+        #expect(store.followedErrors[.project("b")] != nil)
         #expect(store.followedThreads(for: "b").count == 2)
         store.clearAll()
         #expect(store.followedThreads(in: ids).isEmpty)
         #expect(store.followedErrors.isEmpty)
+    }
+
+    @Test("Global Threads uses one page, exact unread counts and one responding read; only 404 enables older servers")
+    @MainActor
+    func globalThreadsContract() async throws {
+        let host = "all-threads-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let paths = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let code = OSAllocatedUnfairLock<Int>(initialState: 200)
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let url = try #require(request.url)
+            paths.withLock { $0.append(url.path) }
+            let response = HTTPURLResponse(url: url, statusCode: code.withLock { $0 }, httpVersion: nil, headerFields: nil)!
+            if url.path == "/api/buddies/responding" {
+                return (response, Data(#"[{"channelId":"ch_1","threadRootId":"root","buddyId":"b","startedAt":"2026-12-29T00:00:00Z","state":"replying"}]"#.utf8))
+            }
+            if url.path == "/api/buddies/read" { return (response, Data(#"{"ok":true}"#.utf8)) }
+            let channel = Channel(id: "ch_1", workspaceId: "ws", kind: .public(name: "general", purpose: ""),
+                                  createdBy: .owner, createdAt: "2026-12-29T00:00:00Z")
+            let row = FollowedThread(channel: channel, root: Self.makePost(id: "root", ord: "0000", body: "Topic"),
+                                     replies: 42, participants: [.owner], tail: .unread(hidden: 41, posts: [
+                                        Self.makePost(id: "last", ord: "0042", body: "Latest", rootId: "root")
+                                     ]), unread: 31)
+            return (response, try JSONEncoder().encode(FollowedThreads(threads: [row], more: true)))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        let store = ChannelsStore()
+        store.attach(httpClient: BuddiesHTTPClient(baseURL: baseURL, session: session))
+        await store.loadFollowedThreads(.all)
+        await store.loadReplyingRoots()
+        #expect(paths.withLock { $0 } == ["/api/buddies/threads", "/api/buddies/responding"])
+        #expect(store.followedPages[.all]?.threads.first?.unread == 31)
+        #expect(store.replyingRoots == ["root"])
+        await store.loadFollowedThreads(.project("ws"))
+        #expect(await store.markThreadRead(rootId: "root", postId: "last"))
+        #expect(store.followedPages[.all]?.threads.first?.unread == 0)
+        #expect(store.followedThreads(for: "ws").first?.isUnread == false)
+        code.withLock { $0 = 503 }
+        await store.loadFollowedThreads(.all)
+        #expect(!store.needsProjectFanout)
+        #expect(store.followedErrors[.all] != nil)
+        code.withLock { $0 = 404 }
+        await store.loadFollowedThreads(.all)
+        #expect(store.needsProjectFanout)
+        #expect(store.followedErrors[.all] == nil)
     }
 
     // MARK: - PreferencesStore
@@ -372,24 +421,6 @@ struct StoresStateTests {
                 httpVersion: "HTTP/1.1",
                 headerFields: ["Content-Type": "application/json"]
             )!
-            if request.url!.path == "/api/search" {
-                let body = """
-                {
-                  "query": "\(q)",
-                  "results": [
-                    {
-                      "conversationId": "c1",
-                      "messageIndex": 0,
-                      "role": "assistant",
-                      "snippet": "matched \(q)",
-                      "workingDirectory": "/repo",
-                      "timestamp": "2026-12-28T10:00:00Z"
-                    }
-                  ]
-                }
-                """
-                return (response, Data(body.utf8))
-            }
             return (response, Data(#"{"channels":[],"posts":[]}"#.utf8))
         }
         defer {
@@ -413,18 +444,14 @@ struct StoresStateTests {
 
         #expect(store.isSearching == false)
         #expect(store.errorMessage == nil)
-        #expect(store.conversationHits.count == 1)
-        #expect(store.conversationHits[0].snippet == "matched final")
         #expect(store.workspaceResults != nil)
 
         let recorded = queries.withLock { $0 }
-        #expect(recorded.count == 2)
-        #expect(recorded.allSatisfy { $0.hasSuffix("?q=final") })
+        #expect(recorded == ["/api/buddies/workspaces/ws_1/search?q=final"])
 
         store.clear()
         #expect(store.query.isEmpty)
         #expect(store.workspaceResults == nil)
-        #expect(store.conversationHits.isEmpty)
         #expect(store.isSearching == false)
     }
 }

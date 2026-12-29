@@ -2,6 +2,12 @@ import BuddiesWire
 import Foundation
 import Observation
 
+// Pattern: sum-types (docs/patterns.md#sum-types)
+public enum ThreadScope: Hashable, Sendable {
+    case all
+    case project(String)
+}
+
 /// Pending local file or image upload to attach to a channel or thread post.
 public struct MediaAttachmentUpload: Sendable, Equatable {
     public let filename: String
@@ -59,9 +65,14 @@ public final class ChannelsStore {
     private var threadNextCursorByPost: [String: Cursor] = [:]
     private var paginatedThreads: Set<String> = []
 
-    public private(set) var followedPages: [String: FollowedThreads] = [:]
-    public private(set) var followedErrors: [String: String] = [:]
-    @ObservationIgnored private var followedRequests: [String: UUID] = [:]
+    public private(set) var followedPages: [ThreadScope: FollowedThreads] = [:]
+    public private(set) var followedErrors: [ThreadScope: String] = [:]
+    @ObservationIgnored private var followedRequests: [ThreadScope: UUID] = [:]
+    public private(set) var needsProjectFanout = false
+    public private(set) var replyingRoots: Set<String> = []
+    @ObservationIgnored private var inboxRefresh: Task<Void, Never>?
+    @ObservationIgnored private var respondingRequest: UUID?
+    @ObservationIgnored private var supportsResponding = true
     private var responsesByChannel: [String: [ChannelResponse]] = [:]
 
     private var loadingChannels: Set<String> = []
@@ -78,6 +89,8 @@ public final class ChannelsStore {
 
     public func attach(httpClient: BuddiesHTTPClient?) {
         self.httpClient = httpClient
+        needsProjectFanout = false
+        supportsResponding = true
     }
 
     // MARK: - Getters
@@ -105,7 +118,7 @@ public final class ChannelsStore {
     }
 
     public func followedThreads(for workspaceId: String) -> [FollowedThread] {
-        followedPages[workspaceId]?.threads ?? []
+        followedPages[.project(workspaceId)]?.threads ?? []
     }
 
     /// Returns active responding Buddy entries projected to ``Responding``.
@@ -315,8 +328,8 @@ public final class ChannelsStore {
 
     // Pattern: one-store-one-index (docs/patterns.md#one-store-one-index)
     // Both scopes read the same pages. UUIDv7 ord, not the root's date, orders recent activity.
-    public func followedThreads(in workspaceIds: [String]) -> [FollowedThread] {
-        workspaceIds.flatMap { followedThreads(for: $0) }.sorted { lhs, rhs in
+    public func followedThreads(in scopes: [ThreadScope]) -> [FollowedThread] {
+        scopes.flatMap { followedPages[$0]?.threads ?? [] }.sorted { lhs, rhs in
             if lhs.isUnread != rhs.isUnread { return lhs.isUnread }
             let a = lhs.latestReply?.ord ?? lhs.root.ord
             let b = rhs.latestReply?.ord ?? rhs.root.ord
@@ -324,31 +337,54 @@ public final class ChannelsStore {
         }
     }
 
-    public func loadFollowedThreads(workspaceIds: [String], loadMore: Bool = false) async {
+    public func loadFollowedThreads(scopes: [ThreadScope], loadMore: Bool = false) async {
         // Keep at most four requests in flight even for a large roster. Publish each page as it arrives.
         await withTaskGroup(of: Void.self) { group in
-            for (index, id) in workspaceIds.enumerated() {
+            for (index, scope) in scopes.enumerated() {
                 if index >= 4 { await group.next() }
                 guard !Task.isCancelled else { break }
-                group.addTask { await self.loadFollowedThreads(workspaceId: id, loadMore: loadMore) }
+                group.addTask { await self.loadFollowedThreads(scope, loadMore: loadMore) }
             }
         }
     }
 
-    public func loadFollowedThreads(workspaceId: String, loadMore: Bool = false) async {
+    public func loadFollowedThreads(_ scope: ThreadScope, loadMore: Bool = false) async {
         guard let httpClient, !Task.isCancelled else { return }
         let request = UUID()
-        followedRequests[workspaceId] = request
-        let loaded = followedThreads(for: workspaceId).count
+        followedRequests[scope] = request
+        let loaded = followedPages[scope]?.threads.count ?? 0
         let limit = min(200, max(Self.defaultFollowedThreadsLimit, loadMore ? loaded * 2 : loaded))
         do {
-            let page = try await httpClient.fetchFollowedThreads(workspaceId: workspaceId, limit: limit)
-            guard followedRequests[workspaceId] == request, !Task.isCancelled else { return }
-            followedPages[workspaceId] = page
-            followedErrors[workspaceId] = nil
+            let page = try await httpClient.fetchFollowedThreads(scope, limit: limit)
+            guard followedRequests[scope] == request, !Task.isCancelled else { return }
+            followedPages[scope] = page
+            followedErrors[scope] = nil
         } catch {
-            guard followedRequests[workspaceId] == request, !Task.isCancelled else { return }
-            followedErrors[workspaceId] = error.localizedDescription
+            guard followedRequests[scope] == request, !Task.isCancelled else { return }
+            if scope == .all, case BuddiesHTTPError.notFound = error {
+                // A pre-upgrade server has only project routes. The view switches its task
+                // to those keys; network and auth errors must never trigger fan-out.
+                needsProjectFanout = true
+                followedErrors[scope] = nil
+                return
+            }
+            followedErrors[scope] = error.localizedDescription
+        }
+    }
+
+    public func loadReplyingRoots() async {
+        guard let httpClient, supportsResponding else { return }
+        let request = UUID()
+        respondingRequest = request
+        do {
+            let entries = try await httpClient.fetchResponding()
+            guard request == respondingRequest, !Task.isCancelled else { return }
+            replyingRoots = Set(entries.filter { $0.state == .replying }.map(\.threadRootId))
+        } catch {
+            guard request == respondingRequest, !Task.isCancelled else { return }
+            replyingRoots = []
+            if case BuddiesHTTPError.notFound = error { supportsResponding = false }
+            else { lastError = error.localizedDescription }
         }
     }
 
@@ -586,20 +622,32 @@ public final class ChannelsStore {
         do {
             let result = try await httpClient.markThreadRead(rootId: rootId, postId: postId)
             guard generation == storeGeneration, result.ok else { return false }
-            // Never clear a newer reply that arrived while the read mark was in flight.
-            for (id, page) in followedPages {
-                guard let index = page.threads.firstIndex(where: { $0.root.id == rootId }) else { continue }
-                let row = page.threads[index]
-                if case .unread(_, let posts) = row.tail, posts.last?.id == postId {
-                    let visible = Array(posts.suffix(2))
-                    followedPages[id]?.threads[index].tail = .caughtUp(hidden: row.replies - visible.count, posts: visible)
-                }
-                break
-            }
+            updateReadTail(rootId: rootId, postId: postId)
             return true
         } catch {
             if generation == storeGeneration, !Task.isCancelled { lastError = error.localizedDescription }
             return false
+        }
+    }
+
+    // Never clear a newer reply that arrived while the read mark or send was in flight.
+    private func updateReadTail(rootId: String, postId: String, sent: Post? = nil) {
+        for (scope, page) in followedPages {
+            guard let index = page.threads.firstIndex(where: { $0.root.id == rootId }) else { continue }
+            var row = page.threads[index]
+            if let sent, sent.ord > (row.latestReply?.ord ?? row.root.ord) {
+                row.replies += 1
+                let posts = [row.latestReply, sent].compactMap { $0 }
+                row.tail = .caughtUp(hidden: row.replies - posts.count, posts: posts)
+            } else if case .unread(_, let posts) = row.tail, posts.last?.id == postId {
+                let visible = Array(posts.suffix(2))
+                row.tail = .caughtUp(hidden: row.replies - visible.count, posts: visible)
+            } else {
+                continue
+            }
+            row.unread = 0
+            followedPages[scope]?.threads[index] = row
+            followedRequests[scope] = nil
         }
     }
 
@@ -615,6 +663,7 @@ public final class ChannelsStore {
             scheduleBuddiesChangedInvalidation()
         case let .channelChanged(channelId, threads):
             scheduleChannelInvalidation(channelId: channelId, threads: threads)
+            scheduleInboxRefresh()
         }
     }
 
@@ -637,6 +686,11 @@ public final class ChannelsStore {
         threadRepliesByPost.removeAll()
         threadNextCursorByPost.removeAll()
         paginatedThreads.removeAll()
+        inboxRefresh?.cancel()
+        inboxRefresh = nil
+        respondingRequest = nil
+        replyingRoots.removeAll()
+        needsProjectFanout = false
         followedPages.removeAll()
         followedErrors.removeAll()
         followedRequests.removeAll()
@@ -684,11 +738,12 @@ public final class ChannelsStore {
         // Read marks deliberately emit channel_changed with no root IDs. Refresh the affected
         // inbox even then, without reloading unrelated projects or any detail for a read mark.
         // Guard: followedThreadsAcrossProjects.
-        if let id = followedPages.first(where: { id, page in
-            page.threads.contains { $0.channel.id == channelId } ||
+        if let scope = followedPages.first(where: { scope, page in
+            guard case .project(let id) = scope else { return false }
+            return page.threads.contains { $0.channel.id == channelId } ||
                 channelsByWorkspace[id]?.contains { $0.id == channelId } == true
         })?.key {
-            await loadFollowedThreads(workspaceId: id)
+            await loadFollowedThreads(scope)
             guard generation == storeGeneration else { return }
         }
 
@@ -715,6 +770,19 @@ public final class ChannelsStore {
         }
     }
 
+    // Pattern: debounced-change-feed (docs/patterns.md#debounced-change-feed)
+    // Multiple channels changing in a burst invalidate just one global page.
+    private func scheduleInboxRefresh() {
+        guard inboxRefresh == nil, followedPages[.all] != nil || respondingRequest != nil else { return }
+        inboxRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: Self.invalidationDebounce) } catch { return }
+            guard let self else { return }
+            self.inboxRefresh = nil
+            if self.followedPages[.all] != nil { await self.loadFollowedThreads(.all) }
+            if self.respondingRequest != nil { await self.loadReplyingRoots() }
+        }
+    }
+
     private func scheduleBuddiesChangedInvalidation() {
         buddiesChangedDebounceTask?.cancel()
         let generation = storeGeneration
@@ -733,6 +801,7 @@ public final class ChannelsStore {
         guard generation == storeGeneration else { return }
         buddiesChangedDebounceTask = nil
 
+        if respondingRequest != nil { await loadReplyingRoots() }
         let loadedChannelIds = Array(postsByChannel.keys)
 
         for channelId in loadedChannelIds {
@@ -747,13 +816,17 @@ public final class ChannelsStore {
             replies = Self.mergeOldestFirst(existing: replies, incoming: [post])
             threadRepliesByPost[rootId] = replies
 
+            updateReadTail(rootId: rootId, postId: post.id, sent: post)
             var stats = threadStatsByChannel[channelId] ?? [:]
             if var stat = stats[rootId] {
-                stat.replies += 1
-                stat.lastReplyAt = post.createdAt
-                stat.lastReplyOrd = post.ord
-                stat.lastReplyAuthor = post.author
-                stats[rootId] = stat
+                // A WS refresh may already include the POST response, or even a newer reply.
+                if post.ord > stat.lastReplyOrd {
+                    stat.replies += 1
+                    stat.lastReplyAt = post.createdAt
+                    stat.lastReplyOrd = post.ord
+                    stat.lastReplyAuthor = post.author
+                    stats[rootId] = stat
+                }
             } else {
                 stats[rootId] = ThreadStat(
                     rootId: rootId,

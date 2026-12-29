@@ -111,13 +111,8 @@ private struct DebugGalleryRootView: View {
                 PairingOnboardingView(connection: connection)
             }
 
-        case .home, .channels, .threads:
+        case .home, .channels, .threads, .projectThreads:
             RootTabView(connection: connection, preferences: preferences, voice: voice)
-
-        case .projectThreads:
-            NavigationStack {
-                ThreadsInboxView(connection: connection, workspaceId: PreviewFixtures.workspaceId)
-            }
 
         case .channel:
             NavigationStack {

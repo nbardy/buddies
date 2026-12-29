@@ -659,7 +659,7 @@ public struct ChannelListView: View {
         isLoading = true
         defer { isLoading = false }
         async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-        async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+        async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
         _ = await (channels, threads)
     }
 
@@ -669,7 +669,7 @@ public struct ChannelListView: View {
         _ = await (overview, unread)
         if let workspaceId = activeWorkspaceId {
             async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
-            async let threads: Void = connection.channelsStore.loadFollowedThreads(workspaceId: workspaceId)
+            async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
             _ = await (channels, threads)
         }
     }

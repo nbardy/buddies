@@ -167,6 +167,11 @@ public struct RootTabView: View {
         if let screen = DebugGalleryLaunchConfig.parse()?.screen {
             switch screen {
             case .threads: _selectedTab = State(initialValue: .threads)
+            case .projectThreads:
+                var path = NavigationPath()
+                path.append(AppRoute.threadsInbox(workspaceId: PreviewFixtures.workspaceId))
+                _channelsPath = State(initialValue: path)
+                _selectedTab = State(initialValue: .channels)
             case .channels: _selectedTab = State(initialValue: .channels)
             default: break
             }
@@ -366,7 +371,6 @@ public struct RootTabView: View {
         tabNavigationStack(path: $searchPath, tab: .search, theme: theme) {
             SearchScreenView(
                 connection: connection,
-                voice: voice,
                 onOpenChannel: { channel in
                     let wsId = resolvedWorkspaceId(for: channel)
                     push(.channel(channel, workspaceId: wsId), on: .search)
@@ -380,9 +384,6 @@ public struct RootTabView: View {
                         ),
                         on: .search
                     )
-                },
-                onOpenConversation: { conversationId in
-                    push(.conversation(id: conversationId), on: .search)
                 }
             )
             .toolbar {

@@ -379,16 +379,16 @@ public actor BuddiesHTTPClient {
         return try await get("/api/buddies/threads/seats", queryItems: query)
     }
 
-    public func fetchFollowedThreads(
-        workspaceId: String,
-        limit: Int = 30
-    ) async throws -> FollowedThreads {
-        let query = [URLQueryItem(name: "limit", value: String(limit))]
-        return try await get(
-            "/api/buddies/workspaces/\(encodePathSegment(workspaceId))/threads",
-            queryItems: query,
-            useETag: true
-        )
+    public func fetchFollowedThreads(_ scope: ThreadScope, limit: Int = 30) async throws -> FollowedThreads {
+        let path = switch scope {
+        case .all: "/api/buddies/threads"
+        case .project(let id): "/api/buddies/workspaces/\(encodePathSegment(id))/threads"
+        }
+        return try await get(path, queryItems: [URLQueryItem(name: "limit", value: String(limit))], useETag: true)
+    }
+
+    public func fetchResponding() async throws -> [ChannelResponse] {
+        try await get("/api/buddies/responding", useETag: true)
     }
 
     /// Toggles an emoji reaction (`active: true` adds, `active: false` removes).
@@ -576,21 +576,6 @@ public actor BuddiesHTTPClient {
             "/api/buddies/workspaces/\(encodePathSegment(workspaceId))/search",
             queryItems: [URLQueryItem(name: "q", value: query)]
         )
-    }
-
-    public func searchConversations(
-        query: String,
-        filterDirectory: String? = nil,
-        limit: Int = 50
-    ) async throws -> GlobalSearchResponse {
-        var items = [
-            URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "limit", value: String(limit)),
-        ]
-        if let filterDirectory, !filterDirectory.isEmpty {
-            items.append(URLQueryItem(name: "filterDirectory", value: filterDirectory))
-        }
-        return try await get("/api/search", queryItems: items)
     }
 
     public func fetchExpeditions() async throws -> [ExpeditionRow] {

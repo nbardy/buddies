@@ -248,7 +248,10 @@ public struct ThreadView: View {
                 await refreshThread()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { markVisibleReply() }
+                if phase == .active { Task { await refreshThread() } }
+            }
+            .onChange(of: connection.connectionState) { _, state in
+                if state == .connected && scenePhase == .active { Task { await refreshThread() } }
             }
             .onDisappear { visibleEnd = nil }
             .sheet(item: $editingPost) { post in

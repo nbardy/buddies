@@ -9,31 +9,40 @@ public struct ThreadsInboxView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private let connection: AppConnectionStore
-    @State private var workspaceId: String?
+    @State private var scope: ThreadScope
     @State private var unreadOnly = false
     @State private var isLoading = false
 
     public init(connection: AppConnectionStore, workspaceId: String? = nil) {
         self.connection = connection
-        _workspaceId = State(initialValue: workspaceId)
+        _scope = State(initialValue: workspaceId.map(ThreadScope.project) ?? .all)
     }
 
     private var store: ChannelsStore { connection.channelsStore }
 
-    private var workspaceIds: [String] {
-        if let workspaceId { return [workspaceId] }
-        return connection.workspaces.map(\.id)
+    private var scopes: [ThreadScope] {
+        if scope == .all && store.needsProjectFanout {
+            return connection.workspaces.map { .project($0.id) }
+        }
+        return [scope]
+    }
+
+    private func name(_ value: ThreadScope) -> String {
+        switch value {
+        case .all: "All projects"
+        case .project(let id): connection.workspace(for: id)?.name ?? "Unavailable project"
+        }
     }
 
     public var body: some View {
-        let ids = workspaceIds
+        let ids = scopes
         let rows = store.followedThreads(in: ids).filter { !unreadOnly || $0.isUnread }
         let failures = ids.filter { store.followedErrors[$0] != nil }
         let truncated = ids.filter { id in
             guard let page = store.followedPages[id], page.more else { return false }
             return !unreadOnly || page.threads.allSatisfy(\.isUnread)
         }
-        let expandable = truncated.filter { store.followedThreads(for: $0).count < 200 }
+        let expandable = truncated.filter { (store.followedPages[$0]?.threads.count ?? 0) < 200 }
 
         VStack(spacing: 0) {
             filters
@@ -44,7 +53,7 @@ public struct ThreadsInboxView: View {
                         Button {
                             Task { await load(failures) }
                         } label: {
-                            let names = failures.compactMap { connection.workspace(for: $0)?.name }
+                            let names = failures.map { name($0) }
                             Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
                                 .font(.subheadline)
                                 .foregroundStyle(theme.warning)
@@ -67,7 +76,7 @@ public struct ThreadsInboxView: View {
                         FollowedThreadRow(
                             thread: thread,
                             connection: connection,
-                            projectName: workspaceId == nil ? connection.workspace(for: thread.channel.workspaceId)?.name : nil
+                            projectName: scope == .all ? connection.workspace(for: thread.channel.workspaceId)?.name : nil
                         )
                     }
                     if !expandable.isEmpty {
@@ -77,14 +86,14 @@ public struct ThreadsInboxView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .disabled(isLoading)
                     } else if !truncated.isEmpty {
-                        Text("Showing up to 200 threads per project.")
+                        Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
                             .font(.footnote).foregroundStyle(theme.textSecondary).padding(12)
                     }
                 }
             }
             .refreshable {
                 await connection.refreshOverview()
-                await load(workspaceIds)
+                await load(scopes)
             }
         }
         .frame(maxWidth: 760)
@@ -95,8 +104,14 @@ public struct ThreadsInboxView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task(id: ids) { await load(ids) }
+        .onChange(of: connection.workspaces.map(\.id)) { _, roster in
+            if case .project(let id) = scope, !roster.contains(id) { scope = .all }
+        }
+        .onChange(of: connection.connectionState) { _, state in
+            if state == .connected && scenePhase == .active { Task { await load(scopes) } }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await load(workspaceIds) } }
+            if phase == .active { Task { await load(scopes) } }
         }
     }
 
@@ -106,15 +121,15 @@ public struct ThreadsInboxView: View {
             : AnyLayout(HStackLayout(spacing: 8))
         return layout {
             Menu {
-                Picker("Project", selection: $workspaceId) {
-                    Text("All projects").tag(String?.none)
+                Picker("Project", selection: $scope) {
+                    Text("All projects").tag(ThreadScope.all)
                     ForEach(connection.workspaces) { project in
-                        Text(project.name).tag(Optional(project.id))
+                        Text(project.name).tag(ThreadScope.project(project.id))
                     }
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Text(workspaceId.flatMap { connection.workspace(for: $0)?.name } ?? "All projects")
+                    Text(name(scope))
                         .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                     Image(systemName: "chevron.down").font(.caption.bold())
                 }
@@ -139,16 +154,13 @@ public struct ThreadsInboxView: View {
         .padding(.horizontal, 12)
     }
 
-    private func load(_ ids: [String], loadMore: Bool = false) async {
+    private func load(_ ids: [ThreadScope], loadMore: Bool = false) async {
         isLoading = true
         defer { if !Task.isCancelled { isLoading = false } }
         async let badges: Void = connection.refreshUnread()
-        let ordered = ids.sorted {
-            (connection.unreadByWorkspace[$0]?.unreadThreads ?? 0) >
-                (connection.unreadByWorkspace[$1]?.unreadThreads ?? 0)
-        }
-        await store.loadFollowedThreads(workspaceIds: ordered, loadMore: loadMore)
-        await badges
+        async let responding: Void = store.loadReplyingRoots()
+        await store.loadFollowedThreads(scopes: ids, loadMore: loadMore)
+        _ = await (badges, responding)
     }
 }
 
@@ -166,6 +178,7 @@ struct FollowedThreadRow: View {
     static func status(_ thread: FollowedThread) -> String {
         switch thread.tail {
         case .unread(let hidden, let posts):
+            if let count = thread.unread, count > 0 { return "\(count) unread" }
             if posts.isEmpty { return "Unread" }
             if posts.count == 20 && hidden > 0 { return "20+ unread" }
             return "\(posts.count) unread"
@@ -176,11 +189,21 @@ struct FollowedThreadRow: View {
         }
     }
 
+    private var needsReply: Bool {
+        guard case .direct(let members) = thread.channel.kind, members.contains(.owner) else { return false }
+        return [thread.root, thread.latestReply].compactMap { $0 }.contains {
+            $0.request == .awaiting && !$0.author.isOwner
+        }
+    }
+
     var body: some View {
         let channel = ChannelFeedHelpers.channelBadgeLabel(for: thread.channel, connection: connection)
-        let subject = ChannelFeedHelpers.plainSnippet(from: thread.root.body)
+        let subject = ChannelFeedHelpers.plainSnippet(from: thread.root.body, topic: true)
         let status = Self.status(thread)
+        let replying = connection.channelsStore.replyingRoots.contains(thread.root.id)
+        let emphasized = thread.isUnread || needsReply
         let activity = thread.latestReply?.createdDate ?? thread.root.createdDate
+        let quiet = !emphasized && !replying && (activity?.timeIntervalSinceNow ?? 0) <= -86_400
         let reply = thread.latestReply.map { post in
             (author: ChannelFeedHelpers.authorName(for: post.author, connection: connection),
              text: ChannelFeedHelpers.plainSnippet(from: post.body))
@@ -205,9 +228,16 @@ struct FollowedThreadRow: View {
                     .fontWeight(.medium)
                     if !largeText { Spacer(minLength: 0) }
                     HStack(spacing: 10) {
-                        Text(status)
-                            .fontWeight(thread.isUnread ? .bold : .regular)
-                            .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
+                        if needsReply {
+                            Text("Needs reply").bold().foregroundStyle(theme.queueBright)
+                        } else if replying {
+                            Text("Replying…").bold().foregroundStyle(theme.success)
+                        }
+                        if thread.isUnread || (!needsReply && !replying) {
+                            Text(status)
+                                .fontWeight(thread.isUnread ? .bold : .regular)
+                                .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
+                        }
                         if let activity {
                             TimelineView(.periodic(from: .now, by: 60)) { context in
                                 Text(RelativeTimestampText.formatted(activity, relativeTo: context.date))
@@ -222,18 +252,23 @@ struct FollowedThreadRow: View {
                 .foregroundStyle(theme.textSecondary)
 
                 Text(subject)
-                    .font(.callout.weight(thread.isUnread ? .bold : .medium))
-                    .foregroundStyle(thread.isUnread ? theme.textBright : theme.textPrimary)
+                    .font(.callout.weight(emphasized ? .bold : .medium))
+                    .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
                     .lineLimit(largeText ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let reply {
-                    layout {
-                        Text(reply.author)
+                    let replyLayout = largeText
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+                    replyLayout {
+                        Text(reply.author + " ·")
                             .fontWeight(.semibold)
                             .frame(maxWidth: largeText ? nil : 138, alignment: .leading)
                             .fixedSize(horizontal: !largeText, vertical: true)
                         Text(reply.text)
+                            .lineLimit(largeText ? nil : (emphasized ? 2 : 1))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .font(.footnote)
                     .foregroundStyle(theme.textSecondary)
@@ -244,8 +279,9 @@ struct FollowedThreadRow: View {
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(emphasized ? theme.user.opacity(0.035) : Color.clear)
             .overlay(alignment: .leading) {
-                if thread.isUnread { Rectangle().fill(theme.user).frame(width: 3).padding(.vertical, 8) }
+                if emphasized { Rectangle().fill(needsReply ? theme.queue : theme.user).frame(width: 3) }
             }
             .overlay(alignment: .bottom) { Divider() }
             .contentShape(Rectangle())
