@@ -238,9 +238,15 @@ struct FeedScroll<Last: Equatable>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .defaultScrollAnchor(latest == nil || linkedPostId != nil ? nil : .bottom, for: .initialOffset)
-            // A second scrollTo during resizing can overshoot by the height of
-            // the restored draft, leaving a blank chat in the upload failure gallery.
-            .defaultScrollAnchor(following && !dragging && latest != nil ? .bottom : nil, for: .sizeChanges)
+            // A size-change anchor and a second scrollTo can overshoot by the height
+            // of a restored draft. Follow one bottom position, including keyboard
+            // insets, only when its height changes (chat upload failure gallery).
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+            } action: { _, bottom in
+                guard following, !dragging, latest != nil, bottom > 0 else { return }
+                proxy.scrollTo(FeedAnchor.bottom, anchor: .bottom)
+            }
             .onScrollPhaseChange { old, phase, context in
                 switch phase {
                 case .interacting, .decelerating:
