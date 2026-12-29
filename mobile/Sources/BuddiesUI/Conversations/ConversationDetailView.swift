@@ -6,7 +6,7 @@ import SwiftUI
 /// Unified flat conversation / DM transcript view sharing `MessageRowView`, `DaySeparatorView`,
 /// `TypingDotsView`, `ImageLightboxSheet`, and `ModelConfigSheet` with Channels and Threads,
 /// plus turn diagnostics, out-of-tokens retry, restart recovery, DM chain notice,
-/// token usage pill, and queue controls.
+/// token counts, and queue controls.
 public struct ConversationDetailView: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -52,10 +52,6 @@ public struct ConversationDetailView: View {
     private var messages: [ConversationMessage] { store.messagesByConversation[conversationId] ?? [] }
     private var streamingText: String { store.streamingText[conversationId] ?? "" }
 
-    private var pendingQueuedMessages: [QueuedMessage] {
-        (detail?.queue ?? []).filter { $0.status == .pending }
-    }
-
     private var optimisticSendingText: String? { drafts[conversationId]?.sending }
 
     private var isRunning: Bool {
@@ -99,10 +95,6 @@ public struct ConversationDetailView: View {
         connection.providerCatalog?.providers ?? []
     }
 
-    private var headerModel: HeaderModelLabel {
-        store.headerModelLabel(for: conversationId, providers: providers, trimVendorPrefix: true)
-    }
-
     private var outOfTokensRetryText: String? {
         guard !isRunning, detail?.latestAttempt?.terminalCause == .outOfTokens else { return nil }
         if case .buddy(_, _, .foreground) = row?.kind, let row {
@@ -112,7 +104,7 @@ public struct ConversationDetailView: View {
         return ConversationsStore.lastUserMessageText(in: messages)
     }
 
-    private var restartRecoveryPrompt: (attemptId: String, message: String, queuedCount: Int)? {
+    private var restartRecoveryPrompt: (attemptId: String, message: String)? {
         guard !isRunning,
               let attempt = detail?.latestAttempt,
               attempt.state == .interrupted,
@@ -121,7 +113,7 @@ public struct ConversationDetailView: View {
               let lastMessage = ConversationsStore.lastUserMessageText(in: messages) else {
             return nil
         }
-        return (attempt.attemptId, lastMessage, pendingQueuedMessages.count)
+        return (attempt.attemptId, lastMessage)
     }
 
     private var resolvedBuddy: Buddy? { resolvedBuddyId.flatMap { connection.buddy(for: $0) } }
@@ -259,12 +251,11 @@ public struct ConversationDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
-                    modelToolbarChip
-                    actionsMenu
-                }
-            }
+            ConversationToolbar(
+                title: displayTitle,
+                model: detail.map { store.headerModelLabel(for: $0.id, providers: providers) },
+                showModel: $isPresentingConfig
+            ) { conversationActions }
         }
         .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
         .sheet(isPresented: $isPresentingConfig, onDismiss: {
@@ -383,7 +374,6 @@ public struct ConversationDetailView: View {
         if let recovery = restartRecoveryPrompt {
             RestartRecoveryBanner(
                 message: recovery.message,
-                queuedCount: recovery.queuedCount,
                 isResuming: isResumingRestart,
                 onContinue: { resumeFromRestart(recovery.message) },
                 onDismiss: { dismissedRestartAttemptId = recovery.attemptId }
@@ -395,94 +385,55 @@ public struct ConversationDetailView: View {
                 isPresentingOutOfTokensRetry = true
             }
         }
-        ConversationQueue(id: conversationId, store: store, sending: optimisticSendingText)
+        ConversationQueue(id: conversationId, connection: connection, sending: optimisticSendingText)
     }
 
     // MARK: - Toolbar Controls
 
-    private var modelToolbarChip: some View {
-        let providerTint = theme.providerColor(for: row?.provider ?? detail?.config.config.provider ?? "")
-        return Button {
-            Haptics.impact(.light)
-            isPresentingConfig = true
-        } label: {
-            HStack(spacing: 5) {
-                Circle().fill(providerTint).frame(width: 6, height: 6)
-                Text(headerModel.compactLabel)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.primary.opacity(0.85))
-            }
-            .foregroundStyle(theme.textEmphasis)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(theme.elevSurface2, in: Capsule())
-            .overlay { Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1) }
+    @ViewBuilder
+    private var conversationActions: some View {
+        Button { forkCurrentThread() } label: {
+            Label(isForking ? "Forking…" : "Fork thread", systemImage: "arrow.branch")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Configure model: \(headerModel.fullLabel)")
-        .disabled(detail == nil)
-    }
+        .disabled(detail == nil || isForking)
 
-    private var actionsMenu: some View {
-        Menu {
-            Button { forkCurrentThread() } label: {
-                Label(isForking ? "Forking…" : "Fork thread", systemImage: "arrow.branch")
-            }
-            .disabled(detail == nil || isForking)
+        Button { copyFullThread() } label: {
+            Label(
+                copiedThreadToast ? "Copied thread" : "Copy full thread",
+                systemImage: copiedThreadToast ? "checkmark" : "doc.on.clipboard"
+            )
+        }
+        .disabled(detail == nil || isCopyingThread)
 
-            Button { copyFullThread() } label: {
-                Label(
-                    copiedThreadToast ? "Copied thread" : "Copy full thread",
-                    systemImage: copiedThreadToast ? "checkmark" : "doc.on.clipboard"
-                )
-            }
-            .disabled(detail == nil || isCopyingThread)
+        Divider()
 
-            if !pendingQueuedMessages.isEmpty {
-                Button(role: .destructive) { clearAllQueued() } label: {
-                    Label("Clear queue (\(pendingQueuedMessages.count))", systemImage: "trash.slash")
-                }
-            }
-
-            Divider()
-
-            Button {
-                Task {
-                    await store.openConversation(id: conversationId)
-                    await loadDmChainIfNeeded()
-                }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
-
-            if let row {
-                Button { toggleDone(row) } label: {
-                    Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
-                }
-            }
-
-            Button {
-                ClipboardHelper.copy(conversationId)
-                Haptics.notification(.success)
-            } label: {
-                Label("Copy ID", systemImage: "doc.on.doc")
-            }
-
-            Divider()
-
-            Button(role: .destructive) { isConfirmingDelete = true } label: {
-                Label("Delete", systemImage: "trash")
+        Button {
+            Task {
+                await store.openConversation(id: conversationId)
+                await loadDmChainIfNeeded()
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.body.weight(.medium))
-                .foregroundStyle(theme.textSecondary)
+            Label("Refresh", systemImage: "arrow.clockwise")
         }
-        .accessibilityLabel("Conversation actions")
+
+        if let row {
+            Button { toggleDone(row) } label: {
+                Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
+            }
+        }
+
+        Button {
+            ClipboardHelper.copy(conversationId)
+            Haptics.notification(.success)
+        } label: {
+            Label("Copy ID", systemImage: "doc.on.doc")
+        }
+
+        Divider()
+
+        Button(role: .destructive) { isConfirmingDelete = true } label: {
+            Label("Delete", systemImage: "trash")
+        }
     }
 
     // MARK: - Top Status Strip (DM Notice, Diagnostics, Sub-agents, Usage)
@@ -490,11 +441,10 @@ public struct ConversationDetailView: View {
     @ViewBuilder
     private var statusHeaderStrip: some View {
         let subAgents = detail?.subAgents ?? []
-        let latestTurn = detail?.latestTurn
+        let usage = detail?.latestTurn.usage
         let latestAttempt = detail?.latestAttempt
-        let hasUsage = latestTurn?.usage != nil || (latestTurn?.observedModel?.isEmpty == false)
-        let shouldTick = isRunning || (latestAttempt.map { TurnDiagnosticsSnapshot.isNonterminal($0.state) } ?? false)
-        let showStrip = isForegroundBuddyDM || !subAgents.isEmpty || hasUsage || latestAttempt != nil || isRunning
+        let shouldTick = latestAttempt.map { TurnDiagnosticsSnapshot.isNonterminal($0.state) } ?? false
+        let showStrip = isForegroundBuddyDM || !subAgents.isEmpty || usage != nil || latestAttempt != nil
 
         if showStrip {
             VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
@@ -518,8 +468,8 @@ public struct ConversationDetailView: View {
                     diagnosticsRow(now: Date())
                 }
 
-                if hasUsage, let latestTurn {
-                    TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
+                if let usage {
+                    TurnUsageBar(usage: usage, provider: row?.provider ?? detail?.config.config.provider)
                 }
 
                 if !subAgents.isEmpty {
@@ -545,14 +495,6 @@ public struct ConversationDetailView: View {
         if let diagnostics {
             TurnDiagnosticsPill(snapshot: diagnostics)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        } else if isRunning {
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini).tint(theme.aiBright)
-                Text(optimisticSendingText != nil ? "Sending…" : "Running")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(theme.aiBright)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -642,11 +584,6 @@ public struct ConversationDetailView: View {
         }
     }
 
-    private func clearAllQueued() {
-        Haptics.impact(.medium)
-        runAction { try await store.clearQueue(conversationId: conversationId) }
-    }
-
     private func runAction(_ work: @escaping () async throws -> Void) {
         Task {
             do {
@@ -657,7 +594,69 @@ public struct ConversationDetailView: View {
             }
         }
     }
+}
 
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// The model used to get a capsule inside the system oval and another in the usage
+// strip. The chat and DM galleries both use this single, tappable title.
+struct ConversationToolbar<Actions: View>: ToolbarContent {
+    @Environment(\.buddiesTheme) private var theme
+    let title: String
+    let model: HeaderModelLabel?
+    @Binding var showModel: Bool
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some ToolbarContent {
+        if #available(iOS 26, macOS 26, *) {
+            items.sharedBackgroundVisibility(.hidden)
+        } else {
+            items
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var items: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Button {
+                Haptics.impact(.light)
+                showModel = true
+            } label: {
+                VStack(spacing: 1) {
+                    #if os(iOS)
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(theme.textBright)
+                    #endif
+                    if let model {
+                        HStack(spacing: 4) {
+                            Text(model.compactLabel)
+                            Image(systemName: "chevron.down").imageScale(.small)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.textSecondary)
+                    }
+                }
+                .lineLimit(1)
+                .dynamicTypeSize(...DynamicTypeSize.large)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model == nil)
+            .accessibilityLabel(title)
+            .accessibilityValue(model?.fullLabel ?? "")
+            .accessibilityHint("Model settings")
+        }
+        ToolbarItem(placement: .buddiesTrailing) {
+            Menu(content: actions) {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(theme.textEmphasis)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Conversation actions")
+        }
+    }
 }
 
 // MARK: - Unified Transcript Rows (Same MessageRowView as Channels/Threads)
@@ -1070,34 +1069,20 @@ struct LiveResponseRow: View {
 
 private struct TurnUsageBar: View {
     @Environment(\.buddiesTheme) private var theme
-    let turn: TurnObservation
+    // The observed model already feeds the title. A model without token counts
+    // previously created a second header row in the Astra gallery.
+    let usage: ProviderTurnUsage
     let provider: String?
 
     var body: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            if let model = turn.observedModel, !model.isEmpty {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "cpu").font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.primary)
-                    Text(model).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(theme.textEmphasis).lineLimit(1)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(theme.elevSurface2, in: Capsule())
-                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
-            }
-            Spacer(minLength: 4)
-            if let usage = turn.usage {
-                HStack(spacing: 5) {
-                    Text(contextLabel(usage)).foregroundStyle(contextTint(usage)).monospacedDigit().lineLimit(1)
-                    Text("·").foregroundStyle(theme.textMuted)
-                    Text("out \(formatTokens(usage.outputTokens))").foregroundStyle(theme.textSecondary).monospacedDigit().lineLimit(1)
-                }
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(theme.codeBackground, in: Capsule())
-                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
-            }
+        HStack(spacing: 5) {
+            Text(contextLabel(usage)).foregroundStyle(contextTint(usage))
+            Text("·").foregroundStyle(theme.textMuted)
+            Text("out \(formatTokens(usage.outputTokens))").foregroundStyle(theme.textSecondary)
         }
+        .font(.caption2.monospacedDigit())
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func contextTint(_ usage: ProviderTurnUsage) -> Color {
@@ -1330,7 +1315,6 @@ private struct OutOfTokensRetryBanner: View {
 private struct RestartRecoveryBanner: View {
     @Environment(\.buddiesTheme) private var theme
     let message: String
-    let queuedCount: Int
     let isResuming: Bool
     let onContinue: () -> Void
     let onDismiss: () -> Void
@@ -1350,11 +1334,6 @@ private struct RestartRecoveryBanner: View {
                         .font(.caption2)
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
-                    if queuedCount > 0 {
-                        Text("Resubmit last message (\(queuedCount) queued)")
-                            .font(.caption2)
-                            .foregroundStyle(theme.textMuted)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1364,7 +1343,7 @@ private struct RestartRecoveryBanner: View {
                             .controlSize(.mini)
                             .tint(theme.primary)
                     } else {
-                        Text("Continue")
+                        Text("Resubmit")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(theme.primary)
                     }

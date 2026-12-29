@@ -20,7 +20,20 @@ struct VoiceDictationComposerTests {
         #expect(queue.current == "Running")
         #expect(queue.pending == [first, second])
         #expect(ConversationQueue.Summary([], sending: "Uploading").current == "Uploading")
-        #expect(ConversationQueue.Summary([], sending: nil).isEmpty)
+        #expect(queue.label == "2 queued")
+        #expect(ConversationQueue.Summary([running], sending: nil).label == "Sending…")
+        #expect(ConversationQueue.Summary([], sending: nil).label == nil)
+
+        let photo = QueuedMessage(
+            id: "d", content: "![Review.png](/uploads/long-internal-path.png)", queuedAt: now, status: .pending
+        )
+        let long = QueuedMessage(
+            id: "e", content: String(repeating: "A lengthy message. ", count: 100), queuedAt: now, status: .pending
+        )
+        let busy = ConversationQueue.Summary([running, first, second, photo, long], sending: "In flight")
+        #expect(busy.label == "4 queued")
+        #expect(busy.pending.last?.content == long.content)
+        #expect(ChannelFeedHelpers.plainSnippet(from: photo.content) == "Review.png")
     }
 
     @Test("A failed submission restores dictated text and its photo ahead of newer edits")

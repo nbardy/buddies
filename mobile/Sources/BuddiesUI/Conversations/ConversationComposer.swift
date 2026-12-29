@@ -99,9 +99,11 @@ struct ConversationComposer: View {
 struct ConversationQueue: View {
     @Environment(\.buddiesTheme) private var theme
     let id: String
-    let store: ConversationsStore
+    let connection: AppConnectionStore
     let sending: String?
     @State private var showingQueue = false
+    @State private var reading: String?
+    @State private var lightboxItem: ImageLightboxItem?
     @State private var actionError: String?
 
     struct Summary: Equatable {
@@ -113,38 +115,42 @@ struct ConversationQueue: View {
             pending = messages.filter { $0.status == .pending }
         }
 
-        var isEmpty: Bool { current == nil && pending.isEmpty }
+        var label: String? {
+            if !pending.isEmpty { return "\(pending.count) queued" }
+            return current == nil ? nil : "Sending…"
+        }
     }
 
+    private var store: ConversationsStore { connection.conversationsStore }
     private var summary: Summary { Summary(store.details[id]?.queue ?? [], sending: sending) }
 
     var body: some View {
         let queue = summary
-        if !queue.isEmpty {
-            Button { showingQueue = true } label: {
-                HStack(spacing: 8) {
-                    if let current = queue.current {
-                        ProgressView().controlSize(.mini).tint(theme.aiBright)
-                        Text(current).foregroundStyle(theme.textSecondary)
-                            .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            if let label = queue.label {
+                Button { showingQueue = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: queue.pending.isEmpty ? "paperplane" : "clock")
+                        Text(label)
+                        Image(systemName: "chevron.up").imageScale(.small)
                     }
-                    if !queue.pending.isEmpty {
-                        Label("\(queue.pending.count) queued", systemImage: "clock")
-                            .foregroundStyle(theme.queueBright)
-                            .fontWeight(.semibold)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Image(systemName: "chevron.up").font(.caption2.bold()).foregroundStyle(theme.textMuted)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(queue.pending.isEmpty ? theme.textSecondary : theme.queueBright)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, MessageRowMetrics.horizontalPadding)
+                    .contentShape(Rectangle())
                 }
-                .font(.caption)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityHint("Open message queue")
             }
-            .buttonStyle(.plain)
-            .padding(.horizontal, MessageRowMetrics.horizontalPadding)
-            .accessibilityHint("Open message queue")
-            .sheet(isPresented: $showingQueue) { queueSheet }
         }
+        // A message may start running while it is being read. Keep the sheet
+        // alive independently of the button and read the selected text snapshot.
+        .sheet(isPresented: $showingQueue, onDismiss: {
+            reading = nil
+            actionError = nil
+        }) { queueSheet }
     }
 
     private var queueSheet: some View {
@@ -154,24 +160,27 @@ struct ConversationQueue: View {
                 if let actionError {
                     Text(actionError).foregroundStyle(theme.danger)
                 }
+                if queue.label == nil {
+                    Text("The queue is empty.").foregroundStyle(theme.textSecondary)
+                }
                 if let current = queue.current {
-                    Section("Current") { Text(current).textSelection(.enabled) }
+                    Section("Current") { preview(current) }
                 }
                 if !queue.pending.isEmpty {
-                    Section("Queued") {
+                    Section("Waiting") {
                         ForEach(queue.pending) { item in
                             HStack(spacing: 0) {
-                                Text(item.content).frame(maxWidth: .infinity, alignment: .leading)
+                                preview(item.content)
                                 Button {
                                     run { try await store.promoteQueuedMessage(conversationId: id, messageId: item.id) }
                                 } label: {
-                                    Image(systemName: "arrow.up.circle").frame(width: 44, height: 44)
+                                    Image(systemName: "arrow.up").frame(width: 44, height: 44)
                                 }
                                 .accessibilityLabel("Promote queued message")
                                 Button(role: .destructive) {
                                     run { try await store.cancelQueuedMessage(conversationId: id, messageId: item.id) }
                                 } label: {
-                                    Image(systemName: "xmark.circle").frame(width: 44, height: 44)
+                                    Image(systemName: "xmark").frame(width: 44, height: 44)
                                 }
                                 .accessibilityLabel("Cancel queued message")
                             }
@@ -183,14 +192,29 @@ struct ConversationQueue: View {
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(theme.paneCenter)
             .navigationTitle("Message queue")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showingQueue = false }
+            .toolbar { SheetDoneButton() }
+            .navigationDestination(item: $reading) { text in
+                ScrollView {
+                    MarkdownContentView(
+                        text,
+                        resolveMediaURL: { connection.mediaURL(for: $0) },
+                        onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) },
+                        buddyNames: ChannelFeedHelpers.allBuddyNames(connection: connection)
+                    )
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
                 }
+                .background(theme.paneCenter)
+                .navigationTitle("Message")
+                .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
             }
         }
         .tint(theme.primary)
@@ -199,6 +223,26 @@ struct ConversationQueue: View {
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 320)
         #endif
+    }
+
+    private func preview(_ text: String) -> some View {
+        Button { reading = text } label: {
+            HStack(spacing: 8) {
+                Text(ChannelFeedHelpers.plainSnippet(from: text))
+                    .font(.subheadline)
+                    .foregroundStyle(theme.textEmphasis)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(theme.textMuted)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Read full message")
     }
 
     private func run(_ action: @escaping () async throws -> Void) {

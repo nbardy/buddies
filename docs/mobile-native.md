@@ -61,11 +61,18 @@ send clears only the submitted draft. Direct chats use the conversation queue an
 command. Reloading history fetches messages without resending anything. Retrying a reply sends
 the eligible unanswered owner text and leaves any new draft alone.
 
-Chats and Buddy DMs share `ConversationComposer`. Keep the queue and recovery actions inside
-the scrolling transcript. The queue opens from one row and counts only waiting messages.
+Chats and Buddy DMs share `ConversationToolbar` and `ConversationComposer`. The title opens
+model settings and is the only place for the current model. In the chat gallery, a turn
+with an observed model and no token counts must leave no extra model strip.
+
+Keep the queue in the scrolling transcript. Four long waiting messages should still take
+one line, even with a message already sending. Tap the count to manage the queue, then tap
+a preview to read the full message. Promote, cancel and clear belong inside the sheet.
+The preview uses `ChannelFeedHelpers.plainSnippet` so an image path cannot take over a row.
+
 The input and a two-line error, when present, stay together. Typing and dictation share
-the same space. Starting dictation resigns
-keyboard focus and Insert leaves the keyboard closed until the owner taps the draft.
+the same space. Starting dictation resigns keyboard focus. Insert leaves it closed until
+the owner taps the draft.
 
 In the iPhone `chat` gallery, stage a photo and a multiline draft while a turn runs. Check the
 keyboard, then record, insert and edit again. The action row must stay visible and the draft

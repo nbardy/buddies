@@ -100,19 +100,6 @@ public struct DirectMessageChainView: View {
         return store.hasActiveTurn(conversationId: id) || drafts[id]?.sending != nil
     }
 
-    private var headerModel: HeaderModelLabel {
-        guard let id = viewedConversationId else {
-            return HeaderModelLabel(
-                model: "Model",
-                effort: nil,
-                isAutoLatest: false,
-                fullModelName: "Model",
-                providerName: "Model"
-            )
-        }
-        return store.headerModelLabel(for: id, providers: providers, trimVendorPrefix: true)
-    }
-
     private var outOfTokensRetryText: String? {
         guard !isRunning, activeStreamingText.isEmpty, let row = activeRow,
               store.historyErrors[row.id] == nil,
@@ -243,7 +230,7 @@ public struct DirectMessageChainView: View {
                             // Expanded queue rows used to push Send under the keyboard. Only the
                             // composer stays pinned. The rest of the conversation can scroll.
                             if let id = viewedConversationId {
-                                ConversationQueue(id: id, store: store, sending: drafts[id]?.sending)
+                                ConversationQueue(id: id, connection: connection, sending: drafts[id]?.sending)
                             } else {
                                 ComposerErrorBanner(message: $chainError)
                             }
@@ -279,77 +266,43 @@ public struct DirectMessageChainView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
+            ConversationToolbar(
+                title: buddyName,
+                model: activeDetail.map { store.headerModelLabel(for: $0.id, providers: providers) },
+                showModel: $isPresentingModelSheet
+            ) {
+                Button {
+                    startNewChat(config: activeDetail?.config.config, message: nil)
+                } label: {
+                    Label(
+                        canRefreshContext ? "Refresh context" : "New chat",
+                        systemImage: "square.and.pencil"
+                    )
+                }
+                .disabled(isStartingNewChat)
+
+                if !isViewingLatest, let latest = latestConversationId {
                     Button {
-                        Haptics.impact(.light)
-                        isPresentingModelSheet = true
+                        activeConversationId = latest
+                        Task { await store.openConversation(id: latest) }
                     } label: {
-                        let providerTint = theme.providerColor(for: activeRow?.provider ?? activeDetail?.config.config.provider ?? "")
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(providerTint)
-                                .frame(width: 6, height: 6)
-                            Text(headerModel.compactLabel)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(theme.primary.opacity(0.85))
-                        }
-                        .foregroundStyle(theme.textEmphasis)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(theme.elevSurface2, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1)
-                        }
+                        Label("Latest chat", systemImage: "arrow.down.to.line")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(activeDetail == nil)
-                    .accessibilityLabel("Default model for \(buddyName): \(headerModel.fullLabel)")
+                }
 
-                    Menu {
-                        Button {
-                            startNewChat(config: activeDetail?.config.config, message: nil)
-                        } label: {
-                            Label(
-                                canRefreshContext ? "Refresh context" : "New chat",
-                                systemImage: "square.and.pencil"
-                            )
-                        }
-                        .disabled(isStartingNewChat)
+                Button {
+                    Task { await loadChain() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
 
-                        if !isViewingLatest, let latest = latestConversationId {
-                            Button {
-                                activeConversationId = latest
-                                Task { await store.openConversation(id: latest) }
-                            } label: {
-                                Label("Latest chat", systemImage: "arrow.down.to.line")
-                            }
-                        }
-
-                        Button {
-                            Task { await loadChain() }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-
-                        if let viewed = viewedConversationId {
-                            Button {
-                                ClipboardHelper.copy(viewed)
-                                Haptics.notification(.success)
-                            } label: {
-                                Label("Copy ID", systemImage: "doc.on.doc")
-                            }
-                        }
+                if let viewed = viewedConversationId {
+                    Button {
+                        ClipboardHelper.copy(viewed)
+                        Haptics.notification(.success)
                     } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(theme.textSecondary)
+                        Label("Copy ID", systemImage: "doc.on.doc")
                     }
-                    .accessibilityLabel("Direct message actions")
                 }
             }
         }

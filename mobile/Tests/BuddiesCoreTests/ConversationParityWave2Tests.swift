@@ -133,6 +133,14 @@ struct ConversationParityWave2Tests {
         #expect(!chatHeader.isAutoLatest)
         #expect(chatHeader.compactLabel == "Opus 5 · High")
 
+        // The toolbar has to carry the observed model even without a separate usage row.
+        let astra = makeDetail(
+            config: ConversationConfig(provider: "codex"),
+            resolvedModelId: "gpt-6.2-astra", observedModel: "gpt-6.3-astra"
+        )
+        let observed = ConversationsStore.headerModelLabel(row: makeRow(kind: .chat, provider: "codex"), detail: astra, providers: providers)
+        #expect(observed.compactLabel == "GPT-6.3 Astra")
+
         // Buddy unpinned superseded model resolves to auto-latest.
         let buddyRow = makeRow(
             kind: .buddy(buddyId: "b1", workspaceId: "w1", visibility: .foreground),
