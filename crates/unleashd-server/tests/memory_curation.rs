@@ -8,8 +8,8 @@
 //!
 //! The fake agy speaks ACP like tests/agy_mcp.rs, records its argv and the prompt, and on
 //! `session/prompt` calls the MCP endpoint it was given as the case says (`$FAKE_DIR/agy.case`).
-//! `codex` is absent and `claude` is the shared fake, which answers without reading memory, so a
-//! case the Neon rung fails ends `failed`, never `complete`.
+//! `codex` (rung 1) is absent so it fails to spawn and agy (rung 2) reviews; `claude` is the shared fake, which answers without reading memory, so a
+//! case the Helium rung fails ends `failed`, never `complete`.
 
 mod common;
 
@@ -116,7 +116,7 @@ fn memory_curation_cases() {
     // 1. compact: Neon reads both docs and rewrites long_term as a decision plus a pointer.
     let (buddy, receipt) = case.refine("compact");
     assert_eq!(receipt["status"], "complete", "{receipt}\n{}", backend.log());
-    assert_eq!((receipt["mode"].as_str(), receipt["model"].as_str()), (Some("refine"), Some("gemini-4-neon")), "{receipt}");
+    assert_eq!((receipt["mode"].as_str(), receipt["model"].as_str()), (Some("refine"), Some("gemini-helium")), "{receipt}");
     assert_eq!(
         (receipt["writes"]["longTerm"].as_i64(), receipt["writes"]["working"].as_i64(), receipt["trigger"].as_str()),
         (Some(1), Some(0), Some("owner")),
@@ -158,9 +158,9 @@ fn memory_curation_cases() {
     // incident: every Neon review "ended without a report" and fell back to Luna). The driver names
     // the refusal in the receipt and prompts the session again, so Neon completes and writes.
     let (buddy, receipt) = case.refine("denied");
-    assert_eq!((receipt["status"].as_str(), receipt["model"].as_str()), (Some("complete"), Some("gemini-4-neon")), "{receipt}");
-    assert!(receipt.get("fallbackFrom").is_none(), "{receipt}");
-    assert_eq!(receipt["attempts"][0]["denied"], json!(["write_file"]), "{receipt}");
+    assert_eq!((receipt["status"].as_str(), receipt["model"].as_str()), (Some("complete"), Some("gemini-helium")), "{receipt}");
+    assert_eq!(receipt["fallbackFrom"], "gpt-6.3-astra", "codex is absent, so agy ran as rung 2: {receipt}");
+    assert_eq!(receipt["attempts"][1]["denied"], json!(["write_file"]), "{receipt}");
     assert!(stores.read_marker("agy.answer").contains(r#""optionId":"deny""#), "{}", stores.read_marker("agy.answer"));
     assert!(stores.read_marker("agy.prompts.denied").contains("write_file was refused"), "{}", stores.read_marker("agy.prompts.denied"));
     assert!(case.long_term(&buddy).starts_with("- Decision (owner, 2026-12-09): refine shipped"), "{}", case.long_term(&buddy));
@@ -170,12 +170,12 @@ fn memory_curation_cases() {
     assert_eq!(receipt["status"], "failed", "{receipt}");
     assert!(receipt["error"].as_str().unwrap().contains("did not read its memory"), "{receipt}");
     let models: Vec<&str> = receipt["attempts"].as_array().unwrap().iter().filter_map(|a| a["model"].as_str()).collect();
-    assert_eq!(models, ["gemini-4-neon", "gpt-6-luna", "sonnet"], "every rung ran: {receipt}");
+    assert_eq!(models, ["gpt-6.3-astra", "gemini-helium", "sonnet"], "every rung ran: {receipt}");
 
     // 3. overreach: the reviewer cannot post (or reach any tool beyond its memory).
     let (_, receipt) = case.refine("overreach");
     assert_eq!(receipt["status"], "failed", "{receipt}");
-    assert!(receipt["attempts"][0]["error"].as_str().unwrap().contains("outside the reviewer grant"), "{receipt}");
+    assert!(receipt["attempts"][1]["error"].as_str().unwrap().contains("outside the reviewer grant"), "{receipt}");
     assert!(stores.read_marker("mcp.overreach").contains("[denied] post"), "{}", stores.read_marker("mcp.overreach"));
 
     // 4. overcap: a long_term over 4,000 characters is refused, and says where detail goes.
@@ -183,7 +183,7 @@ fn memory_curation_cases() {
     // Nothing was saved, so it is not complete and consumes no evicted entries.
     assert_eq!(receipt["status"], "failed", "{receipt}");
     assert!(
-        receipt.get("consumedThrough").is_none() && receipt["attempts"][0]["error"].as_str().unwrap().contains("write refused"),
+        receipt.get("consumedThrough").is_none() && receipt["attempts"][1]["error"].as_str().unwrap().contains("write refused"),
         "{receipt}"
     );
     let reply = stores.read_marker("mcp.overcap");

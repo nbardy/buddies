@@ -260,7 +260,7 @@ fn working_is_a_fifo_and_its_evictions_wake_one_refine_that_keeps_the_owner_ques
     let refine = refines.remove(0);
     assert_eq!(
         (refine["trigger"].as_str(), refine["model"].as_str()),
-        (Some("evicted"), Some("gemini-4-neon")),
+        (Some("evicted"), Some("gemini-helium")),
         "{refine}\n{}",
         backend.log()
     );

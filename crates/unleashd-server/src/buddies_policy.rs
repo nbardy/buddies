@@ -657,14 +657,15 @@ pub struct ReviewerRung {
     pub effort: Option<&'static str>,
 }
 
-// Owner, 2026-12-15: memory review runs on Gemini 4 Neon through agy, off GPT-6 Luna. Luna stays
-// the first fallback (with its MCP approval restored, turns.rs `restricted`), Sonnet the last.
+// Owner, 2026-12-29 (post_01a2c270-2af9-748b-a9ba-ee29b33fa8b0,
+// agent_notes/2026-12-29_memory-review-models-astra-helium.md): memory review runs on GPT-6.3 Astra
+// (Codex, low), then Gemini Helium (agy, low), then Sonnet. Supersedes the 2026-12-15 Neon-first ladder.
 /// The reviewer ladder, in order. A rung succeeds only when the review read both docs
 /// (`buddies_memory::verdict`); otherwise the next rung runs. Only harnesses with a restricted
 /// one-shot mode (`turns::run_ephemeral_cli_prompt`).
 pub const MEMORY_REVIEW_MODELS: [ReviewerRung; 3] = [
-    ReviewerRung { provider: Provider::Gemini, model: "gemini-4-neon", effort: Some("low") },
-    ReviewerRung { provider: Provider::Codex, model: "gpt-6-luna", effort: Some("low") },
+    ReviewerRung { provider: Provider::Codex, model: "gpt-6.3-astra", effort: Some("low") },
+    ReviewerRung { provider: Provider::Gemini, model: "gemini-helium", effort: Some("low") },
     ReviewerRung { provider: Provider::Claude, model: "sonnet", effort: None },
 ];
 const REVIEW_TRANSCRIPT_MAX: usize = 48_000;
