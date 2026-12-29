@@ -6,7 +6,7 @@ Authoritative shared spec for all targets in `mobile/`.
 - Swift 6.0 (`// swift-tools-version: 6.0`), Xcode 26.0.1 (`iOS 18.0+`, `macOS 15.0+`).
 - Strict concurrency enabled (`Sendable` on all wire/value types; `@MainActor @Observable` on UI-bound stores; `actor` for engines & transport).
 - Dependency: `FluidAudio` (`https://github.com/FluidInference/FluidAudio.git`, from `0.18.8`).
-- Every UI file MUST compile cleanly on BOTH **iOS (`iphonesimulator` / `iphoneos`)** and **macOS (`arm64-apple-macosx`)** using `#if os(iOS)` / `#if os(macOS)` where UIKit/AppKit APIs differ (so `swift test` runs on macOS and `xcodebuild -sdk iphonesimulator` / `-sdk iphoneos` builds the full iOS app!).
+- Every UI file MUST compile cleanly on BOTH **iOS (`iphonesimulator` / `iphoneos`)** and **macOS (`arm64-apple-macosx`)** using `#if os(iOS)` / `#if os(macOS)` where UIKit/AppKit APIs differ. Run `mobile/scripts/build-ios.sh --all` for the full cross-platform check through the [shared build queue](mobile-native.md#build--test-script).
 
 ---
 

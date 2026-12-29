@@ -3,6 +3,25 @@
 Index for agents. Hard rules inline; read the linked doc BEFORE working in
 that area.
 
+## Native mobile builds
+
+Route **every Buddies native build and Swift test through the shared queue**, including
+worktrees, retries, scripts and release checks. From the repo root, run
+`mobile/scripts/build-ios.sh --status` first. Invoke the script directly. It takes its
+own agent-build slot. Never wrap it in agent-build or run raw `swift test`, `swift build`
+or `xcodebuild` directly.
+
+- Feature worktrees use `--filter SuiteName` for focused tests. Use `--test` for the full
+  suite, `--sim` for the simulator, `--device` for an unsigned device build or `--macos`.
+- Identical clean checks join automatically. Wait for the result. Investigate a failure
+  before retrying.
+- The integrator runs `--rc` once on the clean integrated commit. It reports pending and
+  completion locally, runs Release tests and builds an unsigned device app.
+- `mobile/scripts/sim-run.sh`, `mobile/scripts/capture-gallery.sh` and `mobile/testflight`
+  already queue their build steps. The RC check leaves signing and delivery to TestFlight.
+
+See [the native build guide](docs/mobile-native.md#build--test-script).
+
 ## This codebase is yours
 
 This codebase is yours: what it's for and how it's built are your call, and you'll keep building
@@ -181,16 +200,6 @@ client/src/views/expedition/       → the owner's expedition view (/expeditions
   guard's name), a regression test that fails on the bad pattern itself, and
   the event-loop stall monitor stays wired. Find implementations with
   `rg -n "Pattern: <name>"`.
-
-## Native mobile builds
-
-Run `mobile/scripts/build-ios.sh` directly. Use `--filter SuiteName` in a feature worktree,
-`--test` for the full suite, and `--sim` for an unsigned simulator build. The script queues
-across linked worktrees and takes its own agent-build slot. Raw SwiftPM and xcodebuild
-commands bypass the queue. Wrapping the script in agent-build can deadlock the host.
-Check `--status` before submitting work. The integrator runs `--rc` on the clean integrated
-commit for Release tests and the unsigned device build. Signing and delivery stay separate.
-See [the native build guide](docs/mobile-native.md#build--test-script).
 
 ## Read before touching
 
