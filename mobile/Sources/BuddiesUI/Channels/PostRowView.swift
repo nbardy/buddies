@@ -222,10 +222,10 @@ public struct PostRowView: View {
                 }
 
                 // Thread footer strictly outside any message fold (AGENTS.md / c262968)
+                // A 0-reply root with a reply under way gets its "Open thread" from the feed's
+                // ChannelFeedThreadRespondingRow, which also says who is replying; not here too.
                 if !isInThread, let stat = threadStat, stat.replies > 0 {
                     threadFooter(stat: stat)
-                } else if !isInThread, isThreadResponding, onOpenThread != nil {
-                    openThreadFooter
                 }
 
                 // Quiet, slim utility footer (Speak / Reply / Eye / Copy feedback)
@@ -313,7 +313,8 @@ public struct PostRowView: View {
                     post.body,
                     collapsible: !isInThread,
                     resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage
+                    onOpenImage: onOpenImage,
+                    buddyNames: host?.buddyNames ?? [:]
                 )
                 ReplyStatusCard(
                     heading: "Couldn’t reply",
@@ -330,7 +331,8 @@ public struct PostRowView: View {
                     post.body,
                     collapsible: !isInThread,
                     resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage
+                    onOpenImage: onOpenImage,
+                    buddyNames: host?.buddyNames ?? [:]
                 )
             }
         }
@@ -656,28 +658,6 @@ public struct PostRowView: View {
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)
-        .padding(.top, 3)
-    }
-
-    private var openThreadFooter: some View {
-        Button {
-            Haptics.selection()
-            onOpenThread?()
-        } label: {
-            HStack(spacing: 6) {
-                Text("Open thread")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(theme.user)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.textMuted)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .buddiesElevation(.level1, cornerRadius: 8, showBorder: true, borderColor: theme.borderSubtle)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
         .padding(.top, 3)
     }
 

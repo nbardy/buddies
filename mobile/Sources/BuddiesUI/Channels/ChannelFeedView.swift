@@ -111,6 +111,11 @@ public struct ChannelFeedView: View {
     }
 
     public var body: some View {
+        screen.presentsBuddiesDestinations(workspaceId: workspaceId, connection: connection, voice: voice)
+    }
+
+    @ViewBuilder
+    private var screen: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 feedScrollView(proxy: proxy)

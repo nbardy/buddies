@@ -118,6 +118,11 @@ public struct ThreadView: View {
     }
 
     public var body: some View {
+        screen.presentsBuddiesDestinations(workspaceId: workspaceId, connection: connection, voice: voice)
+    }
+
+    @ViewBuilder
+    private var screen: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -292,6 +297,7 @@ public struct ThreadView: View {
             isContinuation: isContinuation,
             threadStat: nil,
             isInThread: true,
+            host: PostRowHost(workspaceId: workspaceId, connection: connection),
             resolveMediaURL: { connection.mediaURL(for: $0) },
             isSpeaking: isSpeaking,
             onReply: nil,
