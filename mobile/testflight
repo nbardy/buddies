@@ -330,7 +330,7 @@ def verify(archive, *, signed=True, expected=None):
 def managed(out, phase, *args):
     log = out / (phase + ".log")
     print(log, flush=True)
-    resources = ["--light", "--cpu-cores", "1"] if phase in ("upload", "export") else ["--cpu-cores", "3"]
+    resources = ["--light", "--cpu-cores", "1"] if phase in ("upload", "export") else ["--cpu-cores", "3", "--max-minutes", "25", "Release iOS archive with FluidAudio WMO"]
     command = [
         str(SCHEDULER),
         *resources,
