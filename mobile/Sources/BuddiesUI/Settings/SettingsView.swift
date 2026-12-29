@@ -514,7 +514,12 @@ public struct SettingsView: View {
         @Bindable var bindablePrefs = prefs
 
         return Section {
-            engineStatusRow(title: "Model Status", status: voice.sttStatus)
+            engineStatusRow(
+                title: "Model Status",
+                status: voice.sttStatus,
+                modelName: voice.parakeetVersion.shortDisplayName,
+                downloadProgress: voice.sttDownloadProgress
+            )
 
             Picker("Model Version", selection: parakeetChoiceBinding) {
                 ForEach(ParakeetModelChoice.allCases) { choice in
@@ -526,6 +531,8 @@ public struct SettingsView: View {
 
             engineLifecycleButton(
                 status: voice.sttStatus,
+                modelName: voice.parakeetVersion.shortDisplayName,
+                downloadProgress: voice.sttDownloadProgress,
                 prepareTitle: "Download / Load Model",
                 unloadTitle: "Unload Model",
                 onPrepare: {
@@ -609,14 +616,23 @@ public struct SettingsView: View {
 
     // MARK: - Shared Engine Rows
 
-    private func engineStatusRow(title: String, status: VoiceEngineStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func engineStatusRow(
+        title: String,
+        status: VoiceEngineStatus,
+        modelName: String? = nil,
+        downloadProgress: DownloadProgressSnapshot? = nil
+    ) -> some View {
+        let label = modelName.map {
+            status.statusLabel(modelName: $0, downloadProgress: downloadProgress)
+        } ?? status.statusLabel
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
                 Spacer()
                 HStack(spacing: 6) {
                     engineStatusIcon(status)
-                    Text(status.statusLabel)
+                    Text(label)
                         .font(.subheadline)
                         .foregroundStyle(engineStatusColor(status))
                         .lineLimit(1)
@@ -662,6 +678,8 @@ public struct SettingsView: View {
     @ViewBuilder
     private func engineLifecycleButton(
         status: VoiceEngineStatus,
+        modelName: String? = nil,
+        downloadProgress: DownloadProgressSnapshot? = nil,
         prepareTitle: String,
         unloadTitle: String,
         onPrepare: @escaping () -> Void,
@@ -676,8 +694,11 @@ public struct SettingsView: View {
             HStack {
                 ProgressView()
                     .controlSize(.small)
-                Text(status.statusLabel)
+                Text(modelName.map {
+                    status.statusLabel(modelName: $0, downloadProgress: downloadProgress)
+                } ?? status.statusLabel)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         case .unloaded, .error:
             Button(action: onPrepare) {
@@ -925,7 +946,7 @@ private struct DictationTestSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         if voice.confirmedTranscript.isEmpty && voice.volatileTranscript.isEmpty && lastResult.isEmpty {
-                            Text("Tap Start Dictation and speak to verify on-device Parakeet transcription.")
+                            Text("Tap Start Dictation and speak to verify on-device \(voice.parakeetVersion.shortDisplayName) transcription.")
                                 .font(.subheadline)
                                 .foregroundStyle(theme.textSecondary)
                                 .frame(maxWidth: .infinity, alignment: .center)

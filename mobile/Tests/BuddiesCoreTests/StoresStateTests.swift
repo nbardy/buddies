@@ -477,6 +477,46 @@ struct StoresStateTests {
         #expect(reloaded.hapticsEnabled == PreferencesStore.defaultHapticsEnabled)
     }
 
+    @Test("One-time STT migration moves legacy Build 3 values to fluid-speech-pro without overriding later choices")
+    @MainActor
+    func sttLegacyMigrationRunsOnce() throws {
+        for legacy in ["parakeet-ultra", "ultra", "v3"] {
+            let suiteName = "com.buddies.tests.sttmig.\(legacy).\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            defaults.set(legacy, forKey: "buddies.preferences.parakeetModelVersion")
+            let store = PreferencesStore(defaults: defaults)
+            #expect(store.parakeetModelVersion == "fluid-speech-pro")
+            #expect(defaults.integer(forKey: PreferencesStore.sttMigrationVersionKey) == PreferencesStore.currentSTTMigrationVersion)
+
+            // User intentionally switches back afterward — reloading must NOT re-migrate.
+            store.parakeetModelVersion = legacy
+            let reloaded = PreferencesStore(defaults: defaults)
+            #expect(reloaded.parakeetModelVersion == legacy)
+        }
+
+        // Fresh install records migration version 1 without altering future intentional choices.
+        let freshSuite = "com.buddies.tests.sttmig.fresh.\(UUID().uuidString)"
+        let freshDefaults = try #require(UserDefaults(suiteName: freshSuite))
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+        let freshStore = PreferencesStore(defaults: freshDefaults)
+        #expect(freshStore.parakeetModelVersion == "fluid-speech-pro")
+        #expect(freshDefaults.integer(forKey: PreferencesStore.sttMigrationVersionKey) == 1)
+
+        // Explicit non-legacy choices (redux / v2) are preserved across migration.
+        for preserved in ["redux", "v2"] {
+            let suiteName = "com.buddies.tests.sttmig.\(preserved).\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            defaults.set(preserved, forKey: "buddies.preferences.parakeetModelVersion")
+            let store = PreferencesStore(defaults: defaults)
+            #expect(store.parakeetModelVersion == preserved)
+            #expect(defaults.integer(forKey: PreferencesStore.sttMigrationVersionKey) == 1)
+        }
+    }
+
     // MARK: - SearchStore
 
     @Test("SearchStore debounces rapid queries and clear cancels state")

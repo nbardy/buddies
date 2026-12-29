@@ -1,6 +1,70 @@
 import FluidAudio
 import Foundation
 
+/// Byte-accurate download progress snapshot emitted while fetching speech models.
+public struct DownloadProgressSnapshot: Sendable, Equatable {
+    public let fraction: Double
+    public let bytesDownloaded: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double?
+    public let isCompiling: Bool
+
+    public init(
+        fraction: Double,
+        bytesDownloaded: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Double? = nil,
+        isCompiling: Bool = false
+    ) {
+        self.fraction = max(0.0, min(1.0, fraction))
+        self.bytesDownloaded = max(0, bytesDownloaded)
+        self.totalBytes = max(0, totalBytes)
+        if let bytesPerSecond, bytesPerSecond.isFinite, bytesPerSecond > 0 {
+            self.bytesPerSecond = bytesPerSecond
+        } else {
+            self.bytesPerSecond = nil
+        }
+        self.isCompiling = isCompiling
+    }
+
+    public static func formatByteCount(_ bytes: Int64) -> String {
+        let clamped = max(0, bytes)
+        let mb = Double(clamped) / 1_048_576.0
+        if mb >= 1024.0 {
+            return String(format: "%.1f GB", mb / 1024.0)
+        }
+        if mb >= 10.0 {
+            return String(format: "%.0f MB", mb)
+        }
+        if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        let kb = Double(clamped) / 1024.0
+        return String(format: "%.0f KB", kb)
+    }
+
+    public static func formatThroughput(_ bytesPerSecond: Double) -> String {
+        let mbps = bytesPerSecond / 1_048_576.0
+        if mbps >= 0.1 {
+            return String(format: "%.1f MB/s", mbps)
+        }
+        return String(format: "%.0f KB/s", max(0, bytesPerSecond / 1024.0))
+    }
+
+    public var summaryText: String {
+        let percent = Int((fraction * 100.0).rounded())
+        guard totalBytes > 0 else {
+            return "\(percent)%"
+        }
+        let downloadedText = Self.formatByteCount(min(bytesDownloaded, totalBytes))
+        let totalText = Self.formatByteCount(totalBytes)
+        if let bytesPerSecond {
+            return "\(percent)% · \(downloadedText) / \(totalText) · \(Self.formatThroughput(bytesPerSecond))"
+        }
+        return "\(percent)% · \(downloadedText) / \(totalText)"
+    }
+}
+
 /// Lifecycle state for an on-device speech engine (TTS or STT).
 public enum VoiceEngineStatus: Sendable, Equatable {
     case unloaded
@@ -30,6 +94,46 @@ public enum VoiceEngineStatus: Sendable, Equatable {
             return "Ready"
         case .error(let message):
             return "Error: \(message)"
+        }
+    }
+
+    /// Model-aware status label for downloading, CoreML compilation, and loading states.
+    public func statusLabel(
+        modelName: String,
+        downloadProgress: DownloadProgressSnapshot? = nil
+    ) -> String {
+        switch self {
+        case .unloaded:
+            return "Not loaded"
+        case .downloading(let progress):
+            if let snapshot = downloadProgress, snapshot.isCompiling {
+                return "Compiling \(modelName)…"
+            }
+            if let snapshot = downloadProgress, snapshot.totalBytes > 0 {
+                return "Downloading \(modelName) (\(snapshot.summaryText))…"
+            }
+            let clamped = max(0.0, min(1.0, progress))
+            let percent = Int((clamped * 100.0).rounded())
+            return "Downloading \(modelName) (\(percent)%)…"
+        case .loading:
+            return "Compiling \(modelName)…"
+        case .ready:
+            return "Ready"
+        case .error(let message):
+            return "Error: \(message)"
+        }
+    }
+
+    /// Model-aware placeholder copy for the dictation bar while preparing.
+    public func preparingLabel(
+        modelName: String,
+        downloadProgress: DownloadProgressSnapshot? = nil
+    ) -> String {
+        switch self {
+        case .downloading, .loading:
+            return statusLabel(modelName: modelName, downloadProgress: downloadProgress)
+        default:
+            return "Preparing \(modelName)…"
         }
     }
 }

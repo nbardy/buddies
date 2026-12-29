@@ -11,6 +11,7 @@ public final class VoiceCoordinator {
 
     public var ttsStatus: VoiceEngineStatus = .unloaded
     public var sttStatus: VoiceEngineStatus = .unloaded
+    public private(set) var sttDownloadProgress: DownloadProgressSnapshot?
     public var selectedVoiceId: String = "af_heart"
     public var playbackSpeed: Float = 1.0
     public var parakeetVersion: ParakeetModelChoice = .fluidSpeechPro
@@ -85,25 +86,45 @@ public final class VoiceCoordinator {
         }
 
         sttStatus = .downloading(progress: 0)
+        sttDownloadProgress = nil
         do {
-            try await stt.prepare(version: version) { [weak self] progress in
-                let clamped = min(max(progress, 0), 1)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if clamped >= 1.0 {
-                        if case .downloading = self.sttStatus {
-                            self.sttStatus = .loading
+            try await stt.prepare(
+                version: version,
+                onProgress: { [weak self] progress in
+                    let clamped = min(max(progress, 0), 1)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if clamped >= 1.0 {
+                            if case .downloading = self.sttStatus {
+                                self.sttStatus = .loading
+                            }
+                        } else if case .downloading = self.sttStatus {
+                            self.sttStatus = .downloading(progress: clamped)
                         }
-                    } else if case .downloading = self.sttStatus {
-                        self.sttStatus = .downloading(progress: clamped)
+                    }
+                },
+                onSnapshot: { [weak self] snapshot in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        switch self.sttStatus {
+                        case .downloading, .loading:
+                            self.sttDownloadProgress = snapshot
+                            if snapshot.isCompiling {
+                                self.sttStatus = .loading
+                            }
+                        default:
+                            break
+                        }
                     }
                 }
-            }
+            )
             let updatedStatus = await stt.status()
             sttStatus = updatedStatus
+            sttDownloadProgress = nil
             preparedParakeetVersion = updatedStatus.isReady ? version : nil
         } catch {
             preparedParakeetVersion = nil
+            sttDownloadProgress = nil
             sttStatus = .error(error.localizedDescription)
         }
     }
@@ -112,6 +133,7 @@ public final class VoiceCoordinator {
         await cancelDictation()
         await stt.unload()
         preparedParakeetVersion = nil
+        sttDownloadProgress = nil
         sttStatus = await stt.status()
     }
 
@@ -237,7 +259,7 @@ public final class VoiceCoordinator {
                 if case .error(let message) = sttStatus {
                     dictationState = .error(message)
                 } else {
-                    dictationState = .error("Parakeet model failed to prepare.")
+                    dictationState = .error("\(parakeetVersion.shortDisplayName) failed to prepare.")
                 }
                 return
             }

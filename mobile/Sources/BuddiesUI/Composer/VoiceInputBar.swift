@@ -7,7 +7,7 @@ import UIKit
 import AppKit
 #endif
 
-/// Live Parakeet CoreML dictation strip displayed above the composer while
+/// Live on-device CoreML dictation strip displayed above the composer while
 /// `voice.dictationState != .idle`.
 public struct VoiceInputBar: View {
     @Environment(\.buddiesTheme) private var theme
@@ -219,11 +219,21 @@ public struct VoiceInputBar: View {
             let volatile = voice.volatileTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if confirmed.isEmpty && volatile.isEmpty {
-                Text(placeholderText)
-                    .font(.subheadline)
-                    .foregroundStyle(theme.textSecondary)
-                    .italic()
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(placeholderText)
+                        .font(.subheadline)
+                        .foregroundStyle(theme.textSecondary)
+                        .italic()
+                        .lineLimit(2)
+
+                    if voice.dictationState == .preparing,
+                       case .downloading(let progress) = voice.sttStatus
+                    {
+                        ProgressView(value: min(max(progress, 0), 1))
+                            .tint(theme.primary)
+                            .accessibilityLabel("Model download progress")
+                    }
+                }
             } else {
                 composedTranscript(confirmed: confirmed, volatile: volatile)
                     .font(.subheadline)
@@ -255,11 +265,10 @@ public struct VoiceInputBar: View {
     private var placeholderText: String {
         switch voice.dictationState {
         case .preparing:
-            if case .downloading(let progress) = voice.sttStatus {
-                let pct = Int((min(max(progress, 0), 1) * 100).rounded())
-                return "Downloading Parakeet model (\(pct)%)…"
-            }
-            return "Preparing Parakeet microphone…"
+            return voice.sttStatus.preparingLabel(
+                modelName: voice.parakeetVersion.shortDisplayName,
+                downloadProgress: voice.sttDownloadProgress
+            )
         case .listening:
             return "Listening… speak naturally"
         case .finalizing:

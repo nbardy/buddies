@@ -32,6 +32,11 @@ public final class PreferencesStore {
     public static let defaultHapticsEnabled = true
     public static let defaultPaletteKey = Palette16.defaultKey
 
+    /// One-time migration version for upgrading Build 3 saved STT selections to Fluid Speech Pro.
+    public static let sttMigrationVersionKey = "buddies.voice.sttMigrationVersion"
+    public static let currentSTTMigrationVersion = 1
+    public static let legacyParakeetModelVersions: Set<String> = ["parakeet-ultra", "ultra", "v3"]
+
     private enum Keys {
         static let kokoroVoiceId = "buddies.preferences.kokoroVoiceId"
         static let kokoroSpeed = "buddies.preferences.kokoroSpeed"
@@ -42,6 +47,27 @@ public final class PreferencesStore {
         static let hapticsEnabled = "buddies.preferences.hapticsEnabled"
         static let paletteKey = "buddies.preferences.paletteKey"
         static let cachedCustomPalettes = "buddies.preferences.cachedCustomPalettes"
+    }
+
+    /// Runs the one-time idempotent migration from legacy Build 3 Parakeet defaults
+    /// (`parakeet-ultra`, `ultra`, `v3`) to `fluid-speech-pro`. Returns `true` if a
+    /// stored value was migrated. Subsequent intentional switches are preserved.
+    @discardableResult
+    public static func migrateLegacySTTSelectionIfNeeded(defaults: UserDefaults) -> Bool {
+        let appliedVersion = defaults.integer(forKey: sttMigrationVersionKey)
+        guard appliedVersion < currentSTTMigrationVersion else {
+            return false
+        }
+
+        var migrated = false
+        if let saved = defaults.string(forKey: Keys.parakeetModelVersion),
+           legacyParakeetModelVersions.contains(saved)
+        {
+            defaults.set(defaultParakeetModelVersion, forKey: Keys.parakeetModelVersion)
+            migrated = true
+        }
+        defaults.set(currentSTTMigrationVersion, forKey: sttMigrationVersionKey)
+        return migrated
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -113,6 +139,7 @@ public final class PreferencesStore {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        Self.migrateLegacySTTSelectionIfNeeded(defaults: defaults)
         self.kokoroVoiceId = defaults.string(forKey: Keys.kokoroVoiceId) ?? Self.defaultKokoroVoiceId
         self.kokoroSpeed = defaults.object(forKey: Keys.kokoroSpeed) != nil
             ? defaults.float(forKey: Keys.kokoroSpeed)
