@@ -90,6 +90,11 @@ public struct WorkspaceHomeView: View {
         return connection.channelsStore.followedThreads(in: [.project(workspaceId)])
     }
 
+    private var hiddenFollowedThreads: [FollowedThread] {
+        guard let workspaceId = activeWorkspaceId else { return [] }
+        return connection.channelsStore.hiddenFollowedThreads(in: [.project(workspaceId)])
+    }
+
     private var unreadThreadChannelIds: Set<String> {
         guard let workspaceId = activeWorkspaceId else { return [] }
         return ChannelFeedHelpers.unreadThreadChannelIds(in: workspaceId, connection: connection)
@@ -323,8 +328,12 @@ public struct WorkspaceHomeView: View {
                     Text("Couldn’t refresh threads. Open Show all to retry.")
                         .font(.subheadline).foregroundStyle(theme.textSecondary)
                 } else if followedThreads.isEmpty {
-                    Text("Threads you start or reply to will appear here.")
-                        .font(.subheadline).foregroundStyle(theme.textSecondary)
+                    Text(
+                        hiddenFollowedThreads.isEmpty
+                            ? "Threads you start or reply to will appear here."
+                            : "All threads hidden. Open Show all to manage."
+                    )
+                    .font(.subheadline).foregroundStyle(theme.textSecondary)
                 }
                 VStack(spacing: 0) {
                     ForEach(followedThreads.prefix(4), id: \.root.id) { thread in

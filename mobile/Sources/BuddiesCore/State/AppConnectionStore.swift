@@ -16,11 +16,18 @@ public final class AppConnectionStore {
     public var selectedWorkspaceId: String?
     // The owner endpoint returns one row per project. Decoding a singleton left every badge at
     // zero on a real server. Guard: bearerHeaderAndETag304Cache.
-    public private(set) var unreadByWorkspace: [String: OwnerUnread] = [:]
+    public internal(set) var unreadByWorkspace: [String: OwnerUnread] = [:]
     @ObservationIgnored private var unreadRequest = 0
 
+    public func unreadThreadCount(for workspaceId: String) -> Int {
+        if let serverCount = unreadByWorkspace[workspaceId]?.unreadThreads {
+            return max(0, serverCount - channelsStore.hiddenUnreadThreadCount(for: workspaceId))
+        }
+        return channelsStore.followedThreads(for: workspaceId).count(where: \.isUnread)
+    }
+
     public var unreadThreadCount: Int {
-        unreadByWorkspace.values.reduce(0) { $0 + $1.unreadThreads }
+        unreadByWorkspace.keys.reduce(0) { $0 + unreadThreadCount(for: $1) }
     }
 
     public var unreadChannelCount: Int {

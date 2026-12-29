@@ -12,6 +12,9 @@ public struct ThreadsInboxView: View {
     @State private var scope: ThreadScope
     @State private var unreadOnly = false
     @State private var isLoading = false
+    @State private var showHidden = false
+    @State private var undoHiddenThreadId: String?
+    @State private var undoDismissTask: Task<Void, Never>?
 
     public init(connection: AppConnectionStore, workspaceId: String? = nil) {
         self.connection = connection
@@ -37,6 +40,7 @@ public struct ThreadsInboxView: View {
     public var body: some View {
         let ids = scopes
         let rows = store.followedThreads(in: ids).filter { !unreadOnly || $0.isUnread }
+        let hiddenRows = store.hiddenFollowedThreads(in: ids)
         let failures = ids.filter { store.followedErrors[$0] != nil }
         let truncated = ids.filter { id in
             guard let page = store.followedPages[id], page.more else { return false }
@@ -47,53 +51,114 @@ public struct ThreadsInboxView: View {
         VStack(spacing: 0) {
             filters
             HairlineDivider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if !failures.isEmpty {
-                        Button {
-                            Task { await load(failures) }
-                        } label: {
-                            let names = failures.map { name($0) }
-                            Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
-                                .font(.subheadline)
-                                .foregroundStyle(theme.warning)
-                                .padding(12)
-                                .frame(minHeight: 44)
+            List {
+                if !failures.isEmpty {
+                    Button {
+                        Task { await load(failures) }
+                    } label: {
+                        let names = failures.map { name($0) }
+                        Text("Couldn’t refresh \(names.joined(separator: ", ")). Retry")
+                            .font(.subheadline)
+                            .foregroundStyle(theme.warning)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .plainThreadListRow()
+                }
+                if rows.isEmpty && (isLoading || connection.isConnecting) {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .plainThreadListRow()
+                } else if rows.isEmpty && failures.isEmpty {
+                    EmptyStateView(
+                        icon: "bubble.left.and.bubble.right",
+                        title: unreadOnly
+                            ? "You’re caught up"
+                            : (hiddenRows.isEmpty ? "No followed threads" : "All threads hidden"),
+                        message: unreadOnly
+                            ? "No unread threads here."
+                            : (hiddenRows.isEmpty
+                                ? "Threads you start or reply to will appear here."
+                                : "Expand Hidden below to restore any thread.")
+                    )
+                    .padding(.vertical, 32)
+                    .frame(maxWidth: .infinity)
+                    .plainThreadListRow()
+                }
+                ForEach(rows, id: \.root.id) { thread in
+                    threadListRow(thread)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button {
+                                hideThread(thread)
+                            } label: {
+                                Label("Hide", systemImage: "eye.slash")
+                            }
+                            .tint(theme.textMuted)
                         }
-                        .buttonStyle(.plain)
-                    }
-                    if rows.isEmpty && (isLoading || connection.isConnecting) {
-                        ProgressView().frame(maxWidth: .infinity).padding()
-                    } else if rows.isEmpty && failures.isEmpty {
-                        EmptyStateView(
-                            icon: "bubble.left.and.bubble.right",
-                            title: unreadOnly ? "You’re caught up" : "No followed threads",
-                            message: unreadOnly ? "No unread threads here." : "Threads you start or reply to will appear here."
-                        )
-                        .padding(.vertical, 32)
-                    }
-                    ForEach(rows, id: \.root.id) { thread in
-                        FollowedThreadRow(
-                            thread: thread,
-                            connection: connection,
-                            projectName: scope == .all ? connection.workspace(for: thread.channel.workspaceId)?.name : nil
-                        )
-                    }
-                    if !expandable.isEmpty {
-                        Button("Show older threads") {
-                            Task { await load(expandable, loadMore: true) }
+                        .contextMenu {
+                            Button {
+                                hideThread(thread)
+                            } label: {
+                                Label("Hide thread", systemImage: "eye.slash")
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .disabled(isLoading)
-                    } else if !truncated.isEmpty {
-                        Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
-                            .font(.footnote).foregroundStyle(theme.textSecondary).padding(12)
+                }
+                if !expandable.isEmpty {
+                    Button("Show older threads") {
+                        Task { await load(expandable, loadMore: true) }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(isLoading)
+                    .plainThreadListRow()
+                } else if !truncated.isEmpty {
+                    Text("Showing the first 200 threads. Narrow the list by project or search for a post.")
+                        .font(.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(12)
+                        .plainThreadListRow()
+                }
+                if !hiddenRows.isEmpty {
+                    hiddenSectionHeader(hiddenRows: hiddenRows)
+                        .plainThreadListRow()
+                    if showHidden {
+                        ForEach(hiddenRows, id: \.root.id) { thread in
+                            threadListRow(thread)
+                                .opacity(0.75)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button {
+                                        unhideThread(thread)
+                                    } label: {
+                                        Label("Unhide", systemImage: "eye")
+                                    }
+                                    .tint(theme.primary)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        unhideThread(thread)
+                                    } label: {
+                                        Label("Unhide thread", systemImage: "eye")
+                                    }
+                                }
+                        }
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
             .refreshable {
                 await connection.refreshOverview()
                 await load(scopes)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if undoHiddenThreadId != nil {
+                undoBanner
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .frame(maxWidth: 760)
@@ -113,6 +178,176 @@ public struct ThreadsInboxView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await load(scopes) } }
         }
+        .onChange(of: hiddenRows.isEmpty) { _, isEmpty in
+            if isEmpty { showHidden = false }
+        }
+        .onDisappear {
+            undoDismissTask?.cancel()
+            undoDismissTask = nil
+        }
+    }
+
+    private func threadListRow(_ thread: FollowedThread) -> some View {
+        let projectName = scope == .all ? connection.workspace(for: thread.channel.workspaceId)?.name : nil
+        let route = AppRoute.thread(
+            channelId: thread.channel.id,
+            rootPostId: thread.root.id,
+            workspaceId: thread.channel.workspaceId
+        )
+        return Group {
+            #if os(iOS)
+            FollowedThreadRowContent(
+                thread: thread,
+                connection: connection,
+                projectName: projectName
+            )
+            .background {
+                // Keep full-row tap navigation without List's default trailing disclosure chevron.
+                NavigationLink(value: route) { EmptyView() }
+                    .opacity(0)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens thread")
+            #else
+            NavigationLink(value: route) {
+                FollowedThreadRowContent(
+                    thread: thread,
+                    connection: connection,
+                    projectName: projectName
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens thread")
+            #endif
+        }
+        .plainThreadListRow()
+    }
+
+    private func hiddenSectionHeader(hiddenRows: [FollowedThread]) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                Haptics.selection()
+                withAnimation(.snappy(duration: 0.25)) {
+                    showHidden.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "eye.slash")
+                        .font(.footnote)
+                    Text("Hidden (\(hiddenRows.count))")
+                        .font(.subheadline.weight(.medium))
+                    Image(systemName: showHidden ? "chevron.up" : "chevron.down")
+                        .font(.caption.bold())
+                }
+                .foregroundStyle(theme.textSecondary)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(showHidden ? "Collapses hidden threads" : "Shows hidden threads")
+
+            Spacer(minLength: 0)
+
+            if showHidden && hiddenRows.count > 1 {
+                Button("Unhide all") {
+                    Haptics.selection()
+                    withAnimation(.snappy(duration: 0.25)) {
+                        store.unhideThreads(rootIds: hiddenRows.map(\.root.id))
+                        showHidden = false
+                        if let undoId = undoHiddenThreadId,
+                           hiddenRows.contains(where: { $0.root.id == undoId }) {
+                            dismissUndo()
+                        }
+                    }
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(theme.primaryBright)
+                .buttonStyle(.plain)
+                .frame(minHeight: 44)
+            }
+        }
+        .padding(.horizontal, 12)
+        .overlay(alignment: .bottom) {
+            HairlineDivider()
+        }
+    }
+
+    private var undoBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.slash")
+                .font(.subheadline)
+                .foregroundStyle(theme.textSecondary)
+            Text("Thread hidden")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(theme.textBright)
+            Spacer(minLength: 0)
+            Button("Undo") {
+                undoHide()
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(theme.primaryBright)
+            .buttonStyle(.plain)
+            .frame(minHeight: 36)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(theme.elevSurface3, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.borderDefault, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(theme.ambientShadowOpacity), radius: 8, y: 3)
+    }
+
+    private func hideThread(_ thread: FollowedThread) {
+        Haptics.impact(.light)
+        withAnimation(.snappy(duration: 0.25)) {
+            store.hideThread(thread)
+            undoHiddenThreadId = thread.root.id
+        }
+        scheduleUndoDismiss()
+    }
+
+    private func unhideThread(_ thread: FollowedThread) {
+        Haptics.selection()
+        withAnimation(.snappy(duration: 0.25)) {
+            store.unhideThread(rootId: thread.root.id)
+            if undoHiddenThreadId == thread.root.id {
+                dismissUndo()
+            }
+        }
+    }
+
+    private func undoHide() {
+        guard let rootId = undoHiddenThreadId else { return }
+        Haptics.selection()
+        dismissUndo()
+        withAnimation(.snappy(duration: 0.25)) {
+            store.unhideThread(rootId: rootId)
+        }
+    }
+
+    private func scheduleUndoDismiss() {
+        undoDismissTask?.cancel()
+        undoDismissTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(4))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy(duration: 0.2)) {
+                undoHiddenThreadId = nil
+            }
+            undoDismissTask = nil
+        }
+    }
+
+    private func dismissUndo() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        undoHiddenThreadId = nil
     }
 
     private var filters: some View {
@@ -164,14 +399,20 @@ public struct ThreadsInboxView: View {
     }
 }
 
+private extension View {
+    func plainThreadListRow() -> some View {
+        self
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listSectionSeparator(.hidden)
+            .listRowBackground(Color.clear)
+    }
+}
+
 struct FollowedThreadRow: View {
-    @Environment(\.buddiesTheme) private var theme
-    @Environment(\.dynamicTypeSize) private var typeSize
     let thread: FollowedThread
     let connection: AppConnectionStore
     let projectName: String?
-
-    private var largeText: Bool { typeSize.isAccessibilitySize }
 
     // Hidden includes already-read history. Adding it to the tail made 1 new reply in a
     // 31-reply thread look like 31 unread. Guard: threadPreviewAndUnreadCounts.
@@ -188,6 +429,31 @@ struct FollowedThreadRow: View {
             return "Status unknown"
         }
     }
+
+    var body: some View {
+        NavigationLink(value: AppRoute.thread(
+            channelId: thread.channel.id, rootPostId: thread.root.id, workspaceId: thread.channel.workspaceId
+        )) {
+            FollowedThreadRowContent(
+                thread: thread,
+                connection: connection,
+                projectName: projectName
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens thread")
+    }
+}
+
+private struct FollowedThreadRowContent: View {
+    @Environment(\.buddiesTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let thread: FollowedThread
+    let connection: AppConnectionStore
+    let projectName: String?
+
+    private var largeText: Bool { typeSize.isAccessibilitySize }
 
     private func preview(_ reply: Post, channel: String) -> some View {
         let sender = ChannelFeedHelpers.authorName(for: reply.author, connection: connection)
@@ -208,81 +474,75 @@ struct FollowedThreadRow: View {
     var body: some View {
         let channel = ChannelFeedHelpers.channelBadgeLabel(for: thread.channel, connection: connection)
         let subject = ChannelFeedHelpers.plainSnippet(from: thread.root.body, topic: true)
-        let status = Self.status(thread)
+        let status = FollowedThreadRow.status(thread)
         let replying = connection.channelsStore.replyingRoots.contains(thread.root.id)
         let silence = connection.channelsStore.silentMinutes[thread.root.id]
         let needsReply = thread.needsOwnerReply
         let emphasized = thread.isUnread || needsReply
         let activity = thread.latestReply?.createdDate ?? thread.root.createdDate
         let quiet = !emphasized && !replying && (activity?.timeIntervalSinceNow ?? 0) <= -86_400
-        NavigationLink(value: AppRoute.thread(
-            channelId: thread.channel.id, rootPostId: thread.root.id, workspaceId: thread.channel.workspaceId
-        )) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(subject)
-                    .font(.callout.weight(emphasized ? .bold : .medium))
-                    .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
-                    .lineLimit(largeText ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
 
-                let layout = largeText
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-                    : AnyLayout(HStackLayout(spacing: 8))
-                layout {
-                    HStack(spacing: 5) {
-                        if let projectName {
-                            Text(projectName)
-                            Text("·")
-                        }
-                        Text(channel).foregroundStyle(theme.primaryBright)
-                        if thread.channel.archivedAt != nil { Text("Archived") }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(subject)
+                .font(.callout.weight(emphasized ? .bold : .medium))
+                .foregroundStyle(emphasized ? theme.textBright : (quiet ? theme.textSecondary : theme.textPrimary))
+                .lineLimit(largeText ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            let layout = largeText
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                HStack(spacing: 5) {
+                    if let projectName {
+                        Text(projectName)
+                        Text("·")
                     }
-                    .lineLimit(largeText ? nil : 1)
-                    .fontWeight(.medium)
-                    if !largeText { Spacer(minLength: 0) }
-                    HStack(spacing: 10) {
-                        if needsReply {
-                            Text("Needs reply").bold().foregroundStyle(theme.queueBright)
-                        } else if let silence {
-                            Text("Silent \(silence)m").bold().foregroundStyle(theme.warningBright)
-                        } else if replying {
-                            Text("Replying…").bold().foregroundStyle(theme.success)
-                        }
-                        if thread.isUnread || (!needsReply && !replying && silence == nil) {
-                            Text(status)
-                                .fontWeight(thread.isUnread ? .bold : .regular)
-                                .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
-                        }
-                        if let activity {
-                            TimelineView(.periodic(from: .now, by: 60)) { context in
-                                Text(RelativeTimestampText.formatted(activity, relativeTo: context.date))
-                                    .accessibilityLabel(Text(activity.formatted(.relative(presentation: .numeric))))
-                            }
-                        }
-                    }
-                    .monospacedDigit()
-                    .layoutPriority(1)
+                    Text(channel).foregroundStyle(theme.primaryBright)
+                    if thread.channel.archivedAt != nil { Text("Archived") }
                 }
-                .font(.footnote)
-                .foregroundStyle(theme.textSecondary)
+                .lineLimit(largeText ? nil : 1)
+                .fontWeight(.medium)
+                if !largeText { Spacer(minLength: 0) }
+                HStack(spacing: 10) {
+                    if needsReply {
+                        Text("Needs reply").bold().foregroundStyle(theme.queueBright)
+                    } else if let silence {
+                        Text("Silent \(silence)m").bold().foregroundStyle(theme.warningBright)
+                    } else if replying {
+                        Text("Replying…").bold().foregroundStyle(theme.success)
+                    }
+                    if thread.isUnread || (!needsReply && !replying && silence == nil) {
+                        Text(status)
+                            .fontWeight(thread.isUnread ? .bold : .regular)
+                            .foregroundStyle(thread.isUnread ? theme.userBright : theme.textSecondary)
+                    }
+                    if let activity {
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            Text(RelativeTimestampText.formatted(activity, relativeTo: context.date))
+                                .accessibilityLabel(Text(activity.formatted(.relative(presentation: .numeric))))
+                        }
+                    }
+                }
+                .monospacedDigit()
+                .layoutPriority(1)
+            }
+            .font(.footnote)
+            .foregroundStyle(theme.textSecondary)
 
-                if let reply = thread.latestReply { preview(reply, channel: channel) }
-            }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(emphasized ? theme.user.opacity(0.035) : Color.clear)
-            .overlay(alignment: .leading) {
-                if emphasized { Rectangle().fill(needsReply ? theme.queue : theme.user).frame(width: 3) }
-            }
-            .overlay(alignment: .bottom) {
-                HairlineDivider()
-            }
-            .contentShape(Rectangle())
+            if let reply = thread.latestReply { preview(reply, channel: channel) }
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens thread")
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(emphasized ? theme.user.opacity(0.035) : Color.clear)
+        .overlay(alignment: .leading) {
+            if emphasized { Rectangle().fill(needsReply ? theme.queue : theme.user).frame(width: 3) }
+        }
+        .overlay(alignment: .bottom) {
+            HairlineDivider()
+        }
+        .contentShape(Rectangle())
     }
 }

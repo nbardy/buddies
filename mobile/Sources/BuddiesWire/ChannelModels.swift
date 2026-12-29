@@ -490,6 +490,11 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    /// Lexicographically ordered UUIDv7 of the newest post in the thread (reply or root).
+    public var latestActivityOrd: String {
+        latestReply?.ord ?? root.ord
+    }
+
     /// Awaiting on an outgoing request means the Buddy owes the answer, not the owner.
     public var needsOwnerReply: Bool {
         guard case .direct(let members) = channel.kind, members.contains(.owner) else { return false }

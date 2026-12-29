@@ -53,7 +53,9 @@ public final class ChannelsStore {
     private static let defaultPageLimit = 50
     private static let defaultFollowedThreadsLimit = 30
     private static let invalidationDebounce: Duration = .milliseconds(150)
+    private static let hiddenThreadsKey = "buddies.threads.hiddenOrds"
 
+    @ObservationIgnored private let defaults: UserDefaults
     private var httpClient: BuddiesHTTPClient?
     private var storeGeneration: UInt64 = 0
 
@@ -72,6 +74,10 @@ public final class ChannelsStore {
     public private(set) var followedPages: [ThreadScope: FollowedThreads] = [:]
     public private(set) var followedErrors: [ThreadScope: String] = [:]
     @ObservationIgnored private var followedRequests: [ThreadScope: UUID] = [:]
+    /// Maps locally hidden thread `root.id` to the `latestActivityOrd` when it was hidden.
+    /// A thread stays hidden while `latestActivityOrd <= hiddenAtOrd` and reactivates
+    /// automatically if a newer reply arrives (`latestActivityOrd > hiddenAtOrd`).
+    public private(set) var hiddenThreadOrds: [String: String] = [:]
     public private(set) var needsProjectFanout = false
     public private(set) var replyingRoots: Set<String> = []
     public private(set) var silentMinutes: [String: Int] = [:]
@@ -93,7 +99,10 @@ public final class ChannelsStore {
 
     public var lastError: String?
 
-    public init() {}
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.hiddenThreadOrds = Self.loadHiddenThreadOrds(from: defaults)
+    }
 
     public func attach(httpClient: BuddiesHTTPClient?) {
         self.httpClient = httpClient
@@ -132,15 +141,71 @@ public final class ChannelsStore {
         seatsByRoot[rootId] ?? .idle
     }
 
-    public func followedThreads(for workspaceId: String) -> [FollowedThread] {
-        followedPages[.project(workspaceId)]?.threads ?? []
+    public func followedThreads(for workspaceId: String, includeHidden: Bool = false) -> [FollowedThread] {
+        let threads = followedPages[.project(workspaceId)]?.threads ?? []
+        return includeHidden ? threads : threads.filter { !isThreadHidden($0) }
     }
 
     // All projects can open a thread before its project page or channels have loaded.
     // Keep its title and full reply count available. Guard: globalThreadsContract.
     public func followedThread(rootId: String, workspaceId: String) -> FollowedThread? {
-        followedThreads(for: workspaceId).first { $0.root.id == rootId }
+        followedThreads(for: workspaceId, includeHidden: true).first { $0.root.id == rootId }
             ?? followedPages[.all]?.threads.first { $0.root.id == rootId && $0.channel.workspaceId == workspaceId }
+    }
+
+    // MARK: - Hidden Threads (device-local UserDefaults)
+
+    public func isThreadHidden(_ thread: FollowedThread) -> Bool {
+        guard let hiddenAtOrd = hiddenThreadOrds[thread.root.id] else { return false }
+        return thread.latestActivityOrd <= hiddenAtOrd
+    }
+
+    public func hideThread(_ thread: FollowedThread) {
+        hideThread(rootId: thread.root.id, activityOrd: thread.latestActivityOrd)
+    }
+
+    public func hideThread(rootId: String, activityOrd: String) {
+        guard hiddenThreadOrds[rootId] != activityOrd else { return }
+        hiddenThreadOrds[rootId] = activityOrd
+        persistHiddenThreadOrds()
+    }
+
+    public func unhideThread(rootId: String) {
+        guard hiddenThreadOrds.removeValue(forKey: rootId) != nil else { return }
+        persistHiddenThreadOrds()
+    }
+
+    public func unhideThreads(rootIds: [String]) {
+        var changed = false
+        for rootId in rootIds where hiddenThreadOrds.removeValue(forKey: rootId) != nil {
+            changed = true
+        }
+        if changed {
+            persistHiddenThreadOrds()
+        }
+    }
+
+    /// Count of currently loaded unread threads in `workspaceId` that are locally hidden.
+    public func hiddenUnreadThreadCount(for workspaceId: String) -> Int {
+        guard !hiddenThreadOrds.isEmpty else { return 0 }
+        var latestByRoot: [String: FollowedThread] = [:]
+        let sources: [[FollowedThread]] = [
+            followedPages[.all]?.threads ?? [],
+            followedPages[.project(workspaceId)]?.threads ?? [],
+        ]
+        for threads in sources {
+            for thread in threads where thread.channel.workspaceId == workspaceId {
+                if let existing = latestByRoot[thread.root.id] {
+                    if thread.latestActivityOrd > existing.latestActivityOrd
+                        || (thread.latestActivityOrd == existing.latestActivityOrd && !thread.isUnread) {
+                        latestByRoot[thread.root.id] = thread
+                    }
+                } else {
+                    latestByRoot[thread.root.id] = thread
+                }
+            }
+        }
+        return latestByRoot.values.count { $0.isUnread && isThreadHidden($0) }
     }
 
     /// Returns active responding Buddy entries projected to ``Responding``.
@@ -364,14 +429,27 @@ public final class ChannelsStore {
 
     // Pattern: one-store-one-index (docs/patterns.md#one-store-one-index)
     // Both scopes read the same pages. UUIDv7 ord, not the root's date, orders recent activity.
-    public func followedThreads(in scopes: [ThreadScope]) -> [FollowedThread] {
-        scopes.flatMap { followedPages[$0]?.threads ?? [] }.sorted { lhs, rhs in
-            if lhs.needsOwnerReply != rhs.needsOwnerReply { return lhs.needsOwnerReply }
-            if lhs.isUnread != rhs.isUnread { return lhs.isUnread }
-            let a = lhs.latestReply?.ord ?? lhs.root.ord
-            let b = rhs.latestReply?.ord ?? rhs.root.ord
-            return a == b ? lhs.root.id > rhs.root.id : a > b
-        }
+    public func followedThreads(in scopes: [ThreadScope], includeHidden: Bool = false) -> [FollowedThread] {
+        scopes.flatMap { followedPages[$0]?.threads ?? [] }
+            .filter { includeHidden || !isThreadHidden($0) }
+            .sorted { lhs, rhs in
+                if lhs.needsOwnerReply != rhs.needsOwnerReply { return lhs.needsOwnerReply }
+                if lhs.isUnread != rhs.isUnread { return lhs.isUnread }
+                let a = lhs.latestActivityOrd
+                let b = rhs.latestActivityOrd
+                return a == b ? lhs.root.id > rhs.root.id : a > b
+            }
+    }
+
+    /// Followed threads in `scopes` currently hidden by the user, newest activity first.
+    public func hiddenFollowedThreads(in scopes: [ThreadScope]) -> [FollowedThread] {
+        scopes.flatMap { followedPages[$0]?.threads ?? [] }
+            .filter { isThreadHidden($0) }
+            .sorted { lhs, rhs in
+                let a = lhs.latestActivityOrd
+                let b = rhs.latestActivityOrd
+                return a == b ? lhs.root.id > rhs.root.id : a > b
+            }
     }
 
     public func loadFollowedThreads(scopes: [ThreadScope], loadMore: Bool = false) async {
@@ -396,6 +474,7 @@ public final class ChannelsStore {
             guard followedRequests[scope] == request, !Task.isCancelled else { return }
             followedPages[scope] = page
             followedErrors[scope] = nil
+            pruneReactivatedHiddenThreads(against: page.threads)
         } catch {
             guard followedRequests[scope] == request, !Task.isCancelled else { return }
             if scope == .all, case BuddiesHTTPError.notFound = error {
@@ -960,6 +1039,9 @@ public final class ChannelsStore {
     private func insertCreatedPost(_ post: Post, channelId: String, replyToId: String?) {
         let rootId = post.rootId ?? replyToId
         if let rootId {
+            if let hiddenAtOrd = hiddenThreadOrds[rootId], post.ord > hiddenAtOrd {
+                unhideThread(rootId: rootId)
+            }
             var replies = threadRepliesByPost[rootId] ?? []
             replies = Self.mergeOldestFirst(existing: replies, incoming: [post])
             threadRepliesByPost[rootId] = replies
@@ -1046,6 +1128,40 @@ public final class ChannelsStore {
         }
         guard !superseded.isEmpty else { return posts }
         return posts.filter { !superseded.contains($0.id) }
+    }
+
+    private static func loadHiddenThreadOrds(from defaults: UserDefaults) -> [String: String] {
+        guard let data = defaults.data(forKey: hiddenThreadsKey) else { return [:] }
+        guard let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            defaults.removeObject(forKey: hiddenThreadsKey)
+            return [:]
+        }
+        return decoded
+    }
+
+    private func persistHiddenThreadOrds() {
+        if hiddenThreadOrds.isEmpty {
+            defaults.removeObject(forKey: Self.hiddenThreadsKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(hiddenThreadOrds) {
+            defaults.set(data, forKey: Self.hiddenThreadsKey)
+        }
+    }
+
+    private func pruneReactivatedHiddenThreads(against threads: [FollowedThread]) {
+        guard !hiddenThreadOrds.isEmpty else { return }
+        var changed = false
+        for thread in threads {
+            if let hiddenAtOrd = hiddenThreadOrds[thread.root.id],
+               thread.latestActivityOrd > hiddenAtOrd {
+                hiddenThreadOrds.removeValue(forKey: thread.root.id)
+                changed = true
+            }
+        }
+        if changed {
+            persistHiddenThreadOrds()
+        }
     }
 
     private static func sortedOldestFirst(_ posts: [Post]) -> [Post] {

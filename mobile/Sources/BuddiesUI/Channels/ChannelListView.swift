@@ -69,8 +69,7 @@ public struct ChannelListView: View {
 
     private var totalUnreadThreads: Int {
         guard let workspaceId = activeWorkspaceId else { return 0 }
-        return connection.unreadByWorkspace[workspaceId]?.unreadThreads
-            ?? connection.channelsStore.followedThreads(for: workspaceId).count(where: \.isUnread)
+        return connection.unreadThreadCount(for: workspaceId)
     }
 
     private var taskCountByBuddyId: [String: TaskCount] {
