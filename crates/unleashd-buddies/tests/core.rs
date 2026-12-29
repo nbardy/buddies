@@ -2287,12 +2287,21 @@ fn a_follow_up_candidate_is_not_an_interrupt_target() {
     s.post(&buddy("mid"), channel.clone(), reply("me too", "m")).unwrap();
     let boundary =
         SteeringBoundary::LivePrompt { mentioned_ids: |body| body.strip_prefix('@').map(|id| vec![id.to_owned()]).unwrap_or_default() };
-    for (body, target, key) in [("question", None, "q"), ("@mid", Some("mid"), "mid"), ("@peer", Some("peer"), "peer")] {
-        let input = PostInput { mentions: target.map(tag).unwrap_or_default(), ..reply(body, key) };
-        s.post(&Actor::Owner, channel.clone(), input).unwrap();
-        let page = s.take_steering(&buddy("peer"), &live.run.id, &root.id, boundary).unwrap();
-        assert_eq!(matches!(page, Steering::Taken { .. }), target == Some("peer"), "{body}");
-    }
+    let push = |s: &mut Store| s.take_steering(&buddy("peer"), &live.run.id, &root.id, boundary).unwrap();
+    s.post(&Actor::Owner, channel.clone(), reply("question", "q")).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: tag("mid"), ..reply("@mid", "mid") }).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+
+    // Both Buddies have a queued follow-up for every post, even those addressed to the other.
+    let mine = s.post(&Actor::Owner, channel.clone(), PostInput { mentions: tag("peer"), ..reply("@peer", "peer") }).unwrap();
+    s.post(&Actor::Owner, channel, PostInput { mentions: tag("mid"), ..reply("@mid", "mid-again") }).unwrap();
+    assert!(matches!(push(s), Steering::Taken { posts, unshown: 0 } if bodies(&posts) == ["@peer"]));
+    s.finish_steering(&live.run.id, &root.id, &mine.ord, PromptDelivery::Accepted).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+    // The later post stays beyond the live cursor and is available as ordinary thread context.
+    let mcp = s.take_steering(&buddy("peer"), &live.run.id, &root.id, SteeringBoundary::BuddyTool).unwrap();
+    assert!(matches!(mcp, Steering::Taken { posts, unshown: 0 } if bodies(&posts) == ["@mid"]));
 }
 
 // Incident 2026-10-07 (task_01a119c3) & 2026-11-03: `reply_failed` notices and expedition

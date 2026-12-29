@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use unleashd_ingest::model::{Cwd, Format, Identity, Message, Provider, Root, SessionRow, WorkerRole};
+use unleashd_ingest::model::{Cwd, Format, Identity, Message, Provider, Role, Root, SessionRow, WorkerRole};
+use unleashd_ingest::parsers::agy::{QUOTA_NOTE, quota_reset};
 use unleashd_ingest::records::store::Records;
 use unleashd_ingest::records::validate::parse_ms;
 use unleashd_ingest::records::{
@@ -1063,15 +1064,34 @@ const NOTE_CATCH_UP: u32 = 32;
 /// when the watcher may not yet have ingested the failed turn's last lines (or committed a new
 /// session's binding), so its stored anchor can fall short and a reload showed the error above the
 /// turn it ended. Lines written after the note (the next turn) are stamped later, so they never
-/// move it: a seq once shown stays. `after(anchor)` returns the `at` of the transcript messages at
-/// and after `anchor`, at most `NOTE_CATCH_UP` of them.
+/// move it: a seq once shown stays. `from(start)` also includes the immediately preceding
+/// message for a Gemini failure that might already be in the provider's transcript.
 /// Fix-guard: tests::a_note_follows_lines_of_its_turn_ingested_after_it.
-fn catch_up(notes: &mut [ConversationNote], total: u32, after: impl Fn(u32) -> ApiResult<Vec<Option<f64>>>) -> ApiResult<()> {
-    for note in notes.iter_mut().filter(|n| n.anchor < total) {
-        let earlier = after(note.anchor)?.into_iter().take_while(|at| at.is_some_and(|at| at <= note.at_ms as f64)).count();
-        note.anchor += earlier as u32;
+fn catch_up(notes: Vec<ConversationNote>, total: u32, from: impl Fn(u32) -> ApiResult<Vec<Message>>) -> ApiResult<Vec<ConversationNote>> {
+    let mut visible = Vec::with_capacity(notes.len());
+    for mut note in notes {
+        let text = note.text.strip_prefix("error: ").unwrap_or(&note.text);
+        let gemini = note.role == "system"
+            && (text.starts_with(QUOTA_NOTE) || text == "Gemini ended the turn without a reply." || quota_reset(text).is_some());
+        let start = note.anchor.saturating_sub(u32::from(gemini));
+        if start < total {
+            let page = from(start)?;
+            let skip = (note.anchor - start) as usize;
+            let earlier =
+                page.iter().skip(skip).take(NOTE_CATCH_UP as usize).take_while(|m| m.at.is_some_and(|at| at <= note.at_ms as f64));
+            let end = skip + earlier.count();
+            note.anchor = start + end as u32;
+            // agy 1.6.5 records the same 429 as the live system note. Deduplicate before
+            // pagination to keep totals and cursors consistent. Guard: quota_note_only_once.
+            if gemini
+                && page.get(..end).and_then(|rows| rows.last()).is_some_and(|m| m.role == Role::System && m.content.starts_with(QUOTA_NOTE))
+            {
+                continue;
+            }
+        }
+        visible.push(note);
     }
-    Ok(())
+    Ok(visible)
 }
 
 /// Recover a poisoned lock: every guarded value here is a cache or a connection whose open
@@ -1470,14 +1490,10 @@ impl Core {
                     }
                 }
             };
-            let mut notes = records.list_notes(&id)?;
             let total = transcript(-1, 0)?.0;
-            if !notes.is_empty() && !prefixes.is_empty() {
-                catch_up(&mut notes, total, |anchor| {
-                    let page = reader.merged_page(&prefixes, i64::from(anchor) - 1, NOTE_CATCH_UP)?;
-                    Ok(page.messages.iter().map(|m| m.at).collect())
-                })?;
-            }
+            let notes = catch_up(records.list_notes(&id)?, total, |start| {
+                Ok(reader.merged_page(&prefixes, i64::from(start) - 1, NOTE_CATCH_UP + 1)?.messages)
+            })?;
             let (after_seq, total, messages) = merged_window(&notes, total, at, limit, |after, n| Ok(transcript(after, n)?.1))?;
             Ok(Some(MessagesPage { epoch, total, after_seq, messages }))
         })
@@ -2978,19 +2994,40 @@ mod tests {
         assert_eq!((total, messages.len()), (1, 1));
     }
 
+    fn history_line(at: Option<f64>, role: Role, text: &str) -> Message {
+        Message { seq: 0, role, at, completed_at: None, content: text.into(), tool_call: None, parts_json: None }
+    }
+
+    #[test]
+    fn quota_note_only_once() {
+        let history = [
+            history_line(Some(10.0), Role::User, "hello"),
+            history_line(Some(20.0), Role::System, QUOTA_NOTE),
+            history_line(Some(100.0), Role::User, "try again"),
+        ];
+        let from = |start: u32| Ok(history[start as usize..].to_vec());
+        // On either side of the ingest race, the trajectory already holds the diagnostic.
+        for anchor in [1, 2] {
+            let notes = vec![ConversationNote { at_ms: 30, ..note(anchor, "error: Gemini individual quota reached. Resets in 2m.") }];
+            assert!(catch_up(notes, 3, from).unwrap().is_empty());
+        }
+        // A new turn, or an independent failure alongside the quota notice, must survive.
+        let notes = vec![note(2, "unrelated failure"), ConversationNote { at_ms: 110, ..note(2, QUOTA_NOTE) }];
+        let kept = catch_up(notes, 3, from).unwrap();
+        assert_eq!(kept.iter().map(|n| n.anchor).collect::<Vec<_>>(), [2, 3]);
+    }
+
     #[test]
     fn a_note_follows_lines_of_its_turn_ingested_after_it() {
         // Written at t=100 when 2 lines were ingested; the turn's last line (t=90) landed later,
         // then the next turn's (t=200). The note sits after t=90 and before t=200.
         let stamps = [Some(10.0), Some(20.0), Some(90.0), Some(200.0)];
-        let after = |anchor: u32| -> ApiResult<Vec<Option<f64>>> { Ok(stamps[anchor as usize..].to_vec()) };
-        let mut notes = [ConversationNote { at_ms: 100, ..note(2, "failed") }];
-        catch_up(&mut notes, 4, after).unwrap();
+        let after = |anchor: u32| Ok(stamps[anchor as usize..].iter().map(|at| history_line(*at, Role::User, "hi")).collect());
+        let notes = catch_up(vec![ConversationNote { at_ms: 100, ..note(2, "failed") }], 4, after).unwrap();
         assert_eq!(notes[0].anchor, 3);
         // An unstamped line stops it: no guess about where it belongs.
-        let unstamped = |_: u32| -> ApiResult<Vec<Option<f64>>> { Ok(vec![None, Some(1.0)]) };
-        let mut notes = [ConversationNote { at_ms: 100, ..note(0, "failed") }];
-        catch_up(&mut notes, 2, unstamped).unwrap();
+        let unstamped = |_| Ok(vec![history_line(None, Role::User, "hi"), history_line(Some(1.0), Role::User, "hi")]);
+        let notes = catch_up(vec![ConversationNote { at_ms: 100, ..note(0, "failed") }], 2, unstamped).unwrap();
         assert_eq!(notes[0].anchor, 0);
     }
 

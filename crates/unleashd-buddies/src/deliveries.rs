@@ -354,6 +354,66 @@ const NOT_ALREADY_SHOWN: &str = "NOT (r.status = 'queued' AND r.delivery_scope =
            AND live.delivery_scope = 'thread' AND live.steered_through_ord >= p.ord AND live.steered_after_ord IS NOT NULL
            AND coalesce(trigger_post.root_id,trigger_post.id) = coalesce(p.root_id,p.id)))";
 
+// A burst of @A then @B used to hide A's correction, or quote both posts in B's
+// interrupt. Filter before applying the page cap and before recording the newest
+// shown ord. Guard: a_follow_up_candidate_is_not_an_interrupt_target.
+fn prompt_posts(
+    tx: &Transaction,
+    buddy_id: &str,
+    root_id: &str,
+    floor: &str,
+    mentioned_ids: fn(&str) -> Vec<String>,
+) -> Result<(Vec<Post>, i64)> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT {POST_COLS}, EXISTS(SELECT 1 FROM run other WHERE other.input_kind = 'deliver'
+             AND other.input_id = p.id AND other.delivery_scope = 'thread' AND other.buddy_id <> ?1) AS shared
+         FROM run d JOIN post p ON d.input_id = p.id
+         WHERE d.buddy_id = ?1 AND d.status = 'queued' AND d.input_kind = 'deliver' AND d.delivery_scope = 'thread'
+           AND d.attempt = 1 AND p.author_id IS NULL AND coalesce(p.root_id, p.id) = ?2 AND p.ord > ?3 AND {}
+         ORDER BY +p.ord DESC",
+        not_addressed!()
+    ))?;
+    let mut rows = stmt.query(params![buddy_id, root_id, floor])?;
+    let mut posts = Vec::new();
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        let post = post_row(row)?;
+        let mentions = mentioned_ids(&post.body);
+        let addressed = if mentions.is_empty() { !row.get::<_, bool>("shared")? } else { mentions.iter().any(|id| id == buddy_id) };
+        if addressed {
+            total += 1;
+            if total <= SHOWN {
+                posts.push(post);
+            }
+        }
+    }
+    Ok((posts, total))
+}
+
+fn unread_posts(tx: &Transaction, buddy_id: &str, root_id: &str, floor: &str) -> Result<(Vec<Post>, i64)> {
+    let cond = concat!("p.author_id IS NOT ?1 AND p.ord > ?3 AND ", not_addressed!());
+    let posts = collect(
+        tx.prepare_cached(&format!(
+            "SELECT * FROM (
+                 SELECT {POST_COLS} FROM post p WHERE p.root_id = ?2 AND {cond}
+                 UNION ALL
+                 SELECT {POST_COLS} FROM post p WHERE p.id = ?2 AND {cond}
+             ) ORDER BY +ord DESC LIMIT ?4"
+        ))?
+        .query_map(params![buddy_id, root_id, floor, SHOWN], post_row)?,
+    )?;
+    if posts.is_empty() {
+        return Ok((posts, 0));
+    }
+    let total: i64 = tx
+        .prepare_cached(&format!(
+            "SELECT (SELECT count(*) FROM post p WHERE p.root_id = ?2 AND {cond})
+                  + (SELECT count(*) FROM post p WHERE p.id = ?2 AND {cond})"
+        ))?
+        .query_row(params![buddy_id, root_id, floor], |r| r.get(0))?;
+    Ok((posts, total))
+}
+
 impl Store {
     /// Take one unread page. Both transports share the pick guard and the once-per-run cursor.
     /// Only a reply after delivery can consume an owner post at settle.
@@ -380,45 +440,11 @@ impl Store {
                 return Ok(Steering::Quiet);
             }
             let floor = shown.max(mark);
-            // Enqueuing candidates for the relevance gate isn't an instruction to
-            // interrupt every one of them. Only preempt the named or sole recipient.
-            // Guard: a_follow_up_candidate_is_not_an_interrupt_target.
-            if let SteeringBoundary::LivePrompt { mentioned_ids } = boundary {
-                let candidate: Option<(String, bool)> = tx
-                    .prepare_cached(
-                        "SELECT p.body, EXISTS(SELECT 1 FROM run other WHERE other.input_kind = 'deliver'
-                               AND other.input_id = p.id AND other.delivery_scope = 'thread' AND other.buddy_id <> ?1)
-                         FROM run d JOIN post p ON d.input_id = p.id
-                         WHERE d.buddy_id = ?1 AND d.status = 'queued' AND d.input_kind = 'deliver' AND d.delivery_scope = 'thread'
-                           AND d.attempt = 1 AND p.author_id IS NULL AND coalesce(p.root_id, p.id) = ?2 AND p.ord > ?3
-                         ORDER BY p.ord DESC LIMIT 1",
-                    )?
-                    .query_row(params![buddy_id, root.id, floor], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                let Some((body, shared)) = candidate else { return Ok(Steering::Quiet) };
-                let mentions = mentioned_ids(&body);
-                if (shared || !mentions.is_empty()) && !mentions.contains(&buddy_id) {
-                    return Ok(Steering::Quiet);
-                }
-            }
-            let cond = concat!("p.author_id IS NOT ?1 AND p.ord > ?3 AND ", not_addressed!());
-            let mut posts = collect(
-                tx.prepare_cached(&format!(
-                    "SELECT * FROM (
-                         SELECT {POST_COLS} FROM post p WHERE p.root_id = ?2 AND {cond}
-                         UNION ALL
-                         SELECT {POST_COLS} FROM post p WHERE p.id = ?2 AND {cond}
-                     ) ORDER BY +ord DESC LIMIT ?4"
-                ))?
-                .query_map(params![buddy_id, root.id, floor, SHOWN], post_row)?,
-            )?;
+            let (mut posts, total) = match boundary {
+                SteeringBoundary::LivePrompt { mentioned_ids } => prompt_posts(tx, &buddy_id, &root.id, &floor, mentioned_ids)?,
+                SteeringBoundary::BuddyTool => unread_posts(tx, &buddy_id, &root.id, &floor)?,
+            };
             let Some(newest) = posts.first() else { return Ok(Steering::Quiet) };
-            let total: i64 = tx
-                .prepare_cached(&format!(
-                    "SELECT (SELECT count(*) FROM post p WHERE p.root_id = ?2 AND {cond})
-                          + (SELECT count(*) FROM post p WHERE p.id = ?2 AND {cond})"
-                ))?
-                .query_row(params![buddy_id, root.id, floor], |r| r.get(0))?;
             // A reply already in flight when the prompt went out must not consume it.
             // Guard: a_live_prompt_needs_acknowledgement_before_a_reply_counts.
             match boundary {

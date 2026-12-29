@@ -21,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use unleashd_ingest::model::Provider;
+use unleashd_ingest::parsers::agy::{QUOTA_NOTE, quota_fragment, quota_note, quota_reset};
 use unleashd_ingest::records::ProviderTurnUsage;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -708,13 +709,6 @@ fn opencode(v: &Value, out: &mut Vec<CliEvent>) {
     }
 }
 
-fn agy_quota_reset(line: &str) -> Option<&str> {
-    const QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
-    let time = line.strip_prefix(QUOTA)?.strip_suffix('.')?;
-    (time.starts_with(|c: char| c.is_ascii_digit()) && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's')))
-        .then_some(time)
-}
-
 fn agy(v: &Value, text: &str, out: &mut Vec<CliEvent>) {
     match s(v, "event") {
         Some("acp_update") => {
@@ -749,8 +743,8 @@ fn agy(v: &Value, text: &str, out: &mut Vec<CliEvent>) {
             out.push(match (s(result, "status"), result["sessionGone"] == json!(true)) {
                 // agy 1.6.5 ended a nine-helper run with end_turn and a quota warning. Reporting
                 // success hid the cause behind "without a channel post". Guard: agy_quota_ends_the_turn.
-                (Some("SUCCESS"), _) => match text.trim_end().lines().next_back().and_then(agy_quota_reset) {
-                    Some(time) => failed(format!("Gemini individual quota reached. Resets in {time}.")),
+                (Some("SUCCESS"), _) => match text.trim_end().lines().next_back().and_then(quota_reset) {
+                    Some(time) => failed(quota_note(time, Some(chrono::Utc::now().timestamp_millis()))),
                     None => CliEvent::Complete,
                 },
                 (_, true) => CliEvent::Failed { message: message.to_string(), kind: FailKind::SessionGone },
@@ -968,7 +962,7 @@ async fn pump(
     muted: u64,
 ) {
     let (mut streaming, mut seen) = (false, 0u64);
-    let mut quota = None;
+    let mut pending = String::new();
     read_lines(stdout, |line| {
         seen += line.len() as u64;
         for event in fold.line(line) {
@@ -976,19 +970,23 @@ async fn pump(
                 on_session(id);
             }
             if seen > muted {
-                // agy emits a standalone quota warning as assistant prose before end_turn.
-                // Hold just that chunk: settle sends the diagnostic once. If prose continues,
-                // it was a quotation. Guard: gemini_dm_failures_survive_reload.
-                if fold.harness == Harness::Agy
-                    && let CliEvent::Text(chunk) = &event
-                    && !chunk.trim().is_empty()
-                {
-                    if let Some(quoted) = quota.take() {
-                        publish(ctx, conversation_id, &quoted, &mut streaming);
-                    }
-                    if agy_quota_reset(chunk.trim_matches(['\r', '\n'])).is_some() {
-                        quota = Some(event);
-                        continue;
+                // ACP may split the terminal warning across chunks. Show its cause once
+                // on settlement and keep any actual quoted prose in order.
+                // Guard: gemini_dm_failures_survive_reload.
+                if fold.harness == Harness::Agy {
+                    match &event {
+                        CliEvent::Text(chunk) if !pending.is_empty() || chunk.trim_start().starts_with('⚠') => {
+                            pending.push_str(chunk);
+                            if quota_fragment(pending.trim()) {
+                                continue;
+                            }
+                            publish(ctx, conversation_id, &CliEvent::Text(std::mem::take(&mut pending)), &mut streaming);
+                            continue;
+                        }
+                        CliEvent::Tool { .. } if !pending.is_empty() => {
+                            publish(ctx, conversation_id, &CliEvent::Text(std::mem::take(&mut pending)), &mut streaming);
+                        }
+                        _ => {}
                     }
                 }
                 publish(ctx, conversation_id, &event, &mut streaming);
@@ -996,6 +994,9 @@ async fn pump(
         }
     })
     .await;
+    if !pending.is_empty() && !matches!(&fold.completion, Some(Err((message, _))) if message.starts_with(QUOTA_NOTE)) {
+        publish(ctx, conversation_id, &CliEvent::Text(pending), &mut streaming);
+    }
 }
 
 /// Run `lifecycle` (a process ending, however it is watched) while its output file is tailed through
@@ -1942,7 +1943,7 @@ mod tests {
         fold.line(done);
         let (reason, message) = conclude(Ended::Exited, &fold, "agy", "0", "", Duration::ZERO);
         assert_eq!(reason, Termination::Error);
-        assert_eq!(message.as_deref(), Some("Gemini individual quota reached. Resets in 1h31m27s."));
+        assert!(message.unwrap().starts_with("Gemini individual quota reached. Reset time: "));
         let more =
             r#"{"event":"acp_update","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"That was an earlier warning."}}}"#;
         assert_eq!(ended_as(Harness::Agy, &[quota, more, done], ""), Termination::Success);

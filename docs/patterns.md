@@ -308,10 +308,11 @@ Three orthogonal primitives now own all routing:
    posts stay `queued` for a clean follow-up turn.
    Gemini also accepts another ACP `session/prompt` during the live turn. Three corrections waited
    behind a single turn with no Buddy tool calls. The driver now listens on the turn's authenticated
-   loopback connection. On connect and on owner writes, it takes the same page only for a queued
-   owner delivery to this Buddy. Before the first reply a single running Buddy can take an
-   untagged correction. In a shared thread only a named Buddy or the sole recipient is
-   interrupted immediately. Other candidates keep the normal tool boundary and relevance gate.
+   loopback connection. On connect and on owner writes, it selects queued owner deliveries to
+   this Buddy, filtering for named or sole recipients before applying the page cap. When the
+   owner addresses A then B before either driver wakes, each sees only their own correction.
+   The cursor advances through the newest selected post. Later posts stay available at the normal
+   tool boundary. Before the first reply a single running Buddy can take an untagged correction.
    `noticed_ord` reserves that page until agy ends the superseded prompt. Only then does
    `finish_steering` record the reply boundary and remove those queued copies from the responding
    indicator. A disconnect releases the reservation. A new driver connection after adoption checks

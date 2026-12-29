@@ -93,6 +93,47 @@ fn file_uri(uri: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+const QUOTA_PREFIX: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
+
+/// An ACP warning may arrive across multiple text chunks. Only defer that specific
+/// line, never a normal answer that starts with an I or contains the word quota.
+pub fn quota_fragment(message: &str) -> bool {
+    let Some(body) = message.strip_prefix('⚠') else { return false };
+    let body = body.trim_start();
+    QUOTA_PREFIX.starts_with(body)
+        || body.strip_prefix(QUOTA_PREFIX).is_some_and(|duration| {
+            duration.len() < 32 && duration.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's' | b'.'))
+        })
+}
+
+/// ACP adds a warning glyph to the same diagnostic that the trajectory stores.
+pub fn quota_reset(message: &str) -> Option<&str> {
+    let time = message.strip_prefix("⚠ ").unwrap_or(message).strip_prefix(QUOTA_PREFIX)?.strip_suffix('.')?;
+    (time.starts_with(|c: char| c.is_ascii_digit()) && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's')))
+        .then_some(time)
+}
+
+pub const QUOTA_NOTE: &str = "Gemini individual quota reached.";
+
+/// A duration relative to a past failure would read as a fresh wait on every reload.
+pub fn quota_note(reset: &str, at_ms: Option<i64>) -> String {
+    let Some(start) = at_ms else { return QUOTA_NOTE.to_owned() };
+    let reset_at = reset.split_inclusive(['h', 'm', 's']).try_fold(start, |at, part| {
+        let unit = match part.as_bytes().last()? {
+            b'h' => 3_600_000,
+            b'm' => 60_000,
+            b's' => 1_000,
+            _ => return None,
+        };
+        let count = part[..part.len() - 1].parse::<i64>().ok()?;
+        at.checked_add(count.checked_mul(unit)?)
+    });
+    match reset_at.and_then(chrono::DateTime::from_timestamp_millis) {
+        Some(time) => format!("{QUOTA_NOTE} Reset time: {} UTC.", time.format("%Y-%m-%d %H:%M:%S")),
+        None => QUOTA_NOTE.to_owned(),
+    }
+}
+
 pub fn read(path: &Path, ctx: &Ctx) -> io::Result<Option<Doc>> {
     read_db(path, ctx).map_err(io::Error::other)
 }
@@ -114,7 +155,7 @@ fn read_db(path: &Path, ctx: &Ctx) -> rusqlite::Result<Option<Doc>> {
         return Ok(None);
     }
     let mut stmt = tx.prepare(
-        "SELECT step_type, metadata, step_payload FROM steps WHERE step_format = 0 AND status = 3 AND step_type IN (14,15) ORDER BY idx",
+        "SELECT step_type, metadata, step_payload FROM steps WHERE step_format = 0 AND status = 3 AND step_type IN (14,15,17) ORDER BY idx",
     )?;
     let mut rows = stmt.query([])?;
     let mut messages = Vec::new();
@@ -123,7 +164,21 @@ fn read_db(path: &Path, ctx: &Ctx) -> rusqlite::Result<Option<Doc>> {
         let metadata: Option<Vec<u8>> = row.get(1)?;
         let payload: Vec<u8> = row.get(2)?;
         let at = metadata.as_deref().and_then(at);
-        let (role, field, text_field) = if kind == 14 { (Role::User, 19, 2) } else { (Role::Assistant, 20, 1) };
+        let (role, field, text_field) = match kind {
+            14 => (Role::User, 19, 2),
+            15 => (Role::Assistant, 20, 1),
+            // Two unanswered DMs ended on type 17. Read only the public warning at 24.3.1,
+            // never the adjacent HTTP response and debug fields. Guard: agy_recovers_quota_history.
+            17 => {
+                let warning = blob(&payload, 24).and_then(|error| blob(error, 3)).and_then(|detail| text(detail, 1));
+                if let Some(reset) = warning.and_then(quota_reset) {
+                    let content = quota_note(reset, at.map(|ms| ms as i64));
+                    messages.push(DocMessage { role: Role::System, at, completed_at: None, content, parts_json: None });
+                }
+                continue;
+            }
+            _ => unreachable!("step_type filtered by query"),
+        };
         let Some(body) = blob(&payload, field) else { continue };
         if let Some(content) = text(body, text_field) {
             messages.push(DocMessage { role, at, completed_at: None, content: content.into(), parts_json: None });
@@ -204,6 +259,42 @@ mod tests {
         bytes.push(length as u8);
         bytes.extend_from_slice(child);
         bytes
+    }
+
+    #[test]
+    fn agy_recovers_quota_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quota.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE steps(idx, step_type, status, step_format, metadata, step_payload);
+             CREATE TABLE trajectory_metadata_blob(id, data);",
+            )
+            .unwrap();
+        writer.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)", [field(58, b"file:///work")]).unwrap();
+        let insert = "INSERT INTO steps VALUES (?1, ?2, 3, 0, ?3, ?4)";
+        let owner = delimited(&[0x9a, 1], &field(0x12, b"are you there?"));
+        writer.execute(insert, rusqlite::params![0, 14, field(10, &[8, 1]), owner]).unwrap();
+        let warning = b"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h16m45s.";
+        for (idx, public) in [(1, b"unrelated error".as_slice()), (2, warning.as_slice())] {
+            let mut detail = field(10, public);
+            detail.extend(delimited(&[26], warning)); // HTTP response, never proof of quota by itself.
+            detail.extend(field(42, b"private diagnostics"));
+            let payload = delimited(&[0xc2, 1], &delimited(&[26], &detail));
+            writer.execute(insert, rusqlite::params![idx, 17, field(10, &[8, 10]), payload]).unwrap();
+        }
+        let resolver = ProjectDirResolver::default();
+        let mut old = serde_json::to_value(Stamp::of(Format::Agy, &path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("content_version");
+        let cached = serde_json::from_value(old).unwrap();
+        let outcome = read_source(Format::Agy, &path, &resolver, Some(cached), None).unwrap();
+        assert_eq!(outcome.apply, Apply::Replace);
+        assert_eq!(outcome.messages.len(), 2);
+        assert_eq!(outcome.messages[1].role, Role::System);
+        assert_eq!(outcome.messages[1].content, "Gemini individual quota reached. Reset time: 1970-01-01 01:16:55 UTC.");
+        let next = read_source(Format::Agy, &path, &resolver, Some(outcome.stamp), None).unwrap();
+        assert_eq!(next.taken, crate::read::Taken::Unchanged);
     }
 
     #[test]
