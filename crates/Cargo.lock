@@ -2008,6 +2008,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "unleashd-buddies",
  "unleashd-ingest",
  "url",

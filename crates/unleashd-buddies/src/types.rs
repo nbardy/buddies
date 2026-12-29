@@ -1219,7 +1219,20 @@ pub struct AddressedMessage {
     pub post: Post,
 }
 
-/// What one Buddy MCP tool boundary of a live thread turn got (`deliveries.rs::take_steering`).
+/// An inline tool result is delivered immediately. An independent prompt needs acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringBoundary {
+    BuddyTool,
+    LivePrompt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptDelivery {
+    Accepted,
+    Disconnected,
+}
+
+/// What one boundary of a live thread turn got (`deliveries.rs::take_steering`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Steering {

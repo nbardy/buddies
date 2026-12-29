@@ -1144,10 +1144,8 @@ fn silence_of(r: &Responding) -> Option<ResponseSilence> {
 }
 
 /// What reaches the live turn a post queued behind (`conversation_busy`) waits on (LiveReach).
-/// The Rust host has one live-delivery path, the Buddy tool boundary (buddies_mcp
-/// `live_delivery`): there are no Stop/PostToolUse hooks, so the Node `next_step` and
-/// `spawned_before_live_delivery` reaches and the `background` state were deleted from the wire. Fix-guard: reach was never sent, so a
-/// queued post lost its explanation (task_01a11af2).
+/// Acknowledged live prompts drop out of both response lists. While a prompt is pending
+/// (or its driver is unavailable) the Buddy tool and queued follow-up are the fallback.
 /// As Node `reachOf` did, the queued delivery's own seat is asked first, then any running seat of
 /// the same Buddy and thread (a second seat of one thread).
 async fn reach_of(s: &AppState, queued: &Responding, rows: &[Responding]) -> LiveReach {

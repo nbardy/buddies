@@ -18,6 +18,8 @@ use std::time::Duration;
 /// A fake `agy acp`: answers every request with one result shape (enough for initialize,
 /// session/new, set_model and prompt), and on `session/prompt` writes working memory over MCP.
 const FAKE_AGY: &str = r#"#!/bin/sh
+# The separate memory reviewer starts when the turn settles. Only count the Buddy's own prompts.
+[ "$2" = "--sandbox" ] && exit 1
 echo "$*" >> "$FAKE_DIR/agy.argv"
 env | grep -c UNLEASHD_MCP_AUTHORIZATION >> "$FAKE_DIR/agy.env"
 while IFS= read -r line; do
@@ -29,6 +31,23 @@ while IFS= read -r line; do
       auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
       ;;
     *'"method":"session/prompt"'*)
+      if [ -f "$FAKE_DIR/steer" ]; then
+        printf '%s\n' "$line" >> "$FAKE_DIR/prompts"
+        # Real agy 1.6.5 ends only the previous request when a prompt steers a running turn.
+        if [ -z "$pending" ]; then pending=$id; continue; fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pending"
+        pending=$id
+        case "$line" in
+          *'violet'*) ;;
+          *) continue ;;
+        esac
+        echo $$ > "$FAKE_DIR/steer.pid"
+        while [ ! -f "$FAKE_DIR/reply" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done
+        /usr/bin/curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/json' \
+          --data-binary "@$FAKE_DIR/reply" > "$FAKE_DIR/mcp.reply"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       /usr/bin/curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/json' \
         -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"doc_write","arguments":{"kind":"working","content":"written by agy over MCP","baseRevision":0,"reason":"probe","key":"fake-agy-1"}}}' \
         > "$FAKE_DIR/mcp.reply"
@@ -40,13 +59,11 @@ while IFS= read -r line; do
 done
 "#;
 
-#[test]
-fn a_gemini_buddy_turn_gets_the_buddy_mcp_server_and_can_write_memory() {
-    let stores = Stores::new();
+fn thread(stores: &Stores) -> (Backend, String, String, String) {
     stores.write_bin("agy", FAKE_AGY);
     stores.write_bin("claude", FAKE_CLAUDE);
-    let backend = Backend::start(&stores, &Options::default().executing().env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"));
-    let workspace = create_workspace(&backend, &stores, "agy-mcp");
+    let backend = Backend::start(stores, &Options::default().executing().env("UNLEASHD_BUDDY_RUNNER_BACKSTOP_MS", "100"));
+    let workspace = create_workspace(&backend, stores, "agy-mcp");
     let (status, hired) = backend.api(
         "POST",
         "/api/buddies",
@@ -64,6 +81,13 @@ fn a_gemini_buddy_turn_gets_the_buddy_mcp_server_and_can_write_memory() {
     let (status, post) = backend.api("POST", &posts, Some(json!({ "body": format!("[@gem](buddy:{buddy}) remember this"), "key": "p1" })));
     assert_eq!(status, 201, "{post}");
 
+    (backend, buddy, channel["id"].as_str().unwrap().into(), post["post"]["id"].as_str().unwrap().into())
+}
+
+#[test]
+fn a_gemini_buddy_turn_gets_the_buddy_mcp_server_and_can_write_memory() {
+    let stores = Stores::new();
+    let (backend, buddy, _, _) = thread(&stores);
     let reply = eventually("the fake agy to call MCP", Duration::from_secs(60), || stores.read_marker("mcp.reply"), |r| !r.is_empty());
     assert!(!reply.contains("\"error\""), "doc_write over the turn's grant failed: {reply}\n{}", backend.log());
 
@@ -100,4 +124,54 @@ fn a_gemini_buddy_turn_gets_the_buddy_mcp_server_and_can_write_memory() {
     let (_, detail) = backend.api("GET", &format!("/api/conversations/{seat}"), None);
     assert_eq!(detail["latestAttempt"]["state"], "succeeded", "{detail}\n{}", backend.log());
     assert_eq!(detail["sessionId"], "fake-session", "{detail}");
+}
+
+#[test]
+fn gemini_steers_without_a_tool() {
+    let stores = Stores::new();
+    stores.touch_marker("steer");
+    let (backend, buddy, channel, root) = thread(&stores);
+    let prompts = |count| {
+        eventually(
+            "prompt in the original session",
+            Duration::from_secs(20),
+            || stores.read_marker("prompts"),
+            |p| p.lines().count() == count,
+        )
+    };
+    assert!(prompts(1).contains("invoke_subagent"));
+    let respond = || backend.api("GET", &format!("/api/buddies/channels/{channel}/responding"), None).1;
+    for (i, correction) in ["launch two helpers", "make it violet"].iter().enumerate() {
+        let (status, post) = backend.api(
+            "POST",
+            &format!("/api/buddies/channels/{channel}/posts"),
+            Some(json!({ "body": correction, "replyToId": root, "key": format!("follow-{i}") })),
+        );
+        assert_eq!(status, 201, "{post}");
+        let log = prompts(i + 2);
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["params"]["sessionId"], "fake-session");
+        let text = last["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains(correction) && !text.contains("BUDDY_SOUL"), "{text}");
+        if i == 1 {
+            assert!(!text.contains("launch two helpers"));
+        }
+        eventually("only the live reply remains visible", Duration::from_secs(10), respond, |rows| {
+            rows.as_array().is_some_and(|a| a.len() == 1 && a[0]["state"] == "replying")
+        });
+    }
+    let answer = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"post","arguments":{
+        "channel":{"id":channel},"replyToId":root,"body":"violet","key":"corrected"
+    }}});
+    std::fs::write(stores.fake().join("answer"), answer.to_string()).unwrap();
+    std::fs::rename(stores.fake().join("answer"), stores.fake().join("reply")).unwrap();
+    let settled = eventually(
+        "one execution, both corrections consumed",
+        Duration::from_secs(20),
+        || runs(&backend, &buddy),
+        |rows| rows.iter().filter(|r| r["errorCode"] == "consumed").count() == 2 && rows.iter().any(|r| r["status"] == "complete"),
+    );
+    assert_eq!(settled.len(), 3);
+    assert_eq!(stores.read_marker("prompts").lines().count(), 3);
+    assert!(!stores.read_marker("mcp.reply").contains("new messages arrived"));
 }
