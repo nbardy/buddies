@@ -14,6 +14,7 @@ public struct ThreadView: View {
     public let workspaceId: String
     public let connection: AppConnectionStore
     public let voice: VoiceCoordinator
+    private let onShowThreads: () -> Void
 
     private static let topAnchorID = "thread-top"
     private static let bottomAnchorID = "thread-bottom"
@@ -40,13 +41,15 @@ public struct ThreadView: View {
         rootPostId: String,
         workspaceId: String,
         connection: AppConnectionStore,
-        voice: VoiceCoordinator
+        voice: VoiceCoordinator,
+        onShowThreads: @escaping () -> Void
     ) {
         self.channelId = channelId
         self.rootPostId = rootPostId
         self.workspaceId = workspaceId
         self.connection = connection
         self.voice = voice
+        self.onShowThreads = onShowThreads
     }
 
     private var channelsStore: ChannelsStore {
@@ -254,6 +257,13 @@ public struct ThreadView: View {
                     .disabled(rootPost == nil && replies.isEmpty && !isSpeakingThisThread)
                     .accessibilityLabel(isSpeakingThisThread ? "Stop reading thread" : "Read thread aloud")
                 }
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    if let root = rootPost ?? followedThread?.root {
+                        archiveButton(for: root)
+                    }
+                }
+                #endif
             }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -291,6 +301,25 @@ public struct ThreadView: View {
     }
 
     // MARK: - Subviews
+
+    private func archiveButton(for root: Post) -> some View {
+        let latest = channelsStore.latestActivityOrd(for: root, workspaceId: workspaceId)
+        let archived = channelsStore.isThreadHidden(rootId: root.id, activityOrd: latest)
+        return Button {
+            Haptics.impact(.light)
+            if archived {
+                channelsStore.unhideThread(rootId: root.id)
+            } else {
+                channelsStore.hideThread(rootId: root.id, activityOrd: latest)
+            }
+            onShowThreads()
+        } label: {
+            Image(systemName: archived ? "tray.and.arrow.up" : "archivebox")
+                .foregroundStyle(theme.textSecondary)
+        }
+        .accessibilityLabel(archived ? "Unarchive thread" : "Archive thread")
+        .accessibilityHint(archived ? "Restores this thread to Threads" : "Hides this thread until the next reply")
+    }
 
     private func postRow(for post: Post, isContinuation: Bool = false) -> some View {
         ChannelFeedHelpers.postRow(

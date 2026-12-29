@@ -428,7 +428,7 @@ public struct RootTabView: View {
         NavigationStack(path: path) {
             root()
                 .navigationDestination(for: AppRoute.self) { route in
-                    destinationView(for: route, tab: tab)
+                    destinationView(for: route, tab: tab, path: path)
                 }
         }
         #if os(iOS)
@@ -442,7 +442,7 @@ public struct RootTabView: View {
     }
 
     @ViewBuilder
-    private func destinationView(for route: AppRoute, tab: AppTab) -> some View {
+    private func destinationView(for route: AppRoute, tab: AppTab, path: Binding<NavigationPath>) -> some View {
         switch route {
         case .channel(let channel, let workspaceId):
             ChannelFeedView(
@@ -467,7 +467,16 @@ public struct RootTabView: View {
                 rootPostId: rootPostId,
                 workspaceId: workspaceId,
                 connection: connection,
-                voice: voice
+                voice: voice,
+                onShowThreads: {
+                    // A thread can also be pushed from Search, a project, or a deep link.
+                    // Leave its source tab one level back and always reveal the main inbox.
+                    if tab != .threads, !path.wrappedValue.isEmpty {
+                        path.wrappedValue.removeLast()
+                    }
+                    threadsPath = NavigationPath()
+                    selectedTab = .threads
+                }
             )
         case .threadsInbox(let workspaceId):
             ThreadsInboxView(connection: connection, workspaceId: workspaceId)

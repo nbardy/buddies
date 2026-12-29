@@ -132,7 +132,8 @@ private struct DebugGalleryRootView: View {
                     rootPostId: PreviewFixtures.threadRootPostId,
                     workspaceId: PreviewFixtures.workspaceId,
                     connection: connection,
-                    voice: voice
+                    voice: voice,
+                    onShowThreads: {}
                 )
             }
             .onAppear {

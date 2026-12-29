@@ -136,6 +136,30 @@ public final class ChannelsStore {
         Self.withoutSupersededFailures(threadRepliesByPost[postId] ?? [])
     }
 
+    // Pattern: ordered-ids (docs/patterns.md#ordered-ids)
+    // Detail can open without an inbox row, and either inbox can lag behind the other.
+    // Archiving at a stale reply would undo itself on refresh. Guard: archiveOpenThread.
+    public func latestActivityOrd(for root: Post, workspaceId: String) -> String {
+        var latest = root.ord
+        if let reply = threadRepliesByPost[root.id]?.last {
+            latest = max(latest, reply.ord)
+        }
+        if let stats = threadStatsByChannel[root.channelId]?[root.id] {
+            latest = max(latest, stats.lastReplyOrd)
+        }
+        for scope in [ThreadScope.all, .project(workspaceId)] {
+            if let row = followedPages[scope]?.threads.first(where: { $0.root.id == root.id }) {
+                latest = max(latest, row.latestActivityOrd)
+            }
+        }
+        return latest
+    }
+
+    public func isThreadHidden(rootId: String, activityOrd: String) -> Bool {
+        guard let hiddenAtOrd = hiddenThreadOrds[rootId] else { return false }
+        return activityOrd <= hiddenAtOrd
+    }
+
     /// A thread's Buddy seats, read only once its composer holds an @mention (`loadSeats`).
     public func seats(for rootId: String) -> ThreadSeatsState {
         seatsByRoot[rootId] ?? .idle

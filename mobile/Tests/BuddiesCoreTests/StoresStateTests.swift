@@ -450,6 +450,57 @@ struct StoresStateTests {
         #expect(store.followedErrors[.all] == nil)
     }
 
+    @Test("Archiving from detail covers both inboxes, even when opened before either inbox loads")
+    @MainActor
+    func archiveOpenThread() async throws {
+        let host = "archive-\(UUID().uuidString.lowercased()).buddies.local"
+        let defaults = try #require(UserDefaults(suiteName: host))
+        defer { defaults.removePersistentDomain(forName: host) }
+        let root = Self.makePost(id: "root", ord: "0001", body: "Topic")
+        let newest = OSAllocatedUnfairLock(initialState: "0003")
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let ord = url.path.contains("/workspaces/") ? "0002" : newest.withLock { $0 }
+            let reply = Self.makePost(id: "reply-\(ord)", ord: ord, body: "Reply", rootId: root.id)
+            if url.path.hasSuffix("/thread") {
+                return (response, try JSONEncoder().encode(ThreadPage(root: root, posts: [reply])))
+            }
+            let channel = Channel(id: root.channelId, workspaceId: "ws", kind: .public(name: "general", purpose: ""),
+                                  createdBy: .owner, createdAt: root.createdAt)
+            let row = FollowedThread(channel: channel, root: root, replies: 1, participants: [.owner],
+                                     tail: .caughtUp(hidden: 0, posts: [reply]))
+            return (response, try JSONEncoder().encode(FollowedThreads(threads: [row], more: false)))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+        let store = ChannelsStore(defaults: defaults)
+        let url = try #require(URL(string: "https://\(host)"))
+        store.attach(httpClient: BuddiesHTTPClient(baseURL: url, session: session))
+        await store.loadThread(rootPostId: root.id)
+        let latest = store.latestActivityOrd(for: root, workspaceId: "ws")
+        #expect(latest == "0003")
+        store.hideThread(rootId: root.id, activityOrd: latest)
+        await store.loadFollowedThreads(.project("ws"))
+        await store.loadFollowedThreads(.all)
+        #expect(store.hiddenFollowedThreads(in: [.all]).map(\.root.id) == [root.id])
+        #expect(store.hiddenFollowedThreads(in: [.project("ws")]).map(\.root.id) == [root.id])
+        #expect(store.threadReplies(for: root.id).last?.ord == latest)
+
+        // Only All projects sees the new reply. Re-archiving must also cover that newer row.
+        newest.withLock { $0 = "0004" }
+        await store.loadFollowedThreads(.all)
+        #expect(store.followedThreads(in: [.all]).map(\.root.id) == [root.id])
+        let updated = store.latestActivityOrd(for: root, workspaceId: "ws")
+        #expect(updated == "0004")
+        store.hideThread(rootId: root.id, activityOrd: updated)
+        #expect(store.followedThreads(in: [.all, .project("ws")]).isEmpty)
+        store.unhideThread(rootId: root.id)
+        #expect(store.followedThreads(for: "ws").first?.root.id == root.id)
+    }
+
     // MARK: - PreferencesStore
 
     @Test("PreferencesStore persists to isolated UserDefaults and resets to defaults")
