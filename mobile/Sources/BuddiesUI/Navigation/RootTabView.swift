@@ -223,6 +223,12 @@ public struct RootTabView: View {
             BuddiesTheme.apply(key: activePaletteKey, palette: activePalette)
             syncPreferencesToVoice()
         }
+        .task(priority: .utility) {
+            // The first launch of a new build re-specializes the dictation model (minutes on the
+            // Neural Engine); do it now rather than on the first mic tap.
+            syncPreferencesToVoice()
+            await voice.warmDictationAfterInstall()
+        }
         .onChange(of: activePaletteKey) { _, newKey in
             BuddiesTheme.apply(key: newKey, palette: activePalette)
         }

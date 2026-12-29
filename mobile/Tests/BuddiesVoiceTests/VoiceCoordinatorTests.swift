@@ -131,8 +131,24 @@ private actor MockSTTEngine: STTTranscribing {
         currentStatus
     }
 
+    private var prepareGate: CheckedContinuation<Void, Never>?
+    private var holdsPrepare = false
+
+    func setHoldsPrepare(_ hold: Bool) {
+        holdsPrepare = hold
+    }
+
+    func releasePrepare() {
+        holdsPrepare = false
+        prepareGate?.resume()
+        prepareGate = nil
+    }
+
     func prepare(version: ParakeetModelChoice, onProgress: (@Sendable (Double) -> Void)?) async throws {
         prepareCalls.append(version)
+        if holdsPrepare {
+            await withCheckedContinuation { prepareGate = $0 }
+        }
         onProgress?(0.5)
         onProgress?(1.0)
         currentStatus = .ready
@@ -299,6 +315,35 @@ private func waitUntilAsync(
 @MainActor
 @Suite("VoiceCoordinator")
 struct VoiceCoordinatorTests {
+    @Test("dictation warm-up loads once per build, skips a missing model, and a mic tap joins it")
+    func warmUpOncePerBuildAndJoinsDictation() async {
+        let stt = MockSTTEngine()
+        let coordinator = VoiceCoordinator(tts: MockTTSEngine(), stt: stt, audio: MockAudioController())
+        let defaults = UserDefaults(suiteName: "warm-\(UUID().uuidString)")!
+
+        await coordinator.warmDictationAfterInstall(build: "7", defaults: defaults, isModelOnDisk: { _ in false })
+        #expect(await stt.prepareCalls.isEmpty)
+
+        // A mic tap during the warm-up waits for it instead of loading the model a second time.
+        await stt.setHoldsPrepare(true)
+        let warm = Task { await coordinator.warmDictationAfterInstall(build: "7", defaults: defaults, isModelOnDisk: { _ in true }) }
+        #expect(await waitUntilAsync { await stt.prepareCalls.count == 1 })
+        let tap = Task { await coordinator.prepareParakeet() }
+        await stt.releasePrepare()
+        await warm.value
+        await tap.value
+        #expect(await stt.prepareCalls == [.fluidSpeechPro])
+        #expect(coordinator.sttStatus == .ready)
+
+        // The same build on a later launch (a fresh coordinator) does not warm again; a new one does.
+        let relaunched = VoiceCoordinator(tts: MockTTSEngine(), stt: stt, audio: MockAudioController())
+        await relaunched.warmDictationAfterInstall(build: "7", defaults: defaults, isModelOnDisk: { _ in true })
+        #expect(await stt.prepareCalls.count == 1)
+        let updated = VoiceCoordinator(tts: MockTTSEngine(), stt: MockSTTEngine(), audio: MockAudioController())
+        await updated.warmDictationAfterInstall(build: "8", defaults: defaults, isModelOnDisk: { _ in true })
+        #expect(updated.sttStatus == .ready)
+    }
+
     @Test("speak prepares Kokoro, synthesizes sanitized chunks, schedules PCM, and settles cleanly")
     func speakCompletesCleanly() async {
         let chunk1 = AudioPCMChunk(samples: [0.1, 0.2], sampleRate: 24_000)

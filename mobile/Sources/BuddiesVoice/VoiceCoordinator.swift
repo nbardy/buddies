@@ -68,6 +68,9 @@ public final class VoiceCoordinator {
     private var dictationGeneration: UInt64 = 0
     private var activeVoiceOverride: String?
     private var preparedParakeetVersion: ParakeetModelChoice?
+    // One load at a time per model. A launch warm-up and a mic tap must not both specialize the
+    // 622 MB encoder: the engine actor is reentrant, so the second prepare started a full reload.
+    private var parakeetPreparation: (version: ParakeetModelChoice, task: Task<Void, Never>)?
 
     public init(
         tts: any TTSSynthesizing = FluidKokoroTTSEngine(),
@@ -106,7 +109,54 @@ public final class VoiceCoordinator {
         if sttStatus.isReady, preparedParakeetVersion == version {
             return
         }
+        if let inFlight = parakeetPreparation, inFlight.version == version {
+            await inFlight.task.value
+            return
+        }
+        let task = Task { await self.loadParakeet(version) }
+        parakeetPreparation = (version, task)
+        await task.value
+        if parakeetPreparation?.version == version {
+            parakeetPreparation = nil
+        }
+    }
 
+    /// Core ML drops its Neural Engine specialization of a model whenever the app is installed or
+    /// updated, and on an OS update (Apple DTS, developer.apple.com/forums/thread/853157; no Core ML
+    /// API keeps it, and the `.mlmodelc` files already live at a stable Application Support path).
+    /// So the first dictation after every TestFlight build sat on "compiling" for minutes. Pay that
+    /// once per build and OS in the background at launch instead. Only a model already on disk is
+    /// warmed: this never starts a 622 MB download. Guard: warmUpOncePerBuildAndJoinsDictation.
+    public func warmDictationAfterInstall(
+        build: String? = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+        defaults: UserDefaults = .standard,
+        isModelOnDisk: (ParakeetModelChoice) -> Bool = VoiceCoordinator.isModelOnDisk
+    ) async {
+        let version = parakeetVersion
+        guard let build, isModelOnDisk(version) else { return }
+        let stamp = "\(build)|\(ProcessInfo.processInfo.operatingSystemVersionString)|\(version.rawValue)"
+        guard defaults.string(forKey: Self.warmedStampKey) != stamp else { return }
+        await prepareParakeet()
+        if sttStatus.isReady, preparedParakeetVersion == version {
+            defaults.set(stamp, forKey: Self.warmedStampKey)
+        }
+    }
+
+    static let warmedStampKey = "voice.dictationWarmedStamp"
+
+    /// Only the default model's files are checked. The older Parakeet choices download through
+    /// FluidAudio's own cache and are not warmed, so they keep their one-time compile on first use.
+    public nonisolated static func isModelOnDisk(_ version: ParakeetModelChoice) -> Bool {
+        switch version {
+        case .fluidSpeechPro:
+            guard let directory = try? FluidSpeechProLoader.defaultCacheDirectory() else { return false }
+            return FluidSpeechProLoader.isCacheReady(at: directory)
+        case .ultra, .redux, .v3, .v2:
+            return false
+        }
+    }
+
+    private func loadParakeet(_ version: ParakeetModelChoice) async {
         sttStatus = .downloading(progress: 0)
         sttDownloadProgress = nil
         do {
