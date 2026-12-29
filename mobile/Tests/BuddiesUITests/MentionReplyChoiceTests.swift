@@ -33,7 +33,30 @@ struct MentionReplyChoiceTests {
     func precedence() {
         let pinned = Self.buddy("a", provider: "claude", model: "claude-opus-5")
         let seat = ThreadSeat(buddyId: "a", config: Self.astra)
-        let catalog = PreviewFixtures.providerCatalog
+        let catalog = ProviderCatalog(
+            revision: "test",
+            providers: [
+                CatalogProvider(
+                    id: "claude",
+                    displayName: "Claude Code",
+                    shortName: "Claude",
+                    models: [
+                        CatalogModel(id: "claude-sonnet-5", displayName: "Claude Sonnet 5"),
+                        CatalogModel(id: "claude-opus-5", displayName: "Claude Opus 5"),
+                    ],
+                    defaultModelId: "claude-sonnet-5"
+                ),
+                CatalogProvider(
+                    id: "codex",
+                    displayName: "Codex",
+                    shortName: "Codex",
+                    models: [
+                        CatalogModel(id: "gpt-6.3-astra", displayName: "GPT-6.3 Astra"),
+                    ],
+                    defaultModelId: "gpt-6.3-astra"
+                ),
+            ]
+        )
 
         #expect(MentionReplyChoice.resolve(buddy: pinned, picks: ["a": Self.opus], seats: .loaded([seat]), catalog: catalog) == .chosen(Self.opus))
         #expect(MentionReplyChoice.resolve(buddy: pinned, picks: [:], seats: .loaded([seat]), catalog: catalog) == .seat(Self.astra))
