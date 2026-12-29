@@ -29,6 +29,24 @@ public enum ConversationTranscriptPresentation {
         public let displayText: String?
         public let status: String?
 
+        var isHelperRequest: Bool {
+            name == "invoke_subagent" || name == "spawn_agent"
+        }
+
+        var failed: Bool {
+            switch status?.lowercased() {
+            case "error", "failed": true
+            default: false
+            }
+        }
+
+        var title: String {
+            if isHelperRequest { return "Request subagent" }
+            let action = name.components(separatedBy: "__").last ?? name
+            let label = action.replacingOccurrences(of: "_", with: " ")
+            return label.prefix(1).uppercased() + label.dropFirst()
+        }
+
         public init(name: String, input: JSONValue?, displayText: String?, status: String?) {
             self.name = name
             self.input = input
@@ -48,6 +66,26 @@ public enum ConversationTranscriptPresentation {
         public let proseForSpeech: String
         public let timestamp: FlexibleTimestamp
         public let completionReason: CompletionReason?
+
+        // One control per reply. The 32 calls in a Gemini DM filled the screen even
+        // after grouping. Preserve their places among prose and receipts on expansion.
+        public var activitySummary: String? {
+            var count = 0, helpers = 0, failures = 0
+            for case let .toolCalls(tools) in segments {
+                count += tools.count
+                for tool in tools {
+                    if tool.isHelperRequest { helpers += 1 }
+                    if tool.failed { failures += 1 }
+                }
+            }
+            guard count > 0 else { return nil }
+            var parts = [count == 1 ? "1 tool call" : "\(count) tool calls"]
+            if helpers > 0 {
+                parts.append(helpers == 1 ? "1 subagent request" : "\(helpers) subagent requests")
+            }
+            if failures > 0 { parts.append("\(failures) failed") }
+            return parts.joined(separator: " · ")
+        }
 
         public init(
             firstIndex: Int,
@@ -117,7 +155,7 @@ public enum ConversationTranscriptPresentation {
         return trimmed
     }
 
-    /// Folds consecutive `.assistant` messages into a single card and merges adjacent `.tool`
+    /// Folds consecutive `.assistant` messages into a single reply and merges adjacent `.tool`
     /// parts (across message boundaries too) into one `.toolCalls` segment, omitting empty
     /// whitespace-only text parts.
     public static func groupMessages(_ messages: [ConversationMessage]) -> [MessageGroup] {

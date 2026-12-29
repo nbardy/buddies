@@ -3,7 +3,7 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Full conversation transcript view with live streaming text, collapsible tool cards,
+/// Full conversation transcript view with live streaming text, inline tool activity,
 /// AskUserQuestion cards, expedition receipts, Kokoro read-aloud, sub-agent strip,
 /// token usage pill, queue controls, model config sheet, and pinned composer bar.
 public struct ConversationDetailView: View {
@@ -87,15 +87,14 @@ public struct ConversationDetailView: View {
     }
 
     private var displayTitle: String {
+        if case .buddy(_, _, .foreground) = row?.kind, let resolvedBuddyName {
+            return resolvedBuddyName
+        }
         let fallback = resolvedBuddyName ?? "Conversation"
         if let label = row?.label {
             return ConversationTranscriptPresentation.cleanNavigationTitle(label, fallback: fallback)
         }
         return fallback
-    }
-
-    private var groupedMessages: [ConversationTranscriptPresentation.MessageGroup] {
-        ConversationTranscriptPresentation.groupMessages(messages)
     }
 
     private var activeModelChipLabel: String {
@@ -120,7 +119,7 @@ public struct ConversationDetailView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.md) {
+                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xl) {
                         if isLoadingInitial && messages.isEmpty && streamingText.isEmpty {
                             VStack(spacing: BuddiesTheme.Spacing.md) {
                                 SkeletonRowView(showsAvatar: false, lineCount: 2)
@@ -136,28 +135,14 @@ public struct ConversationDetailView: View {
                             )
                             .padding(.top, BuddiesTheme.Spacing.xl)
                         } else {
-                            ForEach(groupedMessages, id: \.id) { group in
-                                switch group {
-                                case let .single(index, message):
-                                    ConversationMessageRow(
-                                        message: message,
-                                        messageKey: "\(conversationId):\(index)",
-                                        author: assistantAuthor,
-                                        voice: voice,
-                                        resolveMediaURL: { connection.mediaURL(for: $0) },
-                                        onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
-                                    )
-                                    .id(group.id)
-                                case let .assistant(assistantGroup):
-                                    AssistantMessageGroupRow(
-                                        group: assistantGroup,
-                                        messageKey: "\(conversationId):\(assistantGroup.firstIndex)",
-                                        author: assistantAuthor,
-                                        voice: voice
-                                    )
-                                    .id(group.id)
-                                }
-                            }
+                            ConversationTranscriptRows(
+                                messages: messages,
+                                conversationId: conversationId,
+                                author: assistantAuthor,
+                                voice: voice,
+                                resolveMediaURL: { connection.mediaURL(for: $0) },
+                                onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
+                            )
 
                             if !streamingText.isEmpty {
                                 LiveStreamingBubble(text: streamingText)
@@ -351,7 +336,7 @@ public struct ConversationDetailView: View {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
                     if hasUsage, let latestTurn {
-                        TurnUsageBar(turn: latestTurn)
+                        TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
                     }
 
                     if !subAgents.isEmpty {
@@ -483,102 +468,62 @@ public struct ConversationDetailView: View {
     }
 }
 
-// MARK: - Message Row
+// MARK: - Transcript rows
 
-private struct ConversationMessageRow: View {
+struct ConversationTranscriptRows: View {
     @Environment(\.buddiesTheme) private var theme
-
-    let message: ConversationMessage
-    let messageKey: String
+    let messages: [ConversationMessage]
+    let conversationId: String
     let author: ConversationTranscriptPresentation.AuthorIdentity
     let voice: VoiceCoordinator
     let resolveMediaURL: (String) -> URL?
     let onOpenImage: (URL, String) -> Void
-    let resolveMediaURL: (String) -> URL?
-    let onOpenImage: (URL, String) -> Void
 
     var body: some View {
-        switch message.role {
-        case .user:
-            userRow
-        case .assistant:
-            EmptyView()
-        case .system:
-            systemRow
-        }
-    }
-
-    private var userRow: some View {
-        HStack {
-            Spacer(minLength: 36)
-            VStack(alignment: .trailing, spacing: 4) {
-                Group {
-                    let text = message.body.plainText
-                    if text.contains("![") {
-                        MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
-                    } else {
-                        Text(text)
-                    }
+        ForEach(ConversationTranscriptPresentation.groupMessages(messages), id: \.id) { group in
+            switch group {
+            case let .single(_, message):
+                switch message.role {
+                case .user:
+                    userRow(message)
+                case .system:
+                    Label(message.body.plainText, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .textSelection(.enabled)
+                case .assistant:
+                    EmptyView() // Always grouped by groupMessages.
                 }
-                    .font(BuddiesTheme.postBodyFont)
-                    .foregroundStyle(theme.textBright)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        theme.bgUserMessage,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: theme.specularTop, location: 0.0),
-                                        .init(color: .clear, location: 0.28),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                            .allowsHitTesting(false)
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(theme.user.opacity(0.28), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                    .shadow(
-                        color: Color.black.opacity(theme.ambientShadowOpacity * 0.6),
-                        radius: 4,
-                        x: 0,
-                        y: 1.5
-                    )
-
-                RelativeTimestampText(date: message.timestamp.date, style: .compact)
-                    .padding(.trailing, 4)
+            case let .assistant(reply):
+                AssistantMessageGroupRow(
+                    group: reply,
+                    messageKey: "\(conversationId):\(reply.firstIndex)",
+                    author: author,
+                    voice: voice,
+                    resolveMediaURL: resolveMediaURL,
+                    onOpenImage: onOpenImage
+                )
             }
         }
     }
 
-    private var systemRow: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-        return HStack(spacing: 6) {
-            Image(systemName: "info.circle")
-                .font(.caption2)
-                .foregroundStyle(theme.textMuted)
-            Text(message.body.plainText)
-                .font(.caption)
-                .foregroundStyle(theme.textSecondary)
-                .textSelection(.enabled)
-        }
-        .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.codeBackground, in: shape)
-        .overlay {
-            shape.strokeBorder(theme.borderSubtle, lineWidth: 1)
+    private func userRow(_ message: ConversationMessage) -> some View {
+        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
+            HStack(spacing: BuddiesTheme.Spacing.sm) {
+                Text("You")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(theme.user)
+                RelativeTimestampText(date: message.timestamp.date, style: .compact)
+            }
+            let text = message.body.plainText
+            if text.contains("![") {
+                MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+            } else {
+                Text(text)
+                    .font(BuddiesTheme.postBodyFont)
+                    .foregroundStyle(theme.textBright)
+                    .textSelection(.enabled)
+            }
         }
     }
 }
@@ -590,6 +535,10 @@ private struct AssistantMessageGroupRow: View {
     let messageKey: String
     let author: ConversationTranscriptPresentation.AuthorIdentity
     let voice: VoiceCoordinator
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
+
+    @State private var showsActivity = false
 
     var body: some View {
         let prose = group.proseForSpeech
@@ -600,17 +549,17 @@ private struct AssistantMessageGroupRow: View {
                 AvatarView(id: author.id, name: author.name, size: 22, shape: .squircle)
 
                 Text(author.name)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.subheadline.bold())
                     .foregroundStyle(theme.textBright)
                     .lineLimit(1)
 
-                if let reason = group.completionReason, reason != .success {
+                RelativeTimestampText(date: group.timestamp.date, style: .compact)
+
+                if let reason = group.completionReason {
                     completionBadge(reason)
                 }
 
                 Spacer(minLength: 4)
-
-                RelativeTimestampText(date: group.timestamp.date, style: .compact)
 
                 if !prose.isEmpty {
                     Button {
@@ -624,30 +573,50 @@ private struct AssistantMessageGroupRow: View {
                         Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(isSpeakingThis ? theme.danger : theme.textSecondary)
-                            .frame(width: 28, height: 24)
-                            .background(
-                                isSpeakingThis ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.07).color,
-                                in: Capsule()
-                            )
+                            .frame(width: 36, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isSpeakingThis ? "Stop reading aloud" : "Read aloud")
                 }
             }
 
-            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-                ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
-                    switch segment {
-                    case let .content(part):
-                        ContentPartView(part: part)
-                    case let .toolCalls(tools):
-                        ToolCallGroupView(tools: tools)
+            if let summary = group.activitySummary {
+                Button {
+                    showsActivity.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showsActivity ? "chevron.down" : "chevron.right")
+                            .font(.caption2.bold())
+                            .frame(width: 12)
+                        Text(summary)
+                            .font(.footnote)
+                    }
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(showsActivity ? "Hide tool activity" : "Show tool activity")
+            }
+
+            ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case let .content(part):
+                    ContentPartView(
+                        part: part,
+                        resolveMediaURL: resolveMediaURL,
+                        onOpenImage: onOpenImage
+                    )
+                case let .toolCalls(tools):
+                    if showsActivity {
+                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
+                            ToolCallRow(tool: tool)
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .buddiesElevation(.level1, cornerRadius: 12, specularTop: true)
     }
 
     private func completionBadge(_ reason: CompletionReason) -> some View {
@@ -669,98 +638,22 @@ private struct AssistantMessageGroupRow: View {
     }
 }
 
-private struct ToolCallGroupView: View {
-    @Environment(\.buddiesTheme) private var theme
-    let tools: [ConversationTranscriptPresentation.ToolCallItem]
-
-    @State private var isExpanded = false
-
-    var body: some View {
-        if tools.count == 1, let only = tools.first {
-            ToolCallDisclosureCard(
-                name: only.name,
-                input: only.input,
-                displayText: only.displayText,
-                status: only.status
-            )
-        } else {
-            let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    Haptics.impact(.light)
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(theme.primary)
-                            .frame(width: 20, height: 20)
-                            .background(
-                                theme.primary.opacity(0.14),
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
-
-                        Text("\(tools.count) tool calls")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.textEmphasis)
-
-                        Spacer(minLength: 4)
-
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(theme.textMuted)
-                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if isExpanded {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
-                            ToolCallDisclosureCard(
-                                name: tool.name,
-                                input: tool.input,
-                                displayText: tool.displayText,
-                                status: tool.status
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-                }
-            }
-            .background(theme.codeBackground, in: shape)
-            .overlay {
-                shape.strokeBorder(theme.borderSubtle, lineWidth: 1)
-            }
-        }
-    }
-}
-
-// MARK: - Content Parts (Tool Cards, Questions, Expeditions, Receipts)
+// MARK: - Content parts
 
 private struct ContentPartView: View {
     @Environment(\.buddiesTheme) private var theme
     let part: ContentPart
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
 
     var body: some View {
         switch part {
         case let .text(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MarkdownContentView(text)
+                MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
             }
         case let .tool(name, input, displayText, status):
-            ToolCallDisclosureCard(
-                name: name,
-                input: input,
-                displayText: displayText,
-                status: status
-            )
+            ToolCallRow(tool: .init(name: name, input: input, displayText: displayText, status: status))
         case let .question(question):
             AskUserQuestionCard(question: question)
         case let .expedition(id):
@@ -789,193 +682,58 @@ private struct ContentPartView: View {
     }
 }
 
-private struct ToolCallDisclosureCard: View {
+private struct ToolCallRow: View {
     @Environment(\.buddiesTheme) private var theme
-    let name: String
-    let input: JSONValue?
-    let displayText: String?
-    let status: String?
-
-    @State private var isExpanded = false
+    let tool: ConversationTranscriptPresentation.ToolCallItem
     @State private var copiedPayload = false
 
-    private var statusColor: Color {
-        switch status?.lowercased() {
-        case "completed", "complete", "done", "succeeded", "success":
-            return theme.success
-        case "error", "failed":
-            return theme.danger
-        case "running", "pending", "in_progress":
-            return theme.warning
-        default:
-            return theme.textSecondary
-        }
-    }
-
-    private var iconTint: Color {
-        switch status?.lowercased() {
-        case "error", "failed":
-            return theme.danger
-        case "running", "pending", "in_progress":
-            return theme.warning
-        default:
-            return theme.primary
-        }
-    }
-
-    private var formattedInput: String? {
-        guard let input, !input.isNull else { return nil }
-        return Self.prettyJSON(input)
-    }
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.impact(.light)
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "wrench.and.screwdriver")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(iconTint)
-                        .frame(width: 20, height: 20)
-                        .background(
-                            iconTint.opacity(0.14),
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
-
-                    Text(name)
-                        .font(.caption.weight(.semibold).monospaced())
-                        .foregroundStyle(theme.textEmphasis)
-                        .lineLimit(1)
-
-                    if let status, !status.isEmpty {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(statusColor)
-                                .frame(width: 5, height: 5)
-                            Text(status)
-                                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        }
-                        .foregroundStyle(statusColor)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(statusColor.opacity(0.14), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(statusColor.opacity(0.30), lineWidth: 1)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(theme.textMuted)
-                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if let displayText, !displayText.isEmpty, !isExpanded {
-                Text(displayText)
-                    .font(.caption2)
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
+                Text(tool.name)
+                    .font(.caption.monospaced())
                     .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-            }
-
-            if isExpanded {
-                Rectangle()
-                    .fill(theme.borderSubtle)
-                    .frame(height: 1)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if let displayText, !displayText.isEmpty {
-                        Text(displayText)
-                            .font(.caption)
-                            .foregroundStyle(theme.textSecondary)
-                            .textSelection(.enabled)
-                    }
-
-                    if let formattedInput {
-                        let wellShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                Text("INPUT")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(theme.textMuted)
-                                Spacer()
-                                Button {
-                                    ClipboardHelper.copy(formattedInput)
-                                    Haptics.notification(.success)
-                                    copiedPayload = true
-                                    Task {
-                                        try? await Task.sleep(for: .seconds(1.4))
-                                        copiedPayload = false
-                                    }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: copiedPayload ? "checkmark" : "doc.on.doc")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                        Text(copiedPayload ? "Copied" : "Copy")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(copiedPayload ? theme.success : theme.textSecondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(theme.rawTextBright.withAlpha(theme.isLight ? 0.04 : 0.035).color)
-
-                            Rectangle()
-                                .fill(theme.borderSubtle)
-                                .frame(height: 1)
-
-                            ScrollView(.horizontal, showsIndicators: true) {
-                                Text(formattedInput)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(theme.textPrimary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(9)
-                        }
-                        .background(
-                            theme.isLight ? theme.paneBase.opacity(0.65) : theme.bgDarkest.opacity(0.62),
-                            in: wellShape
-                        )
-                        .overlay {
-                            wellShape.strokeBorder(theme.borderSubtle, lineWidth: 1)
-                        }
-                    } else {
-                        Text("No input payload")
-                            .font(.caption2)
-                            .foregroundStyle(theme.textMuted)
-                    }
+                if let text = tool.displayText, !text.isEmpty {
+                    Text(text)
+                        .font(.footnote)
                 }
-                .padding(10)
+                if let input = tool.input, !input.isNull {
+                    let payload = Self.prettyJSON(input)
+                    Button {
+                        ClipboardHelper.copy(payload)
+                        Haptics.notification(.success)
+                        copiedPayload = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.4))
+                            copiedPayload = false
+                        }
+                    } label: {
+                        Label(copiedPayload ? "Copied" : "Copy input", systemImage: copiedPayload ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                    }
+                    Text(payload)
+                        .font(.caption.monospaced())
+                }
             }
+            .textSelection(.enabled)
+            .foregroundStyle(theme.textPrimary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            HStack {
+                Text(tool.title)
+                    .foregroundStyle(theme.textEmphasis)
+                Spacer()
+                if let status = tool.status, !status.isEmpty {
+                    Text(status)
+                        .foregroundStyle(tool.failed ? theme.danger : theme.textSecondary)
+                }
+            }
+            .font(.footnote)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
-        .background(theme.codeBackground, in: shape)
-        .overlay {
-            shape
-                .strokeBorder(isExpanded ? theme.borderDefault : theme.borderSubtle, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: Color.black.opacity(isExpanded ? theme.ambientShadowOpacity * 0.5 : 0),
-            radius: isExpanded ? 5 : 0,
-            x: 0,
-            y: isExpanded ? 2 : 0
-        )
+        .tint(theme.textSecondary)
+        .padding(.leading, BuddiesTheme.Spacing.lg)
     }
 
     private static func prettyJSON(_ value: JSONValue) -> String {
@@ -1229,92 +987,23 @@ private struct SwarmLaunchChip: View {
     }
 }
 
-// MARK: - Live Streaming Bubble & Thinking Indicator
+// MARK: - Live response
 
-private struct LiveStreamingBubble: View {
+struct LiveStreamingBubble: View {
     @Environment(\.buddiesTheme) private var theme
     let text: String
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = true
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
         VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: 7) {
-                ZStack {
-                    Circle()
-                        .fill(theme.ai.opacity(0.28))
-                        .frame(width: 14, height: 14)
-                        .scaleEffect(reduceMotion ? 1.0 : (pulse ? 1.15 : 0.7))
-                        .opacity(reduceMotion ? 0.55 : (pulse ? 0.85 : 0.25))
-                    Circle()
-                        .fill(theme.aiBright)
-                        .frame(width: 6.5, height: 6.5)
-                }
-
-                Text("STREAMING")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.aiBright)
-
-                Spacer()
-            }
-
+            Label("Writing…", systemImage: "pencil")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(theme.aiBright)
             MarkdownContentView(text)
-
-            HStack(spacing: 0) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [theme.aiBright, theme.primary],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(width: 6.5, height: 14)
-                    .opacity(reduceMotion ? 0.85 : (pulse ? 0.95 : 0.2))
-                Spacer()
-            }
-        }
-        .padding(14)
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.md,
-            showBorder: false,
-            specularTop: true
-        )
-        .overlay {
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            theme.ai.opacity(pulse ? 0.55 : 0.32),
-                            theme.primary.opacity(pulse ? 0.44 : 0.24),
-                            theme.ai.opacity(0.22),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.25
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: theme.ai.opacity(reduceMotion ? 0.14 : (pulse ? 0.22 : 0.08)),
-            radius: 10,
-            x: 0,
-            y: 2
-        )
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 0.78).repeatForever(autoreverses: true)) {
-                pulse.toggle()
-            }
         }
     }
 }
 
-private struct ThinkingIndicatorRow: View {
+struct ThinkingIndicatorRow: View {
     @Environment(\.buddiesTheme) private var theme
     let runState: RunState
 
@@ -1322,7 +1011,6 @@ private struct ThinkingIndicatorRow: View {
     @State private var phase = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
         HStack(spacing: BuddiesTheme.Spacing.sm) {
             HStack(spacing: 4) {
                 ForEach(0..<3, id: \.self) { index in
@@ -1349,32 +1037,6 @@ private struct ThinkingIndicatorRow: View {
 
             Spacer()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.md,
-            showBorder: false,
-            specularTop: true
-        )
-        .overlay {
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [theme.ai.opacity(0.36), theme.primary.opacity(0.26)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    lineWidth: 1
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: theme.ai.opacity(0.10),
-            radius: 8,
-            x: 0,
-            y: 1
-        )
         .onAppear {
             guard !reduceMotion else { return }
             phase = true
@@ -1387,6 +1049,7 @@ private struct ThinkingIndicatorRow: View {
 private struct TurnUsageBar: View {
     @Environment(\.buddiesTheme) private var theme
     let turn: TurnObservation
+    let provider: String?
 
     var body: some View {
         HStack(spacing: BuddiesTheme.Spacing.sm) {
@@ -1437,7 +1100,7 @@ private struct TurnUsageBar: View {
     }
 
     private func contextTint(_ usage: ProviderTurnUsage) -> Color {
-        guard let window = usage.contextWindow, window > 0 else {
+        guard provider != "gemini", let window = usage.contextWindow, window > 0 else {
             return theme.textSecondary
         }
         let ratio = Double(usage.contextTokens) / Double(window)
@@ -1447,6 +1110,8 @@ private struct TurnUsageBar: View {
     }
 
     private func contextLabel(_ usage: ProviderTurnUsage) -> String {
+        // agy totals all requests in the turn, including repeated cache reads (5.9M in one DM).
+        if provider == "gemini" { return "total in \(formatTokens(usage.contextTokens))" }
         if let window = usage.contextWindow, window > 0 {
             let pct = Int(round((Double(usage.contextTokens) / Double(window)) * 100))
             return "ctx \(formatTokens(usage.contextTokens))/\(formatTokens(window)) (\(pct)%)"
