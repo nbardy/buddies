@@ -243,7 +243,9 @@ private struct ChannelHitCard: View {
         }
         .padding(.vertical, 8)
         .frame(minHeight: 44)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+        }
         .contentShape(Rectangle())
     }
 }
@@ -292,7 +294,9 @@ private struct PostHitCard: View {
         }
         .padding(.vertical, 8)
         .frame(minHeight: 44)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+        }
         .contentShape(Rectangle())
     }
 }

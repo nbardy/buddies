@@ -123,7 +123,7 @@ public struct WorkspaceHomeView: View {
 
     private var followedThreads: [FollowedThread] {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return connection.channelsStore.followedThreads(for: workspaceId)
+        return connection.channelsStore.followedThreads(in: [.project(workspaceId)])
     }
 
     private var unreadThreadChannelIds: Set<String> {
@@ -651,9 +651,12 @@ public struct WorkspaceHomeView: View {
                     Text("Threads you start or reply to will appear here.")
                         .font(.subheadline).foregroundStyle(theme.textSecondary)
                 }
-                ForEach(followedThreads.prefix(4), id: \.root.id) { thread in
-                    FollowedThreadRow(thread: thread, connection: connection, projectName: nil)
+                VStack(spacing: 0) {
+                    ForEach(followedThreads.prefix(4), id: \.root.id) { thread in
+                        FollowedThreadRow(thread: thread, connection: connection, projectName: nil)
+                    }
                 }
+                .padding(.horizontal, -horizontalPadding)
             }
         }
     }
