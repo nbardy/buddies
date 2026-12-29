@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import test from 'node:test';
-import { type ConversationConfig, ProviderCatalogSchema } from '@unleashd/shared';
+import {
+  type ConversationConfig,
+  ProviderCatalogSchema,
+  catalogEntryForProvider,
+} from '@unleashd/shared';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { configGroups } from '../src/views/config/config-options';
 
@@ -55,6 +59,28 @@ const opusHigh: ConversationConfig = {
 };
 
 const all = () => true;
+
+test('the shipped Gemini picker offers Helium and selects medium by default', () => {
+  // Helium was in agent-cli but absent from the catalog embedded by the server.
+  // A fixture listing the model would pass even when the owner could not select it.
+  const shipped = ProviderCatalogSchema.parse({
+    revision: 'shipped',
+    providers: [catalogEntryForProvider('gemini')],
+  });
+  const groups = (value: ConversationConfig) => configGroups(value, shipped, 'inline', all);
+  const start = groups({
+    provider: 'gemini',
+    model: { mode: 'default' },
+    reasoning: { mode: 'default' },
+  });
+  const helium = start
+    .find((g) => g.id === 'model')
+    ?.choices.find((c) => c.label === 'Gemini Helium');
+  assert.ok(helium && helium.availability === 'available');
+  assert.deepEqual(helium.next.model, { mode: 'explicit', modelId: 'gemini-helium' });
+  const efforts = groups(helium.next).find((g) => g.id === 'reasoning')?.choices;
+  assert.equal(efforts?.find((c) => c.selected)?.key, 'explicit:medium');
+});
 
 test("a picker lists each family's newest model, the provider default and a saved pick", () => {
   // `supersededBy` is the server's family rule (catalog.rs `superseded_by`); the picker only
