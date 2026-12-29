@@ -261,17 +261,29 @@ Why replaced: overloading `thread_read.conversation_id` as both a read cursor, a
 subscription, and a worker return route caused single conversations to accumulate up to 210
 subscribed threads (190 distinct thread roots delivered into one conversation in live data),
 `delivered()` over-fenced across `COVERED` threads when truncated at `SHOWN=20`, and the ephemeral
-LLM `<yes>/<no>` follow-up gate spawned 310+ wasted/failing CLIs in 7 days.
+LLM `<yes>/<no>` follow-up gate spawned 310+ wasted/failing CLIs in 7 days (replaced, not removed: see item 1).
 Three orthogonal primitives now own all routing:
 1. **Strict per-thread siloing (1 Thread × 1 Buddy = 1 deterministic seat):** `thread_read` is
    purely a read cursor `(reader, root_id, last_ord)` (owner Threads view + Buddy delivery cursor;
    `conversation_id` is cleared on open and never read or written). Every `RunInput::Deliver`
    (`delivery_scope = 'thread'`) composes and fences **strictly ONE thread (`post.root()`)** and
    runs in the Buddy's deterministic thread seat (`buddies_channels::run_conversation`). Explicit
-   `@mentions`, owner 1:1 DM posts, and deterministic owner replies (`implicit_owner_wake`: task
-   owner, direct reply to a Buddy, or sole active Buddy in a public thread) wake the seat — no LLM
-   follow-up gate (`follow_ups`/`ask_gate` deleted), no cross-thread `channel_read { follow }`
-   (`follow_thread`/`follow_placement` deleted), and no `COVERED` union. `fence()` and `compose()`
+   `@mentions` and owner 1:1 DM posts wake the seat directly. Any other reply in a public or task
+   thread, from the owner OR a Buddy (no hop cap, owner 2026-10-03/2026-12-29), is enqueued by
+   `deliveries::follow_ups` for every other active Buddy that has posted in the thread (plus the
+   task owner in a Task channel), and the runner's relevance gate decides per Buddy
+   (`buddies_policy::should_reply_in_channel`): zero-LLM `Respond` for a top-level post, @mention,
+   explicit pick, retry, DM, the owner writing in the Buddy's own task, or the owner replying where
+   this Buddy is the only Buddy; `Skip` for a post that is not the thread's newest (stale burst);
+   otherwise `GATE_MODELS` (Codex `gpt-6-luna` low, then Claude `claude-haiku-5-5`, via
+   `Ephemeral::Gate`) answers `<yes>`/`<no>`, the next rung on an error, timeout or unparseable
+   answer. All rungs failing: an owner post fails the run with the visible `reply_failed` notice
+   (and an error-journal entry); a Buddy post is journaled and skipped, never noticed.
+   Fix-guard: the gate once ran on the Buddy's own seat model and `Ephemeral::Gate` has no Gemini
+   mode, so every Gemini Buddy's gate failed (310+ in 7 days) while frontier models ran yes/no checks;
+   guard `gate_models_all_have_a_one_shot_mode`. Decision:
+   `agent_notes/2026-12-29_siloed-thread-followup-relevance-gate.md`. No cross-thread
+   `channel_read { follow }` (`follow_thread`/`follow_placement` deleted), and no `COVERED` union. `fence()` and `compose()`
    preserve queued explicit model picks (`config IS NOT NULL`) and retries (`attempt > 1`).
    `channel_read({ threadId })` advances `thread_read` only when called from that thread's own seat.
    `WAKES_NOBODY` (`reply_failed`, `host_command`) wakes nobody. D9 (`owner = all(posts == Owner)`)

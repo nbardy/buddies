@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use unleashd_buddies::docs::{LONG_TERM_MAX_CHARS, WORKING_MAX_CHARS};
 use unleashd_buddies::types::{
-    Actor, AddressedMessage, Buddy, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput, RunStatus, Task,
+    Actor, AddressedMessage, Buddy, BuddyStatus, Channel, ChannelKind, Delivery, Doc, Post, RequestEndpoint, Run, RunBudgets, RunInput, RunStatus, Task,
     TaskStatus, Workspace,
 };
 use unleashd_ingest::model::Provider;
@@ -517,6 +517,125 @@ pub const MEMORY_REVIEW_TIMEOUT_MS: u64 = 300_000;
 /// A refine pass reads more (notes, git) and rewrites both docs.
 pub const MEMORY_REFINE_TIMEOUT_MS: u64 = 600_000;
 
+// ---- thread relevance gate ---------------------------------------------------------------------
+
+/// What the gate decided for one thread delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyGateDecision {
+    Respond { why: &'static str },
+    Skip { reason: String },
+    /// No deterministic answer: ask the gate ladder this prompt (`<yes>` or `<no>`).
+    Ask { prompt: String },
+}
+
+/// What the gate reads. `thread`: the replies under the trigger's root, newest first.
+pub struct GateInput<'a> {
+    pub run: &'a Run,
+    pub trigger: &'a Post,
+    pub channel: &'a Channel,
+    pub root: &'a Post,
+    pub thread: &'a [Post],
+    pub roster: &'a [Buddy],
+    /// The channel is a Task channel whose task this Buddy owns.
+    pub owns_task: bool,
+}
+
+// Pattern: route-at-send (docs/patterns.md#route-at-send)
+// Owner decision 2026-12-29: a participant wakes on a thread reply only when it is relevant. Everything
+// decidable without a model is decided here; only the rest asks `GATE_MODELS`.
+pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
+    let GateInput { run, trigger, channel, root, thread, roster, owns_task } = *g;
+    let respond = |why| ReplyGateDecision::Respond { why };
+    if trigger.root_id.is_none() {
+        return respond("a new top-level post");
+    }
+    if run.config.is_some() || run.attempt > 1 {
+        return respond("an explicit pick or a retry");
+    }
+    if mentioned_ids(&trigger.body).iter().any(|id| *id == run.buddy_id) {
+        return respond("mentioned");
+    }
+    let from_owner = trigger.author == Actor::Owner;
+    let place = match &channel.kind {
+        ChannelKind::Direct { .. } => return respond("a direct message"),
+        ChannelKind::Task { .. } if owns_task && from_owner => return respond("the owner wrote in the Buddy's task"),
+        ChannelKind::Public { name, .. } => format!("#{name}"),
+        ChannelKind::Task { .. } => channel.id.clone(),
+    };
+    let talk: Vec<&Post> = thread.iter().filter(|p| p.purpose.as_deref() != Some("reply_failed")).collect();
+    if talk.first().map(|p| p.id.as_str()) != Some(trigger.id.as_str()) {
+        return ReplyGateDecision::Skip { reason: "a newer post in the thread is gated instead".into() };
+    }
+    let by_id = |id: &str| roster.iter().find(|b| b.id == id);
+    let name_of = |a: &Actor| match a {
+        Actor::Owner => "Owner".to_string(),
+        Actor::Buddy { id } => by_id(id).map_or(id.clone(), |b| b.name.clone()),
+    };
+    // The other active Buddies who have posted in the thread (root included), in first-seen order.
+    let mut others: Vec<String> = Vec::new();
+    let mut other_ids: Vec<&str> = Vec::new();
+    for b in std::iter::once(root)
+        .chain(talk.iter().rev().copied())
+        .filter_map(|p| p.author.buddy_id())
+        .filter(|id| *id != run.buddy_id)
+        .filter_map(by_id)
+        .filter(|b| b.status == BuddyStatus::Active)
+    {
+        if !other_ids.contains(&b.id.as_str()) {
+            other_ids.push(&b.id);
+            others.push(format!("{} ({})", b.name, b.role));
+        }
+    }
+    if from_owner && other_ids.is_empty() {
+        return respond("the only Buddy in the thread");
+    }
+    let line =
+        |p: &Post| format!("[{}] {} ({}): {}", p.created_at, name_of(&p.author), p.id, p.body.chars().take(4000).collect::<String>());
+    let me = by_id(&run.buddy_id).map_or(run.buddy_id.clone(), |b| format!("{} ({})", b.name, b.role));
+    let mut lines = vec![
+        format!("You are {me}, one member of a team in the channel {place}."),
+        "A new message was just posted in a thread you have posted in. The root, then its most recent replies, oldest first:".into(),
+        String::new(),
+        line(root),
+    ];
+    lines.extend(talk.iter().take(8).rev().map(|p| line(p)));
+    lines.extend([
+        String::new(),
+        format!("New message, from {}:", name_of(&trigger.author)),
+        trigger.body.clone(),
+        String::new(),
+        format!("Also in this thread: the Owner{}.", if others.is_empty() { String::new() } else { format!(", {}", others.join(", ")) }),
+        String::new(),
+        "Should you respond, or leave it to another team member? Say yes only when the thread needs something from you specifically: a question aimed at you or your role, a correction only you can make, or work you own. If the message @mentions another team member and does not ask for your input, answer no. Do not reply just to acknowledge or agree.".into(),
+        String::new(),
+        "Answer with exactly <yes> or <no> and nothing else.".into(),
+    ]);
+    ReplyGateDecision::Ask { prompt: lines.join("\n") }
+}
+
+/// How long one gate rung may take to say `<yes>` or `<no>`.
+pub const GATE_TIMEOUT_MS: u64 = 20_000;
+
+// Fix-guard (2026-12-29): the gate once ran on the Buddy's own seat model, and `Ephemeral::Gate`
+// only exists for Codex and Claude, so every Gemini Buddy's gate failed ("no restricted one-shot
+// mode", 310+ failures in 7 days) while frontier seat models were burned on a yes/no. The gate
+// has its own cheap ladder; both rungs are harnesses `run_ephemeral_cli_prompt` supports.
+// Guard: `gate_models_all_have_a_one_shot_mode`.
+pub const GATE_MODELS: [ReviewerRung; 2] = [
+    ReviewerRung { provider: Provider::Codex, model: "gpt-6-luna", effort: Some("low") },
+    ReviewerRung { provider: Provider::Claude, model: "claude-haiku-5-5", effort: None },
+];
+
+/// One rung's answer: a clean verdict, or `Err` (the next rung runs).
+pub fn gate_verdict(answer: Result<&str, String>) -> Result<bool, String> {
+    let answer = answer?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "<yes>" | "yes" => Ok(true),
+        "<no>" | "no" => Ok(false),
+        other => Err(format!("answered neither <yes> nor <no>: {}", other.chars().take(80).collect::<String>())),
+    }
+}
+
 /// One reviewer rung: the model that runs it and its effort on a turn review (a refine pass asks
 /// for `medium` wherever the rung has an effort).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,6 +982,67 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    fn gate(trigger: &Post, channel: &Channel, others: &[&str], mutate: impl Fn(&mut Run), owns_task: bool) -> ReplyGateDecision {
+        let mut r = run(RunInput::Deliver { post_id: trigger.id.clone() }, None);
+        mutate(&mut r);
+        let root = post("p0", Actor::Owner, None, "root");
+        let mut roster = vec![buddy()];
+        let mut thread = vec![trigger.clone()];
+        for (i, id) in others.iter().enumerate() {
+            roster.push(Buddy { id: (*id).into(), name: format!("Other {id}"), ..buddy() });
+            thread.push(post(&format!("p{}", i + 1), Actor::Buddy { id: (*id).into() }, Some("p0"), "hi"));
+        }
+        should_reply_in_channel(&GateInput { run: &r, trigger, channel, root: &root, thread: &thread, roster: &roster, owns_task })
+    }
+
+    // Owner decision 2026-12-29: everything decidable without a model never spawns a gate CLI.
+    #[test]
+    fn the_gate_decides_without_a_model_where_it_can() {
+        let reply = post("p9", Actor::Owner, Some("p0"), "ok?");
+        let respond = |d: ReplyGateDecision| matches!(d, ReplyGateDecision::Respond { .. });
+        let ask = |d: ReplyGateDecision| matches!(d, ReplyGateDecision::Ask { .. });
+        // Top level, explicit pick, retry, direct message, own task, sole Buddy: no model.
+        assert!(respond(gate(&post("p9", Actor::Owner, None, "hi"), &public(), &["b2"], |_| {}, false)));
+        assert!(respond(gate(&reply, &public(), &["b2"], |r| r.attempt = 2, false)));
+        assert!(respond(gate(&post("p9", Actor::Owner, Some("p0"), "[@Ada](buddy:b1) look"), &public(), &["b2"], |_| {}, false)));
+        assert!(respond(gate(&reply, &channel(ChannelKind::Direct { members: vec![] }), &["b2"], |_| {}, false)));
+        assert!(respond(gate(&reply, &channel(ChannelKind::Task { task_id: "t".into() }), &["b2"], |_| {}, true)));
+        assert!(respond(gate(&reply, &public(), &[], |_| {}, false)), "the only Buddy in the thread, owner post");
+        // Otherwise the ladder is asked: a second Buddy, or a Buddy-authored post even with no one else.
+        assert!(ask(gate(&reply, &public(), &["b2"], |_| {}, false)));
+        assert!(ask(gate(&post("p9", Actor::Buddy { id: "b2".into() }, Some("p0"), "done"), &public(), &[], |_| {}, false)));
+        assert!(ask(gate(&reply, &channel(ChannelKind::Task { task_id: "t".into() }), &["b2"], |_| {}, false)));
+    }
+
+    #[test]
+    fn a_stale_burst_post_is_skipped_and_the_prompt_forbids_acknowledgements() {
+        let trigger = post("p9", Actor::Owner, Some("p0"), "[@Other b2](buddy:b2) can you check?");
+        let r = run(RunInput::Deliver { post_id: "p9".into() }, None);
+        let root = post("p0", Actor::Owner, None, "root");
+        let roster = vec![buddy(), Buddy { id: "b2".into(), name: "Other b2".into(), ..buddy() }];
+        let newer = post("p10", Actor::Owner, Some("p0"), "also");
+        let input = |thread: &[Post]| {
+            should_reply_in_channel(&GateInput { run: &r, trigger: &trigger, channel: &public(), root: &root, thread, roster: &roster, owns_task: false })
+        };
+        assert!(matches!(input(&[newer, trigger.clone()]), ReplyGateDecision::Skip { .. }));
+        let ReplyGateDecision::Ask { prompt } = input(&[trigger.clone(), post("p1", Actor::Buddy { id: "b2".into() }, Some("p0"), "hi")]) else {
+            panic!("asks")
+        };
+        assert!(prompt.contains("@mentions another team member and does not ask for your input, answer no"), "{prompt}");
+        assert!(prompt.contains("Do not reply just to acknowledge or agree"));
+    }
+
+    // Fix-guard (2026-12-29): the gate ran on the Buddy's seat model and failed 100% for Gemini
+    // ("no restricted one-shot mode"). Its own ladder must only name harnesses with that mode.
+    #[test]
+    fn gate_models_all_have_a_one_shot_mode() {
+        assert!(GATE_MODELS.iter().all(|r| matches!(r.provider, Provider::Codex | Provider::Claude)));
+        assert_eq!(gate_verdict(Ok(" <YES>\n")), Ok(true));
+        assert_eq!(gate_verdict(Ok("no")), Ok(false));
+        assert!(gate_verdict(Ok("maybe")).is_err() && gate_verdict(Ok("")).is_err());
+        assert!(gate_verdict(Err("timeout".into())).is_err());
     }
 
     #[test]

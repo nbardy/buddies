@@ -2243,35 +2243,31 @@ fn deliveries_to_one_buddy_in_one_thread_run_one_at_a_time_until_it_has_a_conver
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_some());
 }
 
-// Deterministic owner follow-up routing (2026-12-29): replaces the ephemeral LLM follow-up gate.
-// In a 1-Buddy public thread an un-@mentioned owner reply wakes that sole Buddy; in a multi-Buddy
-// thread an un-@mentioned root reply wakes nobody (owner @mentions or replies to a specific post).
-// Buddy-to-Buddy posts without @mention never wake anyone (zero ping-pong).
+// Thread follow-ups (owner decision 2026-12-29): any un-@mentioned reply in a public thread enqueues
+// one delivery for every OTHER active Buddy that has posted in it, from the owner or from a Buddy
+// (no hop cap). Whether each answers is the runner's gate; this test pins who is ENQUEUED, and that
+// an @mentioned Buddy gets exactly one run, not a mention run plus a follow-up.
 #[test]
-fn deterministic_owner_follow_up_routing_without_llm_gate() {
+fn a_thread_reply_enqueues_every_other_participant() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    let p_peer = s
-        .post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("conv-peer".into()), ..reply("on it", "p1") })
-        .unwrap();
-    // Sole Buddy in the thread: un-@mentioned owner reply wakes peer.
+    s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("conv-peer".into()), ..reply("on it", "p1") }).unwrap();
+    assert_eq!(queued(s, "peer"), 0, "nobody else has posted yet, and a Buddy never wakes itself");
+    // Owner reply: the sole participant is enqueued.
     s.post(&Actor::Owner, channel.clone(), reply("and then?", "o1")).unwrap();
-    let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("sole buddy wakes deterministically");
-    assert_eq!((claim.run.buddy_id.as_str(), claim.run.conversation_id.as_deref()), ("peer", None));
-    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    // Second Buddy joins without @mention: wakes nobody!
+    assert_eq!(queued(s, "peer"), 1);
+    // A second Buddy joins: its post wakes the first (Buddy to Buddy), not itself.
     s.post(&buddy("mid"), channel.clone(), reply("chime in", "m1")).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "buddy chatter without @mention wakes nobody");
-    // Multi-Buddy thread, owner replies to root without @mention: wakes nobody.
+    assert_eq!((queued(s, "peer"), queued(s, "mid")), (2, 0));
+    // Owner reply in the two-Buddy thread: both are enqueued, once each.
     s.post(&Actor::Owner, channel.clone(), reply("general note", "o2")).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "ambiguous multi-buddy reply requires @mention");
-    // Multi-Buddy thread, owner replies directly to peer's post: wakes peer only.
-    s.post(&Actor::Owner, channel, PostInput { reply_to_id: Some(p_peer.id), ..reply("for you", "o3") }).unwrap();
-    let direct = s.claim_run(lease(60_000), &[]).unwrap().expect("direct reply wakes peer");
-    assert_eq!(direct.run.buddy_id.as_str(), "peer");
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none());
+    assert_eq!((queued(s, "peer"), queued(s, "mid")), (3, 1));
+    // An @mentioned participant gets its one mention run, not a second follow-up run.
+    let mention = vec![Mention { buddy_id: "peer".into(), config: None }];
+    s.post(&Actor::Owner, channel, PostInput { mentions: mention, ..reply("peer, you", "o3") }).unwrap();
+    assert_eq!((queued(s, "peer"), queued(s, "mid")), (4, 2));
 }
 
 // Incident 2026-10-07 (task_01a119c3) & 2026-11-03: `reply_failed` notices and expedition
@@ -2287,7 +2283,7 @@ fn failure_notice_and_host_command_wake_nobody_but_normal_owner_reply_does() {
     s.post(&Actor::Owner, channel.clone(), PostInput { purpose: Some("host_command".into()), ..reply("stop", "c1") }).unwrap();
     assert_eq!(queued(s, "peer"), 0, "neither reply_failed nor host_command wakes anyone");
     s.post(&Actor::Owner, channel, reply("why?", "o1")).unwrap();
-    assert_eq!(queued(s, "peer"), 1, "a normal owner reply in the 1-Buddy thread still wakes peer");
+    assert_eq!(queued(s, "peer"), 1, "a normal owner reply in the thread still enqueues peer");
 }
 
 // A seat bound in a public thread never writes a cross-thread subscription; later posts keep

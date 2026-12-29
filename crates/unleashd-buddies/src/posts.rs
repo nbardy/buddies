@@ -1210,7 +1210,7 @@ fn insert_post(tx: &Transaction, actor: &Actor, channel: &Channel, input: &PostI
     for mention in input.mentions.iter().filter(|m| !owed.contains(&m.buddy_id)) {
         crate::deliveries::wake(tx, channel, &post, mention)?;
     }
-    crate::deliveries::implicit_owner_wake(tx, channel, &post, &skip)?;
+    crate::deliveries::follow_ups(tx, channel, &post, &skip)?;
     for recipient in &owed {
         enqueue(
             tx,

@@ -14,7 +14,8 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, MemoryReviewTrigger, RunFacts, TurnPolicyDecision, lease_renew_ms,
+    self as policy, BriefedSession, Briefing, BriefingSources, GATE_MODELS, GATE_TIMEOUT_MS, GateInput, MemoryReviewTrigger,
+    ReplyGateDecision, RunFacts, TurnPolicyDecision, lease_renew_ms,
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
@@ -22,7 +23,8 @@ use crate::conversations::{AdoptedRun, SeatBusy};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::{Access, Adopted, RunSeat, TurnOutcome};
+use crate::error_journal::Severity;
+use crate::turns::{Access, Adopted, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,8 +35,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelRef, Claim, Doc, DocKind, DocRef, DocScope, Outcome, Post, PostInput, PostKind,
-    RequestEndpoint, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, Outcome, Post, PostInput, PostKind,
+    PostQuery, RequestEndpoint, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -365,6 +367,40 @@ impl Runner {
         self.state.runner_wake.notify_one();
     }
 
+    /// The relevance gate: `GATE_MODELS` in order, the next rung on an error, a timeout or an answer
+    /// that is neither `<yes>` nor `<no>`. `Err` carries every rung's failure.
+    async fn ask_gate(&self, prompt: &str) -> Result<bool, String> {
+        let mut failures = Vec::new();
+        for rung in GATE_MODELS {
+            let answer = run_ephemeral_cli_prompt(
+                rung.provider,
+                Some(rung.model.to_string()),
+                rung.effort.map(str::to_string),
+                prompt.to_string(),
+                Duration::from_millis(GATE_TIMEOUT_MS),
+                Ephemeral::Gate,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            match policy::gate_verdict(answer.as_deref().map_err(Clone::clone)) {
+                Ok(verdict) => return Ok(verdict),
+                Err(error) => {
+                    tracing::warn!(model = rung.model, %error, "[buddies-runner] gate rung failed");
+                    failures.push(format!("{}: {error}", rung.model));
+                }
+            }
+        }
+        Err(failures.join("; "))
+    }
+
+    fn journal_gate_failure(&self, run: &Run, error: &str) {
+        let message = format!("[buddies-gate] every gate rung failed for run {} (Buddy {}): {error}", run.id, run.buddy_id);
+        let captured = self.state.error_journal.lock().unwrap_or_else(|e| e.into_inner()).capture(Severity::Error, Some("buddies"), &message, None, None);
+        if let Err(error) = captured {
+            tracing::warn!(%error, "[buddies-runner] could not journal a gate failure");
+        }
+    }
+
     /// Wake the claim loop when `conversation_id` is free again (once per seat at a time).
     fn await_seat(&self, conversation_id: &str) {
         if !lock(&self.waiting).insert(conversation_id.to_string()) {
@@ -381,10 +417,31 @@ impl Runner {
     }
 
     async fn run_turn(&self, run: &Run, lease_token: &str) -> Result<Turned, Failure> {
-        let facts = {
+        let (facts, gate) = {
             let run = run.clone();
             self.state.buddies_write(move |s| gather(s, &run)).await?
         };
+        // Pattern: route-at-send (docs/patterns.md#route-at-send): a thread follow-up runs only when
+        // the gate says it is relevant; nothing is spawned or placed before that.
+        match gate {
+            Some(ReplyGateDecision::Skip { reason }) => return Ok(Turned::Skipped(reason)),
+            Some(ReplyGateDecision::Ask { prompt }) => match self.ask_gate(&prompt).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Turned::Skipped("the relevance gate said no".into())),
+                Err(error) => {
+                    let from_owner = matches!(&facts, RunFacts::Delivery { trigger, .. } if trigger.author == Actor::Owner);
+                    self.journal_gate_failure(run, &error);
+                    // An owner's message is never dropped silently: the run fails and `fail` posts
+                    // the visible `reply_failed` notice. A Buddy's post only skips, so two Buddies
+                    // can never notify each other about a broken gate.
+                    return match from_owner {
+                        true => Err(Failure { code: "gate_failed".into(), error: format!("the relevance gate could not be asked: {error}") }),
+                        false => Ok(Turned::Skipped(format!("the relevance gate could not be asked: {error}"))),
+                    };
+                }
+            },
+            Some(ReplyGateDecision::Respond { .. }) | None => {}
+        }
         let (content, owner, requires_reply, place, max_runtime_ms) = match policy::decide(run, facts, chrono::Utc::now()) {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
             TurnPolicyDecision::Turn { prompt, owner, requires_reply, place, max_runtime_ms } => {
@@ -665,9 +722,10 @@ fn turn_outcome(result: ApiResult<Value>) -> Outcome {
 // ---- store reads and writes, each one blocking hop -------------------------------------------
 
 // Pattern: sum-types (docs/patterns.md#sum-types): classify the claimed run once, per input kind.
-fn gather(s: &mut Store, run: &Run) -> unleashd_buddies::Result<RunFacts> {
+fn gather(s: &mut Store, run: &Run) -> unleashd_buddies::Result<(RunFacts, Option<ReplyGateDecision>)> {
     let owner = Actor::Owner;
-    Ok(match &run.input {
+    let mut gate = None;
+    let facts = match &run.input {
         RunInput::Chat { .. } => {
             let body = run.body.clone().ok_or_else(|| CoreError::Invalid(format!("chat run {} has no body", run.id)))?;
             match &run.conversation_id {
@@ -683,10 +741,30 @@ fn gather(s: &mut Store, run: &Run) -> unleashd_buddies::Result<RunFacts> {
             let delivery = s.deliver_posts(&run.id)?;
             let trigger = s.get_post(&owner, post_id)?;
             let channel = s.open_channel(&owner, ChannelRef::Id { id: trigger.channel_id.clone() })?;
+            // A delivery already read (a live turn took it as steering) asks nobody.
+            if matches!(delivery, Delivery::Posts { .. }) {
+                gate = Some(reply_gate(s, run, &trigger, &channel)?);
+            }
             RunFacts::Delivery { delivery, trigger, channel }
         }
         RunInput::Message { .. } => RunFacts::Messages { delivery: s.deliver_posts(&run.id)? },
-    })
+    };
+    Ok((facts, gate))
+}
+
+/// How many thread replies the gate prompt may read.
+const GATE_THREAD_TAIL: i64 = 12;
+
+fn reply_gate(s: &mut Store, run: &Run, trigger: &Post, channel: &Channel) -> unleashd_buddies::Result<ReplyGateDecision> {
+    let owner = Actor::Owner;
+    let root = s.get_post(&owner, trigger.root())?;
+    let thread = s.list_posts(&owner, PostQuery::Thread { root_id: trigger.root().to_string() }, None, GATE_THREAD_TAIL)?.posts;
+    let roster = s.list_buddies(&channel.workspace_id)?;
+    let owns_task = match &channel.kind {
+        ChannelKind::Task { task_id } => s.get_task(task_id)?.owner_id == run.buddy_id,
+        ChannelKind::Public { .. } | ChannelKind::Direct { .. } => false,
+    };
+    Ok(policy::should_reply_in_channel(&GateInput { run, trigger, channel, root: &root, thread: &thread, roster: &roster, owns_task }))
 }
 
 /// The attempt before a retry, in the same conversation (crate runs.rs `next_attempt`).

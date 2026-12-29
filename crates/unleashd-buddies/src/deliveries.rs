@@ -128,55 +128,41 @@ pub(crate) fn wake(tx: &Transaction, channel: &Channel, post: &Post, mention: &M
     .map(|_| ())
 }
 
-/// Deterministic owner follow-up routing (replaces the ephemeral LLM `<yes>/<no>` follow-up gate):
-/// - Never fires for `WAKES_NOBODY`, Buddy-authored posts (no ping-pong), or DMs (handled by `wake`).
-/// - Only fires when the owner posted without explicit `@mentions` (`skip` empty).
-/// - Task channel: wakes the active task owner.
-/// - Public thread reply: wakes the replied-to post's active Buddy (if replying directly to a reply),
-///   else the sole active Buddy who has posted in this thread. Multi-Buddy threads require `@mention`.
-pub(crate) fn implicit_owner_wake(tx: &Transaction, channel: &Channel, post: &Post, skip: &[String]) -> Result<()> {
-    if post.author != Actor::Owner || !skip.is_empty() || post.purpose.as_deref().is_some_and(|p| WAKES_NOBODY.contains(&p)) {
+// Pattern: route-at-send (docs/patterns.md#route-at-send)
+/// Thread follow-ups, from ANY author (owner decision 2026-12-29, post_01a2c0d4-5380): a reply in a
+/// public or task thread enqueues one `Deliver` for every OTHER active Buddy of the workspace who
+/// has posted in the thread (root or reply, not a `reply_failed` notice), plus the task's owner in a
+/// Task channel. Buddies already woken by an explicit @mention or owed a request are in `skip`.
+/// Whether each one answers is the runner's relevance gate (`buddies_policy::should_reply_in_channel`);
+/// this only enqueues, and delivery stays siloed to `post.root()` (`compose`, `take_steering`).
+/// DMs are woken by `wake`; `WAKES_NOBODY` posts (failure notices, host commands) wake nobody, which
+/// also stops two failing Buddies from notifying each other forever.
+pub(crate) fn follow_ups(tx: &Transaction, channel: &Channel, post: &Post, skip: &[String]) -> Result<()> {
+    let Some(root_id) = &post.root_id else { return Ok(()) };
+    if post.purpose.as_deref().is_some_and(|p| WAKES_NOBODY.contains(&p)) {
         return Ok(());
     }
-    let target: Option<String> = match &channel.kind {
-        ChannelKind::Direct { .. } => None,
-        ChannelKind::Task { task_id } => {
-            let owner_id = crate::tasks::get_task(tx, task_id)?.owner_id;
-            active_buddy(tx, &owner_id, &channel.workspace_id)?.then_some(owner_id)
-        }
-        ChannelKind::Public { .. } => {
-            let Some(root_id) = &post.root_id else { return Ok(()) };
-            let replied_buddy = match post.reply_to_id.as_deref() {
-                Some(reply_to) if reply_to != root_id => {
-                    let parent = crate::posts::get_post(tx, reply_to)?;
-                    match parent.author.buddy_id() {
-                        Some(id) if active_buddy(tx, id, &channel.workspace_id)? => Some(id.to_string()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            match replied_buddy {
-                Some(id) => Some(id),
-                None => {
-                    let participants = collect(
-                        tx.prepare_cached(
-                            "SELECT p.author_id FROM post p JOIN buddy b ON b.id = p.author_id
-                              WHERE p.root_id = ?1 AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'
-                                AND b.workspace_id = ?2 AND b.status = 'active'
-                             UNION
-                             SELECT p.author_id FROM post p JOIN buddy b ON b.id = p.author_id
-                              WHERE p.id = ?1 AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'
-                                AND b.workspace_id = ?2 AND b.status = 'active'",
-                        )?
-                        .query_map(params![root_id, channel.workspace_id], |r| r.get::<_, String>(0))?,
-                    )?;
-                    (participants.len() == 1).then(|| participants.into_iter().next().unwrap())
-                }
-            }
-        }
+    let mut targets: Vec<String> = match &channel.kind {
+        ChannelKind::Direct { .. } => return Ok(()),
+        ChannelKind::Task { task_id } => vec![crate::tasks::get_task(tx, task_id)?.owner_id],
+        ChannelKind::Public { .. } => Vec::new(),
     };
-    if let Some(buddy_id) = target {
+    targets.extend(collect(
+        tx.prepare_cached(
+            "SELECT DISTINCT p.author_id FROM post p
+              WHERE (p.root_id = ?1 OR p.id = ?1) AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'",
+        )?
+        .query_map(params![root_id], |r| r.get::<_, String>(0))?,
+    )?);
+    let mut seen = std::collections::HashSet::new();
+    for buddy_id in targets {
+        if post.author.buddy_id() == Some(buddy_id.as_str())
+            || skip.contains(&buddy_id)
+            || !seen.insert(buddy_id.clone())
+            || !active_buddy(tx, &buddy_id, &channel.workspace_id)?
+        {
+            continue;
+        }
         enqueue(
             tx,
             EnqueueInput {
