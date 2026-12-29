@@ -774,10 +774,19 @@ public struct TaskDetailView: View {
     }
 
     private func sendComment(taskChannelId: String) {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard !trimmed.isEmpty || !staged.isEmpty, !isSending else { return }
+        guard !rawBody.isEmpty || !staged.isEmpty, !isSending else { return }
 
+        // A typed `@Name` shows a model chip but `mentionConfigs` reads only resolved
+        // `[@Name](buddy:id)` links, so the pick was dropped on send. Resolve first, as
+        // ThreadView and ChannelFeedView do.
+        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
+        guard resolution.foreign.isEmpty else {
+            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+            return
+        }
+        let trimmed = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetChannelId = replyTo?.channelId ?? taskChannelId
         let targetRootId = replyTo?.rootId
         let configs = MentionReplyChoice.mentionConfigs(for: trimmed, picks: mentionPicks)
