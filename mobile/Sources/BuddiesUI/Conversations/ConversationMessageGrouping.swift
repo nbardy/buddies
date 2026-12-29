@@ -147,6 +147,41 @@ public enum ConversationTranscriptPresentation {
         return curr.timestamp.date.timeIntervalSince(prev.timestamp.date) < PostGrouping.windowSeconds
     }
 
+    // Pattern: pure-core (docs/patterns.md#pure-core)
+    // Two quota-limited DMs were recorded as successes with no assistant message.
+    // Guard: unansweredDirectMessage. Never replay a background prompt or a stopped turn.
+    public static func retryMessage(
+        row: ConversationRow, attempt: TurnAttemptSnapshot?, messages: [ConversationMessage]
+    ) -> String? {
+        // A wake shares the DM queue. Never resend it, recovery markers, or a turn
+        // that already ran a tool or produced a partial answer.
+        guard case .buddy(_, _, .foreground) = row.kind, row.run == .idle,
+              let attempt, attempt.conversationId == row.id, attempt.queueMessageId != nil,
+              attempt.terminalCause != .userStop,
+              let owner = messages.last(where: { $0.role != .system }), owner.role == .user,
+              case let .text(text) = owner.body, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !text.hasPrefix("Wake-up check:"), !text.hasPrefix("[Buddy context recovery failed;"),
+              let started = BuddiesDateCoding.parseISO8601(attempt.createdAt),
+              let ended = attempt.terminalAt.flatMap(BuddiesDateCoding.parseISO8601) else { return nil }
+
+        switch attempt.state {
+        case .succeeded:
+            // Older Gemini servers dropped the diagnostic. Only attribute an unanswered
+            // transcript tail to this attempt when its recorded timestamp is inside the turn.
+            guard row.provider == "gemini", attempt.terminalCause == .providerComplete,
+                  messages.last?.role == .user, owner.timestamp.date >= started, owner.timestamp.date <= ended
+            else { return nil }
+        case .failed, .interrupted:
+            // Live echo precedes attempt creation and a failed spawn's durable echo follows
+            // termination. Exclude unrelated older inputs when only a failure note loaded.
+            guard owner.timestamp.date >= started.addingTimeInterval(-2),
+                  owner.timestamp.date <= ended.addingTimeInterval(2) else { return nil }
+        case .queued, .starting, .running, .stopping, .cancelled:
+            return nil
+        }
+        return text
+    }
+
     /// Resolves the author identity for assistant bubbles. Never falls back to `row.label`
     /// (which is a user prompt or delivery envelope, never an author name).
     public static func assistantAuthor(

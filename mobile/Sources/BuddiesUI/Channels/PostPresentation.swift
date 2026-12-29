@@ -14,7 +14,9 @@ public enum PostPurposeLabel: Equatable, Sendable {
         guard let raw = purpose?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return .none
         }
-        if raw == "reply" || raw == "host_command" || raw.hasPrefix("expedition") {
+        // Two failures each showed both a badge and a failure heading. The inline
+        // explanation already labels the post. Guard: quotaRetry.
+        if raw == "reply" || raw == "reply_failed" || raw == "host_command" || raw.hasPrefix("expedition") {
             return .hidden(raw)
         }
         return .labelled(raw.replacingOccurrences(of: "_", with: " "))
@@ -82,11 +84,16 @@ public enum PostFailure {
     }
 
     public static func detailMessage(from body: String) -> String {
-        body.replacingOccurrences(
-            of: #"^Couldn[’']t reply:\s*"#,
+        let detail = body.replacingOccurrences(
+            of: #"^Couldn[’']t reply:\s*(?:error:\s*)?"#,
             with: "",
             options: .regularExpression
         )
+        // Older messages only recorded the missing post. Don't infer quota from that.
+        if detail == "the turn ended without a channel post" {
+            return "The turn ended without a post. No reason was recorded."
+        }
+        return detail
     }
 
     public static func isOutOfTokensFailure(_ text: String) -> Bool {
@@ -97,6 +104,9 @@ public enum PostFailure {
         if isOutOfTokensFailure(text) { return true }
         let patterns = [
             #"you['’]ve hit your weekly limit"#,
+            // Older Gemini turns hit quota but reported only the missing channel post.
+            #"\bGemini individual quota reached\b"#,
+            #"^(?:Couldn['’]t reply: )?the turn ended without a channel post$"#,
             #"could not decide whether to reply"#,
             #"Model is unavailable for"#,
             #"at capacity"#,

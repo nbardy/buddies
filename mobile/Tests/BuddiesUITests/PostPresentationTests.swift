@@ -44,7 +44,7 @@ struct PostPresentationTests {
         #expect(PostPurposeLabel.classify("expedition_custom") == .hidden("expedition_custom"))
         #expect(PostPurposeLabel.classify("status_update") == .labelled("status update"))
         #expect(PostPurposeLabel.classify("status_update").text == "status update")
-        #expect(PostPurposeLabel.classify("reply_failed").text == "reply failed")
+        #expect(PostPurposeLabel.classify("reply_failed").text == nil)
         #expect(PostPurposeLabel.classify("reply").text == nil)
     }
 
@@ -87,6 +87,29 @@ struct PostPresentationTests {
 
         let reqFailed = Self.makePost(id: "3", request: .failed)
         #expect(PostFailure.kind(for: reqFailed) == .requestFailed)
+    }
+
+    @Test("retry covers Gemini quota and the exact legacy missing-post notice only on failed replies")
+    func quotaRetry() {
+        let quota = "Gemini individual quota reached. Resets in 19m12s."
+        #expect(PostFailure.detailMessage(from: "Couldn't reply: error: " + quota) == quota)
+        let legacy = PostFailure.detailMessage(from: "Couldn’t reply: the turn ended without a channel post")
+        #expect(legacy == "The turn ended without a post. No reason was recorded.")
+        for body in [
+            "Couldn’t reply: the turn ended without a channel post",
+            "Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s.",
+        ] {
+            let failure = Self.makePost(id: "failed", purpose: "reply_failed", body: body)
+            #expect(PostFailure.kind(for: failure) == .replyFailed(retryable: true))
+            #expect(PostFailure.kind(for: Self.makePost(id: "ordinary", body: body)) == .none)
+        }
+        for body in [
+            "Couldn’t reply: the turn ended without a channel post because the Buddy was archived",
+            "Couldn’t reply: workspace quota reached",
+        ] {
+            let failure = Self.makePost(id: "failed", purpose: "reply_failed", body: body)
+            #expect(PostFailure.kind(for: failure) == .replyFailed(retryable: false))
+        }
     }
 
     @Test("request badge wording matches web REQUEST_LABEL")

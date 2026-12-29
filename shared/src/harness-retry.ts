@@ -6,17 +6,16 @@ export function isOutOfTokensFailure(text: string): boolean {
   return /out_of_tokens|out of tokens/i.test(text);
 }
 
-/**
- * Out of tokens, the harness ending the turn with a provider error (Codex rejecting gpt-5.4 on
- * a ChatGPT account reports `reason: error`, not out of tokens), or a harness that never started. Anything else — a Buddy that is
- * not active, a missing post — is not the harness's fault and stays plain text.
- */
+/** Match the server's HARNESS_RETRY and the native app's PostFailure. */
 export function isHarnessRetryFailure(text: string): boolean {
   return (
     isOutOfTokensFailure(text) ||
     // Claude emits a plain weekly-limit provider error rather than out_of_tokens.
     // Guard: ReplyRetry renders the exact weekly-limit envelope (straight/curly apostrophe).
     /you['’]ve hit your weekly limit/i.test(text) ||
+    // Older Gemini turns hit quota but reported only the missing channel post.
+    /\bGemini individual quota reached\b/i.test(text) ||
+    /^(?:Couldn['’]t reply: )?the turn ended without a channel post$/i.test(text) ||
     // Gate errors include usage limits, timeouts and config resolution failures. They used to
     // render without recovery. Guard: ReplyRetry renders for failed should-reply checks.
     /could not decide whether to reply/i.test(text) ||

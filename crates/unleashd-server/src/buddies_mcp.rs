@@ -2233,7 +2233,8 @@ async fn push_owner_posts(state: &AppState, seat: Seat, thread: Steered, hash: &
             return Ok(());
         }
         let (actor, run, root) = (seat.actor.clone(), thread.run_id.clone(), thread.root.clone());
-        let taken = state.buddies_write(move |s| s.take_steering(&actor, &run, &root, SteeringBoundary::LivePrompt)).await?;
+        let boundary = SteeringBoundary::LivePrompt { mentioned_ids: policy::mentioned_ids };
+        let taken = state.buddies_write(move |s| s.take_steering(&actor, &run, &root, boundary)).await?;
         if let Steering::Taken { posts, unshown } = taken {
             let through = posts.last().expect("nonempty steering page").ord.clone();
             let text = steering_text(&thread.root, &posts, unshown);

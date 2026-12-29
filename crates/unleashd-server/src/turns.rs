@@ -708,6 +708,13 @@ fn opencode(v: &Value, out: &mut Vec<CliEvent>) {
     }
 }
 
+fn agy_quota_reset(line: &str) -> Option<&str> {
+    const QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
+    let time = line.strip_prefix(QUOTA)?.strip_suffix('.')?;
+    (time.starts_with(|c: char| c.is_ascii_digit()) && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's')))
+        .then_some(time)
+}
+
 fn agy(v: &Value, text: &str, out: &mut Vec<CliEvent>) {
     match s(v, "event") {
         Some("acp_update") => {
@@ -742,23 +749,10 @@ fn agy(v: &Value, text: &str, out: &mut Vec<CliEvent>) {
             out.push(match (s(result, "status"), result["sessionGone"] == json!(true)) {
                 // agy 1.6.5 ended a nine-helper run with end_turn and a quota warning. Reporting
                 // success hid the cause behind "without a channel post". Guard: agy_quota_ends_the_turn.
-                (Some("SUCCESS"), _) => {
-                    const QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ";
-                    let reset = text
-                        .trim_end()
-                        .lines()
-                        .next_back()
-                        .and_then(|line| line.strip_prefix(QUOTA))
-                        .and_then(|time| time.strip_suffix('.'))
-                        .filter(|time| {
-                            time.starts_with(|c: char| c.is_ascii_digit())
-                                && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'h' | b'm' | b's'))
-                        });
-                    match reset {
-                        Some(time) => failed(format!("Gemini individual quota reached. Resets in {time}.")),
-                        None => CliEvent::Complete,
-                    }
-                }
+                (Some("SUCCESS"), _) => match text.trim_end().lines().next_back().and_then(agy_quota_reset) {
+                    Some(time) => failed(format!("Gemini individual quota reached. Resets in {time}.")),
+                    None => CliEvent::Complete,
+                },
                 (_, true) => CliEvent::Failed { message: message.to_string(), kind: FailKind::SessionGone },
                 _ => failed(message),
             });
@@ -974,6 +968,7 @@ async fn pump(
     muted: u64,
 ) {
     let (mut streaming, mut seen) = (false, 0u64);
+    let mut quota = None;
     read_lines(stdout, |line| {
         seen += line.len() as u64;
         for event in fold.line(line) {
@@ -981,6 +976,21 @@ async fn pump(
                 on_session(id);
             }
             if seen > muted {
+                // agy emits a standalone quota warning as assistant prose before end_turn.
+                // Hold just that chunk: settle sends the diagnostic once. If prose continues,
+                // it was a quotation. Guard: gemini_dm_failures_survive_reload.
+                if fold.harness == Harness::Agy
+                    && let CliEvent::Text(chunk) = &event
+                    && !chunk.trim().is_empty()
+                {
+                    if let Some(quoted) = quota.take() {
+                        publish(ctx, conversation_id, &quoted, &mut streaming);
+                    }
+                    if agy_quota_reset(chunk.trim_matches(['\r', '\n'])).is_some() {
+                        quota = Some(event);
+                        continue;
+                    }
+                }
                 publish(ctx, conversation_id, &event, &mut streaming);
             }
         }
@@ -1351,6 +1361,15 @@ pub fn fail_unstarted(ctx: &TurnContext, conversation_id: &str, queue_message_id
 /// failure as a system message (after `message_complete`, which commits only onto a trailing
 /// assistant message, so streamed text is kept).
 fn settle(attempt: &mut Attempt<'_>, termination: Termination, fold: Fold, error: Option<String>) -> TurnOutcome {
+    // Two Gemini DMs ended as successful with only the owner's words visible. Keep an
+    // explicit provider error when available. Channel posts and tools can succeed without
+    // prose. Guard: gemini_dm_failures_survive_reload.
+    let (termination, error) = match (termination, fold.harness) {
+        (Termination::Success, Harness::Agy) if attempt.queue_message_id.is_some() && fold.tools == 0 && fold.text.trim().is_empty() => {
+            (Termination::Error, Some("Gemini ended the turn without a reply.".into()))
+        }
+        _ => (termination, error),
+    };
     let (state, cause) = termination.attempt();
     attempt.activity = None;
     attempt.record(state, Some(cause), fold.session_id.as_deref());

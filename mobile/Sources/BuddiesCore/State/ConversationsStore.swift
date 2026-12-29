@@ -483,9 +483,12 @@ public final class ConversationsStore {
     }
 
     private func handleMessage(conversationId: String, role: MessageRole, body: MessageBody) {
-        if role == .assistant, case .parts = body {
-            // Commit buffered prose before appending typed parts so tool frames don't hide prose.
+        // A live interrupt and a tool call both end the current stretch of assistant prose.
+        switch (role, body) {
+        case (.user, _), (.assistant, .parts):
             commitStream(conversationId: conversationId, reason: nil)
+        default:
+            break
         }
 
         guard var loaded = messagesByConversation[conversationId] else {
@@ -572,14 +575,15 @@ public final class ConversationsStore {
 
     private func commitStream(conversationId: String, reason: CompletionReason?) {
         let streamed = streamingText.removeValue(forKey: conversationId) ?? ""
-        guard var loaded = messagesByConversation[conversationId], !loaded.isEmpty else { return }
-        var last = loaded[loaded.count - 1]
-
-        if reason == nil {
-            guard !streamed.isEmpty, case .text = last.body else { return }
-        } else {
-            guard last.role == .assistant else { return }
+        guard var loaded = messagesByConversation[conversationId] else { return }
+        // The server streams chunks without a placeholder. At the first tool boundary we
+        // appended prose to the owner, and at completion we lost it. Guard: conversationsStreamingIsolationAndCommit.
+        if loaded.last?.role != .assistant {
+            guard !streamed.isEmpty else { return }
+            loaded.append(ConversationMessage(role: .assistant, body: .text(""), timestamp: FlexibleTimestamp(Date())))
+            messageTotals[conversationId]? += 1
         }
+        guard var last = loaded.last else { return }
 
         if case let .text(existing) = last.body, !streamed.isEmpty {
             last.body = .text(existing + streamed)

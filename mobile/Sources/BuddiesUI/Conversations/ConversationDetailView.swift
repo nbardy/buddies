@@ -22,6 +22,7 @@ public struct ConversationDetailView: View {
     @State private var isConfirmingDelete = false
     @State private var actionError: String?
     @State private var isLoadingInitial = false
+    @State private var retriedAttempt: String?
 
     public init(
         conversationId: String,
@@ -77,6 +78,13 @@ public struct ConversationDetailView: View {
 
     private var buddyNamesById: [String: String] { ChannelFeedHelpers.allBuddyNames(connection: connection) }
 
+    private var retryMessage: String? {
+        guard let row, let detail, detail.queue.isEmpty, streamingText.isEmpty,
+              !store.inFlightCommands.contains(conversationId), !store.uploading.contains(conversationId),
+              retriedAttempt != detail.latestAttempt?.attemptId else { return nil }
+        return ConversationTranscriptPresentation.retryMessage(row: row, attempt: detail.latestAttempt, messages: messages)
+    }
+
     private var activeModelChipLabel: String {
         if let observed = detail?.latestTurn.observedModel, !observed.isEmpty { return observed }
         if let resolved = detail?.config.resolution.resolvedValue?.modelId, !resolved.isEmpty { return resolved }
@@ -128,6 +136,9 @@ public struct ConversationDetailView: View {
                                     onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
                                 .id(streamingText.isEmpty ? "live-thinking" : "live-stream")
+                            } else if let retryMessage {
+                                retryActions(for: retryMessage)
+                                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
                             }
                         }
 
@@ -139,6 +150,9 @@ public struct ConversationDetailView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(theme.paneCenter)
+                .onChange(of: retryMessage != nil) { _, visible in
+                    if visible { scrollToBottom(proxy: proxy, animated: true) }
+                }
                 .onChange(of: messages.count) { _, _ in scrollToBottom(proxy: proxy, animated: true) }
                 .onChange(of: streamingText) { _, newValue in
                     if !newValue.isEmpty { scrollToBottom(proxy: proxy, animated: false) }
@@ -362,6 +376,47 @@ public struct ConversationDetailView: View {
             } catch {
                 composerText = [draft, composerText].filter { !$0.isEmpty }.joined(separator: "\n")
                 attachments.insert(contentsOf: staged, at: 0)
+                actionError = error.localizedDescription
+                Haptics.notification(.error)
+            }
+        }
+    }
+
+    private func retryActions(for text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if messages.last?.role != .system {
+                Label(
+                    detail?.latestAttempt?.state == .succeeded
+                        ? "Gemini ended the turn without a reply."
+                        : "The reply was interrupted.",
+                    systemImage: "exclamationmark.circle"
+                )
+                .foregroundStyle(theme.danger)
+            }
+            HStack(spacing: BuddiesTheme.Spacing.lg) {
+                Button { retryLastMessage(text) } label: {
+                    Label("Retry last message", systemImage: "arrow.clockwise")
+                }
+                Button("Change model…") { isPresentingConfig = true }
+            }
+            .buttonStyle(.borderless)
+            .fontWeight(.semibold)
+            .frame(minHeight: 44)
+        }
+        .font(.subheadline)
+    }
+
+    private func retryLastMessage(_ text: String) {
+        guard let attempt = detail?.latestAttempt, retryMessage == text else { return }
+        retriedAttempt = attempt.attemptId
+        actionError = nil
+        Task {
+            do {
+                // Uploaded images are already in this message's Markdown. Leave any draft alone.
+                try await store.sendMessage(conversationId: conversationId, content: text)
+                Haptics.notification(.success)
+            } catch {
+                retriedAttempt = nil
                 actionError = error.localizedDescription
                 Haptics.notification(.error)
             }

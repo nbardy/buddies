@@ -230,6 +230,21 @@ struct StoresStateTests {
         #expect(store.messagesByConversation["conv_1"]?.last?.body.plainText == "Hello world!")
         #expect(store.messagesByConversation["conv_1"]?.last?.completionReason == .success)
 
+        // A fresh owner send has no trailing assistant placeholder. Tool boundaries and a
+        // live correction must commit the prose on the assistant side of each boundary.
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .user, body: .text("Check this")))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Looking."))
+        let tool = ContentPart.tool(name: "read", input: nil, displayText: nil, status: nil)
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .assistant, body: .parts([tool])))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Found it."))
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .user, body: .text("Wait")))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Paused."))
+        await store.handleServerFrame(.messageComplete(conversationId: "conv_1", reason: .success))
+        let tail = try #require(store.messagesByConversation["conv_1"]).suffix(5)
+        #expect(tail.map(\.role) == [.user, .assistant, .assistant, .user, .assistant])
+        #expect(tail.map(\.body.plainText) == ["Check this", "Looking.", "Found it.", "Wait", "Paused."])
+        #expect(tail.last?.completionReason == .success)
+
         // Patch updates row & detail; leaving streaming clears buffered stream text
         await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "temp"))
         await store.handleServerFrame(.patch(id: "conv_1", patch: .run(.idle)))

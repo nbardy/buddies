@@ -150,22 +150,30 @@ pub(crate) fn follow_ups(tx: &Transaction, channel: &Channel, post: &Post, skip:
         ChannelKind::Task { task_id } => vec![crate::tasks::get_task(tx, task_id)?.owner_id],
         ChannelKind::Public { .. } => Vec::new(),
     };
-    // A Buddy running this thread's delivery is a participant before its first post; otherwise an
-    // untagged correction has no queued backup if live steering misses it (01ad57d, carried onto
-    // the follow-ups rewrite). Guard: gemini_steers_without_a_tool.
     targets.extend(collect(
         tx.prepare_cached(
             "SELECT DISTINCT p.author_id FROM post p
-              WHERE (p.root_id = ?1 OR p.id = ?1) AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'
-             UNION
-             SELECT r.buddy_id FROM run r JOIN post p ON p.id = r.input_id
-              WHERE r.workspace_id = ?2 AND r.status IN ('queued','running','cancel_requested')
-                -- Match the partial run_workspace_live index before narrowing to running.
-                AND r.status = 'running' AND r.input_kind = 'deliver'
-                AND r.delivery_scope = 'thread' AND coalesce(p.root_id, p.id) = ?1",
+              WHERE (p.root_id = ?1 OR p.id = ?1) AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'",
         )?
-        .query_map(params![root_id, channel.workspace_id], |r| r.get::<_, String>(0))?,
+        .query_map(params![root_id], |r| r.get::<_, String>(0))?,
     )?);
+    // Before the first reply, a single running Buddy can already take an untagged
+    // correction. Without a queued copy the driver would miss it until the next tool.
+    // Guard: gemini_steers_without_a_tool.
+    if targets.is_empty() && post.author == Actor::Owner && skip.is_empty() {
+        let replying = collect(
+            tx.prepare_cached(
+                "SELECT DISTINCT r.buddy_id FROM run r JOIN post p ON p.id = r.input_id
+                  WHERE r.workspace_id = ?2 AND r.status IN ('queued','running','cancel_requested')
+                    AND r.status = 'running' AND r.input_kind = 'deliver'
+                    AND r.delivery_scope = 'thread' AND coalesce(p.root_id, p.id) = ?1 LIMIT 2",
+            )?
+            .query_map(params![root_id, channel.workspace_id], |r| r.get::<_, String>(0))?,
+        )?;
+        if replying.len() == 1 {
+            targets.extend(replying);
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for buddy_id in targets {
         if post.author.buddy_id() == Some(buddy_id.as_str())
@@ -368,22 +376,30 @@ impl Store {
                 .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             // Only one page can be in flight on the driver connection. A reconnect after a
             // backend crash may retry an unacknowledged page, never an acknowledged one.
-            if pending && boundary == SteeringBoundary::BuddyTool {
+            if pending && matches!(boundary, SteeringBoundary::BuddyTool) {
                 return Ok(Steering::Quiet);
             }
             let floor = shown.max(mark);
-            // Only wake on owner input actually routed here. The page still includes intervening
-            // posts, because there is just one read cursor for the whole thread.
-            if boundary == SteeringBoundary::LivePrompt
-                && !tx
+            // Enqueuing candidates for the relevance gate isn't an instruction to
+            // interrupt every one of them. Only preempt the named or sole recipient.
+            // Guard: a_follow_up_candidate_is_not_an_interrupt_target.
+            if let SteeringBoundary::LivePrompt { mentioned_ids } = boundary {
+                let candidate: Option<(String, bool)> = tx
                     .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM run d JOIN post p ON d.input_id = p.id
-                 WHERE d.buddy_id = ?1 AND d.status = 'queued' AND d.input_kind = 'deliver' AND d.delivery_scope = 'thread'
-                   AND d.attempt = 1 AND p.author_id IS NULL AND coalesce(p.root_id, p.id) = ?2 AND p.ord > ?3)",
+                        "SELECT p.body, EXISTS(SELECT 1 FROM run other WHERE other.input_kind = 'deliver'
+                               AND other.input_id = p.id AND other.delivery_scope = 'thread' AND other.buddy_id <> ?1)
+                         FROM run d JOIN post p ON d.input_id = p.id
+                         WHERE d.buddy_id = ?1 AND d.status = 'queued' AND d.input_kind = 'deliver' AND d.delivery_scope = 'thread'
+                           AND d.attempt = 1 AND p.author_id IS NULL AND coalesce(p.root_id, p.id) = ?2 AND p.ord > ?3
+                         ORDER BY p.ord DESC LIMIT 1",
                     )?
-                    .query_row(params![buddy_id, root.id, floor], |r| r.get::<_, bool>(0))?
-            {
-                return Ok(Steering::Quiet);
+                    .query_row(params![buddy_id, root.id, floor], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                let Some((body, shared)) = candidate else { return Ok(Steering::Quiet) };
+                let mentions = mentioned_ids(&body);
+                if (shared || !mentions.is_empty()) && !mentions.contains(&buddy_id) {
+                    return Ok(Steering::Quiet);
+                }
             }
             let cond = concat!("p.author_id IS NOT ?1 AND p.ord > ?3 AND ", not_addressed!());
             let mut posts = collect(
@@ -409,7 +425,7 @@ impl Store {
                 SteeringBoundary::BuddyTool => tx
                     .prepare_cached("UPDATE run SET steered_through_ord = ?2, steered_after_ord = ?3 WHERE id = ?1")?
                     .execute(params![run_id, newest.ord, latest_ord(tx, &root.id)?])?,
-                SteeringBoundary::LivePrompt => {
+                SteeringBoundary::LivePrompt { .. } => {
                     tx.prepare_cached("UPDATE run SET noticed_ord = ?2 WHERE id = ?1")?.execute(params![run_id, newest.ord])?
                 }
             };

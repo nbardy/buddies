@@ -1,18 +1,14 @@
 import BuddiesWire
 import SwiftUI
 
-/// Operational status card matching `client/src/components/buddies/ReplyStatus.tsx` and
+/// Inline failure and retry actions matching `client/src/components/buddies/ReplyStatus.tsx` and
 /// `HarnessPicker.tsx` (`ReplyRetry`). Shows `"Couldn’t reply"` (or `"Retrying…"` while busy),
 /// direct Retry with the thread seat config, and `"Retry with model…"` opening `ModelConfigSheet`.
 struct ReplyStatusCard: View {
     @Environment(\.buddiesTheme) private var theme
 
-    let heading: String
     let message: String
     let isPending: Bool
-    let isRetryable: Bool
-    let canRetryDirectly: Bool
-    let canPickModel: Bool
     let onRetry: (() async throws -> Void)?
     let onPickModel: (() -> Void)?
 
@@ -36,67 +32,52 @@ struct ReplyStatusCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if isBusy {
+        VStack(alignment: .leading, spacing: 4) {
+            if isBusy {
+                HStack(spacing: 8) {
                     TypingDotsView(size: .sm, tint: theme.textMuted)
+                    Text("Retrying…").foregroundStyle(theme.textSecondary)
                 }
-
-                Text(isBusy ? "Retrying…" : heading)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isBusy ? theme.textSecondary : theme.danger)
-
-                Spacer(minLength: 4)
-
-                if !isBusy && isRetryable {
-                    if canRetryDirectly, let onRetry {
-                        Button {
-                            triggerDirectRetry(onRetry)
-                        } label: {
-                            Text("Retry")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(theme.danger)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3.5)
-                                .background(theme.dangerSoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if canPickModel, let onPickModel {
-                        Button {
-                            Haptics.impact(.light)
-                            onPickModel()
-                        } label: {
-                            Text("Retry with model…")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.primary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3.5)
-                                .background(theme.primarySoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+            } else {
+                Text("Couldn’t reply")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(theme.danger)
             }
 
             if !displayedDetail.isEmpty {
                 Text(displayedDetail)
-                    .font(.system(size: 13))
                     .foregroundStyle(isFailedLocalError ? theme.danger : theme.textSecondary)
                     .textSelection(.enabled)
             }
+            if !isBusy && (onRetry != nil || onPickModel != nil) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: BuddiesTheme.Spacing.lg) { actions }
+                    VStack(alignment: .leading, spacing: 0) { actions }
+                }
+                .buttonStyle(.borderless)
+                .fontWeight(.semibold)
+                .tint(theme.primary)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .font(.subheadline)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.md,
-            showBorder: true,
-            borderColor: isBusy ? theme.borderSubtle : theme.danger.opacity(0.32)
-        )
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let onRetry {
+            Button { triggerDirectRetry(onRetry) } label: {
+                Label("Retry", systemImage: "arrow.clockwise").frame(minHeight: 44)
+            }
+        }
+        if let onPickModel {
+            Button {
+                Haptics.impact(.light)
+                onPickModel()
+            } label: {
+                Text("Retry with model…").frame(minHeight: 44)
+            }
+        }
     }
 
     private var isFailedLocalError: Bool {

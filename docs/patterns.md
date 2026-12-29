@@ -309,7 +309,9 @@ Three orthogonal primitives now own all routing:
    Gemini also accepts another ACP `session/prompt` during the live turn. Three corrections waited
    behind a single turn with no Buddy tool calls. The driver now listens on the turn's authenticated
    loopback connection. On connect and on owner writes, it takes the same page only for a queued
-   owner delivery to this Buddy. A sole running Buddy counts as a participant before its first post.
+   owner delivery to this Buddy. Before the first reply a single running Buddy can take an
+   untagged correction. In a shared thread only a named Buddy or the sole recipient is
+   interrupted immediately. Other candidates keep the normal tool boundary and relevance gate.
    `noticed_ord` reserves that page until agy ends the superseded prompt. Only then does
    `finish_steering` record the reply boundary and remove those queued copies from the responding
    indicator. A disconnect releases the reservation. A new driver connection after adoption checks
@@ -320,7 +322,7 @@ Three orthogonal primitives now own all routing:
    Guards: `gemini_steers_without_a_tool`, `a_live_prompt_needs_acknowledgement_before_a_reply_counts`.
 Guards: crate `a_burst_in_one_thread_coalesces_while_two_threads_stay_strictly_siloed`,
 `through_ord_cap_and_explicit_picks_are_never_swallowed`,
-`deterministic_owner_follow_up_routing_without_llm_gate`,
+`a_thread_reply_enqueues_every_other_participant`, `a_follow_up_candidate_is_not_an_interrupt_target`,
 `live_steering_fences_only_when_answered_after_steer_and_never_drops_owner_posts`,
 `pre_silo_live_db_upgrades_non_destructively_and_preserves_awaiting_worker_returns`,
 `every_statement_uses_an_index` (`query_plan.rs`); server `deliveries_go_to_their_siloed_thread_seat_and_check_all_shown_posts_for_d10`.

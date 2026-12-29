@@ -291,16 +291,7 @@ public struct PostRowView: View {
         } else {
             switch failureKind {
             case .replyFailed(let retryable):
-                ReplyStatusCard(
-                    heading: "Couldn’t reply",
-                    message: PostFailure.detailMessage(from: post.body),
-                    isPending: host?.isRetryPending(for: post) ?? false,
-                    isRetryable: retryable,
-                    canRetryDirectly: directRetryAction != nil,
-                    canPickModel: host != nil,
-                    onRetry: directRetryAction,
-                    onPickModel: openRetryModelPicker
-                )
+                replyStatus(PostFailure.detailMessage(from: post.body), retryable: retryable)
             case .requestFailed:
                 MarkdownContentView(
                     post.body,
@@ -309,16 +300,7 @@ public struct PostRowView: View {
                     onOpenImage: onOpenImage,
                     buddyNames: host?.buddyNames ?? [:]
                 )
-                ReplyStatusCard(
-                    heading: "Couldn’t reply",
-                    message: "This request failed to complete.",
-                    isPending: host?.isRetryPending(for: post) ?? false,
-                    isRetryable: directRetryAction != nil || host != nil,
-                    canRetryDirectly: directRetryAction != nil,
-                    canPickModel: host != nil,
-                    onRetry: directRetryAction,
-                    onPickModel: openRetryModelPicker
-                )
+                replyStatus("This request failed to complete.", retryable: true)
             case .none:
                 MarkdownContentView(
                     post.body,
@@ -329,6 +311,19 @@ public struct PostRowView: View {
                 )
             }
         }
+    }
+
+    private func replyStatus(_ message: String, retryable: Bool) -> ReplyStatusCard {
+        var pickModel: (() -> Void)?
+        if retryable, host != nil {
+            pickModel = { openRetryModelPicker() }
+        }
+        return ReplyStatusCard(
+            message: message,
+            isPending: host?.isRetryPending(for: post) ?? false,
+            onRetry: retryable ? directRetryAction : nil,
+            onPickModel: pickModel
+        )
     }
 
     private var directRetryAction: (() async throws -> Void)? {
