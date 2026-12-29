@@ -326,7 +326,8 @@ struct MarkdownBlockParserTests {
 
         let full = String(rendered.characters)
         #expect(full.contains("◐ Ship"))
-        #expect(full.contains("? Missing"))
+        // A Task with no loaded status is neutral, not "missing": the app reads no Task list yet.
+        #expect(full.contains("◇ Missing"))
         #expect(sawRenamedMention)
         #expect(sawTaskChip)
         #expect(sawMissingTask)
