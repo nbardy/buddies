@@ -409,7 +409,7 @@ public struct DirectMessageChainView: View {
                 requiresMcpSupport: true,
                 note: "Sets the default model for this DM and future @mentions of \(buddyName). Changing the harness or model starts a new chat; saved memory persists.",
                 onApply: { config in
-                    await applyBuddyModel(config)
+                    try await applyBuddyModel(config)
                 }
             )
             .environment(\.buddiesTheme, theme)

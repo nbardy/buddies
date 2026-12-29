@@ -156,7 +156,7 @@ extension BuddiesHTTPClient {
 @Observable
 public final class SearchStore {
     public static let minimumQueryLength = 2
-    public static let defaultResultLimit = 50
+    public nonisolated static let defaultResultLimit = 50
     public static let defaultRecentConversationLimit = 20
 
     public var query: String = ""

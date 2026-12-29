@@ -1145,7 +1145,7 @@ public final class ChannelsStore {
                 do {
                     try await Task.sleep(for: Self.readBatchDebounce)
                 } catch {
-                    await self?.cancelPendingThreadReads(expectedGeneration: generation)
+                    self?.cancelPendingThreadReads(expectedGeneration: generation)
                     return
                 }
                 await self?.flushThreadReads(generation: generation)
