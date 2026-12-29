@@ -41,7 +41,7 @@ fn wire_roots(g: &mut SchemaGenerator) {
     // The Buddies domain (crates/unleashd-buddies/src/types.rs): every type the crate serializes.
     roots!(g;
         b::BuddyStatus, b::TaskStatus, b::RunStatus, b::DocKind, b::Admission, b::PostKind,
-        b::RequestEndpoint, b::DeliveryScope, b::Op, b::SteerBoundary, b::Actor, b::Subject,
+        b::RequestEndpoint, b::DeliveryScope, b::Op, b::Actor, b::Subject,
         b::Decision, b::ChannelKind, b::ChannelRef, b::RequestState, b::RunInput, b::Outcome,
         b::RunConfig, b::RanConfig, b::DocScope, b::Workspace, b::Buddy, b::Task, b::TaskDetail, b::TaskSummary,
         b::SearchQuery, b::Channel, b::WorkerLaunch, b::PostWrite, b::Post, b::PostReaction, b::Doc,

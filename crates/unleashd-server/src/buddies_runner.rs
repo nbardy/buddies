@@ -14,8 +14,7 @@
 
 use crate::buddies_mcp::{TurnGrant, TurnGrantRole};
 use crate::buddies_policy::{
-    self as policy, BriefedSession, Briefing, BriefingSources, GATE_TIMEOUT_MS, GateInput, MemoryReviewTrigger, ReplyGateDecision,
-    RunFacts, TurnPolicyDecision, lease_renew_ms,
+    self as policy, BriefedSession, Briefing, BriefingSources, MemoryReviewTrigger, RunFacts, TurnPolicyDecision, lease_renew_ms,
 };
 use crate::catalog;
 use crate::config::{run_lease_ms, runner_backstop_ms};
@@ -23,7 +22,7 @@ use crate::conversations::{AdoptedRun, SeatBusy};
 use crate::error::{ApiError, ApiResult};
 use crate::events::{BuddyEvent, ChannelThreads};
 use crate::state::AppState;
-use crate::turns::{Access, Adopted, Ephemeral, RunSeat, TurnOutcome, run_ephemeral_cli_prompt};
+use crate::turns::{Access, Adopted, RunSeat, TurnOutcome};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,21 +33,16 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use unleashd_buddies::store::now_iso;
 use unleashd_buddies::types::{
-    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelKind, ChannelRef, Claim, Delivery, Doc, DocKind, DocRef, DocScope, Outcome,
-    Post, PostInput, PostKind, PostQuery, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
+    Actor, AnswerInput, Buddy, BuddyStatus, Channel, ChannelRef, Claim, Doc, DocKind, DocRef, DocScope, Outcome, Post, PostInput, PostKind,
+    RequestEndpoint, RequestState, Run, RunHold, RunInput, RunQuery, RunStatus, Task, TaskQuery, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
-use unleashd_ingest::model::Provider;
 
 /// Turns this process runs at once. The crate caps each Buddy (`max_active_runs`); this bounds the host.
 const MAX_CONCURRENT_TURNS: usize = 16;
 /// How often a deferred run looks for its seat to free (the wake is the busy run's own settle when
 /// there is one; this covers a turn that is no run's).
 const SEAT_POLL: Duration = Duration::from_secs(1);
-/// Replies the follow-up gate shows (runner.ts `thread(rootId, 12)`).
-const GATE_THREAD_TAIL: i64 = 12;
-/// Replies scanned for a turn's own post (runner.ts `thread(…, 200)`).
-const REPLY_SCAN: i64 = 200;
 
 pub fn spawn_runner(state: AppState) {
     if !state.config.execution_enabled {
@@ -121,6 +115,7 @@ enum Turned {
     Ran {
         conversation_id: String,
         owner: bool,
+        requires_reply: bool,
         outcome: Outcome,
     },
 }
@@ -213,28 +208,6 @@ pub async fn briefing_text(state: &AppState, buddy_id: &str, workspace_id: &str)
         tasks: &b.tasks,
     };
     policy::assemble_briefing(&sources).ok().map(|briefing| briefing.text)
-}
-
-/// The seat model a gate asks: the run's explicit pick, else the Buddy's profile, else Claude
-/// (the host default for a profile with no provider); the model through the catalog, onto its
-/// family's newest unless the profile pins it exactly (`conversations::effective_config`).
-fn seat_model(run: &Run, buddy: &Buddy) -> Result<(Provider, Option<String>), String> {
-    let (provider, model, exact) = match &run.config {
-        Some(config) => (config.provider.as_str(), config.model.as_deref(), false),
-        None => (buddy.provider.as_deref().unwrap_or("claude"), buddy.model.as_deref(), buddy.model_exact),
-    };
-    let parsed = Provider::parse(provider).ok_or_else(|| format!("unknown provider {provider}"))?;
-    let model = match model {
-        Some(model) => {
-            let named = catalog::normalize_model_id(provider, model);
-            match catalog::superseded_by(provider, &named).filter(|_| !exact) {
-                Some(latest) => Some(latest.id.clone()),
-                None => Some(named),
-            }
-        }
-        None => catalog::default_model(provider).map(str::to_owned),
-    };
-    Ok((parsed, model))
 }
 
 impl Runner {
@@ -337,8 +310,8 @@ impl Runner {
                 self.responding_changed(&run).await;
             }
             Ok(Turned::Skipped(reason)) => self.settle(&run, &lease_token, Outcome::Cancelled { reason }).await,
-            Ok(Turned::Ran { conversation_id, owner, outcome }) => {
-                self.finish(&run, &lease_token, &conversation_id, owner, outcome).await;
+            Ok(Turned::Ran { conversation_id, owner, requires_reply, outcome }) => {
+                self.finish(&run, &lease_token, &conversation_id, owner, Some(requires_reply), outcome).await;
             }
             Err(failure) => self.fail(&run, &lease_token, failure).await,
         }
@@ -369,7 +342,7 @@ impl Runner {
             // key posts once); a late failure would be a false "Couldn't reply" beside the real end.
             Ok(run) => match (&run.status, &outcome) {
                 (RunStatus::Running | RunStatus::CancelRequested, _) | (RunStatus::Failed, Outcome::Complete { .. }) => {
-                    self.finish(&run, &lease_token, &conversation_id, owner, outcome).await;
+                    self.finish(&run, &lease_token, &conversation_id, owner, None, outcome).await;
                 }
                 (status, _) => tracing::info!(run = %run_id, ?status, "[buddies-runner] an adopted turn's run had already ended"),
             },
@@ -408,18 +381,15 @@ impl Runner {
     }
 
     async fn run_turn(&self, run: &Run, lease_token: &str) -> Result<Turned, Failure> {
-        let mut facts = {
+        let facts = {
             let run = run.clone();
             self.state.buddies_write(move |s| gather(s, &run)).await?
         };
-        if let RunFacts::Delivery { gate, .. } = &mut facts
-            && let Some(ReplyGateDecision::Ask { prompt }) = gate.as_ref()
-        {
-            *gate = Some(self.ask_gate(run, prompt.clone()).await);
-        }
-        let (content, owner, place, max_runtime_ms) = match policy::decide(run, facts, chrono::Utc::now()) {
+        let (content, owner, requires_reply, place, max_runtime_ms) = match policy::decide(run, facts, chrono::Utc::now()) {
             TurnPolicyDecision::Skip { reason } => return Ok(Turned::Skipped(reason)),
-            TurnPolicyDecision::Turn { prompt, owner, place, max_runtime_ms } => (prompt, owner, place, max_runtime_ms),
+            TurnPolicyDecision::Turn { prompt, owner, requires_reply, place, max_runtime_ms } => {
+                (prompt, owner, requires_reply, place, max_runtime_ms)
+            }
         };
         // The run's pick decides the harness (run.config); the place is made or reconfigured to it.
         let conversation_id = crate::buddies_channels::run_conversation(&self.state, run, place).await?;
@@ -514,7 +484,7 @@ impl Runner {
             true => lock(&self.sessions).insert(conversation_id.clone(), briefed),
             false => lock(&self.sessions).remove(&conversation_id),
         };
-        Ok(Turned::Ran { conversation_id, owner, outcome: turn_outcome(result) })
+        Ok(Turned::Ran { conversation_id, owner, requires_reply, outcome: turn_outcome(result) })
     }
 
     // Pattern: lease-heartbeat (docs/patterns.md#lease-heartbeat)
@@ -568,28 +538,19 @@ impl Runner {
         })
     }
 
-    /// The follow-up gate's model question, on the Buddy's seat model (channel-reply-gate.ts).
-    async fn ask_gate(&self, run: &Run, prompt: String) -> ReplyGateDecision {
-        let buddy_id = run.buddy_id.clone();
-        let seat = match self.state.buddies_read(move |s| s.get_buddy(&buddy_id)).await {
-            Ok(buddy) => seat_model(run, &buddy),
-            Err(error) => Err(error.to_string()),
-        };
-        let answer = match seat {
-            Ok((provider, model)) => {
-                let timeout = Duration::from_millis(GATE_TIMEOUT_MS);
-                run_ephemeral_cli_prompt(provider, model, None, prompt, timeout, Ephemeral::Gate).await.map_err(|e| e.to_string())
-            }
-            Err(error) => Err(error),
-        };
-        policy::gate_verdict(answer.as_deref().map_err(Clone::clone))
-    }
-
-    async fn finish(self: &Arc<Self>, run: &Run, lease_token: &str, conversation_id: &str, owner: bool, outcome: Outcome) {
+    async fn finish(
+        self: &Arc<Self>,
+        run: &Run,
+        lease_token: &str,
+        conversation_id: &str,
+        owner: bool,
+        requires_reply: Option<bool>,
+        outcome: Outcome,
+    ) {
         match outcome {
             Outcome::Complete { text } => {
                 let (r, c, t) = (run.clone(), conversation_id.to_string(), text.clone());
-                match self.state.buddies_write(move |s| ending(s, &r, &c, &t)).await {
+                match self.state.buddies_write(move |s| ending(s, &r, &c, &t, requires_reply)).await {
                     Ok(Ending { unreplied: true, .. }) => {
                         let error = "the turn ended without a channel post".to_string();
                         self.fail(run, lease_token, Failure { code: "execution_failed".into(), error }).await;
@@ -645,8 +606,8 @@ impl Runner {
     async fn responding_changed(&self, run: &Run) {
         let (post_id, in_channel) = match &run.input {
             RunInput::Deliver { post_id } => (post_id.clone(), true),
-            RunInput::Post { post_id } => (post_id.clone(), false),
-            RunInput::Chat { .. } | RunInput::Message { .. } => return,
+            RunInput::Post { post_id } | RunInput::Message { post_id, to: RequestEndpoint::Parent } => (post_id.clone(), false),
+            RunInput::Chat { .. } | RunInput::Message { to: RequestEndpoint::Worker, .. } => return,
         };
         let Ok(trigger) = self.state.buddies_read(move |s| s.get_post(&Actor::Owner, &post_id)).await else { return };
         let emit = |channel_id: String, threads| self.state.events.emit_buddy(BuddyEvent::ChannelChanged { channel_id, threads });
@@ -721,14 +682,10 @@ fn gather(s: &mut Store, run: &Run) -> unleashd_buddies::Result<RunFacts> {
         RunInput::Deliver { post_id } => {
             let delivery = s.deliver_posts(&run.id)?;
             let trigger = s.get_post(&owner, post_id)?;
-            let followed = run.conversation_id.is_some() || matches!(&delivery, Delivery::Posts { subscribed: Some(_), .. });
-            let gate = match followed {
-                true => None,
-                false => Some(reply_gate(s, run, &trigger)?),
-            };
-            RunFacts::Delivery { delivery, trigger, gate }
+            let channel = s.open_channel(&owner, ChannelRef::Id { id: trigger.channel_id.clone() })?;
+            RunFacts::Delivery { delivery, trigger, channel }
         }
-        RunInput::Message { post_id, to } => RunFacts::Message { post: s.get_post(&owner, post_id)?, to: *to },
+        RunInput::Message { .. } => RunFacts::Messages { delivery: s.deliver_posts(&run.id)? },
     })
 }
 
@@ -740,37 +697,14 @@ fn previous_attempt(s: &Store, run: &Run) -> unleashd_buddies::Result<Option<Run
         .find(|r| r.input_key == run.input_key && r.attempt == run.attempt - 1))
 }
 
-fn reply_gate(s: &mut Store, run: &Run, trigger: &Post) -> unleashd_buddies::Result<ReplyGateDecision> {
-    let owner = Actor::Owner;
-    let channel = s.open_channel(&owner, ChannelRef::Id { id: trigger.channel_id.clone() })?;
-    let root = s.get_post(&owner, trigger.root())?;
-    let thread = s.list_posts(&owner, PostQuery::Thread { root_id: trigger.root().to_string() }, None, GATE_THREAD_TAIL)?.posts;
-    let roster = s.list_buddies(&channel.workspace_id)?;
-    let owns_task = match &channel.kind {
-        ChannelKind::Task { task_id } => s.get_task(task_id)?.owner_id == run.buddy_id,
-        ChannelKind::Public { .. } | ChannelKind::Direct { .. } => false,
-    };
-    Ok(policy::should_reply_in_channel(&GateInput {
-        run,
-        trigger,
-        channel: &channel,
-        root: &root,
-        thread: &thread,
-        roster: &roster,
-        owns_task,
-    }))
+/// Indexed check: whether `conversation_id` posted a real reply in `root_id` after `after_ord`.
+fn posted_after(s: &Store, root_id: &str, after_ord: &str, conversation_id: &str) -> unleashd_buddies::Result<bool> {
+    s.replied_in_thread(root_id, conversation_id, after_ord)
 }
 
-/// The trigger's thread replies after it, newest first, and whether `conversation_id` wrote one.
-fn posted_after(s: &Store, trigger: &Post, conversation_id: &str) -> unleashd_buddies::Result<bool> {
-    let thread = s.list_posts(&Actor::Owner, PostQuery::Thread { root_id: trigger.root().to_string() }, None, REPLY_SCAN)?.posts;
-    Ok(policy::replied(&thread, trigger, Some(conversation_id)))
-}
-
-// A request always gets an answer: the final text when the turn did not answer, written from the
-// run's conversation so a self-spawned worker's answer cannot read its spawner's thread.
-// A delivery for the owner's @mention or DM post must have posted (design D10).
-fn ending(s: &mut Store, run: &Run, conversation_id: &str, text: &str) -> unleashd_buddies::Result<Ending> {
+// A request always gets an answer: the final text when the turn did not answer.
+// A delivery containing an owner @mention or DM post must have posted (design D10).
+fn ending(s: &mut Store, run: &Run, conversation_id: &str, text: &str, requires_reply: Option<bool>) -> unleashd_buddies::Result<Ending> {
     let owner = Actor::Owner;
     let quiet = |posted| Ending { posted, unreplied: false, announce: None };
     match &run.input {
@@ -798,14 +732,20 @@ fn ending(s: &mut Store, run: &Run, conversation_id: &str, text: &str) -> unleas
         }
         RunInput::Deliver { post_id } => {
             let trigger = s.get_post(&owner, post_id)?;
-            let channel = s.open_channel(&owner, ChannelRef::Id { id: trigger.channel_id.clone() })?;
-            let posted = posted_after(s, &trigger, conversation_id)?;
-            let unreplied = !posted && policy::requires_channel_reply(&trigger, &channel, &run.buddy_id);
-            Ok(Ending { posted, unreplied, announce: None })
+            let posted = posted_after(s, trigger.root(), &trigger.ord, conversation_id)?;
+            let owed = match requires_reply {
+                Some(owed) => owed,
+                None => {
+                    let channel = s.open_channel(&owner, ChannelRef::Id { id: trigger.channel_id.clone() })?;
+                    policy::requires_channel_reply(&trigger, &channel, &run.buddy_id)
+                }
+            };
+            Ok(Ending { posted, unreplied: !posted && owed, announce: None })
         }
         RunInput::Message { post_id, .. } => {
             let trigger = s.get_post(&owner, post_id)?;
-            Ok(quiet(posted_after(s, &trigger, conversation_id)?))
+            let root = trigger.return_thread_id.as_deref().unwrap_or(trigger.root());
+            Ok(quiet(posted_after(s, root, &trigger.ord, conversation_id)?))
         }
     }
 }

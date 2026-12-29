@@ -77,7 +77,7 @@ CREATE TABLE post (
   purpose TEXT, body TEXT NOT NULL, edit_revision INTEGER NOT NULL DEFAULT 1, edited_at TEXT, evidence TEXT NOT NULL DEFAULT '[]',
   request TEXT CHECK(request IN ('awaiting','answered','cancelled','failed')),
   answer_id TEXT REFERENCES post(id),
-  conversation_id TEXT, created_at TEXT NOT NULL,
+  conversation_id TEXT, return_conversation_id TEXT, created_at TEXT NOT NULL,
   ord TEXT NOT NULL UNIQUE, broadcast INTEGER NOT NULL DEFAULT 0 CHECK(broadcast IN (0,1)),
   CHECK((request IS 'answered') = (answer_id IS NOT NULL))) STRICT;
 
@@ -199,7 +199,6 @@ CREATE INDEX IF NOT EXISTS post_reply_to ON post(reply_to_id) WHERE reply_to_id 
 CREATE INDEX IF NOT EXISTS post_answer ON post(answer_id) WHERE answer_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS post_task ON post(task_id, ord) WHERE task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS thread_read_root ON thread_read(root_id);
-CREATE INDEX IF NOT EXISTS thread_read_conversation ON thread_read(conversation_id) WHERE conversation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS schedule_due ON schedule(next_run_at) WHERE enabled = 1 AND archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS schedule_buddy ON schedule(buddy_id);
 CREATE INDEX IF NOT EXISTS schedule_task ON schedule(task_id) WHERE task_id IS NOT NULL;
@@ -257,6 +256,7 @@ CREATE TABLE run (
   delivery_scope TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent')),
   steered_at TEXT, noticed_ord TEXT,
   steered_boundary TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop')),
+  steered_through_ord TEXT, steered_after_ord TEXT,
   ran TEXT,
   CHECK(input_kind <> 'chat' OR status <> 'queued' OR body IS NOT NULL),
   UNIQUE(input_key, attempt)) STRICT;
@@ -424,23 +424,38 @@ pub fn open(path: &str) -> Result<Connection> {
             {
                 drop_column(&conn, table, "legacy")?;
             }
+            // Per-thread silo migration (2026-12-29): move active request return addresses off
+            // `thread_read.conversation_id` onto `post.return_conversation_id`, then clear stale
+            // cross-thread subscriptions while keeping every `thread_read.last_ord` cursor intact.
+            let backfill_return = !has_column(&conn, "post", "return_conversation_id")?;
+            ensure_column(&conn, "post", "return_conversation_id", "TEXT")?;
+            if backfill_return {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     UPDATE post SET return_conversation_id = (
+                         SELECT t.conversation_id FROM thread_read t
+                         WHERE t.reader = post.author_id AND t.root_id = coalesce(post.root_id, post.id)
+                     )
+                     WHERE request = 'awaiting' AND author_id IS NOT NULL AND return_conversation_id IS NULL;
+                     UPDATE thread_read SET conversation_id = NULL WHERE conversation_id IS NOT NULL;
+                     COMMIT;",
+                )?;
+            }
+            conn.execute_batch("DROP INDEX IF EXISTS thread_read_conversation;")?;
             // Additive columns, in the order they shipped (the same order RUN_TABLE lists them, so a
             // migrated file and a fresh one agree): delivery_scope (4fcc0be), steered_at, noticed_ord,
-            // steered_boundary.
+            // steered_boundary, steered_through_ord, steered_after_ord.
             ensure_column(
                 &conn,
                 "run",
                 "delivery_scope",
                 "TEXT NOT NULL DEFAULT 'thread' CHECK(delivery_scope IN ('thread','to_worker','to_parent'))",
             )?;
-            // When a live turn last took an owner post at a tool boundary (2026-10-08, task_01a11a68
-            // 6c; deliveries.rs `redeliver_unanswered`). Additive: an older build still opens the file.
             ensure_column(&conn, "run", "steered_at", "TEXT")?;
-            // The newest owner post a live turn's native sub-agents were shown (2026-10-08,
-            // task_01a11af2; deliveries.rs `notice_sub_agent`). Additive: an older build still opens the file.
             ensure_column(&conn, "run", "noticed_ord", "TEXT")?;
-            // Which boundary set `steered_at` (2026-10-13; `redeliver_unanswered`). Additive.
             ensure_column(&conn, "run", "steered_boundary", "TEXT CHECK(steered_boundary IN ('buddy_tool','native_tool','held_stop'))")?;
+            ensure_column(&conn, "run", "steered_through_ord", "TEXT")?;
+            ensure_column(&conn, "run", "steered_after_ord", "TEXT")?;
             // What the turn actually ran on, beside the pick (2026-12-16; `Store::record_run_ran`). Additive.
             ensure_column(&conn, "run", "ran", "TEXT")?;
             // The owner's exact model pin (2026-12-15; docs/patterns.md#model-family). Additive.

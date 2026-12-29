@@ -1,31 +1,19 @@
-//! Request-addressed messages (task_01a11a97; owner 2026-10-08 07:40Z "message worker / message
-//! parent", 08:37Z "Complete all the work"; design agent_notes/2026-10-08_live-delivery-review/).
+//! Request-addressed messages & returns (unified `RunInput::Message`).
 //!
-//! Why this exists: a Buddy's self-spawned worker IS that Buddy, so parent and worker share one
-//! Buddy id and one thread read mark. A plain inform in the request's thread is the author's own
-//! post (`fan_out` never delivers it to its author) and the shared mark cannot say which of the two
-//! conversations has read it. Reproduced 2026-10-08 (review reproduction 2): parent direction and
-//! worker question both posted fine and neither live turn ever saw the other.
+//! Every request-scoped message between a request's two endpoints goes through ONE path:
+//! - worker = the latest attempt of the request's `post` run (`buddy_id`, `conversation_id`).
+//! - parent = `post.return_conversation_id`, stored immutably on the request at creation.
 //!
-//! A message addresses one ENDPOINT of a request instead: `worker` (the conversation its run is
-//! bound to) or `parent` (the conversation the request returns to). It is one ordinary post in the
-//! request's thread plus one `deliver` run for exactly that conversation, `delivery_scope`
-//! `to_worker | to_parent`. That run is the receipt: the destination's live turn shows the post at
-//! its next tool boundary and settles the run `consumed` (`acknowledge`); an idle destination runs
-//! it as a turn through ordinary admission. The thread read fence and thread composes never touch
-//! it (deliveries.rs `not_addressed!`), so a channel_read by the other endpoint cannot consume it.
+//! Used uniformly for:
+//! 1. Parent ↔ worker mid-flight messages (`ChannelRef::Request { request_id, to }`).
+//! 2. Worker final answers (`posts::answer` → `deliver_return`).
+//! 3. Worker failure notices (`runs::close_request` → `deliver_return`).
 //!
-//! Endpoint authority is derived from durable rows at every send, never stored per message:
-//! - worker = the LATEST attempt of the request's `post` run: its Buddy and bound conversation. A
-//!   retry in a new conversation (provider change) moves the endpoint with it.
-//! - parent = the request author's subscription to the request thread, the same route `answers`
-//!   takes (deliveries.rs `deliver_to_spawner`): for an owner chat that is its background branch.
-//!   NOT `request.conversation_id`: `bind_run` overwrites that with the worker's conversation.
-//! A sender must write FROM its own endpoint's conversation; the same Buddy id alone is refused,
-//! so a sibling worker of the same Buddy can neither read nor speak for another request.
-//! Messages need an `awaiting` request. Closing it (answer, failure, cancel) fences every queued
-//! `to_worker` message (`close`): a finished or stopped worker is never revived by a late message.
+//! Because return routing uses `post.return_conversation_id` instead of `thread_read`, spawning
+//! workers never subscribes the parent conversation to foreign DM threads. Closing a request
+//! cancels queued `to_worker` runs so a finished or stopped worker is never revived.
 
+use crate::deliveries::SHOWN;
 use crate::error::{CoreError, Result};
 use crate::posts::{NewPost, get_post, write_post};
 use crate::runs::{RUN_COLS, cancel_queued, enqueue, run_row};
@@ -34,7 +22,6 @@ use crate::types::*;
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
-/// One end of a request: the Buddy and, once it has one, the conversation that receives there.
 struct Endpoint {
     buddy_id: String,
     conversation: Option<String>,
@@ -49,11 +36,17 @@ fn worker(tx: &Transaction, request: &Post) -> Result<Endpoint> {
     Ok(Endpoint { buddy_id: run.buddy_id, conversation: run.conversation_id })
 }
 
+fn parent_conversation(tx: &Transaction, request_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .prepare_cached("SELECT return_conversation_id FROM post WHERE id = ?1")?
+        .query_row([request_id], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
 fn parent(tx: &Transaction, request: &Post) -> Result<Endpoint> {
     match &request.author {
-        Actor::Buddy { id } => {
-            Ok(Endpoint { buddy_id: id.clone(), conversation: crate::deliveries::subscription(tx, id, request.root())? })
-        }
+        Actor::Buddy { id } => Ok(Endpoint { buddy_id: id.clone(), conversation: parent_conversation(tx, &request.id)? }),
         Actor::Owner => Err(CoreError::Invalid(format!("request {} is the owner's: reply in its thread instead", request.id))),
     }
 }
@@ -67,8 +60,6 @@ fn require_awaiting(request: &Post) -> Result<()> {
     }
 }
 
-/// The fields a message may carry. It is placed by its request: a thread, task, mention, run config
-/// or second request would be silently overridden, so each is refused instead.
 fn require_plain(input: &PostInput) -> Result<()> {
     let extra: Vec<&str> = [
         (input.kind == PostKind::Request, "kind request"),
@@ -87,8 +78,7 @@ fn require_plain(input: &PostInput) -> Result<()> {
     }
 }
 
-/// Writes the message post and its one receipt run. Called inside `write_post`'s idempotent write,
-/// after channel access (`Op::Post` on the request's channel) was checked.
+/// Writes a mid-flight parent↔worker message and its receipt run (`RunInput::Message`).
 pub(crate) fn write(tx: &Transaction, actor: &Actor, request_id: &str, to: RequestEndpoint, input: &PostInput) -> Result<String> {
     require_plain(input)?;
     let request = get_post(tx, request_id)?;
@@ -124,8 +114,6 @@ pub(crate) fn write(tx: &Transaction, actor: &Actor, request_id: &str, to: Reque
             ..NewPost::default()
         },
     )?;
-    // No `after_write`: no subscription moves, no thread mark moves, no fan-out. The receipt run
-    // below is the message's only delivery (one accepted write, one receipt).
     enqueue(
         tx,
         EnqueueInput {
@@ -139,15 +127,69 @@ pub(crate) fn write(tx: &Transaction, actor: &Actor, request_id: &str, to: Reque
     Ok(id)
 }
 
-/// What a claimed message run shows: its one post (an idle destination's turn).
-pub(crate) fn compose(tx: &Transaction, post_id: &str) -> Result<Delivery> {
-    Ok(Delivery::Posts { posts: vec![get_post(tx, post_id)?], unshown: 0, subscribed: None })
+/// Delivers a request's answer or `run_failed` notice back to `request.return_conversation_id`.
+/// No return conversation (owner request, or host-spawned expedition request): wakes nobody.
+pub(crate) fn deliver_return(tx: &Transaction, request: &Post, post: &Post) -> Result<()> {
+    let Actor::Buddy { id: buddy_id } = &request.author else { return Ok(()) };
+    let Some(conversation) = parent_conversation(tx, &request.id)? else { return Ok(()) };
+    let active: bool =
+        tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM buddy WHERE id = ?1 AND status = 'active')")?.query_row([buddy_id], |r| r.get(0))?;
+    if !active {
+        return Ok(());
+    }
+    enqueue(
+        tx,
+        EnqueueInput {
+            buddy_id: buddy_id.clone(),
+            input: RunInput::Message { post_id: post.id.clone(), to: RequestEndpoint::Parent },
+            conversation_id: Some(conversation),
+            task_id: request.task_id.clone(),
+            config: None,
+        },
+    )?;
+    Ok(())
 }
 
-/// The request left `awaiting`: its queued `to_worker` messages end, so nothing revives a worker
-/// that answered, failed or was stopped. A `to_parent` message still reaches the parent (it is
-/// information for a live endpoint). Called where a request closes (posts.rs `answer`, runs.rs
-/// `close_request`).
+/// What a claimed `RunInput::Message` run shows: its own post plus any queued sibling `Message`
+/// runs for the same `conversation_id`, oldest first (bounded by `through_ord` on re-compose).
+pub(crate) fn compose(tx: &Transaction, run: &Run, post_id: &str) -> Result<Delivery> {
+    let RunInput::Message { to, .. } = &run.input else {
+        return Err(CoreError::Invalid(format!("run {} is not a message", run.id)));
+    };
+    let mut messages = vec![AddressedMessage { run_id: run.id.clone(), to: *to, post: get_post(tx, post_id)? }];
+    if let Some(conv) = &run.conversation_id {
+        for msg in pending(tx, conv)? {
+            if msg.run_id != run.id && run.through_ord.as_deref().is_none_or(|cap| msg.post.ord.as_str() <= cap) {
+                messages.push(msg);
+            }
+        }
+    }
+    messages.sort_by(|a, b| a.post.ord.cmp(&b.post.ord));
+    if messages.len() > SHOWN as usize {
+        messages.truncate(SHOWN as usize);
+    }
+    if let Some(newest) = messages.last() {
+        tx.prepare_cached("UPDATE run SET through_ord = ?2 WHERE id = ?1 AND through_ord IS NULL")?
+            .execute(params![run.id, newest.post.ord])?;
+    }
+    Ok(Delivery::Messages { messages })
+}
+
+/// Called by `mark_executing` for a `Message` run: fences queued sibling `Message` runs for the
+/// same `conversation_id` whose post `ord <= run.through_ord` as `consumed`.
+pub(crate) fn delivered(tx: &Transaction, run: &Run) -> Result<()> {
+    let (Some(conv), Some(through)) = (&run.conversation_id, &run.through_ord) else { return Ok(()) };
+    let sibling_ids: Vec<String> = pending(tx, conv)?
+        .into_iter()
+        .filter(|m| m.run_id != run.id && m.post.ord.as_str() <= through.as_str())
+        .map(|m| m.run_id)
+        .collect();
+    acknowledge(tx, conv, &sibling_ids)?;
+    Ok(())
+}
+
+/// Request left `awaiting`: cancel queued `to_worker` messages so a finished/stopped worker is
+/// never revived. `to_parent` messages still reach the parent.
 pub(crate) fn close(tx: &Transaction, request_id: &str) -> Result<()> {
     cancel_queued(
         tx,
@@ -159,7 +201,7 @@ pub(crate) fn close(tx: &Transaction, request_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Queued messages for `conversation`, oldest first: what its live turn's next tool boundary shows.
+/// Queued messages for `conversation`, oldest first.
 pub(crate) fn pending(tx: &Transaction, conversation_id: &str) -> Result<Vec<AddressedMessage>> {
     let runs = collect(
         tx.prepare_cached(&format!(
@@ -170,17 +212,12 @@ pub(crate) fn pending(tx: &Transaction, conversation_id: &str) -> Result<Vec<Add
     )?;
     runs.into_iter()
         .map(|run| match run.input {
-            RunInput::Message { post_id, to } => {
-                let post = get_post(tx, &post_id)?;
-                Ok(AddressedMessage { run_id: run.id, to, post })
-            }
+            RunInput::Message { post_id, to } => Ok(AddressedMessage { run_id: run.id, to, post: get_post(tx, &post_id)? }),
             other => Err(CoreError::Corrupt(format!("run {} has delivery_scope but input {other:?}", run.id))),
         })
         .collect()
 }
 
-/// The live turn of `conversation` was shown these messages: their runs settle `consumed`. Only
-/// still-queued runs of that conversation settle; returns how many did.
 pub(crate) fn acknowledge(tx: &Transaction, conversation_id: &str, run_ids: &[String]) -> Result<usize> {
     if run_ids.is_empty() {
         return Ok(0);
@@ -196,13 +233,22 @@ pub(crate) fn acknowledge(tx: &Transaction, conversation_id: &str, run_ids: &[St
 }
 
 impl crate::store::Store {
-    /// Messages waiting for `conversation_id`'s live turn (the host's tool-boundary collector).
+    /// Atomically take and acknowledge all queued request-addressed messages for `conversation_id`.
+    pub fn take_pending_messages(&mut self, conversation_id: &str) -> Result<Vec<AddressedMessage>> {
+        self.write(|tx| {
+            let pending = pending(tx, conversation_id)?;
+            if !pending.is_empty() {
+                let ids: Vec<String> = pending.iter().map(|m| m.run_id.clone()).collect();
+                acknowledge(tx, conversation_id, &ids)?;
+            }
+            Ok(pending)
+        })
+    }
+
     pub fn pending_messages(&mut self, conversation_id: &str) -> Result<Vec<AddressedMessage>> {
         self.write(|tx| pending(tx, conversation_id))
     }
 
-    /// The live turn was shown these messages (the hook response was written, or the Buddy tool
-    /// result carried them): their receipts settle `consumed`. Returns how many settled.
     pub fn acknowledge_messages(&mut self, conversation_id: &str, run_ids: &[String]) -> Result<usize> {
         self.write(|tx| acknowledge(tx, conversation_id, run_ids))
     }

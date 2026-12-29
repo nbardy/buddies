@@ -35,15 +35,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
 use unleashd_buddies::docs::{entries, join_entries};
 use unleashd_buddies::posts::POST_BODY_MAX_CHARS;
 use unleashd_buddies::types::{
     Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelKind, ChannelRef,
     Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint,
-    Run, RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, SteerBoundary, Steering, TaskQuery, TaskStatus, TaskWrite,
-    ThreadUnread, Workspace,
+    Run, RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, Steering, TaskQuery, TaskStatus, TaskWrite, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -528,7 +525,7 @@ static TOOLS: &[Tool] = &[
         SEAT | EXPEDITION_WORKER,
         true,
         post_schema,
-        "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions+followers. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."
+        "Post to a channel, 1:1 DM ({direct:[id]}; groups go public) or task, or answer (`answers`). A DM request starts its recipient; a Buddy-DM inform is inert; public/task posts wake @mentions. {request:id,to:'worker'|'parent'} messages a live request's peer. Thread: replyToId; mention [@Name](buddy:<id>); media ![alt](/absolute/path)."
     ),
     tool!(
         "inbox",
@@ -671,9 +668,10 @@ impl Seat {
         })
     }
 
-    // Pattern: route-at-send (docs/patterns.md#route-at-send) — later posts reach this conversation,
-    // or, for an owner chat, its background branch (opened on first use).
-    async fn subscriber(&self, state: &AppState) -> ApiResult<String> {
+    // Pattern: route-at-send (docs/patterns.md#route-at-send) — explicit return address for
+    // requests (and expedition proposals): this conversation for thread seats/background turns, or
+    // an owner chat's background branch so worker returns never interrupt the owner chat.
+    async fn return_conversation(&self, state: &AppState) -> ApiResult<String> {
         if self.subscribes_self {
             return Ok(self.conversation_id.clone());
         }
@@ -844,8 +842,6 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
     }
     let key = idem_key(a.key)?;
     let actor = seat.actor.clone();
-    // The return address: this conversation, or an owner chat's background branch.
-    let from = Some(seat.subscriber(state).await?);
     if let Some(request_id) = a.answers {
         // An answer lands in the request's thread: other post fields are refused, never dropped.
         let extra = [
@@ -860,6 +856,7 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
         if !drop.is_empty() {
             return Err(bad(format!("post answers takes only body, evidence and key; drop {}", drop.join(", "))));
         }
+        let from = Some(seat.conversation_id.clone());
         let input = AnswerInput { request_id, body: a.body, evidence: a.evidence, from_conversation_id: from, key };
         let (answer, channel) = state
             .buddies_write(move |s| {
@@ -876,6 +873,13 @@ async fn post(state: &AppState, seat: &Seat, a: PostArgs) -> ApiResult<Value> {
     let Some(target) = a.channel.map(|c| c.into_ref(&seat.actor)) else {
         return Err(bad("post needs channel or answers"));
     };
+    // Only a Request (or messaging a request's worker from its parent) uses `return_conversation`
+    // (opening an owner chat's background branch); plain posts keep `seat.conversation_id` as provenance.
+    let needs_return = a.kind == PostKind::Request || matches!(target, ChannelRef::Request { to: RequestEndpoint::Worker, .. });
+    let from = Some(match needs_return {
+        true => seat.return_conversation(state).await?,
+        false => seat.conversation_id.clone(),
+    });
     let run_config = worker_config(a.worker)?;
     let parent_run = if a.kind == PostKind::Request { seat.run_id.clone() } else { None };
     let (kind, body) = (a.kind, a.body);
@@ -1004,7 +1008,6 @@ fn page_size() -> i64 {
 struct ReadArg {
     channel_id: Option<String>,
     thread_id: Option<String>,
-    follow: Option<Value>,
     search: Option<SearchArg>,
 }
 
@@ -1024,45 +1027,14 @@ struct SearchArg {
 enum Read {
     Channel(String),
     Thread(String),
-    Follow(String, Follow),
     Search(SearchQuery),
-}
-
-#[derive(Clone, Copy)]
-enum Follow {
-    Wait(f64),
-    Off,
-}
-
-// Follow waits stay below the CLI's tool timeout.
-const FOLLOW_WAIT_DEFAULT_S: f64 = 2.0;
-const FOLLOW_WAIT_MAX_S: f64 = 30.0;
-
-fn follow_of(raw: Value) -> ApiResult<Follow> {
-    match raw {
-        Value::Bool(false) => Ok(Follow::Off),
-        Value::Object(o) => {
-            let wait = match o.get("wait") {
-                None => FOLLOW_WAIT_DEFAULT_S,
-                Some(w) => w.as_f64().ok_or_else(|| bad("follow.wait must be a number of seconds"))?,
-            };
-            if !(0.0..=FOLLOW_WAIT_MAX_S).contains(&wait) {
-                return Err(bad(format!("follow.wait must be 0..={FOLLOW_WAIT_MAX_S} seconds")));
-            }
-            Ok(Follow::Wait(wait))
-        }
-        _ => Err(bad("follow is {wait} or false")),
-    }
 }
 
 fn classify_read(r: ReadArg) -> ApiResult<Read> {
     match (r.channel_id, r.thread_id, r.search) {
-        (Some(channel_id), None, None) if r.follow.is_none() => Ok(Read::Channel(channel_id)),
-        (None, Some(root), None) => match r.follow {
-            None => Ok(Read::Thread(root)),
-            Some(raw) => Ok(Read::Follow(root, follow_of(raw)?)),
-        },
-        (None, None, Some(q)) if r.follow.is_none() => {
+        (Some(channel_id), None, None) => Ok(Read::Channel(channel_id)),
+        (None, Some(root), None) => Ok(Read::Thread(root)),
+        (None, None, Some(q)) => {
             len_in("search.text", &q.text, 1, 200)?;
             if q.channels.len() > 20 || q.from.len() > 20 {
                 return Err(bad("search.channels and search.from take at most 20 entries"));
@@ -1070,7 +1042,7 @@ fn classify_read(r: ReadArg) -> ApiResult<Read> {
             let SearchArg { text, channels, from, after, before, in_thread } = q;
             Ok(Read::Search(SearchQuery { text, channels, from, after, before, in_thread }))
         }
-        _ => Err(bad("read takes exactly one of {channelId}, {threadId, follow?}, {search}")),
+        _ => Err(bad("read takes exactly one of {channelId}, {threadId}, {search}")),
     }
 }
 
@@ -1084,20 +1056,25 @@ async fn channel_read(state: &AppState, seat: &Seat, a: ChannelReadArgs) -> ApiR
             let workspace = seat.workspace_id.clone();
             return to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?);
         }
-        Read::Follow(..) if before.is_some() => return Err(bad("follow reads from the newest post: drop before")),
-        Read::Follow(root, follow) => return follow_thread(state, seat, root, follow, limit).await,
         Read::Channel(channel_id) => PostQuery::Channel { channel_id },
         Read::Thread(root_id) => PostQuery::Thread { root_id },
     };
+    let seat = seat.clone();
     let page = state
         .buddies_write(move |s| {
             let page = s.list_posts(&actor, query.clone(), before.clone(), limit)?;
-            // A read from the newest post moves the read mark, settling the deliveries it covers.
+            // Move the read mark from the newest post; for a thread read, ONLY if this conversation
+            // is that thread's own seat (peeking at a foreign thread must never fence its seat's
+            // queued deliveries).
             if let (None, Some(newest)) = (&before, page.posts.first()) {
                 match &query {
                     PostQuery::Channel { channel_id } => s.mark_read(&actor, channel_id, &newest.id)?,
                     PostQuery::Thread { root_id } => {
-                        let _ = s.mark_thread_read(&actor, root_id, &newest.id)?;
+                        // A thread cursor belongs to the deterministic seat for that thread.
+                        let own_thread = steered_thread(s, &seat)?.is_some_and(|t| t.root == *root_id);
+                        if own_thread {
+                            s.mark_thread_read(&actor, root_id, &newest.id)?;
+                        }
                     }
                 }
             }
@@ -1105,51 +1082,6 @@ async fn channel_read(state: &AppState, seat: &Seat, a: ChannelReadArgs) -> ApiR
         })
         .await?;
     to_json(&page)
-}
-
-fn unread(kind: &str, read: ThreadUnread) -> ApiResult<Value> {
-    Ok(json!({ "kind": kind, "posts": read.posts, "unshown": read.unshown }))
-}
-
-// Pattern: route-at-send (docs/patterns.md#route-at-send) — subscribe, then read unread posts; later
-// ones start this conversation's (or the owner chat's branch's) next turn.
-async fn follow_thread(state: &AppState, seat: &Seat, root: String, follow: Follow, limit: i64) -> ApiResult<Value> {
-    let to = match follow {
-        Follow::Off => None,
-        Follow::Wait(_) => Some(seat.subscriber(state).await?),
-    };
-    // Listen before reading: a post between the read and the wait still ends the wait.
-    let mut events = state.events.subscribe_buddies();
-    let actor = seat.actor.clone();
-    let (root_id, read) = state
-        .buddies_write(move |s| {
-            let root_id = s.get_post(&actor, &root)?.id;
-            let read = s.follow_thread(&actor, &root_id, to, limit)?;
-            Ok((root_id, read))
-        })
-        .await?;
-    let Follow::Wait(secs) = follow else { return unread("unsubscribed", read) };
-    if !read.posts.is_empty() {
-        return unread("unread", read);
-    }
-    let me = &seat.actor;
-    let wait = async {
-        loop {
-            match events.recv().await {
-                Ok(BuddyEvent::Posted { post, .. }) if post.root_id.as_deref() == Some(root_id.as_str()) && post.author != *me => break,
-                Ok(_) => continue,
-                // Lagged: the post may be among the dropped events, so re-read now.
-                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs_f64(secs), wait).await;
-    let actor = seat.actor.clone();
-    let late = state.buddies_write(move |s| s.catch_up_thread(&actor, &root_id, limit)).await?;
-    if !late.posts.is_empty() {
-        return unread("unread", late);
-    }
-    Ok(json!({ "kind": "subscribed", "posts": [] }))
 }
 
 // ---- tasks / task_write -----------------------------------------------------------------------
@@ -1802,7 +1734,7 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
                 buddy_id: seat.buddy_id.clone(),
                 workspace_id: seat.workspace_id.clone(),
                 run_id: seat.run_id.clone(),
-                conversation_id: seat.subscriber(state).await?,
+                conversation_id: seat.return_conversation(state).await?,
             };
             expedition::propose(state, who, file, at).await
         }
@@ -1978,9 +1910,6 @@ async fn expedition_worker_call(
                             q.channels = vec![allowed_channel];
                             let workspace = workspace_id.clone();
                             to_json(&state.buddies_read(move |s| s.search_posts(&actor, &workspace, &q, before, limit)).await?)
-                        }
-                        Read::Follow(..) => {
-                            Err(ApiError::Forbidden("expedition workers cannot subscribe to threads; call channel_read directly".into()))
                         }
                     }
                 })
@@ -2292,7 +2221,7 @@ async fn live_delivery(state: &AppState, seat: &Seat) -> ApiResult<Option<String
             let mut shown = Vec::new();
             let mut steered = None;
             let steer = steered_thread(s, &seat).and_then(|t| match t {
-                Some(t) => Ok(Some((s.take_steering(&seat.actor, &t.run_id, &t.root, SteerBoundary::BuddyTool, 20)?, t))),
+                Some(t) => Ok(Some((s.take_steering(&seat.actor, &t.run_id, &t.root, 20)?, t))),
                 None => Ok(None),
             });
             match steer {
@@ -2303,19 +2232,9 @@ async fn live_delivery(state: &AppState, seat: &Seat) -> ApiResult<Option<String
                 Ok(Some((Steering::PickQueued | Steering::Quiet, _)) | None) => {}
                 Err(error) => tracing::warn!(%error, "[buddies-mcp] steering deferred"),
             }
-            // Acknowledged as composed, not once the response is written (the TS endpoint settled
-            // on write): over loopback a dropped response is the only way to lose one.
-            let messages = s.pending_messages(&seat.conversation_id).and_then(|pending| {
-                if pending.is_empty() {
-                    return Ok(None);
-                }
-                let ids: Vec<String> = pending.iter().map(|m| m.run_id.clone()).collect();
-                s.acknowledge_messages(&seat.conversation_id, &ids)?;
-                Ok(Some(messages_text(&pending)))
-            });
-            match messages {
-                Ok(Some(text)) => shown.insert(0, text),
-                Ok(None) => {}
+            match s.take_pending_messages(&seat.conversation_id) {
+                Ok(pending) if !pending.is_empty() => shown.insert(0, messages_text(&pending)),
+                Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "[buddies-mcp] request messages deferred"),
             }
             Ok(((!shown.is_empty()).then(|| shown.join("\n\n")), steered))
@@ -2448,11 +2367,6 @@ fn channel_schema() -> Value {
 }
 
 fn channel_read_schema() -> Value {
-    let wait = json!({ "type": "number", "minimum": 0, "maximum": FOLLOW_WAIT_MAX_S, "default": FOLLOW_WAIT_DEFAULT_S });
-    let follow = desc(
-        any_of(vec![obj(json!({ "wait": wait }), &[]), json!({ "const": false })]),
-        "Subscribe: later posts by others here start THIS conversation's next turn. Returns unread posts now or within `wait` s (≤30). false unsubscribes.",
-    );
     let search = json!({
         "text": bounded(1, 200),
         "channels": desc(ids(20), "ids or public names"),
@@ -2463,7 +2377,7 @@ fn channel_read_schema() -> Value {
     });
     let read = any_of(vec![
         obj(json!({ "channelId": id() }), &["channelId"]),
-        obj(json!({ "threadId": id(), "follow": follow }), &["threadId"]),
+        obj(json!({ "threadId": id() }), &["threadId"]),
         obj(json!({ "search": obj(search, &["text"]) }), &["search"]),
     ]);
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": 100, "default": 30 });

@@ -554,16 +554,10 @@ impl Store {
                     return Err(CoreError::Invalid(format!("post {} is not awaiting an answer: {:?}", request.id, request.request)));
                 }
                 crate::messages::close(tx, &request.id)?;
-                // A request lives in a direct channel, so answering subscribes like any DM post.
-                let channel = get_channel(tx, &request.channel_id)?;
                 let answer = get_post(tx, &id)?;
-                let own = request.author == *actor;
-                after_write(tx, actor, &channel, &answer, input.from_conversation_id.as_deref(), &[], own)?;
-                // A Buddy answering a request it sent itself (its worker): the fan-out never
-                // delivers a Buddy's own post to it, so its spawner is told here.
-                if let (Actor::Buddy { id: answerer }, true) = (actor, own) {
-                    crate::deliveries::deliver_to_spawner(tx, answerer, &answer)?;
-                }
+                // Deliver the answer directly to `request.return_conversation_id` (uniform for
+                // self-workers and peer requests; no return conversation = hosted/owner = wake nobody).
+                crate::messages::deliver_return(tx, &request, &answer)?;
                 Ok(id)
             })?;
             get_post(tx, &id)
@@ -1190,6 +1184,7 @@ fn insert_post(tx: &Transaction, actor: &Actor, channel: &Channel, input: &PostI
     if input.broadcast && root_id.is_none() {
         return Err(CoreError::Invalid("only a reply can also be sent to the channel".into()));
     }
+    let return_conversation_id = (input.kind == PostKind::Request).then_some(input.from_conversation_id.as_deref()).flatten();
     let id = write_post(
         tx,
         NewPost {
@@ -1203,6 +1198,7 @@ fn insert_post(tx: &Transaction, actor: &Actor, channel: &Channel, input: &PostI
             evidence: &input.evidence,
             request: ask.column(),
             conversation_id: input.from_conversation_id.as_deref(),
+            return_conversation_id,
             broadcast: input.broadcast,
         },
     )?;
@@ -1210,10 +1206,11 @@ fn insert_post(tx: &Transaction, actor: &Actor, channel: &Channel, input: &PostI
     let woken: Vec<String> = input.mentions.iter().map(|m| m.buddy_id.clone()).collect();
     let skip: Vec<String> = owed.iter().chain(&woken).cloned().collect();
     let post = get_post(tx, &id)?;
-    after_write(tx, actor, channel, &post, input.from_conversation_id.as_deref(), &skip, false)?;
+    crate::deliveries::catch_up(tx, actor, post.root(), &post.ord)?;
     for mention in input.mentions.iter().filter(|m| !owed.contains(&m.buddy_id)) {
         crate::deliveries::wake(tx, channel, &post, mention)?;
     }
+    crate::deliveries::implicit_owner_wake(tx, channel, &post, &skip)?;
     for recipient in &owed {
         enqueue(
             tx,
@@ -1239,7 +1236,7 @@ fn record_launch(tx: &Transaction, actor: &Actor, parent: &str, request: &str) -
     let mut receipt: Option<String> =
         tx.query_row("SELECT receipt_id FROM worker_launch WHERE parent_id=?1 LIMIT 1", [parent], |r| r.get(0)).optional()?.flatten();
     if receipt.is_none() {
-        if let RunInput::Deliver { post_id } = &run.input {
+        if let RunInput::Deliver { post_id } | RunInput::Message { post_id, to: RequestEndpoint::Parent } = &run.input {
             let trigger = get_post(tx, post_id)?;
             let origin = match &trigger.return_thread_id {
                 Some(id) => get_post(tx, id)?,
@@ -1286,44 +1283,9 @@ fn require_worker_authority(tx: &Transaction, actor: &Actor, ask: &Ask, config: 
     }
 }
 
-// Pattern: route-at-send (docs/patterns.md#route-at-send)
-/// What every written post does to the delivery state, in the post's own transaction:
-/// 1. the author has read the thread through its post, unless that would skip a post it was never
-///    shown (decision K, deliveries.rs `catch_up`);
-/// 2. a Buddy posting from a conversation in a DIRECT channel SUBSCRIBES that conversation to the
-///    thread (rule 1; the last writer wins, decision F). That is how an answer reaches the
-///    conversation that asked. In a public or task thread posting subscribes nothing (owner
-///    decision 2026-10-07, agent_notes/2026-10-06_buddies-target-system-review.md): the Buddy's
-///    thread SEAT keeps receiving that thread, not whichever of its conversations wrote last, and
-///    only an explicit follow (`follow_thread`) subscribes there;
-/// 3. every other subscribed Buddy gets a delivery (`fan_out`), except `skip`, and in a public or
-///    task thread every other Buddy that has posted in it gets one too, which the host's follow-up
-///    gate answers (deliveries.rs `fan_out`).
-/// A Buddy's self-spawned worker writing in its request's thread does neither 1 nor 2: the thread's
-/// subscription and mark are its spawner's (deliveries.rs `from_own_worker`).
-fn after_write(
-    tx: &Transaction,
-    actor: &Actor,
-    channel: &Channel,
-    post: &Post,
-    from: Option<&str>,
-    skip: &[String],
-    spawner_owns: bool,
-) -> Result<()> {
-    let root = post.root();
-    if !spawner_owns && !crate::deliveries::from_own_worker(tx, actor, post, from)? {
-        crate::deliveries::catch_up(tx, actor, root, &post.ord)?;
-        if let (Actor::Buddy { id }, Some(conversation), ChannelKind::Direct { .. }) = (actor, from, &channel.kind) {
-            crate::deliveries::subscribe(tx, id, root, Some(conversation))?;
-        }
-    }
-    crate::deliveries::fan_out(tx, post, skip)
-}
-
-/// A post the system writes for a Buddy: a failed request's `run_failed` notice, a schedule
-/// fire. The Buddy did not write it in a turn, so its read mark and subscriptions stay as they
-/// were (its own mark moving past the post would fence the post's own delivery). Delivered to
-/// every subscriber but the author, like any post.
+/// A post the system writes for a Buddy (currently only a failed request's `run_failed` notice).
+/// The Buddy did not write it in a turn, so its read mark stays untouched; `close_request` routes
+/// it to `request.return_conversation_id` via `messages::deliver_return`.
 pub(crate) fn system_post(
     tx: &Transaction,
     author: &str,
@@ -1349,15 +1311,13 @@ pub(crate) fn system_post(
             ..NewPost::default()
         },
     )?;
-    let post = get_post(tx, &id)?;
-    crate::deliveries::fan_out(tx, &post, &[])?;
-    Ok(post)
+    get_post(tx, &id)
 }
 
 /// One `post` row. Pattern: one-write-path (docs/patterns.md#one-write-path): the only
 /// `INSERT INTO post`, so the answer, a post and a system post cannot drift in how they fill it.
-/// `conversation_id` is provenance: the conversation the post was written from. A thread seat reads
-/// it to skip its own posts; in a DM it is also where later posts by others are delivered.
+/// `conversation_id` is provenance (who wrote the post); `return_conversation_id` is set only on
+/// `Request` posts and names the conversation that receives its answer, failure, or `to:parent` messages.
 #[derive(Default)]
 pub(crate) struct NewPost<'a> {
     pub(crate) channel_id: &'a str,
@@ -1370,6 +1330,7 @@ pub(crate) struct NewPost<'a> {
     pub(crate) evidence: &'a [String],
     pub(crate) request: Option<&'static str>,
     pub(crate) conversation_id: Option<&'a str>,
+    pub(crate) return_conversation_id: Option<&'a str>,
     pub(crate) broadcast: bool,
 }
 
@@ -1378,8 +1339,8 @@ pub(crate) fn write_post(tx: &Transaction, p: NewPost) -> Result<String> {
     let id = format!("post_{ord}");
     tx.prepare_cached(
         "INSERT INTO post (id, channel_id, author_id, root_id, reply_to_id, task_id, purpose, body, evidence, request,
-           conversation_id, created_at, ord, broadcast)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+           conversation_id, return_conversation_id, created_at, ord, broadcast)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         id,
@@ -1393,6 +1354,7 @@ pub(crate) fn write_post(tx: &Transaction, p: NewPost) -> Result<String> {
         evidence_json(p.evidence),
         p.request,
         p.conversation_id,
+        p.return_conversation_id,
         now_iso(),
         ord,
         p.broadcast

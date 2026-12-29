@@ -1209,8 +1209,8 @@ pub struct ThreadUnread {
     pub unshown: i64,
 }
 
-/// A request-addressed message still waiting for its conversation (messages.rs `pending`): the
-/// live turn's tool boundary shows it, then settles `run_id` (`acknowledge`).
+/// A request-addressed message (answer, failure notice, or mid-flight parent↔worker message)
+/// waiting for its conversation (`messages.rs`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AddressedMessage {
@@ -1219,39 +1219,28 @@ pub struct AddressedMessage {
     pub post: Post,
 }
 
-// Pattern: sum-types (docs/patterns.md#sum-types)
-// The live-turn boundary that takes the thread's unread page (deliveries.rs `take_steering`): any
-// post at a Buddy MCP tool call, only an owner post at a native hook or a held Stop. It also picks
-// what an unanswered take re-delivers (`redeliver_unanswered`).
-str_enum!(SteerBoundary { BuddyTool = "buddy_tool", NativeTool = "native_tool", HeldStop = "held_stop" });
-
-/// What one tool boundary of a live thread turn got (deliveries.rs `take_steering`).
+/// What one Buddy MCP tool boundary of a live thread turn got (`deliveries.rs::take_steering`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Steering {
-    /// The page was taken into the turn: marked read, fencing its queued deliveries.
+    /// Unread posts of this thread were shown to the live turn (non-fencing until settle).
     Taken { posts: Vec<Post>, unshown: i64 },
     /// A queued delivery in the thread carries an explicit pick (model, effort, provider): nothing
-    /// is read, so that delivery runs as its own turn on the picked config.
+    /// is shown, so that delivery runs as its own turn on the picked config.
     PickQueued,
-    /// Nothing the trigger takes: no unread post, or (OwnerPost) none by the owner.
+    /// Nothing unread in this thread past what this turn has already seen.
     Quiet,
 }
 
-/// What a claimed delivery shows (deliveries.rs `compose`).
+/// What a claimed delivery or request-addressed message run shows (`deliveries::compose` / `messages::compose`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Delivery {
-    /// Posts the conversation has not read, oldest first, across every thread it subscribes to;
-    /// `unshown` older ones were left out (they are read with channel_read).
-    /// `subscribed`: the conversation the Buddy follows the trigger's thread in, for a delivery
-    /// that was queued with none (a mention): the host runs it there, not in a new seat.
-    Posts {
-        posts: Vec<Post>,
-        unshown: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        subscribed: Option<String>,
-    },
+    /// Unread posts of THIS single thread, oldest first; `unshown` older ones were left out.
+    Posts { posts: Vec<Post>, unshown: i64 },
+    /// Request-addressed messages (worker answers, failures, parent↔worker messages) for this
+    /// conversation, oldest first.
+    Messages { messages: Vec<AddressedMessage> },
     /// Everything it would show was read meanwhile: the run settles with no turn.
     Consumed,
 }

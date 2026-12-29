@@ -294,7 +294,10 @@ impl Visible {
             }
             // Only the label reads it, and the checkpoint holding it is rewritten on every append:
             // keep a prefix, not a first prompt that can be a megabyte.
-            self.first_user_text = Some(crate::text::utf16_prefix(&text, LABEL_SOURCE_UNITS).to_string());
+            // Strip delivery prompt envelopes so sidebar/mobile headers show the actual first post
+            // rather than "New posts in threads you follow, ol...".
+            let label_source = strip_delivery_header(&text);
+            self.first_user_text = Some(crate::text::utf16_prefix(label_source, LABEL_SOURCE_UNITS).to_string());
         }
         self.check()?;
         Ok(text)
@@ -360,6 +363,32 @@ impl Visible {
     }
 }
 
+/// Strip the delivery envelope header (`New posts in threads you follow...` or `New posts in this
+/// thread...`) plus any omission count line and `[timestamp] ` prefix when deriving a conversation
+/// label, leaving the first quoted message readable.
+fn strip_delivery_header(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let Some(first_nl) = trimmed.find('\n') else { return text };
+    let first_line = trimmed[..first_nl].trim();
+    if !(first_line.starts_with("New posts in threads you follow") || first_line.starts_with("New posts in this thread")) {
+        return text;
+    }
+    let mut rest = trimmed[first_nl + 1..].trim_start();
+    if rest.starts_with('…')
+        && let Some(nl) = rest.find('\n')
+    {
+        rest = rest[nl + 1..].trim_start();
+    }
+    // Strip leading `[2026-12-29T05:55:00.160Z] ` timestamp so the label shows author + message.
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some(close) = after_open.find("] ")
+        && close <= 36
+    {
+        rest = &after_open[close + 2..];
+    }
+    if rest.is_empty() { text } else { rest }
+}
+
 /// Wrapper tags a provider puts around a prompt: Cursor's `<timestamp>…</timestamp>` block and
 /// `<user_query>` tags, Codex's `<image …>` / `</image>` attachment markers.
 static PROVIDER_MARKUP: std::sync::LazyLock<regex::Regex> =
@@ -372,6 +401,23 @@ mod tests {
     fn v2(json: &str, briefing: &str, visible: &str) -> String {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
         format!("<!-- unleashd:buddy-context-v2 {b64} {} -->\n{briefing}{BUDDY_V2_SUFFIX}{visible}", utf16_len(briefing))
+    }
+
+    #[test]
+    fn delivery_envelopes_are_stripped_from_conversation_labels() {
+        let mut legacy = Visible::default();
+        legacy
+            .user_message(
+                "New posts in threads you follow, oldest first:\n[2026-12-29T05:48:45.005Z] the owner: Also check Japan zones (post_1)",
+            )
+            .unwrap();
+        assert_eq!(legacy.label(None), "the owner: Also check Japan zones (post_1)");
+
+        let mut siloed = Visible::default();
+        siloed
+            .user_message("New posts in this thread (post_root, channel list_1), oldest first:\n… 2 earlier unread omitted\n[2026-12-29T05:55:00.160Z] the owner: Fix interruptions")
+            .unwrap();
+        assert_eq!(siloed.label(None), "the owner: Fix interruptions");
     }
 
     #[test]
