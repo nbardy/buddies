@@ -103,13 +103,17 @@ struct ThreadsInboxWave2Tests {
 
         // Background refresh brings a new buddy reply on t2 (server puts t2 first) and a new thread t4.
         let r5 = Self.makePost(id: "r5", author: .buddy(id: "designer"), rootId: "t2", ord: "0020")
-        let t2Updated = Self.makeThread(id: "t2", ord: "0002", replies: 2, tail: .unread(hidden: 0, posts: [r2, r5]), unread: 1)
+        // The server sends only unread replies in this tail. Including the already-read r2
+        // inflated the count from two to three. The held card must keep r2 visible without tinting it.
+        let t2Updated = Self.makeThread(id: "t2", ord: "0002", replies: 2, tail: .unread(hidden: 1, posts: [r5]), unread: 1)
         let t4 = Self.makeThread(id: "t4", ord: "0025", replies: 0, tail: .caughtUp(hidden: 0, posts: []), unread: 0)
 
         let afterBg = order.update(with: [t2Updated, t4, t1Read, t3])
         #expect(afterBg.map(\.id) == ["t1", "t2", "t3", "t4"])
         #expect(order.pendingUpdateCount == 2)
         #expect(order.stickyUnreadThreadIDs == ["t1", "t2"])
+        #expect(afterBg[1].posts.map(\.id) == ["r2", "r5"])
+        #expect(afterBg[1].hiddenCount == 0)
         #expect(afterBg[1].stickyUnreadReplyIDs == ["r5"])
         #expect(order.newRepliesCount == 2)
 
@@ -123,6 +127,7 @@ struct ThreadsInboxWave2Tests {
         let t3Owner = Self.makeThread(id: "t3", ord: "0003", replies: 1, tail: .caughtUp(hidden: 0, posts: [rOwner]), unread: 0)
         _ = order.update(with: [t2Updated, t4, t1Read, t3Owner])
         #expect(order.pendingUpdateCount == 2)
+        #expect(order.newRepliesCount == 2)
 
         // Explicit applyRefresh re-sorts to server order and clears pendingUpdateCount & caught-up sticky tint.
         let refreshed = order.applyRefresh(with: [t2Updated, t4, t1Read, t3Owner])

@@ -348,9 +348,11 @@ struct StoresStateTests {
             }
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
             if path == "/api/buddies/read" {
-                let body = try JSONDecoder().decode([String: String].self, from: CoreMockURLProtocol.readBodyData(from: request))
-                #expect(body["rootId"] == "a")
-                #expect(body["postId"] == "old")
+                // The store batches even one mark. A single-mark decoder rejected the request
+                // before followedThreadsAcrossProjects could check the newer unread reply.
+                #expect(request.httpMethod == "POST")
+                let body = try JSONDecoder().decode(ReadMarkRequest.self, from: CoreMockURLProtocol.readBodyData(from: request))
+                #expect(body == .threads([ThreadReadMark(rootId: "a", postId: "old")]))
                 return (response, Data(#"{"ok":true}"#.utf8))
             }
             let ws = url.deletingLastPathComponent().lastPathComponent
