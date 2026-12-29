@@ -43,6 +43,7 @@
   min-height: 0;
 }
 .expeditions-board {
+  container: expeditions-board / inline-size;
   gap: var(--sp-7);
   padding: var(--sp-7) var(--sp-9) var(--sp-9);
   font-family: var(--landing-body);
@@ -55,13 +56,6 @@
   flex: none;
   justify-content: space-between;
   gap: var(--sp-5);
-}
-.expeditions-filters {
-  gap: var(--sp-2);
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
 }
 .expeditions-attention-note {
   padding: var(--sp-1) var(--sp-5);
@@ -136,42 +130,39 @@
 .expedition-card-time {
   margin-left: auto;
 }
-.expeditions-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  margin-top: 6px;
-  border-radius: 50%;
-  color: var(--text-muted);
-  background: currentColor;
-}
-/* One colour per tone (expeditionTone) for the dot and the state word; done/stopped stay muted. */
-.expedition-tone--running {
-  color: var(--theme-success);
-}
-.expedition-tone--attention {
-  color: var(--accent);
-}
-.expedition-tone--paused {
-  color: var(--theme-warning);
-}
-.expeditions-dot.expedition-tone--running {
-  box-shadow: 0 0 6px var(--success-glow);
-}
+/* The card's dot, its tone colours and the filters' fieldset reset: ExpeditionStarted.css. */
 
 /* The selected run: one larger card of the same surface. */
+/* Container queries size panes, not devices (G9 governs @media width): a workspace pane is
+   narrower than the page at the same window size. */
+@container expeditions-board (max-width: 1180px) {
+  .expeditions-split {
+    grid-template-columns: minmax(260px, 300px) minmax(0, 1fr);
+    gap: var(--sp-7);
+  }
+}
 .expeditions-inspector {
+  container: expedition-detail / inline-size;
   min-height: 0;
-  padding: var(--sp-9) var(--sp-10);
+  padding: var(--sp-8) var(--sp-9);
   border: 1px solid var(--landing-line);
   border-radius: var(--landing-radius);
   background: var(--landing-card);
 }
 .expeditions-inspector-body {
   gap: var(--sp-7);
-  max-width: 1040px;
+}
+@container expedition-detail (min-width: 820px) {
+  .expeditions-inspector-body {
+    height: 100%;
+  }
 }
 .expeditions-inspector-goal {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  flex: none;
   color: var(--text-bright);
   font-family: var(--landing-display);
   font-size: var(--fs-7);

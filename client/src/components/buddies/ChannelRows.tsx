@@ -30,6 +30,10 @@ import { channelLinkPath, postLink } from './channel-link';
 import { GroupDmNotice } from './GroupDmNotice';
 import type { Buddy, Channel, ChannelUnread, Post, ThreadStat } from './types';
 import { WorkspaceTeamDialog } from './WorkspaceTeamForm';
+// The rows' styles live with the channel browser; imported here too so a surface that renders rows
+// without it (the /expeditions chat) is styled: without this its posts showed a full-size avatar
+// and a boxed author name (2026-12-30).
+import './ChannelBrowser.css';
 
 // ── Shared by both shells (G3: mobile may import components/buddies/) ───────────────────────────
 

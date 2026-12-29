@@ -8,9 +8,37 @@
 .expedition-toggle > .ui-truncate {
   max-width: 40ch;
 }
+/* Narrow (the chip's modal, a workspace pane, phones): one column, the chat lifted above the
+   steps. Wide (an inspector of 820px or more): the chat is a full-height second column. */
+.expedition-detail {
+  display: flex;
+  flex-direction: column;
+}
+.expedition-detail-main {
+  display: contents;
+}
 .expedition-detail,
+.expedition-detail-main,
 .expedition-proposal {
   gap: var(--sp-7);
+}
+@container expedition-detail (min-width: 820px) {
+  .expedition-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(360px, 0.9fr);
+    flex: 1;
+    min-height: 0;
+  }
+  .expedition-detail-main {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .expedition-chat-scroll {
+    flex: 1;
+    max-height: none;
+  }
 }
 .expedition-detail-top {
   flex-wrap: wrap;
@@ -52,33 +80,48 @@
   gap: var(--sp-3);
   padding: var(--sp-1) var(--sp-5);
   border-radius: 999px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
   font-size: var(--fs-3);
   font-weight: 600;
   line-height: 1.5;
   white-space: nowrap;
 }
+/* Every expedition dot and its tone: one colour per tone for dots, pills and state words
+   (expeditionTone for runs, stepTone for steps). Lives here because the chip's modal renders
+   the detail without ExpeditionsView.css. */
+.expeditions-dot,
 .expedition-pill-dot,
 .expedition-step-dot {
-  width: 6px;
-  height: 6px;
+  flex: none;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: currentColor;
 }
-.expedition-pill--running {
-  background: color-mix(in srgb, var(--theme-success) 16%, transparent);
+.expeditions-dot {
+  margin-top: 6px; /* centred on the first line of the card's goal */
+}
+.expeditions-dot.expedition-tone--running {
+  box-shadow: 0 0 6px var(--success-glow);
+}
+.expedition-tone--running {
   color: var(--theme-success);
 }
-.expedition-pill--attention {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+.expedition-tone--attention {
   color: var(--accent);
 }
-.expedition-pill--paused {
-  background: color-mix(in srgb, var(--theme-warning) 18%, transparent);
+.expedition-tone--paused {
   color: var(--theme-warning);
 }
-.expedition-pill--done,
-.expedition-pill--stopped {
-  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+.expedition-tone--failed {
+  color: var(--danger);
+}
+.expedition-tone--passed {
+  color: color-mix(in srgb, var(--theme-success) 65%, var(--text-muted));
+}
+.expedition-tone--done,
+.expedition-tone--stopped,
+.expedition-tone--muted {
   color: var(--text-muted);
 }
 /* The run at a glance: labelled tiles, not one wrapping line of muted spans. */
@@ -102,7 +145,6 @@
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-
 .expedition-reason {
   margin: 0;
   font-size: var(--fs-3);
@@ -122,6 +164,7 @@
 .expedition-chat,
 .expedition-question,
 .expedition-steps {
+  min-height: 0;
   border-color: var(--landing-line);
   border-radius: var(--sp-5);
   overflow: hidden;
@@ -135,6 +178,7 @@
   min-width: 0;
 }
 .expedition-steps-section {
+  order: 1; /* after the chat when .expedition-detail-main is display: contents */
   gap: var(--sp-5);
 }
 .expedition-steps-head {
@@ -142,6 +186,7 @@
   justify-content: space-between;
   gap: var(--sp-4);
 }
+.expeditions-filters,
 .expedition-step-filters {
   flex-wrap: wrap;
   gap: var(--sp-2);
@@ -188,26 +233,6 @@
 .expedition-step-cost {
   text-align: right;
 }
-.expedition-step-dot {
-  width: 8px;
-  height: 8px;
-  background: var(--text-muted);
-}
-.expedition-step-dot--running {
-  background: var(--theme-success);
-}
-.expedition-step-dot--failed {
-  background: var(--danger);
-}
-.expedition-step-dot--passed {
-  background: color-mix(in srgb, var(--theme-success) 65%, var(--text-muted));
-}
-.expedition-step-state--running {
-  color: var(--theme-success);
-}
-.expedition-step-state--failed {
-  color: var(--danger);
-}
 .expedition-step-why {
   margin: 0;
   padding-left: calc(var(--sp-4) + var(--sp-5)); /* the dot column + its gap */
@@ -234,8 +259,7 @@
   margin: 0;
   font-size: var(--fs-2);
 }
-
-/* The owner's chat about the expedition (ExpeditionChat.tsx): bounded, so the steps stay in reach. */
+/* The owner's chat about the expedition (ExpeditionChat.tsx); bounded while it shares a column. */
 .expedition-chat-header {
   gap: var(--sp-4);
   padding: var(--sp-3) var(--sp-4) 0;
@@ -245,5 +269,5 @@
   flex: 1;
 }
 .expedition-chat-scroll {
-  max-height: 50vh;
+  max-height: 60vh;
 }

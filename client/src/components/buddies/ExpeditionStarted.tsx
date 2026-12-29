@@ -46,7 +46,7 @@ export function ExpeditionStateBadge({
   const state = expeditionState(row);
   const tone = expeditionTone(state);
   return (
-    <span className={`expedition-pill expedition-pill--${tone} ui-inline-row`}>
+    <span className={`expedition-pill expedition-tone--${tone} ui-inline-row`}>
       <span className="expedition-pill-dot" aria-hidden="true" />
       {EXPEDITION_STATE_SHORT[state]}
     </span>
@@ -138,14 +138,14 @@ function StepRow({ step, available }: { step: Step; available: boolean }) {
   const tone = stepTone(step.state);
   const main = (
     <div className="expedition-step-main">
-      <span className={`expedition-step-dot expedition-step-dot--${tone}`} aria-hidden="true" />
+      <span className={`expedition-step-dot expedition-tone--${tone}`} aria-hidden="true" />
       <span className="expedition-step-key ui-truncate" title={step.key}>
         {step.key}
       </span>
       <span className="expedition-step-who ui-muted ui-truncate" title={step.who}>
         {step.who}
       </span>
-      <span className={`expedition-step-state expedition-step-state--${tone}`}>
+      <span className={`expedition-step-state expedition-tone--${tone}`}>
         {step.state}
         {step.attempt ? ` · try ${step.attempt}` : ''}
       </span>
@@ -247,10 +247,7 @@ function Proposal({
           preview.firstWave.map((step) => (
             <div className="expedition-step ui-stack" key={step.key}>
               <div className="expedition-step-main">
-                <span
-                  className="expedition-step-dot expedition-step-dot--muted"
-                  aria-hidden="true"
-                />
+                <span className="expedition-step-dot expedition-tone--muted" aria-hidden="true" />
                 <span className="expedition-step-key ui-truncate">{step.key}</span>
                 <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
                 <span className="expedition-step-state">first</span>
@@ -367,10 +364,17 @@ export function ExpeditionDetail({
 
   if (row.proposal) {
     return (
-      <>
-        <Proposal row={row} proposal={row.proposal} refetch={refetch} showGoal={showProposalGoal} />
+      <div className="expedition-detail">
+        <div className="expedition-detail-main">
+          <Proposal
+            row={row}
+            proposal={row.proposal}
+            refetch={refetch}
+            showGoal={showProposalGoal}
+          />
+        </div>
         {chat}
-      </>
+      </div>
     );
   }
 
@@ -386,136 +390,141 @@ export function ExpeditionDetail({
       : []),
   ];
 
+  // The chat is the run's second column when the pane is wide and comes right after the stats
+  // when it is not (ExpeditionStarted.css), never below the steps: owner, 2026-12-30, the chat sat
+  // "in a little bottom right stuffed corner".
   return (
-    <div className="expedition-detail ui-stack">
-      <div className="expedition-detail-top ui-row">
-        <ExpeditionStateBadge row={row} />
-        <span className="expedition-detail-id ui-muted">{row.id}</span>
-        {(canPause || canResume) && (
-          <div className="expedition-detail-controls ui-row">
-            {canPause && (
-              <button
-                type="button"
-                className="ui-card ui-control ui-raised expedition-control-btn"
-                disabled={controlBusy}
-                onClick={() => void runControl(() => pauseExpedition(row.id))}
-              >
-                Pause
-              </button>
-            )}
-            {canResume && (
-              <button
-                type="button"
-                className="ui-card ui-control ui-raised expedition-control-btn"
-                disabled={controlBusy}
-                onClick={() => void runControl(() => resumeExpedition(row.id))}
-              >
-                Resume
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-      {controlError && (
-        <p className="expedition-control-error" role="alert">
-          {controlError}
-        </p>
-      )}
-      <dl className="expedition-stats">
-        <div className="expedition-stat ui-stack">
-          <dt className="ui-section__title">Workspace</dt>
-          <dd className="ui-truncate" title={row.repo ?? undefined}>
-            {showWorkspaceLink && project.workspaceId ? (
-              <Link
-                to={channelsHref(project.workspaceId, {
-                  kind: 'expeditions',
-                  expeditionId: row.id,
-                })}
-              >
-                {project.name}
-              </Link>
-            ) : (
-              project.name
-            )}
-            {row.repo && <span className="ui-muted"> · {shortenHomePath(row.repo)}</span>}
-          </dd>
+    <div className="expedition-detail">
+      <div className="expedition-detail-main">
+        <div className="expedition-detail-top ui-row">
+          <ExpeditionStateBadge row={row} />
+          <span className="expedition-detail-id ui-muted">{row.id}</span>
+          {(canPause || canResume) && (
+            <div className="expedition-detail-controls ui-row">
+              {canPause && (
+                <button
+                  type="button"
+                  className="ui-card ui-control ui-raised expedition-control-btn"
+                  disabled={controlBusy}
+                  onClick={() => void runControl(() => pauseExpedition(row.id))}
+                >
+                  Pause
+                </button>
+              )}
+              {canResume && (
+                <button
+                  type="button"
+                  className="ui-card ui-control ui-raised expedition-control-btn"
+                  disabled={controlBusy}
+                  onClick={() => void runControl(() => resumeExpedition(row.id))}
+                >
+                  Resume
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        {row.managerName && (
+        {controlError && (
+          <p className="expedition-control-error" role="alert">
+            {controlError}
+          </p>
+        )}
+        <dl className="expedition-stats">
           <div className="expedition-stat ui-stack">
-            <dt className="ui-section__title">Leader</dt>
-            <dd className="ui-truncate">
-              <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>{row.managerName}</Link>
+            <dt className="ui-section__title">Workspace</dt>
+            <dd className="ui-truncate" title={row.repo ?? undefined}>
+              {showWorkspaceLink && project.workspaceId ? (
+                <Link
+                  to={channelsHref(project.workspaceId, {
+                    kind: 'expeditions',
+                    expeditionId: row.id,
+                  })}
+                >
+                  {project.name}
+                </Link>
+              ) : (
+                project.name
+              )}
+              {row.repo && <span className="ui-muted"> · {shortenHomePath(row.repo)}</span>}
             </dd>
           </div>
-        )}
-        <div className="expedition-stat ui-stack">
-          <dt className="ui-section__title">Spend</dt>
-          <dd>
-            {formatUsd(row.spend)}{' '}
-            <span className="ui-muted">
-              of {formatUsd(row.budget.usd)} · {row.budget.hours}h
-            </span>
-          </dd>
-        </div>
-        <div className="expedition-stat ui-stack">
-          <dt className="ui-section__title">Steps</dt>
-          <dd>
-            {counts.settled}/{counts.total}
-            {counts.running > 0 && <span className="ui-muted"> · {counts.running} active</span>}
-          </dd>
-        </div>
-        <div className="expedition-stat ui-stack">
-          <dt className="ui-section__title">Started</dt>
-          <dd>{formatTimeAgo(new Date(row.at))}</dd>
-        </div>
-        {row.updatedAt && (
+          {row.managerName && (
+            <div className="expedition-stat ui-stack">
+              <dt className="ui-section__title">Leader</dt>
+              <dd className="ui-truncate">
+                <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>{row.managerName}</Link>
+              </dd>
+            </div>
+          )}
           <div className="expedition-stat ui-stack">
-            <dt className="ui-section__title">Updated</dt>
-            <dd>{formatTimeAgo(new Date(row.updatedAt))}</dd>
+            <dt className="ui-section__title">Spend</dt>
+            <dd>
+              {formatUsd(row.spend)}{' '}
+              <span className="ui-muted">
+                of {formatUsd(row.budget.usd)} · {row.budget.hours}h
+              </span>
+            </dd>
           </div>
-        )}
-      </dl>
-      {row.reason && <p className="expedition-reason ui-muted">{row.reason}</p>}
-      {row.questions.map((q) => (
-        <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
-      ))}
+          <div className="expedition-stat ui-stack">
+            <dt className="ui-section__title">Steps</dt>
+            <dd>
+              {counts.settled}/{counts.total}
+              {counts.running > 0 && <span className="ui-muted"> · {counts.running} active</span>}
+            </dd>
+          </div>
+          <div className="expedition-stat ui-stack">
+            <dt className="ui-section__title">Started</dt>
+            <dd>{formatTimeAgo(new Date(row.at))}</dd>
+          </div>
+          {row.updatedAt && (
+            <div className="expedition-stat ui-stack">
+              <dt className="ui-section__title">Updated</dt>
+              <dd>{formatTimeAgo(new Date(row.updatedAt))}</dd>
+            </div>
+          )}
+        </dl>
+        {row.reason && <p className="expedition-reason ui-muted">{row.reason}</p>}
+        {row.questions.map((q) => (
+          <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
+        ))}
+        <section className="expedition-steps-section ui-stack" aria-label="Steps">
+          <header className="expedition-steps-head ui-row">
+            <h3 className="ui-section__title">Steps</h3>
+            {counts.total > 0 && stepTabs.length > 1 && (
+              <fieldset className="expedition-step-filters ui-row" aria-label="Filter steps">
+                {stepTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={stepFilter === tab.id}
+                    className="ui-choice expedition-step-filter"
+                    onClick={() => setStepFilter(tab.id)}
+                  >
+                    {tab.label}
+                    <span className="ui-muted">{tab.count}</span>
+                  </button>
+                ))}
+              </fieldset>
+            )}
+          </header>
+          <div className="expedition-steps ui-card">
+            {visibleSteps.length ? (
+              visibleSteps.map((step) => (
+                <StepRow
+                  key={step.key}
+                  step={step}
+                  available={!!step.conversationId && ids.has(step.conversationId)}
+                />
+              ))
+            ) : (
+              <p className="ui-muted expedition-note">
+                {counts.total === 0 ? 'No steps yet.' : 'No matching steps.'}
+              </p>
+            )}
+          </div>
+        </section>
+      </div>
       {chat}
-      <section className="expedition-steps-section ui-stack" aria-label="Steps">
-        <header className="expedition-steps-head ui-row">
-          <h3 className="ui-section__title">Steps</h3>
-          {counts.total > 0 && stepTabs.length > 1 && (
-            <fieldset className="expedition-step-filters ui-row" aria-label="Filter steps">
-              {stepTabs.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={stepFilter === tab.id}
-                  className="ui-choice expedition-step-filter"
-                  onClick={() => setStepFilter(tab.id)}
-                >
-                  {tab.label}
-                  <span className="ui-muted">{tab.count}</span>
-                </button>
-              ))}
-            </fieldset>
-          )}
-        </header>
-        <div className="expedition-steps ui-card">
-          {visibleSteps.length ? (
-            visibleSteps.map((step) => (
-              <StepRow
-                key={step.key}
-                step={step}
-                available={!!step.conversationId && ids.has(step.conversationId)}
-              />
-            ))
-          ) : (
-            <p className="ui-muted expedition-note">
-              {counts.total === 0 ? 'No steps yet.' : 'No matching steps.'}
-            </p>
-          )}
-        </div>
-      </section>
     </div>
   );
 }
