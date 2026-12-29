@@ -277,14 +277,18 @@ struct FeedUnreadOutboxTests {
         let store = ChannelsStore()
         store.attach(httpClient: client)
 
-        async let r1: Bool = store.markThreadRead(rootId: "root_1", postId: "p_old")
-        async let r2: Bool = store.markThreadRead(rootId: "root_1", postId: "p_new")
-        async let r3: Bool = store.markThreadRead(rootId: "root_2", postId: "p_other")
-        let results = await (r1, r2, r3)
-
-        #expect(results.0 == true)
-        #expect(results.1 == true)
-        #expect(results.2 == true)
+        // In batchedThreadReadMarks, sibling async lets sometimes registered p_old last.
+        // The direct call registers it before suspending and yielding MainActor to the queued marks.
+        let newer = Task { @MainActor in
+            await store.markThreadRead(rootId: "root_1", postId: "p_new")
+        }
+        let other = Task { @MainActor in
+            await store.markThreadRead(rootId: "root_2", postId: "p_other")
+        }
+        let first = await store.markThreadRead(rootId: "root_1", postId: "p_old")
+        #expect(first)
+        #expect(await newer.value)
+        #expect(await other.value)
 
         let requests = recorded.withLock { $0 }
         #expect(requests.count == 1)
