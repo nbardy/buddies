@@ -1,6 +1,10 @@
 .expedition-header {
   justify-content: space-between;
 }
+/* The 40ch label pushed cards 23px past the phone post. Guard: check-message-fold.mjs. */
+.expedition-toggle {
+  max-width: 100%;
+}
 .expedition-toggle > .ui-truncate {
   max-width: 40ch;
 }
@@ -43,8 +47,6 @@
   font-size: var(--fs-3);
 }
 .expedition-pill {
-  display: inline-flex;
-  align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-1) var(--sp-4);
   border-radius: 999px;
@@ -76,9 +78,7 @@
   color: var(--text-muted);
 }
 .expedition-meta {
-  display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: var(--sp-2) var(--sp-5);
   font-size: var(--fs-2);
 }

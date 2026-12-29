@@ -31,6 +31,11 @@ try {
     }
     assert.equal(await session.evaluate("document.querySelectorAll('dialog[open]').length"), 0);
     const result = await session.evaluate(`(() => {
+      for (const card of document.querySelectorAll('.channel-post-content .expedition-toggle')) {
+        const post = card.closest('.channel-post-content');
+        if (card.getBoundingClientRect().right > post.getBoundingClientRect().right + 1)
+          throw new Error('Expedition card overflows the post');
+      }
       const button = document.querySelector('.channel-message-fold');
       if (!button) throw new Error('No long message found');
       const preview = document.getElementById(button.getAttribute('aria-controls'));

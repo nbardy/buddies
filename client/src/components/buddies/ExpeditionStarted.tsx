@@ -46,7 +46,7 @@ export function ExpeditionStateBadge({
   const state = expeditionState(row);
   const tone = expeditionTone(state);
   return (
-    <span className={`expedition-pill expedition-pill--${tone}`}>
+    <span className={`expedition-pill expedition-pill--${tone} ui-inline-row`}>
       <span className="expedition-pill-dot" aria-hidden="true" />
       {EXPEDITION_STATE_SHORT[state]}
     </span>
@@ -421,7 +421,7 @@ export function ExpeditionDetail({
           {controlError}
         </p>
       )}
-      <p className="expedition-meta ui-muted">
+      <p className="expedition-meta ui-muted ui-row">
         {showWorkspaceLink && project.workspaceId ? (
           <Link
             to={channelsHref(project.workspaceId, { kind: 'expeditions', expeditionId: row.id })}
