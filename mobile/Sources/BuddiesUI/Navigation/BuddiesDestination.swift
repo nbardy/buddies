@@ -31,7 +31,7 @@ private struct OpenBuddiesDestinationKey: EnvironmentKey {
 
 extension EnvironmentValues {
     /// Unset, a tap does nothing; every screen that shows posts must provide it.
-    /// Uses `EnvironmentKey` (not `@Entry`) so `swift test` compiles without `SwiftUIMacros`.
+    // Use EnvironmentKey instead of @Entry so Command Line Tools `swift test` builds without SwiftUIMacros.
     public var openDestination: OpenBuddiesDestination {
         get { self[OpenBuddiesDestinationKey.self] }
         set { self[OpenBuddiesDestinationKey.self] = newValue }
