@@ -338,7 +338,7 @@ fn agy_launch(spec: &TurnSpec, permissions: crate::agy_acp::Permissions) -> Stri
         resume: spec.resume_session_id.clone(),
         mcp: spec.mcp.as_ref().map(|mcp| crate::agy_acp::LaunchMcp { name: MCP_SERVER.to_string(), url: mcp.url.clone() }),
         permissions,
-        steer: matches!(spec.seal.as_ref().map(|s| &s.role), Some(SealedRole::Buddy { run_id: Some(_), subscribes_self: true, .. })),
+        steer: matches!(spec.seal.as_ref().map(|s| &s.role), Some(SealedRole::Buddy { .. })),
     };
     serde_json::to_string(&launch).unwrap_or_default()
 }
