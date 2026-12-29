@@ -1702,12 +1702,14 @@ fn followed_threads_track_replies_apart_from_the_channel() {
         )
         .unwrap();
     let ch2 = s
-        .create_channel(&Actor::Owner, ChannelInput { workspace_id: ws2.id.clone(), name: "research".into(), purpose: "p".into(), key: "g2".into() })
+        .create_channel(
+            &Actor::Owner,
+            ChannelInput { workspace_id: ws2.id.clone(), name: "research".into(), purpose: "p".into(), key: "g2".into() },
+        )
         .unwrap();
     let r_ws2_root = s.post(&Actor::Owner, ChannelRef::Id { id: ch2.id.clone() }, say("ws2 root", None)).unwrap();
-    let r_ws2_reply = s
-        .post(&Actor::Buddy { id: b2.id }, ChannelRef::Id { id: ch2.id.clone() }, say("ws2 reply", Some(&r_ws2_root)))
-        .unwrap();
+    let r_ws2_reply =
+        s.post(&Actor::Buddy { id: b2.id }, ChannelRef::Id { id: ch2.id.clone() }, say("ws2 reply", Some(&r_ws2_root))).unwrap();
     let all = s.followed_threads_all(&Actor::Owner, 10).unwrap();
     assert_eq!(all.threads.len(), 3);
     assert_eq!(all.threads[0].root.id, r_ws2_root.id, "newest unread across workspaces comes first");

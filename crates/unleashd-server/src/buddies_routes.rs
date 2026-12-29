@@ -1116,8 +1116,11 @@ async fn build_channel_responses(s: &AppState, pairs: Vec<(String, Responding)>)
     let all_rows: Vec<Responding> = pairs.iter().map(|(_, r)| r.clone()).collect();
     let mut out = Vec::with_capacity(pairs.len());
     for (channel_id, r) in pairs {
-        let reach =
-            if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) { Some(reach_of(s, &r, &all_rows).await) } else { None };
+        let reach = if !r.running && matches!(r.waiting, Some(RunWaiting::ConversationBusy)) {
+            Some(reach_of(s, &r, &all_rows).await)
+        } else {
+            None
+        };
         out.push(ChannelResponse {
             channel_id,
             thread_root_id: r.thread_root_id.clone(),
@@ -1137,11 +1140,7 @@ async fn build_channel_responses(s: &AppState, pairs: Vec<(String, Responding)>)
 fn silence_of(r: &Responding) -> Option<ResponseSilence> {
     let id = r.conversation_id.as_ref()?;
     let standing = crate::silence::standing_of(id)?;
-    Some(ResponseSilence {
-        minutes: (standing.silent.as_secs() / 60) as u32,
-        waiting_on: standing.waiting_on,
-        conversation_id: id.clone(),
-    })
+    Some(ResponseSilence { minutes: (standing.silent.as_secs() / 60) as u32, waiting_on: standing.waiting_on, conversation_id: id.clone() })
 }
 
 /// What reaches the live turn a post queued behind (`conversation_busy`) waits on (LiveReach).
