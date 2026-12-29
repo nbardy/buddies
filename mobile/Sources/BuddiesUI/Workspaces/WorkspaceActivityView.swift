@@ -59,7 +59,7 @@ enum WorkspaceWave2API {
 
     /// Shortens paths under the current user's home directory with `~` for display.
     static func abbreviatedPath(_ rawPath: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = NSHomeDirectory()
         if rawPath == home { return "~" }
         if rawPath.hasPrefix(home + "/") {
             return "~" + rawPath.dropFirst(home.count)
@@ -81,7 +81,7 @@ enum WorkspaceWave2API {
         body: Data? = nil,
         session: URLSession = .shared
     ) async throws -> Response {
-        guard var components = URLComponents(url: client.baseURL, resolvingAgainstBaseURL: false) else {
+        guard var components = URLComponents(url: await client.baseURL, resolvingAgainstBaseURL: false) else {
             throw BuddiesHTTPError.invalidURL(path)
         }
         components.percentEncodedPath = path.hasPrefix("/") ? path : "/\(path)"

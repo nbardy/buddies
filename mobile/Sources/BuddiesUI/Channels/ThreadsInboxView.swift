@@ -541,11 +541,11 @@ public struct ThreadsInboxView: View {
     private func toggleExpandReplies(for rootId: String) {
         if expandedReplyRoots.contains(rootId) {
             withAnimation(.easeInOut(duration: 0.18)) {
-                expandedReplyRoots.remove(rootId)
+                _ = expandedReplyRoots.remove(rootId)
             }
         } else {
             withAnimation(.easeInOut(duration: 0.18)) {
-                expandedReplyRoots.insert(rootId)
+                _ = expandedReplyRoots.insert(rootId)
             }
             Task {
                 await store.loadThread(rootPostId: rootId, refresh: false)
