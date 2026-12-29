@@ -566,7 +566,7 @@ fn request_answer_round_trip_and_failure_notice() {
     let back = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(
         (back.run.buddy_id.as_str(), back.run.conversation_id.as_deref(), &back.run.input),
-        ("mid", Some("conv-sender"), &RunInput::Deliver { post_id: answer.id.clone() }),
+        ("mid", Some("conv-sender"), &RunInput::Message { post_id: answer.id.clone(), to: RequestEndpoint::Parent }),
         "the answer is delivered to the conversation that posted the request"
     );
     s.settle_run(&back.run.id, &back.lease_token, Outcome::Complete { text: "read".into() }).unwrap();
@@ -580,7 +580,7 @@ fn request_answer_round_trip_and_failure_notice() {
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Failed { code: "provider_error".into(), error: "boom".into() }).unwrap();
     assert_eq!(s.get_post(&buddy("mid"), &failing.id).unwrap().request, RequestState::Failed);
     let notice = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    let RunInput::Deliver { post_id } = &notice.run.input else { panic!("{:?}", notice.run.input) };
+    let RunInput::Message { post_id, to: RequestEndpoint::Parent } = &notice.run.input else { panic!("{:?}", notice.run.input) };
     let posted = s.get_post(&buddy("mid"), post_id).unwrap();
     assert_eq!(
         (posted.purpose.as_deref(), &posted.author, posted.reply_to_id.as_deref(), notice.run.conversation_id.as_deref()),
@@ -631,33 +631,42 @@ fn a_promoted_chat_is_claimed_before_the_chats_queued_ahead_of_it() {
     assert_ne!(first.id, second.id);
 }
 
-// Pattern: fix-guards (docs/patterns.md#fix-guards). 2026-10-01 (task_01a0f7ff-bbd6): a background
-// requester read its answer in its still-running turn, yet the queued return run stayed to resume
-// that turn with the same answer until cancelled by hand 17 minutes later. The read fence
-// (deliveries.rs `fence`) generalizes it: whatever moves a Buddy's mark in a thread settles every
-// queued delivery it covers `consumed`, with no turn; a delivery past the mark still runs once.
+// Pattern: fix-guards (docs/patterns.md#fix-guards). Advancing a Buddy's read mark in ONE thread
+// settles every queued unpicked attempt-1 delivery it covers in THAT thread `consumed`, leaving
+// other threads and explicit picks untouched.
 #[test]
 fn a_mark_advance_consumes_every_covered_delivery() {
     let mut f = fixture();
     let s = &mut f.store;
-    let read = s.post(&buddy("mid"), dm("mid", "ic"), request("read me", "r1")).unwrap();
-    let unread = s.post(&buddy("mid"), dm("mid", "ic"), request("leave me", "r2")).unwrap();
-    let (c1, c2) = (s.claim_run(lease(60_000), &[]).unwrap().unwrap(), s.claim_run(lease(60_000), &[]).unwrap().unwrap());
-    let a1 = s.answer(&buddy("ic"), answer_input(&read.id, "done", "a1")).unwrap();
-    let a2 = s.answer(&buddy("ic"), answer_input(&unread.id, "done", "a2")).unwrap();
-    s.settle_run(&c1.run.id, &c1.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    s.settle_run(&c2.run.id, &c2.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
+    let ch = s
+        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "gen".into(), purpose: "p".into(), key: "ch".into() })
+        .unwrap();
+    let pub_ch = || ChannelRef::Id { id: ch.id.clone() };
+    let inform = |root: Option<String>, body: &str, key: &str, mentions: Vec<Mention>| PostInput {
+        kind: PostKind::Inform,
+        reply_to_id: root,
+        from_conversation_id: None,
+        mentions,
+        ..request(body, key)
+    };
+    let m_mid = || vec![Mention { buddy_id: "mid".into(), config: None }];
+    let t1 = s.post(&Actor::Owner, pub_ch(), inform(None, "thread 1", "t1", vec![])).unwrap();
+    let t2 = s.post(&Actor::Owner, pub_ch(), inform(None, "thread 2", "t2", vec![])).unwrap();
+    // Ensure mid has a thread_read row in t1 so mark_thread_read can advance it.
+    s.post(&buddy("mid"), pub_ch(), inform(Some(t1.id.clone()), "here", "m0", vec![])).unwrap();
+    let p1 = s.post(&Actor::Owner, pub_ch(), inform(Some(t1.id.clone()), "read me", "p1", m_mid())).unwrap();
+    let p2 = s.post(&Actor::Owner, pub_ch(), inform(Some(t2.id.clone()), "leave me", "p2", m_mid())).unwrap();
 
-    s.mark_thread_read(&buddy("ic"), &read.id, &a1.id).unwrap();
-    s.mark_read(&buddy("mid"), &read.channel_id, &read.id).unwrap();
-    assert_eq!(queued(s, "mid"), 2, "another reader's cursor, and a channel read that never shows the answer, settle nothing");
-    s.mark_thread_read(&buddy("mid"), &read.id, &a1.id).unwrap();
+    s.mark_thread_read(&buddy("ic"), &t1.id, &p1.id).unwrap();
+    s.mark_read(&buddy("mid"), &ch.id, &t1.id).unwrap();
+    assert_eq!(queued(s, "mid"), 2, "another reader's cursor, and a channel read, settle nothing");
+    s.mark_thread_read(&buddy("mid"), &t1.id, &p1.id).unwrap();
 
     let runs = s.list_runs(RunQuery::Buddy { buddy_id: "mid".into() }, 10).unwrap();
     let delivered = |post: &str| runs.iter().find(|r| r.input == RunInput::Deliver { post_id: post.into() }).unwrap();
-    assert_eq!((delivered(&a1.id).status, delivered(&a1.id).error_code.as_deref()), (RunStatus::Cancelled, Some("consumed")));
-    assert_eq!(delivered(&a2.id).status, RunStatus::Queued, "an answer past the mark still delivers");
-    assert_eq!(s.claim_run(lease(60_000), &[]).unwrap().unwrap().run.input, RunInput::Deliver { post_id: a2.id.clone() });
+    assert_eq!((delivered(&p1.id).status, delivered(&p1.id).error_code.as_deref()), (RunStatus::Cancelled, Some("consumed")));
+    assert_eq!(delivered(&p2.id).status, RunStatus::Queued, "another thread's delivery stays queued");
+    assert_eq!(s.claim_run(lease(60_000), &[]).unwrap().unwrap().run.input, RunInput::Deliver { post_id: p2.id.clone() });
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "exactly once");
 }
 
@@ -669,67 +678,71 @@ fn answer_input(request_id: &str, body: &str, key: &str) -> AnswerInput {
     answer(request_id, body, key)
 }
 
-// Delivery design Task 2 criterion (2026-10-06): a busy conversation takes ONE turn per burst. Five
-// posts in two subscribed threads arrive while its turn runs; afterwards one delivery shows all
-// five and fences the other four, so the burst costs exactly one turn.
+// Per-thread siloing guard (2026-12-29): a burst within ONE thread coalesces into one turn, while
+// posts in a SECOND thread stay strictly siloed and never bleed into the first thread's delivery.
 #[test]
-fn a_burst_in_two_subscribed_threads_costs_one_delivery_turn() {
+fn a_burst_in_one_thread_coalesces_while_two_threads_stay_strictly_siloed() {
     let mut f = fixture();
     let s = &mut f.store;
-    let t1 = s.post(&buddy("mid"), dm("mid", "ic"), request("thread one", "r1")).unwrap();
-    let t2 = s.post(&buddy("mid"), dm("mid", "ic"), request("thread two", "r2")).unwrap();
-    for _ in 0..2 {
-        let worker = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-        s.settle_run(&worker.run.id, &worker.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    }
-    s.enqueue_chat(&Actor::Owner, chat("mid", "busy", "conv-sender")).unwrap();
-    let busy = claim_executing(s, "2099-01-01T00:00:00.000Z", lease(600_000));
-    let inform = |root: &Post, body: &str, key: &str| PostInput {
+    let ch = s
+        .create_channel(&Actor::Owner, ChannelInput { workspace_id: WS.into(), name: "silo".into(), purpose: "p".into(), key: "ch".into() })
+        .unwrap();
+    let pub_ch = || ChannelRef::Id { id: ch.id.clone() };
+    let inform = |root: Option<String>, body: &str, key: &str, mentions: Vec<Mention>| PostInput {
         kind: PostKind::Inform,
-        reply_to_id: Some(root.id.clone()),
+        reply_to_id: root,
         from_conversation_id: None,
+        mentions,
         ..request(body, key)
     };
-    for (i, root) in [&t1, &t1, &t1, &t2, &t2].into_iter().enumerate() {
-        s.post(&buddy("ic"), dm("mid", "ic"), inform(root, &format!("p{i}"), &format!("p{i}"))).unwrap();
+    let m_mid = || vec![Mention { buddy_id: "mid".into(), config: None }];
+    let t1 = s.post(&Actor::Owner, pub_ch(), inform(None, "thread 1", "t1", vec![])).unwrap();
+    let t2 = s.post(&Actor::Owner, pub_ch(), inform(None, "thread 2", "t2", vec![])).unwrap();
+    for i in 0..3 {
+        s.post(&Actor::Owner, pub_ch(), inform(Some(t1.id.clone()), &format!("t1-{i}"), &format!("a{i}"), m_mid())).unwrap();
     }
-    assert_eq!(queued(s, "mid"), 5, "one durable delivery per post");
-    assert!(s.claim_run_at("2099-01-01T00:00:01.000Z", lease(600_000), &[]).unwrap().is_none(), "all wait for the busy conversation");
-    s.settle_run(&busy.run.id, &busy.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
+    for i in 0..2 {
+        s.post(&Actor::Owner, pub_ch(), inform(Some(t2.id.clone()), &format!("t2-{i}"), &format!("b{i}"), m_mid())).unwrap();
+    }
+    assert_eq!(queued(s, "mid"), 5);
 
-    let turn = s.claim_run_at("2099-01-01T00:00:02.000Z", lease(600_000), &[]).unwrap().unwrap();
-    let Delivery::Posts { posts, unshown, .. } = s.deliver_posts(&turn.run.id).unwrap() else { panic!("nothing shown") };
-    assert_eq!((posts.iter().map(|p| p.body.as_str()).collect::<Vec<_>>(), unshown), (vec!["p0", "p1", "p2", "p3", "p4"], 0));
-    s.mark_executing(&turn.run.id, &turn.lease_token).unwrap();
-    assert_eq!(queued(s, "mid"), 0, "the other four were fenced: shown in this turn");
-    assert!(s.claim_run_at("2099-01-01T00:00:03.000Z", lease(600_000), &[]).unwrap().is_none(), "one turn for the burst");
+    let first = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    let Delivery::Posts { posts, unshown } = s.deliver_posts(&first.run.id).unwrap() else { panic!("nothing shown") };
+    assert_eq!((bodies(&posts), unshown), (vec!["thread 1", "t1-0", "t1-1", "t1-2"], 0), "only thread 1 posts");
+    s.mark_executing(&first.run.id, &first.lease_token).unwrap();
+    assert_eq!(queued(s, "mid"), 2, "thread 1 burst fenced; thread 2 untouched");
+
+    let second = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    let Delivery::Posts { posts, unshown } = s.deliver_posts(&second.run.id).unwrap() else { panic!("nothing shown") };
+    assert_eq!((bodies(&posts), unshown), (vec!["thread 2", "t2-0", "t2-1"], 0), "only thread 2 posts");
+    s.mark_executing(&second.run.id, &second.lease_token).unwrap();
+    assert_eq!(queued(s, "mid"), 0, "thread 2 burst fenced");
 }
 
-// Decision K (2026-10-06; durable-pending Rev 10, Finding 2, which blocked test 11): a turn composed
-// before P2 and P3 arrived replied after them, and its post moved its read mark past both, so their
-// deliveries settled "already read" though the Buddy never saw them.
+// Decision K (2026-10-06): a turn composed before P2 and P3 arrived replied after them, and its
+// post must not advance its read mark past P2/P3 so their deliveries stay queued and deliverable.
 #[test]
 fn posting_never_marks_read_a_post_its_author_was_not_shown() {
     let mut f = fixture();
     let s = &mut f.store;
-    let root = s.post(&buddy("mid"), dm("mid", "ic"), request("thread", "r1")).unwrap();
-    let worker = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    s.settle_run(&worker.run.id, &worker.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    let say = |author: &str, body: &str, key: &str| PostInput {
-        kind: PostKind::Inform,
-        reply_to_id: Some(root.id.clone()),
-        from_conversation_id: Some(format!("conv-{author}")),
-        ..request(body, key)
-    };
-    s.post(&buddy("ic"), dm("mid", "ic"), say("ic", "P2", "p2")).unwrap();
-    s.post(&buddy("ic"), dm("mid", "ic"), say("ic", "P3", "p3")).unwrap();
-    s.post(&buddy("mid"), dm("mid", "ic"), say("sender", "reply composed before P2", "late")).unwrap();
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    let m_mid = || vec![Mention { buddy_id: "mid".into(), config: None }];
+    // Mark root read for mid first, then post once so mid is caught up at `m0`.
+    let m0 = s.post(&buddy("mid"), channel.clone(), reply("hi", "m0")).unwrap();
+    s.mark_thread_read(&buddy("mid"), &root.id, &m0.id).unwrap();
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: m_mid(), ..reply("P2", "p2") }).unwrap();
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: m_mid(), ..reply("P3", "p3") }).unwrap();
+    s.post(&buddy("mid"), channel.clone(), reply("reply composed before P2", "late")).unwrap();
     assert_eq!(queued(s, "mid"), 2, "P2 and P3 are still owed to the Buddy");
-    let unread = s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts;
-    assert_eq!(unread.iter().map(|p| p.body.as_str()).collect::<Vec<_>>(), ["P2", "P3"]);
+    let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    let Delivery::Posts { posts, .. } = s.deliver_posts(&claim.run.id).unwrap() else { panic!() };
+    assert_eq!(bodies(&posts), ["P2", "P3"]);
+    s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
     assert_eq!(queued(s, "mid"), 0, "reading them fenced their deliveries");
-    s.post(&buddy("mid"), dm("mid", "ic"), say("sender", "caught up now", "now")).unwrap();
-    assert!(s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts.is_empty(), "with nothing unseen, its post reads the thread");
+    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
+    s.post(&buddy("mid"), channel, reply("caught up now", "now")).unwrap();
+    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "with nothing unseen, its post reads the thread");
 }
 
 // 2026-09-28: no run could choose its model, so a Buddy launched four untracked `codex exec`
@@ -773,11 +786,11 @@ fn a_worker_request_runs_on_its_own_config_and_returns_to_the_spawner() {
     let back = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(
         (&back.run.input, back.run.conversation_id.as_deref(), &back.run.config),
-        (&RunInput::Deliver { post_id: done.id.clone() }, Some("conv-sender"), &None),
+        (&RunInput::Message { post_id: done.id.clone(), to: RequestEndpoint::Parent }, Some("conv-sender"), &None),
         "the result wakes the spawning conversation, on the spawner's own profile"
     );
-    let Delivery::Posts { posts, .. } = s.deliver_posts(&back.run.id).unwrap() else { panic!("the answer was not shown") };
-    assert_eq!(bodies(&posts), ["A done"], "the spawner is shown the answer, not its worker's own notes");
+    let Delivery::Messages { messages } = s.deliver_posts(&back.run.id).unwrap() else { panic!("the answer was not shown") };
+    assert_eq!(messages.iter().map(|m| m.post.body.as_str()).collect::<Vec<_>>(), ["A done"], "the spawner is shown the answer, not its worker's own notes");
 
     let report = s.post(&buddy("mid"), dm("mid", "ic"), work("for my report", "w3")).unwrap();
     assert_eq!(s.list_runs(RunQuery::Buddy { buddy_id: "ic".into() }, 5).unwrap()[0].input, RunInput::Post { post_id: report.id });
@@ -832,9 +845,9 @@ fn a_self_worker_failure_notice_wakes_its_spawning_conversation() {
     assert_eq!(s.get_post(&Actor::Owner, &spawned.id).unwrap().request, RequestState::Failed);
     let back = s.claim_run(lease(60_000), &[]).unwrap().expect("the failure notice wakes the spawner");
     assert_eq!(back.run.conversation_id.as_deref(), Some("conv-sender"), "on the spawning conversation");
-    let Delivery::Posts { posts, .. } = s.deliver_posts(&back.run.id).unwrap() else { panic!("the notice was not shown") };
-    assert_eq!(posts.len(), 1);
-    assert!(posts[0].body.contains("failed (provider_error)"), "{}", posts[0].body);
+    let Delivery::Messages { messages } = s.deliver_posts(&back.run.id).unwrap() else { panic!("the notice was not shown") };
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].post.body.contains("failed (provider_error)"), "{}", messages[0].post.body);
 }
 
 #[test]
@@ -1920,117 +1933,32 @@ fn bodies(posts: &[Post]) -> Vec<&str> {
     posts.iter().map(|p| p.body.as_str()).collect()
 }
 
+// Per-thread siloing (2026-12-29): `through_ord` stays capped on re-compose so an adopted turn
+// never swallows posts that arrived during the turn, and explicit model picks are never fenced by
+// an unpicked read or delivery.
 #[test]
-fn a_follow_returns_the_unread_posts_once_and_subscribes() {
+fn through_ord_cap_and_explicit_picks_are_never_swallowed() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.post(&buddy("peer"), channel.clone(), reply("first", "a")).unwrap();
-    s.post(&buddy("mid"), channel.clone(), reply("mine", "m")).unwrap();
-    s.post(&buddy("peer"), channel, reply("second", "b")).unwrap();
-    // A Buddy that never followed a public thread is delivered nothing in a conversation. A
-    // participant gets only the follow-up gate's run (no conversation; owner decision 2026-10-07).
-    let mut gated = Vec::new();
-    while let Some(claim) = s.claim_run(lease(60_000), &[]).unwrap() {
-        gated.push((claim.run.buddy_id.clone(), claim.run.conversation_id.clone()));
-        s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Cancelled { reason: "gate said no".into() }).unwrap();
-    }
-    gated.sort();
-    assert_eq!(gated, [("mid".to_string(), None), ("peer".to_string(), None)]);
-    // "mine" was written without "first" being shown, so it did not read past it (decision K).
-    let read = s.follow_thread(&buddy("mid"), &root.id, Some("conv-mid".into()), 20).unwrap();
-    assert_eq!((bodies(&read.posts), read.unshown), (vec!["ship the model", "first", "second"], 0));
-    assert!(s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts.is_empty(), "returning them read them");
-    assert!(
-        matches!(s.follow_thread(&Actor::Owner, &root.id, Some("c".into()), 20), Err(CoreError::Invalid(_))),
-        "the owner reads in the app"
-    );
-}
-
-#[test]
-fn a_followed_thread_delivers_anothers_post_to_the_following_conversation() {
-    let mut f = fixture();
-    let s = &mut f.store;
-    let (root, reply) = follow_fixture(s);
-    let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.follow_thread(&buddy("mid"), &root.id, Some("conv-mid".into()), 20).unwrap();
-    s.post(&buddy("mid"), channel.clone(), reply("on it", "own")).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "the follower's own post wakes nobody");
-    let news = s.post(&buddy("peer"), channel.clone(), reply("model is green", "news")).unwrap();
-    assert_eq!(
-        s.responding(&root.channel_id).unwrap().iter().map(|r| r.buddy_id.as_str()).collect::<Vec<_>>(),
-        ["mid"],
-        "the delivery is what shows mid replying"
-    );
-
-    let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("another's post is delivered now");
-    assert_eq!(
-        (&claim.run.input, claim.run.conversation_id.as_deref()),
-        (&RunInput::Deliver { post_id: news.id.clone() }, Some("conv-mid"))
-    );
-    s.post(&buddy("peer"), channel.clone(), reply("one more thing", "late")).unwrap();
+    let m_mid = |config: Option<RunConfig>| vec![Mention { buddy_id: "mid".into(), config }];
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: m_mid(None), ..reply("first", "m1") }).unwrap();
+    let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: m_mid(None), ..reply("second", "m2") }).unwrap();
+    // Explicit chip pick posted before first composes must NOT be absorbed or fenced by first!
+    let pick = RunConfig { provider: "codex".into(), model: Some("gpt-6.3-astra".into()), reasoning_effort: None };
+    let picked = s.post(&Actor::Owner, channel.clone(), PostInput { mentions: m_mid(Some(pick.clone())), ..reply("use codex", "m3") }).unwrap();
     let Delivery::Posts { posts, .. } = s.deliver_posts(&claim.run.id).unwrap() else { panic!() };
-    assert_eq!(bodies(&posts), ["model is green", "one more thing"]);
+    assert_eq!(bodies(&posts), ["ship the model", "first", "second"], "picked post stays reserved for its own run");
     s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
-    // The runner composes the job again when an adopted turn finishes: `through_ord` is fixed, so a
-    // post during the turn is neither shown nor marked read by that second call.
-    s.post(&buddy("peer"), channel, reply("during the turn", "during")).unwrap();
+    // Adopted re-compose sees Consumed (through_ord already read) and never swallows later posts.
+    s.post(&Actor::Owner, channel, PostInput { mentions: m_mid(None), ..reply("during turn", "m4") }).unwrap();
     assert!(matches!(s.deliver_posts(&claim.run.id).unwrap(), Delivery::Consumed));
-    assert_eq!(bodies(&s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts), ["during the turn"]);
-}
-
-// task_01a11a68 (2026-10-08): a native sub-agent of a running turn is shown the owner's message
-// without taking it. If its notice advanced the read mark, the queued delivery would settle
-// `consumed` and the parent turn, the one answering the thread, would never see the message.
-// task_01a11af2 (2026-10-08): the "once" is per TURN and durable. A per-sub-agent set in host memory
-// showed one owner post 35 times to a 27-agent Workflow, and again after a backend restart.
-#[test]
-fn a_sub_agent_notice_shows_an_owner_post_once_without_fencing_its_delivery() {
-    let mut f = fixture();
-    let s = &mut f.store;
-    let (root, reply) = follow_fixture(s);
-    let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.follow_thread(&buddy("mid"), &root.id, Some("conv-mid".into()), 20).unwrap();
-    s.post(&buddy("peer"), channel.clone(), reply("start the sweep", "start")).unwrap();
-    let turn = s.claim_run(lease(60_000), &[]).unwrap().expect("the follower's turn");
-    s.deliver_posts(&turn.run.id).unwrap();
-    s.mark_executing(&turn.run.id, &turn.lease_token).unwrap();
-    s.post(&buddy("peer"), channel.clone(), reply("chatter", "chat")).unwrap();
-    s.post(&Actor::Owner, channel, reply("use a 3x3x3 grid", "fix")).unwrap();
-    let notice = |s: &mut Store| {
-        bodies(&s.notice_sub_agent(&buddy("mid"), &turn.run.id, &root.id, 20).unwrap().posts)
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(notice(s), ["use a 3x3x3 grid"], "owner posts only");
-    assert!(notice(s).is_empty(), "every later sub-agent of the turn: nothing");
-    assert_eq!(
-        bodies(&s.catch_up_thread(&buddy("mid"), &root.id, 20).unwrap().posts),
-        ["chatter", "use a 3x3x3 grid"],
-        "a notice reads nothing"
-    );
-    s.settle_run(&turn.run.id, &turn.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    let mid_queued = |s: &Store| {
-        s.list_runs(RunQuery::Buddy { buddy_id: "mid".into() }, 20).unwrap().into_iter().filter(|r| r.status == RunStatus::Queued).count()
-    };
-    assert_eq!(mid_queued(s), 0, "the parent's take fenced mid's deliveries");
-}
-
-#[test]
-fn follow_false_unsubscribes_and_a_read_first_delivery_is_consumed() {
-    let mut f = fixture();
-    let s = &mut f.store;
-    let (root, reply) = follow_fixture(s);
-    let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.follow_thread(&buddy("mid"), &root.id, Some("conv-mid".into()), 20).unwrap();
-    let news = s.post(&buddy("peer"), channel.clone(), reply("done", "d")).unwrap();
-    s.mark_thread_read(&buddy("mid"), &root.id, &news.id).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "read first: the delivery settled consumed");
-    s.follow_thread(&buddy("mid"), &root.id, None, 20).unwrap();
-    s.post(&buddy("peer"), channel, reply("after", "a")).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "unsubscribed: nothing is delivered");
+    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
+    // Picked delivery was NOT fenced by mark_executing and runs on its own picked config.
+    let next = s.claim_run(lease(60_000), &[]).unwrap().expect("picked run survived fence");
+    assert_eq!((&next.run.input, &next.run.config), (&RunInput::Deliver { post_id: picked.id }, &Some(pick)));
 }
 
 // 2026-09-29 queue stall (888861c): a database created before run_active_buddy existed failed every
@@ -2100,7 +2028,10 @@ fn retrying_a_failed_run_makes_attempt_two_and_reopens_the_request() {
     let done = s.answer(&buddy("ic"), answer_input(&asked.id, "done", "a")).unwrap();
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
     let back = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    assert_eq!((back.run.buddy_id.as_str(), &back.run.input), ("mid", &RunInput::Deliver { post_id: done.id }));
+    assert_eq!(
+        (back.run.buddy_id.as_str(), &back.run.input),
+        ("mid", &RunInput::Message { post_id: done.id, to: RequestEndpoint::Parent })
+    );
     let complete = s.retry_run(&buddy("mid"), &third.id, None, "k5");
     assert!(matches!(complete, Err(CoreError::Invalid(_))), "a complete run has nothing to retry: {complete:?}");
 }
@@ -2180,9 +2111,10 @@ fn run_rows_share_one_window_across_scopes() {
     }
 }
 
-// Step 5 (task_01a11013-b205): an @mention is a delivery, in the post's own transaction.
+// Step 5 + 2026-12-29 siloing: an @mention is a delivery with no pre-bound conversation; the host
+// opens the Buddy's deterministic thread seat for that root.
 #[test]
-fn a_mention_is_a_delivery_with_no_conversation_until_the_buddy_has_one_in_the_thread() {
+fn a_mention_is_a_delivery_for_the_buddys_thread_seat() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
@@ -2190,20 +2122,13 @@ fn a_mention_is_a_delivery_with_no_conversation_until_the_buddy_has_one_in_the_t
     let pick = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
     let mention =
         |config: Option<RunConfig>| PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config }], ..reply("peer, look", "m1") };
-    s.post(&Actor::Owner, channel.clone(), mention(Some(pick.clone()))).unwrap();
+    s.post(&Actor::Owner, channel, mention(Some(pick.clone()))).unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("the mention woke peer");
     assert_eq!((claim.run.buddy_id.as_str(), claim.run.conversation_id.as_deref()), ("peer", None));
     assert_eq!(claim.run.config, Some(pick), "the owner's chip pick rides the run");
-    let Delivery::Posts { posts, subscribed, .. } = s.deliver_posts(&claim.run.id).unwrap() else { panic!() };
-    assert_eq!((bodies(&posts), subscribed), (vec!["ship the model", "peer, look"], None));
-    // Once peer follows the thread from a conversation, the next mention goes there, once.
+    let Delivery::Posts { posts, .. } = s.deliver_posts(&claim.run.id).unwrap() else { panic!() };
+    assert_eq!(bodies(&posts), vec!["ship the model", "peer, look"]);
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    s.follow_thread(&buddy("peer"), &root.id, Some("conv-peer".into()), 20).unwrap();
-    s.post(&Actor::Owner, channel, PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("again", "m2") })
-        .unwrap();
-    let again = s.claim_run(lease(60_000), &[]).unwrap().expect("delivered once");
-    assert_eq!(again.run.conversation_id.as_deref(), Some("conv-peer"));
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "the fan-out skipped the mentioned subscriber: no second run");
 }
 
 // A failed attempt marked its trigger read when it started; its retry must still show it.
@@ -2252,75 +2177,55 @@ fn deliveries_to_one_buddy_in_one_thread_run_one_at_a_time_until_it_has_a_conver
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_some());
 }
 
-// Owner decision 2026-10-07 (agent_notes/2026-10-06_buddies-target-system-review.md, item 7 and 8):
-// step 5 made posting subscribe in public and task threads too, so replies followed whichever
-// conversation wrote last. Back to step 4's seam: a thread's follow-up reaches the Buddy's seat
-// (a run with no conversation), and only DMs, requests and explicit follows subscribe.
+// Deterministic owner follow-up routing (2026-12-29): replaces the ephemeral LLM follow-up gate.
+// In a 1-Buddy public thread an un-@mentioned owner reply wakes that sole Buddy; in a multi-Buddy
+// thread an un-@mentioned root reply wakes nobody (owner @mentions or replies to a specific post).
+// Buddy-to-Buddy posts without @mention never wake anyone (zero ping-pong).
 #[test]
-fn posting_in_a_public_thread_does_not_subscribe_and_a_follow_up_goes_to_the_seat() {
+fn deterministic_owner_follow_up_routing_without_llm_gate() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("conv-peer".into()), ..reply("on it", "p1") }).unwrap();
+    let p_peer = s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("conv-peer".into()), ..reply("on it", "p1") }).unwrap();
+    // Sole Buddy in the thread: un-@mentioned owner reply wakes peer.
     s.post(&Actor::Owner, channel.clone(), reply("and then?", "o1")).unwrap();
-    let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("peer posted here, so the gate is asked");
+    let claim = s.claim_run(lease(60_000), &[]).unwrap().expect("sole buddy wakes deterministically");
     assert_eq!((claim.run.buddy_id.as_str(), claim.run.conversation_id.as_deref()), ("peer", None));
-    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Cancelled { reason: "gate said no".into() }).unwrap();
-    // A failure notice is not announced: it starts no gate.
-    s.post(&buddy("mid"), channel, PostInput { purpose: Some("reply_failed".into()), ..reply("Couldn't reply", "f1") }).unwrap();
+    s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
+    // Second Buddy joins without @mention: wakes nobody!
+    s.post(&buddy("mid"), channel.clone(), reply("chime in", "m1")).unwrap();
+    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "buddy chatter without @mention wakes nobody");
+    // Multi-Buddy thread, owner replies to root without @mention: wakes nobody.
+    s.post(&Actor::Owner, channel.clone(), reply("general note", "o2")).unwrap();
+    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "ambiguous multi-buddy reply requires @mention");
+    // Multi-Buddy thread, owner replies directly to peer's post: wakes peer only.
+    s.post(&Actor::Owner, channel, PostInput { reply_to_id: Some(p_peer.id), ..reply("for you", "o3") }).unwrap();
+    let direct = s.claim_run(lease(60_000), &[]).unwrap().expect("direct reply wakes peer");
+    assert_eq!(direct.run.buddy_id.as_str(), "peer");
     assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none());
 }
 
-// Incident 2026-10-07 (task_01a119c3): `fan_out` delivered `reply_failed` notices to thread
-// subscribers, so two failing Buddies woke each other ~170 times in 4 minutes. A failure notice wakes
-// nobody, but the same author's normal post in that thread still reaches the subscriber.
+// Incident 2026-10-07 (task_01a119c3) & 2026-11-03: `reply_failed` notices and expedition
+// `host_command` posts wake nobody; normal owner replies in the same 1-Buddy thread still wake.
 #[test]
-fn failure_notice_wakes_no_subscriber_but_a_normal_post_still_does() {
+fn failure_notice_and_host_command_wake_nobody_but_normal_owner_reply_does() {
     let mut f = fixture();
     let s = &mut f.store;
-    let root = s.post(&buddy("mid"), dm("mid", "ic"), request("thread", "r1")).unwrap(); // subscribes mid
-    let worker = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    s.settle_run(&worker.run.id, &worker.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    let inform = |body: &str, key: &str, purpose: Option<&str>| PostInput {
-        kind: PostKind::Inform,
-        reply_to_id: Some(root.id.clone()),
-        from_conversation_id: Some("conv-ic".into()),
-        purpose: purpose.map(Into::into),
-        ..request(body, key)
-    };
-    s.post(&buddy("ic"), dm("mid", "ic"), inform("failed", "f1", Some("reply_failed"))).unwrap();
-    assert_eq!(queued(s, "mid"), 0, "a failure notice wakes nobody");
-    s.post(&buddy("ic"), dm("mid", "ic"), inform("done", "n1", None)).unwrap();
-    assert_eq!(queued(s, "mid"), 1, "a normal post by the same author still delivers");
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    s.post(&buddy("peer"), channel.clone(), reply("on it", "p1")).unwrap();
+    s.post(&buddy("mid"), channel.clone(), PostInput { purpose: Some("reply_failed".into()), ..reply("Couldn't reply", "f1") }).unwrap();
+    s.post(&Actor::Owner, channel.clone(), PostInput { purpose: Some("host_command".into()), ..reply("stop", "c1") }).unwrap();
+    assert_eq!(queued(s, "peer"), 0, "neither reply_failed nor host_command wakes anyone");
+    s.post(&Actor::Owner, channel, reply("why?", "o1")).unwrap();
+    assert_eq!(queued(s, "peer"), 1, "a normal owner reply in the 1-Buddy thread still wakes peer");
 }
 
-// Review 2026-11-03: an expedition's bare chat command is the server's; the subscribed manager seat
-// woke on it, answered with a stale status and could apply it twice.
+// A seat bound in a public thread never writes a cross-thread subscription; later posts keep
+// routing to the thread's deterministic seat (`conversation_id = None` at enqueue).
 #[test]
-fn a_host_command_wakes_no_subscriber() {
-    let mut f = fixture();
-    let s = &mut f.store;
-    let root = s.post(&buddy("mid"), dm("mid", "ic"), request("thread", "r1")).unwrap(); // subscribes mid
-    let worker = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    s.settle_run(&worker.run.id, &worker.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
-    let inform = |body: &str, key: &str, purpose: Option<&str>| PostInput {
-        kind: PostKind::Inform,
-        reply_to_id: Some(root.id.clone()),
-        from_conversation_id: Some("conv-ic".into()),
-        purpose: purpose.map(Into::into),
-        ..request(body, key)
-    };
-    s.post(&buddy("ic"), dm("mid", "ic"), inform("stop", "c1", Some("host_command"))).unwrap();
-    assert_eq!(queued(s, "mid"), 0, "a host command wakes nobody");
-    s.post(&buddy("ic"), dm("mid", "ic"), inform("why?", "t1", None)).unwrap();
-    assert_eq!(queued(s, "mid"), 1, "talk still delivers");
-}
-
-// Owner decision 2026-10-07: a seat opened for an @mention is bound to its run but not subscribed.
-// A subscribed seat would be delivered every later post of the thread without the follow-up gate.
-#[test]
-fn a_seat_bound_in_a_public_thread_is_not_subscribed() {
+fn a_seat_bound_in_a_public_thread_never_subscribes() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
@@ -2332,8 +2237,8 @@ fn a_seat_bound_in_a_public_thread_is_not_subscribed() {
     s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
     s.post(&buddy("peer"), channel.clone(), reply("looking", "p1")).unwrap();
     s.post(&Actor::Owner, channel, reply("thanks, and?", "o2")).unwrap();
-    let next = s.claim_run(lease(60_000), &[]).unwrap().expect("a follow-up for the participant");
-    assert_eq!((next.run.buddy_id.as_str(), next.run.conversation_id.as_deref()), ("peer", None), "gate-bound, not delivered to the seat");
+    let next = s.claim_run(lease(60_000), &[]).unwrap().expect("sole buddy wakes cleanly");
+    assert_eq!((next.run.buddy_id.as_str(), next.run.conversation_id.as_deref()), ("peer", None), "resolved by host seat, no thread_read subscription");
 }
 
 // A live channel reply reached the old one-hour deadline after 3597 s. No deadline must
@@ -2357,23 +2262,17 @@ fn a_background_run_can_have_no_deadline_while_its_lease_still_expires() {
 }
 
 #[test]
-fn a_subscribed_delivery_waits_for_an_unbound_claim_in_the_same_thread() {
+fn a_second_delivery_in_the_same_thread_waits_for_an_unbound_claim() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    s.post(
-        &Actor::Owner,
-        channel.clone(),
-        PostInput { mentions: vec![Mention { buddy_id: "peer".into(), config: None }], ..reply("peer, look", "race-first") },
-    )
-    .unwrap();
+    let mention = || vec![Mention { buddy_id: "peer".into(), config: None }];
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: mention(), ..reply("peer, look", "race-first") }).unwrap();
     let claim = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(claim.run.conversation_id, None);
-    // A tool's follow can bind the subscription while the runner is opening its seat.
-    s.follow_thread(&buddy("peer"), &root.id, Some("seat-peer".into()), 20).unwrap();
-    s.post(&Actor::Owner, channel, reply("also check this", "race-second")).unwrap();
-    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "the bound delivery must wait for the unbound claim");
+    s.post(&Actor::Owner, channel, PostInput { mentions: mention(), ..reply("also check this", "race-second") }).unwrap();
+    assert!(s.claim_run(lease(60_000), &[]).unwrap().is_none(), "same-thread delivery waits for the active claim");
     s.bind_run(&claim.run.id, &claim.lease_token, "seat-peer").unwrap();
 }
 
@@ -2475,7 +2374,7 @@ fn ic_at_cap_with_queued_workers(s: &mut Store) -> Vec<Run> {
 // sixth slot, but older queued workers must remain capped. Exercise every owner-post route.
 #[test]
 fn an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit() {
-    for route in ["dm", "mention", "follow"] {
+    for route in ["dm", "mention", "implicit_reply"] {
         let mut f = fixture();
         let s = &mut f.store;
         let channel = s
@@ -2491,8 +2390,13 @@ fn an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit() {
                 PostInput { kind: PostKind::Inform, ..request("thread", "root") },
             )
             .unwrap();
-        if route == "follow" {
-            s.follow_thread(&buddy("ic"), &root.id, Some("seat-ic".into()), 20).unwrap();
+        if route == "implicit_reply" {
+            s.post(
+                &buddy("ic"),
+                ChannelRef::Id { id: channel.id.clone() },
+                PostInput { kind: PostKind::Inform, reply_to_id: Some(root.id.clone()), ..request("here", "ic-in") },
+            )
+            .unwrap();
         }
         let workers = ic_at_cap_with_queued_workers(s);
         let target =
@@ -2503,9 +2407,9 @@ fn an_owner_post_is_claimed_ahead_of_queued_workers_at_the_run_limit() {
                 target,
                 PostInput {
                     kind: PostKind::Inform,
-                    reply_to_id: (route == "follow").then_some(root.id),
+                    reply_to_id: (route == "implicit_reply").then_some(root.id),
                     // Owner DM intake uses the same typed wake as a public mention (host mentions.ts).
-                    mentions: if route != "follow" { vec![Mention { buddy_id: "ic".into(), config: None }] } else { vec![] },
+                    mentions: if route != "implicit_reply" { vec![Mention { buddy_id: "ic".into(), config: None }] } else { vec![] },
                     ..request("answer me", "owner-q")
                 },
             )
@@ -2659,10 +2563,7 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     let elsewhere = s.write_post(&buddy("mid"), to(&b, RequestEndpoint::Worker), msg("use 3x3x3", "conv-sender", "d1"));
     assert!(matches!(elsewhere, Err(CoreError::IdempotencyConflict(_))), "{elsewhere:?}");
 
-    // The shared thread mark: reading or posting in the thread never settles the receipt, and a
-    // thread read never shows the message to the wrong conversation.
-    let read = s.catch_up_thread(&buddy("mid"), &a.id, 20).unwrap();
-    assert!(read.posts.iter().all(|p| p.id != direction.post.id), "a thread read does not show an addressed message");
+    // Posting in the thread never settles the addressed receipt, and thread reads never touch it.
     s.post(&buddy("mid"), me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("parent note", "n1") })
         .unwrap();
     assert_eq!(pending(s, "worker-a"), ["use 3x3x3"], "the thread fence leaves it queued");
@@ -2711,26 +2612,20 @@ fn a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_wo
     s.settle_run(&cb.run.id, &cb.lease_token, Outcome::Cancelled { reason: "stopped".into() }).unwrap();
     assert!(pending(&mut s, "worker-b").is_empty(), "a cancelled worker is not revived by a queued message");
 
-    // An idle destination runs the message as its own turn: it shows that one post, marks nothing.
-    // (Admission is ordinary: it waited, pool_full, until the workers ended.)
+    // An idle destination coalesces queued messages for its conversation (worker question + final
+    // answer) into one `Delivery::Messages` turn, and `mark_executing` fences the sibling run.
     let idle = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     assert_eq!(idle.run.conversation_id.as_deref(), Some("conv-sender"));
     assert!(matches!(idle.run.input, RunInput::Message { to: RequestEndpoint::Parent, .. }), "{:?}", idle.run.input);
-    let Delivery::Posts { posts, .. } = s.deliver_posts(&idle.run.id).unwrap() else { panic!("nothing shown") };
-    assert_eq!(bodies(&posts), ["shared rubric?"]);
+    let Delivery::Messages { messages } = s.deliver_posts(&idle.run.id).unwrap() else { panic!("nothing shown") };
+    assert_eq!(messages.iter().map(|m| m.post.body.as_str()).collect::<Vec<_>>(), ["shared rubric?", "A done"]);
     s.mark_executing(&idle.run.id, &idle.lease_token).unwrap();
     let rest: Vec<Run> = std::iter::from_fn(|| s.claim_run(lease(60_000), &[]).unwrap().map(|c| c.run)).collect();
-    assert!(rest.iter().all(|r| !matches!(r.input, RunInput::Message { .. })), "no other message runs: {rest:?}");
+    assert!(rest.iter().all(|r| !matches!(r.input, RunInput::Message { .. })), "sibling message run was fenced: {rest:?}");
 }
 
-// task_01a11a68 6a successor (2026-10-08, rebase of the atomic steering take onto 4fcc0be): the
-// request-message collector is pending → show → acknowledge, three calls like the old split
-// steering guard. It cannot lose a message there, for two reasons this pins: acknowledge settles
-// the exact run ids it showed (a message sent inside the window is not among them), and the
-// thread take of `take_steering` never fences an addressed message even when it moves the shared
-// read mark past it. A cursor-style acknowledge, or a fence without `delivery_scope = 'thread'`,
-// silently consumes the second message. Messages carry no pick (`require_plain` refuses `worker`),
-// so there is no pick to lose either. Decision: agent_notes/2026-10-08_steer-any-tool-boundary.md.
+// Atomic boundary window guard: request-addressed messages use run-id acknowledgment and are never
+// touched by `take_steering` or thread read fences.
 #[test]
 fn a_request_message_sent_inside_a_boundary_window_is_never_lost() {
     let mut f = fixture();
@@ -2749,12 +2644,11 @@ fn a_request_message_sent_inside_a_boundary_window_is_never_lost() {
 
     s.write_post(&buddy("mid"), to_worker(), msg("first", "m1")).unwrap();
     let shown: Vec<String> = s.pending_messages("worker-a").unwrap().into_iter().map(|m| m.run_id).collect();
-    // Inside the window: a second message, then an owner post the worker's turn takes, which
-    // advances the shared mark past both messages.
+    // Inside the window: a second message, then an owner post the worker's turn takes.
     s.write_post(&buddy("mid"), to_worker(), msg("second", "m2")).unwrap();
     s.post(&Actor::Owner, me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("owner aside", "o1") })
         .unwrap();
-    let took = s.take_steering(&buddy("mid"), &ca.run.id, &a.id, SteerBoundary::BuddyTool, 20).unwrap();
+    let took = s.take_steering(&buddy("mid"), &ca.run.id, &a.id, 20).unwrap();
     assert!(matches!(&took, Steering::Taken { posts, .. } if bodies(posts) == ["owner aside"]), "{took:?}");
     assert_eq!(s.acknowledge_messages("worker-a", &shown).unwrap(), 1);
     let left: Vec<String> = s.pending_messages("worker-a").unwrap().into_iter().map(|m| m.post.body).collect();
@@ -2807,76 +2701,53 @@ fn post_interactions_preserve_threads_and_deliveries_and_survive_reopen() {
     assert_eq!(reopened.react_post(&Actor::Owner, &root.id, "🚀", false, "remove").unwrap().reactions.unwrap().len(), 0);
 }
 
-// Incident 2026-10-12 (room-runners #game-design, root post_01a11a20-28b7): the owner's "everyone
-// stop posting" (no @mention) reached Game Designer's live turn at a held Stop. The model acted on
-// it (status doc, Tasks) and stayed silent as asked. Decision 6c re-ran the post at settle anyway,
-// and the extra turn answered "already handled". A held-Stop take re-delivers only a post that owes
-// a reply (an @mention or a DM). A tool-call take keeps 6c for every owner post, because there the
-// take can land after the model's last step.
-fn redelivered_after(boundary: SteerBoundary, owed: bool) -> usize {
+// Zero-race live steering guard (2026-12-29):
+// 1. Live `take_steering` shows unread posts of THIS thread once without prematurely fencing them.
+// 2. If the Buddy posts strictly AFTER `steered_after_ord`, `settle_steering` fences them `consumed`
+//    (zero duplicate turn!).
+// 3. If the Buddy does NOT post after seeing an owner post (e.g. steered at its final `post()` call,
+//    or turn failed/crashed), the owner post stays `queued` and runs cleanly as the next turn.
+#[test]
+fn live_steering_fences_only_when_answered_after_steer_and_never_drops_owner_posts() {
     let mut f = fixture();
     let s = &mut f.store;
     let (root, reply) = follow_fixture(s);
     let channel = ChannelRef::Id { id: root.channel_id.clone() };
     let peer = || vec![Mention { buddy_id: "peer".into(), config: None }];
-    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("[@Peer](buddy:peer) look", "start") }).unwrap();
-    let live = s.claim_run(lease(60_000), &[]).unwrap().expect("the mention woke peer");
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("[@Peer](buddy:peer) start", "start") }).unwrap();
+    let live = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
     s.bind_run(&live.run.id, &live.lease_token, "seat-peer").unwrap();
+    s.deliver_posts(&live.run.id).unwrap();
     s.mark_executing(&live.run.id, &live.lease_token).unwrap();
-    // Game Designer followed the thread, so every post was delivered to it.
-    s.follow_thread(&buddy("peer"), &root.id, Some("seat-peer".into()), 20).unwrap();
-    let steer = match owed {
-        true => PostInput { mentions: peer(), ..reply("[@Peer](buddy:peer) and this?", "steer") },
-        false => reply("everyone, stop posting here", "steer"),
-    };
-    s.post(&Actor::Owner, channel, steer).unwrap();
-    let took = s.take_steering(&buddy("peer"), &live.run.id, &root.id, boundary, 20).unwrap();
-    assert!(matches!(&took, Steering::Taken { posts, .. } if posts.len() == 1), "{took:?}");
-    s.settle_run(&live.run.id, &live.lease_token, Outcome::Complete { text: "acted on it, posted nothing".into() }).unwrap();
-    queued(s, "peer")
-}
 
-#[test]
-fn a_held_stop_take_redelivers_only_a_post_that_owes_a_reply() {
-    assert_eq!(redelivered_after(SteerBoundary::HeldStop, false), 0, "read as the next message and acted on: not again");
-    assert_eq!(redelivered_after(SteerBoundary::HeldStop, true), 1, "an @mention still owes a reply (D10)");
-    assert_eq!(redelivered_after(SteerBoundary::NativeTool, false), 1, "a tool-call take may have missed the model (6c)");
-    assert_eq!(redelivered_after(SteerBoundary::BuddyTool, false), 1, "a tool-call take may have missed the model (6c)");
-}
+    // Case A: Owner posts mid-turn; Buddy sees it via take_steering, then replies -> fenced on settle.
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("also check X", "s1") }).unwrap();
+    let took = s.take_steering(&buddy("peer"), &live.run.id, &root.id, 20).unwrap();
+    assert!(matches!(&took, Steering::Taken { posts, .. } if bodies(posts) == ["also check X"]), "{took:?}");
+    assert!(matches!(s.take_steering(&buddy("peer"), &live.run.id, &root.id, 20).unwrap(), Steering::Quiet), "shown once per turn");
+    // Buddy replies after seeing it:
+    s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("checked X", "r1") }).unwrap();
+    s.settle_run(&live.run.id, &live.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
+    assert_eq!(queued(s, "peer"), 0, "answered steered owner post is fenced on settle");
 
-// Incident 2026-10-12: Game Designer's follow in a thread still named a Claude conversation dead
-// since 2026-10-08 ("weekly limit"). The host placed every delivery in the live seat (runner.ts
-// `openSeat`), but the follow never moved, so 50 deliveries were filed under the dead conversation
-// and settled `consumed`. A subscribed delivery placed elsewhere moves the follow, at bind and at
-// defer (a seat busy on another thread). Breaks if `follow_placement` is dropped from either.
-#[test]
-fn a_subscribed_delivery_placed_elsewhere_moves_the_follow() {
-    let mut f = fixture();
-    let s = &mut f.store;
-    let (root, reply) = follow_fixture(s);
-    let channel = ChannelRef::Id { id: root.channel_id.clone() };
-    let say = |body: &str, key: &str| PostInput { kind: PostKind::Inform, from_conversation_id: None, ..request(body, key) };
-    s.follow_thread(&buddy("peer"), &root.id, Some("dead-claude".into()), 20).unwrap();
-    s.post(&Actor::Owner, channel.clone(), reply("first", "p1")).unwrap();
-    let first = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
-    assert_eq!(first.run.conversation_id.as_deref(), Some("dead-claude"));
-    s.bind_run(&first.run.id, &first.lease_token, "live-seat").unwrap();
-    s.mark_executing(&first.run.id, &first.lease_token).unwrap();
-    let p2 = s.post(&Actor::Owner, channel.clone(), reply("second", "p2")).unwrap().id;
-    let routed = |s: &Store, key: &str| {
-        let runs = s.list_runs(RunQuery::Buddy { buddy_id: "peer".into() }, 50).unwrap();
-        runs.into_iter().find(|r| r.status == RunStatus::Queued && r.input_key.contains(key)).and_then(|r| r.conversation_id)
-    };
-    assert_eq!(routed(s, &p2).as_deref(), Some("live-seat"), "bind moved the follow to where the delivery ran");
+    // Case B: Last-tool-call race — Buddy posts FIRST, then live_delivery runs in the SAME tool call
+    // and sees a post that arrived just before `post()` returned; Buddy ends turn without posting again.
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("next task", "t2") }).unwrap();
+    let live2 = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.bind_run(&live2.run.id, &live2.lease_token, "seat-peer").unwrap();
+    s.deliver_posts(&live2.run.id).unwrap();
+    s.mark_executing(&live2.run.id, &live2.lease_token).unwrap();
 
-    // A second thread followed from the dead conversation, whose delivery finds the seat busy.
-    let other = s.post(&Actor::Owner, channel.clone(), say("another topic", "r2")).unwrap();
-    s.follow_thread(&buddy("peer"), &other.id, Some("dead-claude".into()), 20).unwrap();
-    let in_other = |body: &str, key: &str| PostInput { reply_to_id: Some(other.id.clone()), ..say(body, key) };
-    s.post(&Actor::Owner, channel.clone(), in_other("third", "q1")).unwrap();
-    let waiter = s.claim_run(lease(60_000), &[]).unwrap().expect("the other thread's delivery is claimable");
-    assert!(matches!(s.bind_run(&waiter.run.id, &waiter.lease_token, "live-seat"), Err(CoreError::ConversationBusy(_))));
-    s.defer_run(&waiter.run.id, &waiter.lease_token, "live-seat").unwrap();
-    let q2 = s.post(&Actor::Owner, channel, in_other("fourth", "q2")).unwrap().id;
-    assert_eq!(routed(s, &q2).as_deref(), Some("live-seat"), "defer moved the follow too");
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("wait, change Y", "s2") }).unwrap();
+    // Buddy calls its final `post()` BEFORE seeing "wait, change Y":
+    s.post(&buddy("peer"), channel, PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("done with old plan", "r2") }).unwrap();
+    // Now live_delivery runs after that `post()` returned:
+    let took2 = s.take_steering(&buddy("peer"), &live2.run.id, &root.id, 20).unwrap();
+    assert!(matches!(&took2, Steering::Taken { posts, .. } if bodies(posts) == ["wait, change Y"]), "{took2:?}");
+    // Buddy ends turn without posting again:
+    s.settle_run(&live2.run.id, &live2.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
+    assert_eq!(queued(s, "peer"), 1, "post steered after final reply stays queued for a clean follow-up turn");
+    let followup = s.claim_run(lease(60_000), &[]).unwrap().expect("follow-up runs");
+    let Delivery::Posts { posts, .. } = s.deliver_posts(&followup.run.id).unwrap() else { panic!() };
+    assert_eq!(bodies(&posts), ["wait, change Y"]);
 }

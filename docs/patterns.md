@@ -255,102 +255,52 @@ chat? then there was nothing to do"). The queue's gates (busy conversation, pool
 were never work, and anyone reading the queue sees them as blocked.
 **Pattern:** decide where a result goes from stable data stored before it is produced, and let one rule
 read that data. Downstream code never re-derives the route; a post that reaches nobody queues nothing.
-**Here (since 2026-10-06, owner decisions A–K; agent_notes/2026-10-06_buddies-target-system-review.md):
-one delivery rule.** A Buddy's `thread_read` row is its read mark in a thread AND, when
-`conversation_id` is set, the conversation SUBSCRIBED to it (one per Buddy and thread; the last writer
-wins, decision F). A conversation subscribes when it posts in a DIRECT thread (a request included), when
-it is opened for a request or a DM delivery (`bind_run`), or by `channel_read {follow}`. Posting in a
-public or task thread subscribes nothing, and a seat opened there is bound but not subscribed (owner
-decision 2026-10-07, reverting step 5's "every channel"), so a thread's deliveries go to the Buddy's
-thread seat, never to whichever conversation wrote last. A follow moves with its deliveries: when the
-host places a subscribed, unpicked delivery in another conversation (`openSeat` found the followed one
-stale, or `outOfOwnerChat` branched), `bind_run`/`defer_run` re-point the subscription there
-(`follow_placement`; 2026-10-12, a follow left on a conversation dead since 10-08 filed 50 deliveries
-under it). Every post by someone
-else in the thread becomes a durable `deliver` run for that conversation, in the post's own transaction
-(crate `deliveries.rs` `fan_out`, called from `posts.rs` `after_write`). An @mention, a task-comment
-mention and the owner's plain post in a DM are deliveries too (`PostInput.mentions`, crate `wake`, host
-`mentions.ts wakes`): to the Buddy's subscription, or with none to a run with no conversation, for which
-the runner opens the Buddy's SEAT (`channels.ts openSeat`, same ids as before) when it claims it. An
-owner's chip pick or a retry's model rides the run's config and applies to the seat, never to a chat that
-merely follows the thread. Step 5 (2026-10-06) deleted the host's pair machine (`channel-pair.ts`), which stays
-deleted. It also deleted the follow-up gate (`channel-reply-gate.ts`); the owner restored it on
-2026-10-07: in a public or task thread every other Buddy that posted there gets a delivery with no
-conversation (crate `follow_ups`), and the runner asks it one yes/no question (`followUpGate`) before
-opening its seat; `<no>` settles the run with no turn. Mentions, subscribed conversations, DMs and
-retries skip the gate. A subscribed delivery arrives as one coalesced delivery that it may answer
-silently, except that the owner's @mention or DM post must end with
-a post, else the thread shows a `reply_failed` notice (D10, runner `deliveryEnding`). A failed delivery
-turn always leaves that notice (`noticeFailure`), which the owner's "retry on another harness" reruns
-(`retry_delivery`). A delivery turn holds owner authority only when every post it shows is the owner's
-(D9, `deliverJob`). F3: a resumed delivery sends only the posts past the run's `through_ord` plus an
-envelope of at most 400 chars, also right after a backend restart (guard: buddies-v2 "a delivery after a
-backend restart sends one post, not the thread"). A request's failure is a `run_failed` post (`runs.rs` `close_request`), delivered the same way. A
-self-spawned worker writes in its spawner's thread without taking the subscription
-(`from_own_worker`). Two deliveries of one Buddy to one thread run one at a time (`WAITING_REASON_SQL`), including
-when only one is bound: the subscription can change while a claimed run opens its seat. Before
-2026-10-08 a bound delivery could overtake an unbound claim and fail `conversation_busy` at bind.
-At each Buddy MCP tool response, a live delivery/request reads the new posts in its own thread
-(`mcp.ts liveThreadPosts`, the crate `take_steering` read fence) and appends a steering envelope:
-adjust to the new message while preserving current work and authority. Consumed deliveries run no
-second turn. Owner chats and memory review are excluded; a queued explicit model pick waits for
-a new turn. The 2026-10-08 native-tool successor reuses this same resolver and fence:
-Claude PostToolUse/Failure and Codex PostToolUse call the loopback endpoint with the turn's own
-bearer. An owner post triggers a parent take; a native child peeks without advancing the parent's
-cursor, then the parent takes at its next boundary. No stop/restart, extra queue or owner DM post.
-The typed harness table documents buddy-tool-only adapters and the limits of a foreground wait.
-Channel waiting text projects this same claim gate's waiting expression, never infers pool_full
-from the mere existence of a queued delivery. Decision/evidence:
-`agent_notes/2026-10-08_steer-any-tool-boundary.md`. Every steering take (Buddy tool, native hook,
-Stop hold) is ONE crate call, `take_steering`: the queued-pick guard and the read share a
-transaction, because as two calls a pick posted between them was steered and lost (6/40 release-gate
-timeouts). A take of an owner post stamps the run (`steered_at`, and its `SteerBoundary`); if the turn
-writes nothing in the thread after it, its settle re-delivers the newest such post
-(`redeliver_unanswered`, the fence exempts later attempts). A tool-call take can land after the
-model's last step, so any owner post runs again. A held Stop's take is the model's next message, so
-only a post owing a reply (an @mention or a DM, D10) runs again: since 2026-10-12, a Buddy that
-reads "stop posting" and stays silent is not asked again. A tool-free stretch receives its durable queued
-delivery when idle. Guards: native boundary and model-pick regressions in buddies-v2; rendered
-channel waiting labels; existing
-buddies-v2 "new thread messages steer the live reply once", crate
-`a_subscribed_delivery_waits_for_an_unbound_claim_in_the_same_thread`.
-unread post of the threads its conversation subscribes to (`compose`), so a burst costs one turn. A
-request's failure is a `run_failed` post (`runs.rs` `close_request`), delivered the same way. A
-self-spawned worker writes in its spawner's thread without taking the subscription
-(`from_own_worker`). Public and task threads subscribe only by `follow` until step 5 moves mentions
-and seats onto delivery.
-**Request-addressed messages (2026-10-08, task_01a11a97):** a self-worker shares its spawner's Buddy
-id and thread mark, so a plain inform in the request thread reached neither live conversation.
-`post {channel:{request, to:'worker'|'parent'}}` writes one post in the request's thread plus ONE
-`deliver` run with `delivery_scope` `to_worker | to_parent` for exactly that endpoint's conversation
-(crate `messages.rs`, surfaced as `RunInput::Message`). Endpoints are derived at every send: worker =
-the latest attempt of the request's `post` run; parent = the author's subscription (the route
-`answers` takes). The sender must write from the OTHER endpoint's conversation, and the request must
-be awaiting; closing it fences queued `to_worker` messages. The thread fence, thread composes and
-unread pages never see these (`not_addressed!`). A live destination is shown them at the same
-boundaries as owner steering (`mcp.ts addressedMessages`), settled `consumed` only after the response
-carrying them was written (the relay passes a caller's disconnect upstream); an idle one runs them as a
-turn (`runner messageJob`). Decision/evidence: `agent_notes/2026-10-08_request-addressed-messages.md`.
-Guards: crate `a_request_message_reaches_only_its_other_endpoint_and_never_revives_closed_work`;
-buddies-v2 "owner correction → parent → live worker …", "request messages: siblings, …".
-**Read fence:** whatever moves a Buddy's mark in a thread (a thread read, a follow, a delivery at
-`mark_executing`, its own post) settles every queued delivery it covers `consumed`, with no turn
-(`deliveries.rs` `fence`). Posting never moves the author's mark past a post it was not shown
-(decision K, `catch_up`).
-Replaced: the request's stored route (`Returns = Inbox | Conversation`, `post.return_conversation_id`,
-`send_back`, 2026-10-01) and the `reply` / `failure_notice` / `follow` / `schedule` run kinds. Before
-the stored route, the runner's post-claim `placement()` and its `mailbox` job let nine no-op replies sit
-`conversation_busy` behind one owner turn for up to 2h44m (2026-10-01). A delivery into a human chat
-is real work, ordered behind the owner: `owner_first` in the claim gate (`WAITING_REASON_SQL`), Stop
-cancels queued deliveries (`cancelQueuedDeliveries`), and the turn resumes the chat's session without
-the owner grant (`RETURN_ORIGIN` in `buddies/turn-policy.ts`).
-Guards: crate `a_mark_advance_consumes_every_covered_delivery`,
-`a_burst_in_two_subscribed_threads_costs_one_delivery_turn`,
-`posting_never_marks_read_a_post_its_author_was_not_shown`,
-`a_queued_owner_message_goes_before_a_delivery_in_the_same_conversation`,
-`a_request_from_no_conversation_starts_no_run_for_its_answer_or_failure`,
-`a_worker_request_runs_on_its_own_config_and_returns_to_the_spawner`; buddies-v2 "a worker's answer
-returns to the owner chat that asked …", "one full chat turn …", the follow (a)–(h) suite.
+**Here (per-thread siloed redesign, 2026-12-29; supersedes the 2026-10-06 `thread_read.conversation_id`
+multi-thread subscription model):**
+Why replaced: overloading `thread_read.conversation_id` as both a read cursor, a cross-thread
+subscription, and a worker return route caused single conversations to accumulate up to 210
+subscribed threads (190 distinct thread roots delivered into one conversation in live data),
+`delivered()` over-fenced across `COVERED` threads when truncated at `SHOWN=20`, and the ephemeral
+LLM `<yes>/<no>` follow-up gate spawned 310+ wasted/failing CLIs in 7 days.
+Three orthogonal primitives now own all routing:
+1. **Strict per-thread siloing (1 Thread × 1 Buddy = 1 deterministic seat):** `thread_read` is
+   purely a read cursor `(reader, root_id, last_ord)` (owner Threads view + Buddy delivery cursor;
+   `conversation_id` is cleared on open and never read or written). Every `RunInput::Deliver`
+   (`delivery_scope = 'thread'`) composes and fences **strictly ONE thread (`post.root()`)** and
+   runs in the Buddy's deterministic thread seat (`buddies_channels::run_conversation`). Explicit
+   `@mentions`, owner 1:1 DM posts, and deterministic owner replies (`implicit_owner_wake`: task
+   owner, direct reply to a Buddy, or sole active Buddy in a public thread) wake the seat — no LLM
+   follow-up gate (`follow_ups`/`ask_gate` deleted), no cross-thread `channel_read { follow }`
+   (`follow_thread`/`follow_placement` deleted), and no `COVERED` union. `fence()` and `compose()`
+   preserve queued explicit model picks (`config IS NOT NULL`) and retries (`attempt > 1`).
+   `channel_read({ threadId })` advances `thread_read` only when called from that thread's own seat.
+   `WAKES_NOBODY` (`reply_failed`, `host_command`) wakes nobody. D9 (`owner = all(posts == Owner)`)
+   and D10 (`requires_channel_reply` checked across ALL shown posts in a coalesced batch, verified
+   by indexed `replied_in_thread`) hold unconditionally.
+2. **Explicit request return address (`post.return_conversation_id`) + unified `RunInput::Message`:**
+   Every `PostKind::Request` stores `post.return_conversation_id` immutably at creation (the
+   spawning seat, or `open_owner_branch` for an owner foreground chat, or `NULL` for hosted
+   requests). Answers (`posts::answer`), failure notices (`runs::close_request`), and mid-flight
+   parent↔worker messages (`post { channel: { request, to: 'worker'|'parent' } }`) ALL route through
+   `messages.rs` (`deliver_return` / `write` → `RunInput::Message`), coalescing per destination
+   `conversation_id` without ever subscribing a conversation to foreign DM threads. Closing a
+   request cancels queued `to_worker` runs. `from_own_worker` and `deliver_to_spawner` are deleted.
+3. **Zero-race live notification at Buddy MCP tool boundaries (`take_steering` + `settle_steering`):**
+   Live turns never kill or interrupt thinking. At each Buddy MCP tool response (`buddies_mcp::live_delivery`),
+   `take_pending_messages` delivers addressed messages for `seat.conversation_id`, and `take_steering`
+   shows unread posts of THIS thread (`root_id`) past `max(last_ord, steered_through_ord)` unless a
+   queued pick exists (`PickQueued`), recording `(steered_through_ord, steered_after_ord = max(ord))`
+   without prematurely fencing queued runs. On `Complete`, `settle_steering` advances `last_ord` to
+   `steered_through_ord` (fencing them `consumed`) only when the turn replied strictly past
+   `steered_after_ord` (monotonic UUIDv7 `ord`) or no shown post was the owner's; unanswered owner
+   posts stay `queued` for a clean follow-up turn. Dead Node-era `SteerBoundary::{NativeTool, HeldStop}`,
+   `notice_sub_agent`, `redeliver_unanswered` are deleted.
+Guards: crate `a_burst_in_one_thread_coalesces_while_two_threads_stay_strictly_siloed`,
+`through_ord_cap_and_explicit_picks_are_never_swallowed`,
+`deterministic_owner_follow_up_routing_without_llm_gate`,
+`live_steering_fences_only_when_answered_after_steer_and_never_drops_owner_posts`,
+`pre_silo_live_db_upgrades_non_destructively_and_preserves_awaiting_worker_returns`,
+`every_statement_uses_an_index` (`query_plan.rs`); server `deliveries_go_to_their_siloed_thread_seat_and_check_all_shown_posts_for_d10`.
 
 ## durable-intake
 **Smell:** an input lives only in a process's memory until it runs (a queued owner message, a wake), so

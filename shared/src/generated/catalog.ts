@@ -1,5 +1,5 @@
 // DO NOT EDIT - generated from catalog.jsonc
-// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-12-15.gpt-6.3-astra)
+// Source: vendor/agent-cli-tool/catalog.jsonc (revision 2026-12-28.gemini-helium)
 // Generator: shared/scripts/gen-catalog.ts
 // Run: pnpm --filter @unleashd/shared gen:catalog
 
@@ -443,6 +443,19 @@ export const PROVIDER_MODEL_CATALOG: readonly CatalogProvider[] = [
             "low",
             "medium",
             "high"
+          ],
+          "defaultEffort": "medium"
+        }
+      },
+      {
+        "id": "gemini-helium",
+        "displayName": "Gemini Helium",
+        "reasoning": {
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
           ],
           "defaultEffort": "medium"
         }

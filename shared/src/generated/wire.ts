@@ -106,8 +106,8 @@ export type RequestEndpoint = 'worker' | 'parent';
 export const RequestEndpointSchema: z.ZodType<RequestEndpoint> = z.enum(['worker', 'parent']);
 
 /**
- * A request-addressed message still waiting for its conversation (messages.rs `pending`): the
- * live turn's tool boundary shows it, then settles `run_id` (`acknowledge`).
+ * A request-addressed message (answer, failure notice, or mid-flight parent↔worker message)
+ * waiting for its conversation (`messages.rs`).
  */
 export interface AddressedMessage {
   runId: string;
@@ -872,17 +872,14 @@ export const DecisionSchema: z.ZodType<Decision> = z.discriminatedUnion('kind', 
   z.object({ kind: z.literal('denied'), reason: z.string() }),
 ]);
 
-/** What a claimed delivery shows (deliveries.rs `compose`). */
+/** What a claimed delivery or request-addressed message run shows (`deliveries::compose` / `messages::compose`). */
 export type Delivery =
-  | { kind: 'posts'; posts: Post[]; unshown: number; subscribed?: string }
+  | { kind: 'posts'; posts: Post[]; unshown: number }
+  | { kind: 'messages'; messages: AddressedMessage[] }
   | { kind: 'consumed' };
 export const DeliverySchema: z.ZodType<Delivery> = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('posts'),
-    posts: z.array(PostSchema),
-    unshown: z.number().int(),
-    subscribed: z.string().optional(),
-  }),
+  z.object({ kind: z.literal('posts'), posts: z.array(PostSchema), unshown: z.number().int() }),
+  z.object({ kind: z.literal('messages'), messages: z.array(AddressedMessageSchema) }),
   z.object({ kind: z.literal('consumed') }),
 ]);
 
@@ -1468,14 +1465,7 @@ export const SearchResultsSchema: z.ZodType<SearchResults> = z.object({
   posts: z.array(PostSchema),
 });
 
-export type SteerBoundary = 'buddy_tool' | 'native_tool' | 'held_stop';
-export const SteerBoundarySchema: z.ZodType<SteerBoundary> = z.enum([
-  'buddy_tool',
-  'native_tool',
-  'held_stop',
-]);
-
-/** What one tool boundary of a live thread turn got (deliveries.rs `take_steering`). */
+/** What one Buddy MCP tool boundary of a live thread turn got (`deliveries.rs::take_steering`). */
 export type Steering =
   | { kind: 'taken'; posts: Post[]; unshown: number }
   | { kind: 'pick_queued' }

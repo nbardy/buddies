@@ -383,8 +383,8 @@ impl Store {
             tx.execute("UPDATE run SET executing_at = coalesce(executing_at, ?2) WHERE id = ?1", params![run_id, now_iso()])?;
             match (&run.input, &run.executing_at) {
                 (RunInput::Deliver { post_id }, None) => deliveries::delivered(tx, &run, &get_post(tx, post_id)?)?,
-                // A message shows only its own post: no thread is marked read (messages.rs).
-                (RunInput::Deliver { .. }, Some(_)) | (RunInput::Chat { .. } | RunInput::Post { .. } | RunInput::Message { .. }, _) => {}
+                (RunInput::Message { .. }, None) => crate::messages::delivered(tx, &run)?,
+                (RunInput::Deliver { .. } | RunInput::Message { .. }, Some(_)) | (RunInput::Chat { .. } | RunInput::Post { .. }, _) => {}
             }
             get_run(tx, run_id)
         })
@@ -458,29 +458,11 @@ impl Store {
                 RunInput::Post { post_id } => {
                     tx.execute("UPDATE post SET conversation_id = ?2 WHERE id = ?1", params![post_id, conversation_id])?;
                     let request = get_post(tx, post_id)?;
-                    let root = request.root();
                     let me = Actor::Buddy { id: run.buddy_id.clone() };
-                    // A Buddy's own worker leaves the thread's subscription and mark to its spawner
-                    // (deliveries.rs `from_own_worker`).
                     if request.author != me {
-                        deliveries::subscribe(tx, &run.buddy_id, root, Some(conversation_id))?;
-                        deliveries::catch_up(tx, &me, root, &request.ord)?;
+                        deliveries::catch_up(tx, &me, request.root(), &request.ord)?;
                     }
                 }
-                RunInput::Deliver { post_id } if run.conversation_id.as_deref() != Some(conversation_id) => {
-                    let post = get_post(tx, post_id)?;
-                    // Only a DM, or the Buddy's own post (a note to self), binds a subscription. A
-                    // public or task thread's follow-up opens the Buddy's SEAT without subscribing
-                    // it: a subscribed seat is delivered every later post without the follow-up
-                    // gate (owner decision 2026-10-07; guard `a_seat_bound_in_a_public_thread_is_not_subscribed`).
-                    let direct = matches!(crate::posts::get_channel(tx, &post.channel_id)?.kind, ChannelKind::Direct { .. });
-                    if direct || post.author.buddy_id() == Some(run.buddy_id.as_str()) {
-                        deliveries::subscribe(tx, &run.buddy_id, post.root(), Some(conversation_id))?;
-                    }
-                    // An existing follow moves to where its delivery runs (it never starts one).
-                    deliveries::follow_placement(tx, &run, &post, conversation_id)?;
-                }
-                // A message is enqueued with its destination conversation and subscribes nothing.
                 RunInput::Deliver { .. } | RunInput::Message { .. } | RunInput::Chat { .. } => {}
             }
             get_run(tx, run_id)
@@ -502,9 +484,6 @@ impl Store {
             let run = leased(tx, run_id, lease_token)?;
             if run.executing_at.is_some() {
                 return Err(CoreError::Invalid(format!("run {run_id} already executed; it cannot wait for a seat")));
-            }
-            if let RunInput::Deliver { post_id } = &run.input {
-                deliveries::follow_placement(tx, &run, &get_post(tx, post_id)?, conversation_id)?;
             }
             tx.execute(
                 "UPDATE run SET status = 'queued', lease_token = NULL, lease_expires_at = NULL, started_at = NULL,
@@ -950,10 +929,13 @@ fn after_settle(tx: &Transaction, run: &Run, outcome: &Outcome) -> Result<()> {
         }
         (RunInput::Post { post_id }, Outcome::Failed { code, error }) => close_request(tx, post_id, Closed::Failed { run, code, error }),
         (RunInput::Post { post_id }, Outcome::Cancelled { .. }) => close_request(tx, post_id, Closed::Cancelled),
-        // A live thread turn's steered owner posts that it never answered run again (decision 6c).
-        (RunInput::Post { post_id } | RunInput::Deliver { post_id }, Outcome::Complete { .. })
-        | (RunInput::Deliver { post_id }, Outcome::Failed { .. }) => crate::deliveries::redeliver_unanswered(tx, run, post_id),
-        (RunInput::Deliver { .. }, Outcome::Cancelled { .. }) | (RunInput::Chat { .. } | RunInput::Message { .. }, _) => Ok(()),
+        // Settle live-steered thread posts: advance `last_ord` (fencing them `consumed`) only once
+        // answered or when no owner post went unanswered; on Failed/Cancelled they stay `queued`.
+        (RunInput::Post { post_id } | RunInput::Deliver { post_id }, Outcome::Complete { .. }) => {
+            crate::deliveries::settle_steering(tx, run, post_id)
+        }
+        (RunInput::Deliver { .. }, Outcome::Failed { .. } | Outcome::Cancelled { .. })
+        | (RunInput::Chat { .. } | RunInput::Message { .. }, _) => Ok(()),
     }
 }
 
@@ -1006,11 +988,7 @@ fn close_request(tx: &Transaction, post_id: &str, how: Closed) -> Result<()> {
                 run.id, code, error, run.id
             );
             let notice = system_post(tx, &run.buddy_id, &channel, Some(&request), "run_failed", &body)?;
-            match request.author.buddy_id() == Some(run.buddy_id.as_str()) {
-                // A worker the Buddy spawned for itself: its spawner hears of the failure.
-                true => deliveries::deliver_to_spawner(tx, &run.buddy_id, &notice),
-                false => Ok(()),
-            }
+            crate::messages::deliver_return(tx, &request, &notice)
         }
         _ => Ok(()),
     }

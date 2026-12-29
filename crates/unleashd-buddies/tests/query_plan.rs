@@ -33,7 +33,7 @@ const INDEX_WALKS_BY_DESIGN: &[&str] = &[
 /// vocabulary read by term range (`term >= 'r' AND term < 's'`, INDEX 6) for typo matching: it
 /// walks one letter's terms. An unconstrained vocab read plans as `INDEX 0:` and would still fail.
 /// `covered`/`h` is a delivery's CTE of the threads its conversation subscribes to (deliveries.rs).
-const NOT_TABLES: &[&str] = &["SCAN up", "SCAN CONSTANT ROW", "SCAN post_search_vocab VIRTUAL TABLE INDEX 6:", "SCAN covered", "SCAN h"];
+const NOT_TABLES: &[&str] = &["SCAN up", "SCAN CONSTANT ROW", "SCAN post_search_vocab VIRTUAL TABLE INDEX 6:"];
 
 fn workload(s: &mut unleashd_buddies::Store) {
     let ic = buddy("ic");
@@ -237,34 +237,40 @@ fn workload(s: &mut unleashd_buddies::Store) {
     s.get_buddy("ic").unwrap();
     s.list_buddies(WS).unwrap();
     s.bind_conversation(&owner, ConversationInput { id: "c-new".into(), buddy_id: "ic".into(), task_id: None }).unwrap();
-    // Delivery (deliveries.rs): subscribe by follow, the fan-out inside a post, who it reached, the
-    // compose across subscribed threads, the fence at mark_executing and at a thread read, the
-    // author mark (K), a model-less config resolved at claim, and the gate's requeue / resume.
-    s.catch_up_thread(&mid, &top.id, 20).unwrap();
-    s.follow_thread(&mid, &top.id, Some("c-follow".into()), 20).unwrap();
+    // Per-thread siloed delivery (deliveries.rs): single-thread compose, fence at mark_executing
+    // and at mark_thread_read, implicit owner wake, live steering + settle_steering, replied_in_thread,
+    // responding, and request-addressed message returns.
     let woke = s
         .post(
             &owner,
             ChannelRef::Id { id: channel.id.clone() },
-            PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "news", "pf") },
+            PostInput {
+                reply_to_id: Some(top.id.clone()),
+                mentions: vec![Mention { buddy_id: "mid".into(), config: None }],
+                ..input(PostKind::Inform, "news", "pf")
+            },
         )
         .unwrap();
+    // Implicit owner wake in a 1-Buddy thread (ic already posted in `top`).
     s.post(
-        &ic,
+        &owner,
         ChannelRef::Id { id: channel.id.clone() },
         PostInput { reply_to_id: Some(top.id.clone()), ..input(PostKind::Inform, "more", "pg") },
     )
     .unwrap();
     s.responding(&channel.id).unwrap();
+    s.replied_in_thread(&top.id, "c-ic", &top.ord).unwrap();
     s.mark_thread_read(&mid, &top.id, &woke.id).unwrap();
     while let Some(claim) = s.claim_run(lease(60_000), &[]).unwrap() {
-        if let RunInput::Deliver { .. } = claim.run.input {
+        if matches!(claim.run.input, RunInput::Deliver { .. } | RunInput::Message { .. }) {
             s.deliver_posts(&claim.run.id).unwrap();
         }
         s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
+        if let RunInput::Deliver { .. } = claim.run.input {
+            let _ = s.take_steering(&buddy(&claim.run.buddy_id), &claim.run.id, &top.id, 20);
+        }
         s.settle_run(&claim.run.id, &claim.lease_token, Outcome::Complete { text: "ok".into() }).unwrap();
     }
-    s.follow_thread(&mid, &top.id, None, 20).unwrap();
     let codex = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
     s.post(
         &mid,
@@ -272,6 +278,7 @@ fn workload(s: &mut unleashd_buddies::Store) {
         PostInput { run_config: Some(codex), from_conversation_id: Some("c-mid".into()), ..input(PostKind::Request, "w", "pw") },
     )
     .unwrap();
+    s.take_pending_messages("c-mid").unwrap();
     let worker = s.claim_run_at("2998-01-01T00:00:00.000Z", lease(60_000), &[]).unwrap().unwrap();
     s.record_run_model(&worker.run.id, &worker.lease_token, "gpt").unwrap();
     s.bind_run(&worker.run.id, &worker.lease_token, "c-worker").unwrap();

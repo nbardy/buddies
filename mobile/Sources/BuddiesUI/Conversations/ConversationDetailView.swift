@@ -60,14 +60,37 @@ public struct ConversationDetailView: View {
         detail?.queue ?? []
     }
 
+    private var resolvedBuddyName: String? {
+        guard let row, case let .buddy(buddyId, _, _) = row.kind else { return nil }
+        return connection.buddy(for: buddyId)?.name
+    }
+
+    private var resolvedProviderName: String? {
+        guard let providerId = row?.provider ?? detail?.config.config.provider else { return nil }
+        if let provider = connection.providerCatalog?.providers.first(where: { $0.id == providerId }) {
+            return provider.shortName.isEmpty ? provider.displayName : provider.shortName
+        }
+        return providerId
+    }
+
+    private var assistantAuthor: ConversationTranscriptPresentation.AuthorIdentity {
+        ConversationTranscriptPresentation.assistantAuthor(
+            row: row,
+            buddyName: resolvedBuddyName,
+            providerName: resolvedProviderName
+        )
+    }
+
     private var displayTitle: String {
-        if let label = row?.label.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            return label
+        let fallback = resolvedBuddyName ?? "Conversation"
+        if let label = row?.label {
+            return ConversationTranscriptPresentation.cleanNavigationTitle(label, fallback: fallback)
         }
-        if let row, case let .buddy(buddyId, _, _) = row.kind, let buddy = connection.buddy(for: buddyId) {
-            return buddy.name
-        }
-        return "Conversation"
+        return fallback
+    }
+
+    private var groupedMessages: [ConversationTranscriptPresentation.MessageGroup] {
+        ConversationTranscriptPresentation.groupMessages(messages)
     }
 
     private var activeModelChipLabel: String {
@@ -116,14 +139,25 @@ public struct ConversationDetailView: View {
                             )
                             .padding(.top, BuddiesTheme.Spacing.xl)
                         } else {
-                            ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
-                                ConversationMessageRow(
-                                    message: message,
-                                    messageKey: "\(conversationId):\(index)",
-                                    authorLabel: displayTitle,
-                                    voice: voice
-                                )
-                                .id("msg-\(index)")
+                            ForEach(groupedMessages, id: \.id) { group in
+                                switch group {
+                                case let .single(index, message):
+                                    ConversationMessageRow(
+                                        message: message,
+                                        messageKey: "\(conversationId):\(index)",
+                                        author: assistantAuthor,
+                                        voice: voice
+                                    )
+                                    .id(group.id)
+                                case let .assistant(assistantGroup):
+                                    AssistantMessageGroupRow(
+                                        group: assistantGroup,
+                                        messageKey: "\(conversationId):\(assistantGroup.firstIndex)",
+                                        author: assistantAuthor,
+                                        voice: voice
+                                    )
+                                    .id(group.id)
+                                }
                             }
 
                             if !streamingText.isEmpty {
@@ -456,7 +490,7 @@ private struct ConversationMessageRow: View {
 
     let message: ConversationMessage
     let messageKey: String
-    let authorLabel: String
+    let author: ConversationTranscriptPresentation.AuthorIdentity
     let voice: VoiceCoordinator
 
     var body: some View {
@@ -464,7 +498,7 @@ private struct ConversationMessageRow: View {
         case .user:
             userRow
         case .assistant:
-            assistantRow
+            EmptyView()
         case .system:
             systemRow
         }
@@ -517,72 +551,6 @@ private struct ConversationMessageRow: View {
         }
     }
 
-    private var assistantRow: some View {
-        let prose = message.body.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isSpeakingThis = voice.isSpeaking && voice.currentItem?.sourceId == messageKey
-
-        return VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                AvatarView(id: authorLabel, name: authorLabel, size: 22, shape: .squircle)
-
-                Text(authorLabel)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-
-                if let reason = message.completionReason, reason != .success {
-                    completionBadge(reason)
-                }
-
-                Spacer(minLength: 4)
-
-                RelativeTimestampText(date: message.timestamp.date, style: .compact)
-
-                if !prose.isEmpty {
-                    Button {
-                        Haptics.impact(.light)
-                        if isSpeakingThis {
-                            voice.stopSpeaking()
-                        } else {
-                            voice.speak(text: prose, sourceId: messageKey, authorName: authorLabel)
-                        }
-                    } label: {
-                        Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isSpeakingThis ? theme.danger : theme.textSecondary)
-                            .frame(width: 28, height: 24)
-                            .background(
-                                isSpeakingThis ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.07).color,
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isSpeakingThis ? "Stop reading aloud" : "Read aloud")
-                }
-            }
-
-            assistantBodyContent
-        }
-        .padding(14)
-        .buddiesElevation(.level1, cornerRadius: 12, specularTop: true)
-    }
-
-    @ViewBuilder
-    private var assistantBodyContent: some View {
-        switch message.body {
-        case let .text(text):
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MarkdownContentView(text)
-            }
-        case let .parts(parts):
-            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
-                    ContentPartView(part: part)
-                }
-            }
-        }
-    }
-
     private var systemRow: some View {
         let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
         return HStack(spacing: 6) {
@@ -602,6 +570,74 @@ private struct ConversationMessageRow: View {
             shape.strokeBorder(theme.borderSubtle, lineWidth: 1)
         }
     }
+}
+
+private struct AssistantMessageGroupRow: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let group: ConversationTranscriptPresentation.AssistantGroup
+    let messageKey: String
+    let author: ConversationTranscriptPresentation.AuthorIdentity
+    let voice: VoiceCoordinator
+
+    var body: some View {
+        let prose = group.proseForSpeech
+        let isSpeakingThis = voice.isSpeaking && voice.currentItem?.sourceId == messageKey
+
+        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
+            HStack(spacing: BuddiesTheme.Spacing.sm) {
+                AvatarView(id: author.id, name: author.name, size: 22, shape: .squircle)
+
+                Text(author.name)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(theme.textBright)
+                    .lineLimit(1)
+
+                if let reason = group.completionReason, reason != .success {
+                    completionBadge(reason)
+                }
+
+                Spacer(minLength: 4)
+
+                RelativeTimestampText(date: group.timestamp.date, style: .compact)
+
+                if !prose.isEmpty {
+                    Button {
+                        Haptics.impact(.light)
+                        if isSpeakingThis {
+                            voice.stopSpeaking()
+                        } else {
+                            voice.speak(text: prose, sourceId: messageKey, authorName: author.name)
+                        }
+                    } label: {
+                        Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isSpeakingThis ? theme.danger : theme.textSecondary)
+                            .frame(width: 28, height: 24)
+                            .background(
+                                isSpeakingThis ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.07).color,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isSpeakingThis ? "Stop reading aloud" : "Read aloud")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
+                ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case let .content(part):
+                        ContentPartView(part: part)
+                    case let .toolCalls(tools):
+                        ToolCallGroupView(tools: tools)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .buddiesElevation(.level1, cornerRadius: 12, specularTop: true)
+    }
 
     private func completionBadge(_ reason: CompletionReason) -> some View {
         let (label, color): (String, Color) = switch reason {
@@ -619,6 +655,79 @@ private struct ConversationMessageRow: View {
             .overlay {
                 Capsule().strokeBorder(color.opacity(0.30), lineWidth: 1)
             }
+    }
+}
+
+private struct ToolCallGroupView: View {
+    @Environment(\.buddiesTheme) private var theme
+    let tools: [ConversationTranscriptPresentation.ToolCallItem]
+
+    @State private var isExpanded = false
+
+    var body: some View {
+        if tools.count == 1, let only = tools.first {
+            ToolCallDisclosureCard(
+                name: only.name,
+                input: only.input,
+                displayText: only.displayText,
+                status: only.status
+            )
+        } else {
+            let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Haptics.impact(.light)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.primary)
+                            .frame(width: 20, height: 20)
+                            .background(
+                                theme.primary.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+
+                        Text("\(tools.count) tool calls")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.textEmphasis)
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.textMuted)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
+                            ToolCallDisclosureCard(
+                                name: tool.name,
+                                input: tool.input,
+                                displayText: tool.displayText,
+                                status: tool.status
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                }
+            }
+            .background(theme.codeBackground, in: shape)
+            .overlay {
+                shape.strokeBorder(theme.borderSubtle, lineWidth: 1)
+            }
+        }
     }
 }
 
