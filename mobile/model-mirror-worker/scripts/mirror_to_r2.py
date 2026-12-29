@@ -261,8 +261,23 @@ def main() -> None:
         "parakeet_vocab.json",
     }
 
+    fluid_speech_pro_required = {
+        "Preprocessor.mlmodelc",
+        "Encoder.mlmodelc",
+        "Decoder.mlmodelc",
+        "JointDecision.mlmodelc",
+        "parakeet_vocab.json",
+        "config.json",
+    }
+
     all_tasks: list[tuple[str, str, str, int]] = []
     print("Collecting file manifests & caching tree listings...", flush=True)
+    cache_tree_json(s3, "FluidVoice-Labs/fluid-speech-pro-coreml", "main", "", "recursive=true")
+    all_tasks.extend(
+        collect_parakeet_files(
+            s3, "FluidVoice-Labs/fluid-speech-pro-coreml", fluid_speech_pro_required
+        )
+    )
     all_tasks.extend(collect_parakeet_files(s3, "FluidInference/parakeet-ultra-coreml", parakeet_required))
     all_tasks.extend(collect_parakeet_files(s3, "FluidInference/parakeet-redux-coreml", parakeet_required))
     all_tasks.extend(collect_parakeet_files(s3, "FluidInference/parakeet-tdt-0.6b-v3-coreml", parakeet_required))

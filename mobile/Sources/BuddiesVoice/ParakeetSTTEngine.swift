@@ -28,9 +28,11 @@ public struct TranscriptionUpdate: Sendable, Equatable {
     }
 }
 
-/// Selectable Parakeet TDT CoreML model versions.
+/// Selectable Parakeet / FastConformer-TDT CoreML speech-to-text models.
 public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identifiable {
-    /// Parakeet Ultra (moondream post-training of v3, int8 encoder — best accuracy across English & 24 languages).
+    /// Fluid Speech Pro 1.0 by FluidVoice (CC BY 4.0): #2 Open ASR Leaderboard, 0.63B int8, 25 languages.
+    case fluidSpeechPro = "fluid-speech-pro"
+    /// Parakeet Ultra (moondream post-training of v3, int8 encoder — 25 languages).
     case ultra
     /// Parakeet Redux (moondream 2-bit ternary re-training of v3 — compact ~220 MB download).
     case redux
@@ -43,8 +45,10 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var displayName: String {
         switch self {
+        case .fluidSpeechPro:
+            return "Fluid Speech Pro 1.0 (Best · 25 langs)"
         case .ultra:
-            return "Parakeet Ultra (Best · 25 langs)"
+            return "Parakeet Ultra (25 langs)"
         case .redux:
             return "Parakeet Redux (Compact · 220 MB)"
         case .v3:
@@ -56,8 +60,10 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var detail: String {
         switch self {
+        case .fluidSpeechPro:
+            return "FluidVoice 0.63B int8 FastConformer-TDT (#2 Open ASR · CC BY 4.0)"
         case .ultra:
-            return "Highest-accuracy multilingual CoreML TDT 0.6B (int8)"
+            return "Multilingual CoreML TDT 0.6B (int8)"
         case .redux:
             return "Compact 2-bit ternary multilingual TDT 0.6B"
         case .v3:
@@ -69,6 +75,8 @@ public enum ParakeetModelChoice: String, CaseIterable, Sendable, Codable, Identi
 
     public var asrModelVersion: AsrModelVersion {
         switch self {
+        case .fluidSpeechPro:
+            return .ultra
         case .ultra:
             return .ultra
         case .redux:
@@ -162,10 +170,21 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
 
         do {
             VoiceModelRegistry.configureDefaultMirrorIfNeeded()
-            let models = try await AsrModels.downloadAndLoad(
-                version: version.asrModelVersion,
-                progressHandler: progressHandler
-            )
+            let models: AsrModels
+            if version == .fluidSpeechPro {
+                models = try await FluidSpeechProLoader.downloadAndLoad { [weak self] progress in
+                    let clamped = min(max(progress, 0), 1)
+                    onProgress?(clamped)
+                    Task { [weak self] in
+                        await self?.applyNormalizedProgress(clamped, generation: generation)
+                    }
+                }
+            } else {
+                models = try await AsrModels.downloadAndLoad(
+                    version: version.asrModelVersion,
+                    progressHandler: progressHandler
+                )
+            }
 
             // Guard against a concurrent unload() or newer prepare() finishing out of order.
             guard prepareGeneration == generation else {
@@ -309,6 +328,21 @@ public actor FluidParakeetSTTEngine: STTTranscribing {
             return downloadRatio
         case .compiling:
             return 1.0
+        }
+    }
+
+    private func applyNormalizedProgress(_ fraction: Double, generation: UInt64) {
+        guard prepareGeneration == generation else { return }
+        switch currentStatus {
+        case .downloading, .loading:
+            break
+        default:
+            return
+        }
+        if fraction >= 1.0 {
+            currentStatus = .loading
+        } else {
+            currentStatus = .downloading(progress: min(max(fraction, 0), 0.99))
         }
     }
 

@@ -13,7 +13,7 @@ public final class VoiceCoordinator {
     public var sttStatus: VoiceEngineStatus = .unloaded
     public var selectedVoiceId: String = "af_heart"
     public var playbackSpeed: Float = 1.0
-    public var parakeetVersion: ParakeetModelChoice = .ultra
+    public var parakeetVersion: ParakeetModelChoice = .fluidSpeechPro
 
     public private(set) var queue: [SpeechQueueItem] = []
     public private(set) var currentItem: SpeechQueueItem?

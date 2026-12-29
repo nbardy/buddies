@@ -31,7 +31,7 @@ SCHEDULER = Path.home() / ".local/bin/agent-build"
 APPLE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 OPTIONS = dict(
     method="app-store-connect",
-    destination="upload",
+    destination="export",
     signingStyle="automatic",
     testFlightInternalTestingOnly=True,
     uploadSymbols=True,
@@ -330,7 +330,7 @@ def verify(archive, *, signed=True, expected=None):
 def managed(out, phase, *args):
     log = out / (phase + ".log")
     print(log, flush=True)
-    resources = ["--light", "--cpu-cores", "1"] if phase == "upload" else ["--cpu-cores", "3"]
+    resources = ["--light", "--cpu-cores", "1"] if phase in ("upload", "export") else ["--cpu-cores", "3"]
     command = [
         str(SCHEDULER),
         *resources,
@@ -404,20 +404,41 @@ def ship(number):
     path = archive(number, signed=True, auth=auth)
     options = path.parent / "InternalOnly.plist"
     options.write_bytes(plistlib.dumps(OPTIONS))
+    delivery_dir = path.parent / "delivery"
     managed(
         path.parent,
-        "upload",
+        "export",
         "-exportArchive",
         "-archivePath",
         str(path),
         "-exportOptionsPlist",
         str(options),
         "-exportPath",
-        str(path.parent / "delivery"),
+        str(delivery_dir),
         "-allowProvisioningUpdates",
         *auth,
     )
-    print("Upload accepted. Resume without uploading via ./testflight assign", number, flush=True)
+    ipas = sorted(delivery_dir.glob("*.ipa"))
+    require(len(ipas) == 1, f"Expected one exported IPA in {delivery_dir}, found {len(ipas)}")
+    print("Uploading", ipas[0], "via App Store Connect CLI...", flush=True)
+    subprocess.run(
+        [
+            "asc",
+            "--profile",
+            ASC_PROFILE,
+            "--strict-auth",
+            "builds",
+            "upload",
+            "--app",
+            app_id,
+            "--ipa",
+            str(ipas[0]),
+            "--wait",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    print("Upload processed. Verifying and assigning build", number, "...", flush=True)
     for _ in range(60):
         if check_remote(number, True):
             return

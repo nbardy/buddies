@@ -5,6 +5,7 @@ export interface Env {
 const UPSTREAM_ORIGIN = 'https://huggingface.co';
 
 const ALLOWED_REPOS = new Set<string>([
+  'FluidVoice-Labs/fluid-speech-pro-coreml',
   'FluidInference/kokoro-82m-coreml',
   'FluidInference/parakeet-ultra-coreml',
   'FluidInference/parakeet-tdt-0.6b-v3-coreml',

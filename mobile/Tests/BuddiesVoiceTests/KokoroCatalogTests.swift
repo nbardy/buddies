@@ -105,13 +105,76 @@ struct KokoroCatalogTests {
         #expect(explicit.sanitizedText == "Custom")
     }
 
-    @Test("ParakeetModelChoice exposes ultra, redux, v3, and v2 with matching ASR versions")
+    @Test("ParakeetModelChoice exposes fluidSpeechPro, ultra, redux, v3, and v2 with matching ASR versions")
     func parakeetModelChoices() {
-        #expect(ParakeetModelChoice.allCases == [.ultra, .redux, .v3, .v2])
+        #expect(ParakeetModelChoice.allCases == [.fluidSpeechPro, .ultra, .redux, .v3, .v2])
+        #expect(ParakeetModelChoice.fluidSpeechPro.rawValue == "fluid-speech-pro")
+        #expect(ParakeetModelChoice.fluidSpeechPro.asrModelVersion == .ultra)
         #expect(ParakeetModelChoice.ultra.asrModelVersion == .ultra)
         #expect(ParakeetModelChoice.redux.asrModelVersion == .redux)
         #expect(ParakeetModelChoice.v3.asrModelVersion == .v3)
         #expect(ParakeetModelChoice.v2.asrModelVersion == .v2)
+    }
+
+    @Test("FluidSpeechProLoader filters required CoreML files, rejects path traversal, and decodes vocab")
+    func fluidSpeechProLoaderHelpers() throws {
+        let entries: [FluidSpeechProLoader.RemoteEntry] = [
+            .init(type: "file", path: "Encoder.mlmodelc/weights/weight.bin", size: 613_090_000),
+            .init(type: "file", path: "JointDecision.mlmodelc/model.mil", size: 10_000),
+            .init(type: "file", path: "parakeet_vocab.json", size: 150_000),
+            .init(type: "file", path: "README.md", size: 8_000),
+            .init(type: "file", path: "../escape.bin", size: 100),
+            .init(type: "directory", path: "Encoder.mlmodelc", size: nil),
+        ]
+        let selected = FluidSpeechProLoader.selectRequiredFiles(from: entries)
+        #expect(selected.map(\.path) == [
+            "Encoder.mlmodelc/weights/weight.bin",
+            "JointDecision.mlmodelc/model.mil",
+            "parakeet_vocab.json",
+        ])
+
+        var rawVocab: [String: String] = [:]
+        for i in 0..<1024 {
+            rawVocab[String(i)] = "tok_\(i)"
+        }
+        let encoded = try JSONEncoder().encode(rawVocab)
+        let decoded = try FluidSpeechProLoader.decodeVocabulary(from: encoded)
+        #expect(decoded.count == 1024)
+        #expect(decoded[0] == "tok_0")
+        #expect(decoded[1023] == "tok_1023")
+    }
+
+    @Test("Live smoke: downloads Fluid Speech Pro from R2 CDN and transcribes real speech when BUDDIES_LIVE_FSP_SMOKE=1")
+    func fluidSpeechProLiveTranscriptionSmoke() async throws {
+        guard ProcessInfo.processInfo.environment["BUDDIES_LIVE_FSP_SMOKE"] == "1" else {
+            return
+        }
+        guard let audioPath = ProcessInfo.processInfo.environment["BUDDIES_LIVE_FSP_WAV"] else {
+            return
+        }
+
+        let start = Date()
+        let models = try await FluidSpeechProLoader.downloadAndLoad { progress in
+            if progress >= 1.0 {
+                print("FSP_STAGE=compiling")
+            }
+        }
+        let loadSeconds = Date().timeIntervalSince(start)
+
+        let asr = AsrManager(models: models)
+        var decoderState = TdtDecoderState.make()
+
+        let txStart = Date()
+        let result = try await asr.transcribe(URL(fileURLWithPath: audioPath), decoderState: &decoderState)
+        let txSeconds = Date().timeIntervalSince(txStart)
+
+        print("FSP_LOAD_SECONDS=\(String(format: "%.2f", loadSeconds))")
+        print("FSP_TX_SECONDS=\(String(format: "%.3f", txSeconds))")
+        print("FSP_TRANSCRIPT=\(result.text)")
+
+        let lower = result.text.lowercased()
+        #expect(lower.contains("buddies"))
+        #expect(lower.contains("speech") || lower.contains("apple"))
     }
 
     @Test("Normalized download progress rescales FluidAudio 0..0.5 download phase to 0..0.99 and compile to 1.0")

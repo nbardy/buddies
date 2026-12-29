@@ -549,9 +549,9 @@ public struct SettingsView: View {
                 Label("Live Dictation Test", systemImage: "waveform.and.mic")
             }
         } header: {
-            Text("Parakeet CoreML STT")
+            Text("On-Device CoreML STT")
         } footer: {
-            Text("Parakeet Ultra & Redux run locally on Apple Silicon / Neural Engine for private, low-latency dictation (fast Cloudflare R2 model CDN).")
+            Text("Fluid Speech Pro by FluidVoice (CC BY 4.0) & Parakeet Ultra/Redux run locally on Apple Silicon / Neural Engine via Cloudflare R2 CDN.")
         }
     }
 
