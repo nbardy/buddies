@@ -32,6 +32,7 @@ public struct TaskDetailView: View {
     @State private var isSending = false
     @State private var composerError: String?
     @State private var editingPost: Post?
+    @State private var lightboxItem: ImageLightboxItem?
 
     @State private var subtaskActionError: String?
     @State private var busySubtaskId: String?
@@ -140,6 +141,9 @@ public struct TaskDetailView: View {
                 store.replacePost(updated, inTaskId: taskId)
                 return updated
             }
+        }
+        .sheet(item: $lightboxItem) { item in
+            ImageLightboxSheet(item: item)
         }
     }
 
@@ -494,24 +498,9 @@ public struct TaskDetailView: View {
             }
 
             if hasMorePosts {
-                Button {
+                LoadOlderButton(title: "Load older comments", isLoading: isLoadingPosts) {
                     Task { await store.loadOlderTaskPosts(taskId: taskId) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isLoadingPosts {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text("Load older comments ↑")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(theme.primaryBright)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(theme.primarySoft, in: Capsule())
                 }
-                .buttonStyle(.plain)
-                .disabled(isLoadingPosts)
             }
 
             if let posts {
@@ -549,41 +538,23 @@ public struct TaskDetailView: View {
     }
 
     private func commentRow(_ post: Post, taskChannelId: String) -> some View {
-        let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
-        let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
-        let isSpeaking = activeVoice.isSpeaking && activeVoice.currentItem?.sourceId == post.id
+        let workspaceId = detail?.task.workspaceId ?? ""
 
         return VStack(alignment: .leading, spacing: 2) {
-            PostRowView(
-                post: post,
-                authorName: authorName,
-                authorBuddy: authorBuddy,
-                isOwner: post.author.isOwner,
-                isContinuation: false,
-                threadStat: nil,
+            ChannelFeedHelpers.postRow(
+                for: post,
+                workspaceId: workspaceId,
+                connection: connection,
+                voice: activeVoice,
                 isInThread: true,
-                resolveMediaURL: { connection.mediaURL(for: $0) },
-                isSpeaking: isSpeaking,
                 onReply: {
                     replyTo = ReplyTarget(rootId: post.rootId ?? post.id, channelId: post.channelId)
                 },
-                onOpenThread: nil,
-                onReact: { emoji, currentlyActive in
-                    Task {
-                        await connection.channelsStore.toggleReaction(
-                            postId: post.id,
-                            channelId: post.channelId,
-                            emoji: emoji,
-                            currentlyActive: currentlyActive
-                        )
-                        await store.loadTaskPosts(taskId: taskId, refresh: true)
-                    }
+                onAfterReact: {
+                    await store.loadTaskPosts(taskId: taskId, refresh: true)
                 },
-                onSpeak: {
-                    ChannelFeedHelpers.toggleSpeak(post: post, authorName: authorName, voice: activeVoice)
-                },
-                onRetry: nil,
-                onEdit: post.author.isOwner ? { editingPost = post } : nil
+                onEdit: { editingPost = post },
+                onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
             )
 
             HStack(spacing: BuddiesTheme.Spacing.sm) {
@@ -600,7 +571,7 @@ public struct TaskDetailView: View {
                         .foregroundStyle(theme.textMuted)
                 }
             }
-            .padding(.leading, 48)
+            .padding(.leading, MessageRowMetrics.contentLeadingInset)
             .padding(.bottom, 4)
         }
     }
@@ -706,14 +677,7 @@ public struct TaskDetailView: View {
 
     private func composerFooter(detail: TaskDetailResponse) -> some View {
         VStack(spacing: 0) {
-            if let composerError {
-                InlineErrorCard(message: composerError, retryTitle: "Dismiss") {
-                    self.composerError = nil
-                }
-                .padding(.horizontal, BuddiesTheme.Spacing.md)
-                .padding(.vertical, BuddiesTheme.Spacing.xs)
-                .background(theme.paneRaised)
-            }
+            ComposerErrorBanner(message: $composerError, paneTier: .raised)
 
             if replyTo != nil {
                 HStack(spacing: BuddiesTheme.Spacing.sm) {
@@ -751,9 +715,7 @@ public struct TaskDetailView: View {
     }
 
     private var sectionDivider: some View {
-        Rectangle()
-            .fill(theme.borderSubtle)
-            .frame(height: 1)
+        HairlineDivider(thickness: 1)
     }
 
     private func toneColor(_ tone: TaskStatusTone) -> Color {
@@ -774,22 +736,27 @@ public struct TaskDetailView: View {
     }
 
     private func sendComment(taskChannelId: String) {
-        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard !rawBody.isEmpty || !staged.isEmpty, !isSending else { return }
+        guard !isSending else { return }
 
-        // A typed `@Name` shows a model chip but `mentionConfigs` reads only resolved
-        // `[@Name](buddy:id)` links, so the pick was dropped on send. Resolve first, as
-        // ThreadView and ChannelFeedView do.
-        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
-        guard resolution.foreign.isEmpty else {
-            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+        let prepared: PostSubmission.Prepared
+        switch PostSubmission.prepare(
+            rawText: draftText,
+            hasAttachments: !staged.isEmpty,
+            buddies: workspaceBuddies,
+            mentionPicks: mentionPicks
+        ) {
+        case .empty:
             return
+        case .foreignMention(let message):
+            composerError = message
+            return
+        case .ready(let ready):
+            prepared = ready
         }
-        let trimmed = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let targetChannelId = replyTo?.channelId ?? taskChannelId
         let targetRootId = replyTo?.rootId
-        let configs = MentionReplyChoice.mentionConfigs(for: trimmed, picks: mentionPicks)
 
         isSending = true
         composerError = nil
@@ -799,10 +766,10 @@ public struct TaskDetailView: View {
             do {
                 let post = try await connection.channelsStore.sendPost(
                     channelId: targetChannelId,
-                    body: trimmed,
+                    body: prepared.body,
                     replyToId: targetRootId,
                     attachments: staged,
-                    mentionConfigs: configs
+                    mentionConfigs: prepared.mentionConfigs
                 )
                 draftText = ""
                 let sent = Set(staged.map(\.id))

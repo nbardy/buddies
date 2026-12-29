@@ -28,7 +28,7 @@ public struct ChannelFeedView: View {
     @State private var composerError: String?
 
     @State private var editingPost: Post?
-    @State private var lightboxItem: ChannelFeedLightboxItem?
+    @State private var lightboxItem: ImageLightboxItem?
 
     @State private var isNearBottom = true
     @State private var hasPerformedInitialScroll = false
@@ -172,7 +172,7 @@ public struct ChannelFeedView: View {
                     .accessibilityHint("Scrolls to top of channel")
                 }
 
-                ToolbarItem(placement: ChannelFeedHelpers.trailingToolbarPlacement) {
+                ToolbarItem(placement: .buddiesTrailing) {
                     Button {
                         toggleSpeakLatestPost()
                     } label: {
@@ -218,7 +218,7 @@ public struct ChannelFeedView: View {
                 }
             }
             .sheet(item: $lightboxItem) { item in
-                ChannelFeedImageLightboxSheet(item: item)
+                ImageLightboxSheet(item: item)
             }
             .animation(.easeInOut(duration: 0.2), value: unreadBelowCount)
         }
@@ -234,7 +234,15 @@ public struct ChannelFeedView: View {
                     .id(Self.topAnchorID)
 
                 if hasMoreOlder && !posts.isEmpty {
-                    loadOlderButton(proxy: proxy)
+                    LoadOlderButton(title: "Load older messages", isLoading: isLoading) {
+                        let anchorId = posts.first?.id
+                        Task {
+                            await channelsStore.loadOlderPosts(channelId: channel.id)
+                            if let anchorId {
+                                proxy.scrollTo(anchorId, anchor: .top)
+                            }
+                        }
+                    }
                 }
 
                 if !posts.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) {
@@ -246,7 +254,7 @@ public struct ChannelFeedView: View {
                 }
 
                 if posts.isEmpty && isLoading {
-                    loadingSkeleton
+                    FeedSkeletonView(count: 6)
                 } else if posts.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) ?? channelsStore.lastError {
                     InlineErrorCard(message: error) {
                         Task { await refreshChannel() }
@@ -270,55 +278,24 @@ public struct ChannelFeedView: View {
                             previous: previous,
                             current: post
                         )
-                        let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
-                        let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
-                        let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
 
                         if needsDayDivider, let date = post.createdDate {
-                            ChannelDaySeparator(date: date)
+                            DaySeparatorView(date: date)
                         }
 
-                        PostRowView(
-                            post: post,
-                            authorName: authorName,
-                            authorBuddy: authorBuddy,
-                            isOwner: post.author.isOwner,
+                        ChannelFeedHelpers.postRow(
+                            for: post,
+                            workspaceId: workspaceId,
+                            connection: connection,
+                            voice: voice,
                             isContinuation: isContinuation,
                             threadStat: threadStats[post.id],
                             isInThread: false,
-                            host: PostRowHost(workspaceId: workspaceId, connection: connection),
-                            resolveMediaURL: { connection.mediaURL(for: $0) },
-                            isSpeaking: isSpeaking,
                             onReply: { onOpenThread(post) },
                             onOpenThread: { onOpenThread(post) },
-                            onReact: { emoji, currentlyActive in
-                                Task {
-                                    await channelsStore.toggleReaction(
-                                        postId: post.id,
-                                        channelId: post.channelId,
-                                        emoji: emoji,
-                                        currentlyActive: currentlyActive
-                                    )
-                                }
-                            },
-                            onSpeak: {
-                                ChannelFeedHelpers.toggleSpeak(
-                                    post: post,
-                                    authorName: authorName,
-                                    voice: voice
-                                )
-                            },
-                            onRetry: {
-                                Task {
-                                    await channelsStore.retryReply(postId: post.id, channelId: post.channelId)
-                                }
-                            },
-                            onEdit: post.author.isOwner ? { editingPost = post } : nil,
-                            onOpenImage: { url, alt in
-                                lightboxItem = ChannelFeedLightboxItem(url: url, alt: alt)
-                            }
+                            onEdit: { editingPost = post },
+                            onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                         )
-                        .id(post.id)
 
                         // Per-root responding status inline beneath the root (and "Open thread" when
                         // the root has 0 replies yet), matching web ChannelRows ThreadSummary.
@@ -367,64 +344,9 @@ public struct ChannelFeedView: View {
         }
     }
 
-    private func loadOlderButton(proxy: ScrollViewProxy) -> some View {
-        HStack {
-            Spacer()
-            Button {
-                let anchorId = posts.first?.id
-                Task {
-                    await channelsStore.loadOlderPosts(channelId: channel.id)
-                    if let anchorId {
-                        proxy.scrollTo(anchorId, anchor: .top)
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.up.circle")
-                            .font(.caption.weight(.semibold))
-                    }
-                    Text(isLoading ? "Loading…" : "Load older messages")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(theme.primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(theme.primarySoft, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            Spacer()
-        }
-        .padding(.vertical, BuddiesTheme.Spacing.md)
-    }
-
-    private var loadingSkeleton: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            ForEach(0..<6, id: \.self) { idx in
-                SkeletonRowView(showsAvatar: true, lineCount: idx.isMultiple(of: 2) ? 3 : 2)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            }
-        }
-        .padding(.vertical, BuddiesTheme.Spacing.md)
-    }
-
     private var bottomChrome: some View {
         VStack(spacing: 0) {
-            if let composerError {
-                InlineErrorCard(message: composerError, retryTitle: "Dismiss") {
-                    self.composerError = nil
-                }
-                .padding(.horizontal, BuddiesTheme.Spacing.md)
-                .padding(.vertical, BuddiesTheme.Spacing.xs)
-                .background(theme.paneCenter)
-            }
+            ComposerErrorBanner(message: $composerError, paneTier: .center)
 
             if !unmatchedResponses.isEmpty {
                 ChannelFeedRespondingStrip(
@@ -537,16 +459,23 @@ public struct ChannelFeedView: View {
     }
 
     private func sendMessage() {
-        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard (!rawBody.isEmpty || !staged.isEmpty), !isSending else { return }
-
-        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
-        guard resolution.foreign.isEmpty else {
-            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+        guard !isSending else { return }
+        let prepared: PostSubmission.Prepared
+        switch PostSubmission.prepare(
+            rawText: draftText,
+            hasAttachments: !staged.isEmpty,
+            buddies: workspaceBuddies,
+            mentionPicks: mentionPicks
+        ) {
+        case .empty:
             return
+        case .foreignMention(let message):
+            composerError = message
+            return
+        case .ready(let ready):
+            prepared = ready
         }
-        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftKey = ComposerDraftStore.channelDraftId(channelId: channel.id)
 
         isSending = true
@@ -556,11 +485,11 @@ public struct ChannelFeedView: View {
             do {
                 let created = try await channelsStore.sendPost(
                     channelId: channel.id,
-                    body: body,
+                    body: prepared.body,
                     replyToId: nil,
                     kind: .inform,
                     attachments: staged,
-                    mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
+                    mentionConfigs: prepared.mentionConfigs
                 )
                 draftText = ""
                 // Only what was sent: an image pasted while sending stays staged.
@@ -599,19 +528,108 @@ public struct ChannelFeedView: View {
 
 @MainActor
 enum ChannelFeedHelpers {
-    static var trailingToolbarPlacement: ToolbarItemPlacement {
-        #if os(iOS)
-        .topBarTrailing
-        #else
-        .automatic
-        #endif
-    }
-
     static func activeBuddies(in workspaceId: String, connection: AppConnectionStore) -> [Buddy] {
         guard let roster = connection.workspace(for: workspaceId) else { return [] }
         return roster.buddies.filter { buddy in
             !buddy.isArchived && !connection.archivedBuddyIds.contains(buddy.id)
         }
+    }
+
+    static func publicChannels(in workspaceId: String, connection: AppConnectionStore) -> [Channel] {
+        connection.channelsStore.channels(for: workspaceId).filter { channel in
+            guard channel.archivedAt == nil else { return false }
+            if case .public = channel.kind { return true }
+            return false
+        }
+    }
+
+    static func publicChannelInfo(_ channel: Channel) -> (name: String, purpose: String) {
+        if case let .public(name, purpose) = channel.kind {
+            return (name, purpose)
+        }
+        return (channel.id, "")
+    }
+
+    static func unreadThreadChannelIds(in workspaceId: String, connection: AppConnectionStore) -> Set<String> {
+        Set(connection.channelsStore.followedThreads(in: [.project(workspaceId)]).compactMap { thread in
+            if case .unread = thread.tail { return thread.channel.id }
+            return nil
+        })
+    }
+
+    static func taskCountByBuddyId(in workspace: WorkspaceRoster?) -> [String: TaskCount] {
+        guard let workspace else { return [:] }
+        var map: [String: TaskCount] = [:]
+        map.reserveCapacity(workspace.taskCounts.count)
+        for count in workspace.taskCounts {
+            map[count.buddyId] = count
+        }
+        return map
+    }
+
+    static func allBuddyNames(connection: AppConnectionStore) -> [String: String] {
+        var names: [String: String] = [:]
+        for workspace in connection.workspaces {
+            for buddy in workspace.buddies { names[buddy.id] = buddy.name }
+        }
+        return names
+    }
+
+    /// Standard `PostRowView` factory shared by ChannelFeedView, ThreadView, and TaskDetailView.
+    static func postRow(
+        for post: Post,
+        workspaceId: String,
+        connection: AppConnectionStore,
+        voice: VoiceCoordinator,
+        isContinuation: Bool = false,
+        threadStat: ThreadStat? = nil,
+        isInThread: Bool,
+        onReply: (() -> Void)? = nil,
+        onOpenThread: (() -> Void)? = nil,
+        onAfterReact: (() async -> Void)? = nil,
+        onEdit: @escaping () -> Void,
+        onOpenImage: @escaping (_ url: URL, _ alt: String) -> Void
+    ) -> some View {
+        let authorName = authorName(for: post.author, connection: connection)
+        let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
+        let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
+
+        return PostRowView(
+            post: post,
+            authorName: authorName,
+            authorBuddy: authorBuddy,
+            isOwner: post.author.isOwner,
+            isContinuation: isContinuation,
+            threadStat: threadStat,
+            isInThread: isInThread,
+            host: PostRowHost(workspaceId: workspaceId, connection: connection),
+            resolveMediaURL: { connection.mediaURL(for: $0) },
+            isSpeaking: isSpeaking,
+            onReply: onReply,
+            onOpenThread: onOpenThread,
+            onReact: { emoji, currentlyActive in
+                Task {
+                    await connection.channelsStore.toggleReaction(
+                        postId: post.id,
+                        channelId: post.channelId,
+                        emoji: emoji,
+                        currentlyActive: currentlyActive
+                    )
+                    await onAfterReact?()
+                }
+            },
+            onSpeak: {
+                toggleSpeak(post: post, authorName: authorName, voice: voice)
+            },
+            onRetry: {
+                Task {
+                    await connection.channelsStore.retryReply(postId: post.id, channelId: post.channelId)
+                }
+            },
+            onEdit: post.author.isOwner ? onEdit : nil,
+            onOpenImage: onOpenImage
+        )
+        .id(post.id)
     }
 
     static func authorName(for actor: Actor, connection: AppConnectionStore) -> String {
@@ -739,97 +757,6 @@ enum ChannelFeedHelpers {
         guard collapsed.count > maxLength else { return collapsed }
         let idx = collapsed.index(collapsed.startIndex, offsetBy: maxLength)
         return "\(collapsed[..<idx].trimmingCharacters(in: .whitespaces))…"
-    }
-}
-
-// MARK: - Animated Typing Dots (Matches desktop ui-typing-dots)
-
-/// Three pulsing dots matching `client/src/ui/TypingDots.tsx` and `.ui-typing-dots`
-/// (`1.2s` ease-in-out cycle, `0 / 0.15 / 0.30s` phase offsets, respects Reduce Motion).
-struct TypingDotsView: View {
-    enum Size {
-        case sm
-        case md
-        case lg
-
-        var dotDiameter: CGFloat {
-            switch self {
-            case .sm: 4.5
-            case .md: 6
-            case .lg: 8
-            }
-        }
-
-        var gap: CGFloat {
-            switch self {
-            case .sm: 3.5
-            case .md: 5
-            case .lg: 6
-            }
-        }
-    }
-
-    @Environment(\.buddiesTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let size: Size
-    let tint: Color?
-
-    init(size: Size = .sm, tint: Color? = nil) {
-        self.size = size
-        self.tint = tint
-    }
-
-    private var resolvedColor: Color {
-        tint ?? theme.primary
-    }
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let now = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: size.gap) {
-                ForEach(0..<3, id: \.self) { index in
-                    let state = dotState(time: now, index: index)
-                    Circle()
-                        .fill(resolvedColor)
-                        .frame(width: size.dotDiameter, height: size.dotDiameter)
-                        .opacity(state.opacity)
-                        .scaleEffect(state.scale)
-                }
-            }
-        }
-        .accessibilityHidden(true)
-    }
-
-    private func dotState(time: TimeInterval, index: Int) -> (opacity: Double, scale: CGFloat) {
-        if reduceMotion {
-            return (0.6, 1.0)
-        }
-        let period = 1.2
-        let delay = Double(index) * 0.15
-        let phase = (time - delay).truncatingRemainder(dividingBy: period)
-        let normalized = (phase < 0 ? phase + period : phase) / period
-
-        // Mirrors CSS keyframes: 0%, 60%, 100% -> (0.25, 0.8); 30% -> (1.0, 1.0)
-        let pulse: Double
-        if normalized < 0.3 {
-            let t = normalized / 0.3
-            pulse = smoothStep(t)
-        } else if normalized < 0.6 {
-            let t = (normalized - 0.3) / 0.3
-            pulse = 1.0 - smoothStep(t)
-        } else {
-            pulse = 0.0
-        }
-
-        let opacity = 0.25 + (0.75 * pulse)
-        let scale = 0.8 + (0.2 * pulse)
-        return (opacity, CGFloat(scale))
-    }
-
-    private func smoothStep(_ t: Double) -> Double {
-        let clamped = min(max(t, 0.0), 1.0)
-        return clamped * clamped * (3.0 - 2.0 * clamped)
     }
 }
 
@@ -1060,8 +987,8 @@ struct ChannelFeedThreadRespondingRow: View {
                     ChannelFeedSilenceLink(silence: silence)
                 }
             }
-            // Align with PostRowView message column (16px horizontal padding + 36px avatar + 12px gap).
-            .padding(.leading, 64)
+            // Align with MessageRowView message column (16px horizontal padding + 36px avatar + 12px gap).
+            .padding(.leading, MessageRowMetrics.contentLeadingInset)
             .padding(.trailing, 16)
             .padding(.bottom, 6)
             .accessibilityElement(children: .combine)
@@ -1160,9 +1087,7 @@ struct ChannelFeedRespondingStrip: View {
             .frame(maxWidth: .infinity)
             .background(theme.elevSurface1.opacity(theme.isLight ? 0.92 : 0.96))
             .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(theme.borderSubtle)
-                    .frame(height: 0.5)
+                HairlineDivider()
             }
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
@@ -1324,197 +1249,5 @@ struct ChannelFeedEditPostSheet: View {
             }
             isSaving = false
         }
-    }
-}
-
-// MARK: - Fullscreen Image Lightbox Sheet (Matches desktop .channel-file-overlay)
-
-struct ChannelFeedLightboxItem: Identifiable, Equatable {
-    let id = UUID()
-    let url: URL
-    let alt: String
-}
-
-struct ChannelFeedImageLightboxSheet: View {
-    let item: ChannelFeedLightboxItem
-
-    @Environment(\.buddiesTheme) private var theme
-    @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-
-    private var overlayBackdrop: Color {
-        Color.black.opacity(0.92)
-    }
-
-    var body: some View {
-        ZStack {
-            overlayBackdrop
-                .ignoresSafeArea()
-                .onTapGesture {
-                    if scale <= 1.02 {
-                        dismiss()
-                    }
-                }
-
-            AsyncImage(url: item.url) { phase in
-                switch phase {
-                case .empty:
-                    ProgressView()
-                        .tint(.white.opacity(0.85))
-                        .controlSize(.large)
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                                .allowsHitTesting(false)
-                        }
-                        .shadow(color: Color.black.opacity(0.55), radius: 24, x: 0, y: 8)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 64)
-                        .scaleEffect(scale)
-                        .offset(offset)
-                        .gesture(zoomGesture)
-                        .simultaneousGesture(panGesture, including: scale > 1.01 ? .all : .none)
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                if scale > 1.05 {
-                                    resetZoom()
-                                } else {
-                                    scale = 2.5
-                                    lastScale = 2.5
-                                }
-                            }
-                        }
-                case .failure:
-                    VStack(spacing: BuddiesTheme.Spacing.sm) {
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.largeTitle)
-                            .foregroundStyle(.white.opacity(0.7))
-                        Text("Unable to load image")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.78))
-                    }
-                @unknown default:
-                    EmptyView()
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .overlay(alignment: .top) {
-            HStack {
-                ShareLink(item: Self.sanitizedShareURL(item.url)) {
-                    lightboxControlIcon("square.and.arrow.up", weight: .semibold)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Share image")
-
-                Spacer(minLength: 0)
-
-                Button {
-                    dismiss()
-                } label: {
-                    lightboxControlIcon("xmark", weight: .bold)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close image")
-            }
-            .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            .padding(.top, BuddiesTheme.Spacing.lg)
-        }
-        .safeAreaInset(edge: .bottom) {
-            let caption = item.alt.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !caption.isEmpty {
-                Text(caption)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                    .padding(.vertical, BuddiesTheme.Spacing.sm)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .background(Color.black.opacity(0.45), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                    }
-                    .environment(\.colorScheme, .dark)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                    .padding(.bottom, BuddiesTheme.Spacing.md)
-            }
-        }
-        .preferredColorScheme(.dark)
-        .presentationBackground(overlayBackdrop)
-        #if os(macOS)
-        .frame(minWidth: 640, minHeight: 480)
-        #endif
-    }
-
-    private func lightboxControlIcon(_ systemName: String, weight: Font.Weight) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: 14, weight: weight))
-            .foregroundStyle(.white.opacity(0.9))
-            .frame(width: 36, height: 36)
-            .background(.ultraThinMaterial, in: Circle())
-            .background(Color.white.opacity(0.08), in: Circle())
-            .overlay {
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-            }
-            .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 2)
-            .environment(\.colorScheme, .dark)
-            .contentShape(Circle())
-    }
-
-    private static func sanitizedShareURL(_ url: URL) -> URL {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url
-        }
-        if let items = components.queryItems {
-            let filtered = items.filter { $0.name.lowercased() != "token" }
-            components.queryItems = filtered.isEmpty ? nil : filtered
-        }
-        return components.url ?? url
-    }
-
-    private var zoomGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                let proposed = lastScale * value.magnification
-                scale = min(max(proposed, 1.0), 5.0)
-            }
-            .onEnded { _ in
-                lastScale = scale
-                if scale <= 1.02 {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        resetZoom()
-                    }
-                }
-            }
-    }
-
-    private var panGesture: some Gesture {
-        DragGesture()
-            .onChanged { value in
-                offset = CGSize(
-                    width: lastOffset.width + value.translation.width,
-                    height: lastOffset.height + value.translation.height
-                )
-            }
-            .onEnded { _ in
-                lastOffset = offset
-            }
-    }
-
-    private func resetZoom() {
-        scale = 1.0
-        lastScale = 1.0
-        offset = .zero
-        lastOffset = .zero
     }
 }

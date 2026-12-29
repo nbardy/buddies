@@ -175,4 +175,72 @@ struct ConversationTranscriptGroupingTests {
         #expect(firstAssistant.segments.count == 1)
         #expect(firstAssistant.completionReason == .error)
     }
+
+    @Test("Activity summary counts tools, subagent requests, and failures across interleaved segments")
+    func activitySummaryCountsToolsHelpersAndFailures() {
+        let messages: [ConversationMessage] = [
+            ConversationMessage(role: .assistant, body: .parts([
+                .tool(name: "run_command", input: nil, displayText: nil, status: "completed"),
+                .tool(name: "invoke_subagent", input: nil, displayText: nil, status: "completed"),
+            ]), timestamp: ts(1)),
+            ConversationMessage(role: .assistant, body: .text("Checking result"), timestamp: ts(2)),
+            ConversationMessage(role: .assistant, body: .parts([
+                .tool(name: "unleashd_buddy__post", input: nil, displayText: nil, status: "error"),
+            ]), timestamp: ts(3)),
+        ]
+        let groups = ConversationTranscriptPresentation.groupMessages(messages)
+        #expect(groups.count == 1)
+        guard case let .assistant(group) = groups[0] else {
+            Issue.record("Expected assistant group")
+            return
+        }
+        #expect(group.activitySummary == "3 tool calls · 1 subagent request · 1 failed")
+        if case let .toolCalls(firstTools) = group.segments[0] {
+            #expect(firstTools[0].title == "Run command")
+            #expect(firstTools[1].title == "Request subagent")
+        } else {
+            Issue.record("Expected leading toolCalls segment")
+        }
+        if case let .toolCalls(lastTools) = group.segments[2] {
+            #expect(lastTools[0].title == "Post")
+            #expect(lastTools[0].failed)
+        } else {
+            Issue.record("Expected trailing toolCalls segment")
+        }
+    }
+
+    @Test("Day separators and user continuation grouping match Channel feed rules")
+    func daySeparatorsAndUserContinuation() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let day1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let day1TwoMinLater = day1.addingTimeInterval(120)
+        let day1TenMinLater = day1.addingTimeInterval(600)
+        let day2 = day1.addingTimeInterval(86_400)
+
+        let m1 = ConversationTranscriptPresentation.MessageGroup.single(
+            index: 0,
+            message: ConversationMessage(role: .user, body: .text("first"), timestamp: FlexibleTimestamp(day1))
+        )
+        let m2 = ConversationTranscriptPresentation.MessageGroup.single(
+            index: 1,
+            message: ConversationMessage(role: .user, body: .text("second"), timestamp: FlexibleTimestamp(day1TwoMinLater))
+        )
+        let m3 = ConversationTranscriptPresentation.MessageGroup.single(
+            index: 2,
+            message: ConversationMessage(role: .user, body: .text("third"), timestamp: FlexibleTimestamp(day1TenMinLater))
+        )
+        let m4 = ConversationTranscriptPresentation.MessageGroup.single(
+            index: 3,
+            message: ConversationMessage(role: .user, body: .text("next day"), timestamp: FlexibleTimestamp(day2))
+        )
+
+        #expect(ConversationTranscriptPresentation.shouldShowDaySeparator(previous: nil, current: m1, calendar: calendar))
+        #expect(!ConversationTranscriptPresentation.shouldShowDaySeparator(previous: m1, current: m2, calendar: calendar))
+        #expect(ConversationTranscriptPresentation.shouldShowDaySeparator(previous: m3, current: m4, calendar: calendar))
+
+        #expect(!ConversationTranscriptPresentation.isContinuation(previous: nil, current: m1))
+        #expect(ConversationTranscriptPresentation.isContinuation(previous: m1, current: m2))
+        #expect(!ConversationTranscriptPresentation.isContinuation(previous: m2, current: m3))
+    }
 }

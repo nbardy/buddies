@@ -26,7 +26,7 @@ public struct ThreadView: View {
     @State private var composerError: String?
 
     @State private var editingPost: Post?
-    @State private var lightboxItem: ChannelFeedLightboxItem?
+    @State private var lightboxItem: ImageLightboxItem?
 
     @State private var isNearBottom = true
     @State private var hasPerformedInitialScroll = false
@@ -146,7 +146,15 @@ public struct ThreadView: View {
                         replyCountDivider
 
                         if hasMoreOlderReplies {
-                            loadOlderRepliesButton(proxy: proxy)
+                            LoadOlderButton(title: "Load older replies", isLoading: isLoading) {
+                                let anchorId = replies.first?.id
+                                Task {
+                                    await channelsStore.loadOlderThreadReplies(rootPostId: rootPostId)
+                                    if let anchorId {
+                                        proxy.scrollTo(anchorId, anchor: .top)
+                                    }
+                                }
+                            }
                         }
 
                         ForEach(Array(replies.enumerated()), id: \.element.id) { index, reply in
@@ -160,12 +168,12 @@ public struct ThreadView: View {
                                 current: reply
                             )
                             if needsDay, let date = reply.createdDate {
-                                ChannelDaySeparator(date: date)
+                                DaySeparatorView(date: date)
                             }
                             postRow(for: reply, isContinuation: isCont)
                         }
                     } else if isLoading {
-                        loadingSkeleton
+                        FeedSkeletonView(count: 4)
                     } else if let error = channelsStore.lastError {
                         InlineErrorCard(message: error) {
                             Task { await refreshThread() }
@@ -236,7 +244,7 @@ public struct ThreadView: View {
                     .accessibilityHint("Scrolls to top of thread")
                 }
 
-                ToolbarItem(placement: ChannelFeedHelpers.trailingToolbarPlacement) {
+                ToolbarItem(placement: .buddiesTrailing) {
                     Button {
                         toggleSpeakThread()
                     } label: {
@@ -277,7 +285,7 @@ public struct ThreadView: View {
                 }
             }
             .sheet(item: $lightboxItem) { item in
-                ChannelFeedImageLightboxSheet(item: item)
+                ImageLightboxSheet(item: item)
             }
         }
     }
@@ -285,51 +293,16 @@ public struct ThreadView: View {
     // MARK: - Subviews
 
     private func postRow(for post: Post, isContinuation: Bool = false) -> some View {
-        let authorName = ChannelFeedHelpers.authorName(for: post.author, connection: connection)
-        let authorBuddy = post.author.buddyId.flatMap { connection.buddy(for: $0) }
-        let isSpeaking = voice.isSpeaking && voice.currentItem?.sourceId == post.id
-
-        return PostRowView(
-            post: post,
-            authorName: authorName,
-            authorBuddy: authorBuddy,
-            isOwner: post.author.isOwner,
+        ChannelFeedHelpers.postRow(
+            for: post,
+            workspaceId: workspaceId,
+            connection: connection,
+            voice: voice,
             isContinuation: isContinuation,
-            threadStat: nil,
             isInThread: true,
-            host: PostRowHost(workspaceId: workspaceId, connection: connection),
-            resolveMediaURL: { connection.mediaURL(for: $0) },
-            isSpeaking: isSpeaking,
-            onReply: nil,
-            onOpenThread: nil,
-            onReact: { emoji, currentlyActive in
-                Task {
-                    await channelsStore.toggleReaction(
-                        postId: post.id,
-                        channelId: post.channelId,
-                        emoji: emoji,
-                        currentlyActive: currentlyActive
-                    )
-                }
-            },
-            onSpeak: {
-                ChannelFeedHelpers.toggleSpeak(
-                    post: post,
-                    authorName: authorName,
-                    voice: voice
-                )
-            },
-            onRetry: {
-                Task {
-                    await channelsStore.retryReply(postId: post.id, channelId: post.channelId)
-                }
-            },
-            onEdit: post.author.isOwner ? { editingPost = post } : nil,
-            onOpenImage: { url, alt in
-                lightboxItem = ChannelFeedLightboxItem(url: url, alt: alt)
-            }
+            onEdit: { editingPost = post },
+            onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
         )
-        .id(post.id)
     }
 
     private var replyCountDivider: some View {
@@ -337,65 +310,15 @@ public struct ThreadView: View {
             Text(replyCountLabel)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
-            Rectangle().fill(theme.borderDefault).frame(height: 1)
+            HairlineDivider(color: theme.borderDefault, thickness: 1)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
     }
 
-    private func loadOlderRepliesButton(proxy: ScrollViewProxy) -> some View {
-        HStack {
-            Spacer()
-            Button {
-                let anchorId = replies.first?.id
-                Task {
-                    await channelsStore.loadOlderThreadReplies(rootPostId: rootPostId)
-                    if let anchorId {
-                        proxy.scrollTo(anchorId, anchor: .top)
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.up.circle")
-                            .font(.caption.weight(.semibold))
-                    }
-                    Text(isLoading ? "Loading…" : "Load older replies")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(theme.primary)
-                .frame(minHeight: 44)
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            Spacer()
-        }
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
-    }
-
-    private var loadingSkeleton: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            ForEach(0..<4, id: \.self) { idx in
-                SkeletonRowView(showsAvatar: true, lineCount: idx == 0 ? 3 : 2)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-            }
-        }
-        .padding(.vertical, BuddiesTheme.Spacing.md)
-    }
-
     private var bottomChrome: some View {
         VStack(spacing: 0) {
-            if let composerError {
-                InlineErrorCard(message: composerError, retryTitle: "Dismiss") {
-                    self.composerError = nil
-                }
-                .padding(.horizontal, BuddiesTheme.Spacing.md)
-                .padding(.vertical, BuddiesTheme.Spacing.xs)
-                .background(theme.paneRaised)
-            }
+            ComposerErrorBanner(message: $composerError, paneTier: .raised)
 
             if !threadRespondingEntries.isEmpty {
                 ChannelFeedRespondingStrip(
@@ -494,16 +417,23 @@ public struct ThreadView: View {
     }
 
     private func sendReply() {
-        let rawBody = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
-        guard (!rawBody.isEmpty || !staged.isEmpty), !isSending else { return }
-
-        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
-        guard resolution.foreign.isEmpty else {
-            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
+        guard !isSending else { return }
+        let prepared: PostSubmission.Prepared
+        switch PostSubmission.prepare(
+            rawText: draftText,
+            hasAttachments: !staged.isEmpty,
+            buddies: workspaceBuddies,
+            mentionPicks: mentionPicks
+        ) {
+        case .empty:
             return
+        case .foreignMention(let message):
+            composerError = message
+            return
+        case .ready(let ready):
+            prepared = ready
         }
-        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftKey = ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId)
 
         isSending = true
@@ -513,11 +443,11 @@ public struct ThreadView: View {
             do {
                 let created = try await channelsStore.sendPost(
                     channelId: channelId,
-                    body: body,
+                    body: prepared.body,
                     replyToId: rootPostId,
                     kind: .inform,
                     attachments: staged,
-                    mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
+                    mentionConfigs: prepared.mentionConfigs
                 )
                 draftText = ""
                 // Only what was sent: an image pasted while sending stays staged.

@@ -119,4 +119,59 @@ struct PostPresentationTests {
         #expect(ranked.first?.emoji == "🚀")
         #expect(ranked.dropFirst().first?.emoji == "🔥")
     }
+
+    @Test("PostSubmission resolves typed mentions, preserves mentionConfigs, and rejects foreign mentions")
+    func postSubmissionPreparation() {
+        let buddy = Buddy(
+            id: "buddy_1",
+            workspaceId: "ws_1",
+            slug: "ui-engineer",
+            name: "UI Engineer",
+            role: "UI",
+            status: .active,
+            maxActiveRuns: 2,
+            createdAt: "2026-12-29T00:00:00Z"
+        )
+        let pickedConfig = ConversationConfig(provider: "codex", model: .explicit(modelId: "gpt-6.3-astra"))
+
+        #expect(
+            PostSubmission.prepare(rawText: "   ", hasAttachments: false, buddies: [buddy], mentionPicks: [:])
+                == .empty
+        )
+
+        if case let .ready(attOnly) = PostSubmission.prepare(
+            rawText: "  ",
+            hasAttachments: true,
+            buddies: [buddy],
+            mentionPicks: [:]
+        ) {
+            #expect(attOnly.body.isEmpty)
+            #expect(attOnly.mentionConfigs.isEmpty)
+        } else {
+            Issue.record("Expected attachment-only submission to be ready")
+        }
+
+        if case let .ready(resolved) = PostSubmission.prepare(
+            rawText: "Hey @UI Engineer please check this",
+            hasAttachments: false,
+            buddies: [buddy],
+            mentionPicks: [buddy.id: pickedConfig]
+        ) {
+            #expect(resolved.body == "Hey [@UI Engineer](buddy:buddy_1) please check this")
+            #expect(resolved.mentionConfigs == [OwnerPostMentionConfig(buddyId: buddy.id, config: pickedConfig)])
+        } else {
+            Issue.record("Expected typed mention to resolve with mentionConfigs")
+        }
+
+        if case let .foreignMention(message) = PostSubmission.prepare(
+            rawText: "Ping [@Other](buddy:buddy_other)",
+            hasAttachments: false,
+            buddies: [buddy],
+            mentionPicks: [:]
+        ) {
+            #expect(message.contains("not a Buddy in this workspace"))
+        } else {
+            Issue.record("Expected foreign mention rejection")
+        }
+    }
 }

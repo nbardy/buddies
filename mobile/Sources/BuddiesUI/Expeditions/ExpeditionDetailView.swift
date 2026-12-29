@@ -124,24 +124,12 @@ public struct ExpeditionDetailView: View {
                     hairlineDivider
 
                     if let actionError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundStyle(theme.danger)
-                            Text(actionError)
-                                .font(.footnote)
-                                .foregroundStyle(theme.danger)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: 0)
-                            Button("Dismiss") {
-                                self.actionError = nil
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(theme.textSecondary)
+                        InlineErrorCard(message: actionError, retryTitle: "Dismiss") {
+                            self.actionError = nil
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(theme.danger.opacity(0.08))
-                        .overlay(alignment: .bottom) { hairlineDivider }
+                        .overlay(alignment: .bottom) { HairlineDivider() }
                     }
 
                     if displayStatus == .proposed {
@@ -172,15 +160,9 @@ public struct ExpeditionDetailView: View {
         #endif
         .toolbar {
             if displayStatus == .running || displayStatus == .paused {
-                #if os(iOS)
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .buddiesTrailing) {
                     pauseResumeButton
                 }
-                #else
-                ToolbarItem(placement: .automatic) {
-                    pauseResumeButton
-                }
-                #endif
             }
         }
         .refreshable {
@@ -542,9 +524,7 @@ public struct ExpeditionDetailView: View {
     }
 
     private var hairlineDivider: some View {
-        Rectangle()
-            .fill(theme.borderSubtle)
-            .frame(height: 0.5)
+        HairlineDivider()
     }
 
     // MARK: - Actions
@@ -657,9 +637,7 @@ private struct ExpeditionStepRow: View {
                 .frame(width: 3)
         }
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(theme.borderSubtle)
-                .frame(height: 0.5)
+            HairlineDivider()
         }
     }
 }

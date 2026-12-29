@@ -5,38 +5,6 @@ import SwiftUI
 
 /// Project home with a quick-start composer, followed threads, Buddies and channels.
 public struct WorkspaceHomeView: View {
-    private enum BuddyWebTab: String, Identifiable {
-        case overview
-        case memory
-        case schedules
-
-        var id: String { rawValue }
-
-        var titleSuffix: String {
-            switch self {
-            case .overview: return "Details"
-            case .memory: return "Memory"
-            case .schedules: return "Schedules"
-            }
-        }
-
-        func path(for buddyId: String) -> String {
-            let encoded = buddyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? buddyId
-            switch self {
-            case .overview: return "/buddies/\(encoded)"
-            case .memory: return "/buddies/\(encoded)/memory"
-            case .schedules: return "/buddies/\(encoded)/schedules"
-            }
-        }
-    }
-
-    private struct BuddyWebSheet: Identifiable {
-        let id = UUID()
-        let buddyName: String
-        let tab: BuddyWebTab
-        let url: URL
-    }
-
     private static let contentMaxWidth: CGFloat = 760
 
     @Environment(\.buddiesTheme) private var theme
@@ -51,14 +19,14 @@ public struct WorkspaceHomeView: View {
     private let onOpenSettings: () -> Void
 
     @State private var heroDraftText = ""
-    @State private var heroFocused = false
-    @State private var isHeroHovered = false
+    @State private var heroAttachments: [MediaAttachmentUpload] = []
+    @State private var heroMentionPicks: [String: ConversationConfig] = [:]
     @State private var selectedHeroChannelId: String?
     @State private var isSendingHero = false
     @State private var isInitialLoading = false
     @State private var openingBuddyId: String?
     @State private var actionError: String?
-    @State private var activeWebSheet: BuddyWebSheet?
+    @State private var activeWebSheet: BuddyWebSheetItem?
 
     public init(
         connection: AppConnectionStore,
@@ -100,11 +68,7 @@ public struct WorkspaceHomeView: View {
 
     private var publicChannels: [Channel] {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return connection.channelsStore.channels(for: workspaceId).filter { channel in
-            guard channel.archivedAt == nil else { return false }
-            if case .public = channel.kind { return true }
-            return false
-        }
+        return ChannelFeedHelpers.publicChannels(in: workspaceId, connection: connection)
     }
 
     /// Preferred channel for the Home hero composer (user pick, `#general`, or first public channel).
@@ -127,19 +91,13 @@ public struct WorkspaceHomeView: View {
     }
 
     private var unreadThreadChannelIds: Set<String> {
-        Set(followedThreads.compactMap { thread in
-            if case .unread = thread.tail {
-                return thread.channel.id
-            }
-            return nil
-        })
+        guard let workspaceId = activeWorkspaceId else { return [] }
+        return ChannelFeedHelpers.unreadThreadChannelIds(in: workspaceId, connection: connection)
     }
 
     private var activeBuddies: [Buddy] {
-        guard let workspace = activeWorkspace else { return [] }
-        return workspace.buddies.filter { buddy in
-            !buddy.isArchived && !connection.archivedBuddyIds.contains(buddy.id)
-        }
+        guard let workspaceId = activeWorkspaceId else { return [] }
+        return ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
     }
 
     private var liveBuddyIds: Set<String> {
@@ -154,18 +112,7 @@ public struct WorkspaceHomeView: View {
     }
 
     private var taskCountByBuddyId: [String: TaskCount] {
-        guard let workspace = activeWorkspace else { return [:] }
-        var map: [String: TaskCount] = [:]
-        map.reserveCapacity(workspace.taskCounts.count)
-        for count in workspace.taskCounts {
-            map[count.buddyId] = count
-        }
-        return map
-    }
-
-    private var activeMention: (query: String, range: Range<String.Index>)? {
-        guard !activeBuddies.isEmpty else { return nil }
-        return MentionParser.activeMentionQuery(in: heroDraftText)
+        ChannelFeedHelpers.taskCountByBuddyId(in: activeWorkspace)
     }
 
     public var body: some View {
@@ -212,82 +159,28 @@ public struct WorkspaceHomeView: View {
         }
         .buddiesPane(.center)
         .navigationTitle("")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                workspaceSwitcherMenu
+            ToolbarItem(placement: .buddiesLeading) {
+                WorkspaceSwitcherMenu(connection: connection) { workspaceId in
+                    selectedHeroChannelId = nil
+                    connection.selectWorkspace(workspaceId)
+                }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .buddiesTrailing) {
                 HStack(spacing: 12) {
                     voiceIndicatorButton
                     settingsButton
                 }
             }
         }
-        #else
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                workspaceSwitcherMenu
-            }
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 10) {
-                    voiceIndicatorButton
-                    settingsButton
-                }
-            }
-        }
-        #endif
         .task(id: activeWorkspaceId) {
             selectedHeroChannelId = nil
             await loadWorkspaceContent()
         }
-        .sheet(item: $activeWebSheet) { item in
-            WebFallbackSheet(
-                title: "\(item.buddyName) · \(item.tab.titleSuffix)",
-                url: item.url,
-                authToken: connection.activeProfile?.token,
-                sessionCookie: connection.activeProfile?.cookieHeader
-            )
-        }
+        .buddyWebSheet(item: $activeWebSheet, connection: connection)
     }
 
     // MARK: - Toolbar Chrome (Matches desktop rail workspace header)
-
-    private var workspaceSwitcherMenu: some View {
-        Menu {
-            if connection.workspaces.isEmpty {
-                Text("No workspaces available")
-            } else {
-                ForEach(connection.workspaces) { workspace in
-                    Button {
-                        switchWorkspace(to: workspace.id)
-                    } label: {
-                        HStack {
-                            Text(workspace.name)
-                            if workspace.id == activeWorkspaceId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                WorkspaceEmblemView(name: activeWorkspace?.name ?? "Buddies", size: 24)
-
-                Text(activeWorkspace?.name ?? "Workspace")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.textMuted)
-            }
-        }
-        .accessibilityLabel("Switch workspace")
-    }
 
     private var voiceIndicatorButton: some View {
         Button {
@@ -330,10 +223,12 @@ public struct WorkspaceHomeView: View {
         .accessibilityLabel("Settings")
     }
 
-    // MARK: - Hero Section (Aurora + Balanced Headline + Elevated Material 3 Composer)
+    // MARK: - Hero Section (Aurora + Balanced Headline + Unified NativeComposerBar)
 
     private var heroSection: some View {
-        VStack(spacing: isCompactLayout ? 20 : 24) {
+        let targetName = defaultPostChannel.map { ChannelFeedHelpers.publicChannelInfo($0).name } ?? ""
+
+        return VStack(spacing: isCompactLayout ? 20 : 24) {
             VStack(spacing: 8) {
                 Text("What should the team build next?")
                     .font(.system(size: isCompactLayout ? 30 : 38, weight: .heavy, design: .default))
@@ -346,31 +241,21 @@ public struct WorkspaceHomeView: View {
             }
             .padding(.top, isCompactLayout ? 16 : 36)
 
-            VStack(spacing: 10) {
-                if let activeMention {
-                    MentionAutocompleteBar(
-                        query: activeMention.query,
-                        buddies: activeBuddies,
-                        onSelect: { buddy in
-                            heroDraftText = MentionParser.insertMention(buddy: buddy, into: heroDraftText)
-                        }
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                if voice.dictationState != .idle {
-                    VoiceInputBar(voice: voice) { dictated in
-                        let trimmed = dictated.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                heroComposerCard
-            }
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: activeMention != nil)
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: voice.dictationState != .idle)
+            NativeComposerBar(
+                text: $heroDraftText,
+                mode: .workspaceHome(channelName: targetName),
+                buddies: activeBuddies,
+                voice: voice,
+                attachments: $heroAttachments,
+                isSending: isSendingHero,
+                onSend: sendFromHero,
+                onAttachmentError: { actionError = $0 },
+                mentionPicks: $heroMentionPicks,
+                catalog: connection.providerCatalog,
+                targetChannels: publicChannels,
+                selectedTargetChannelId: defaultPostChannel?.id,
+                onSelectTargetChannel: { selectedHeroChannelId = $0 }
+            )
 
             // Quiet "Working now" live chip strip (matches desktop .landing-working)
             let runningBuddies = connection.conversationsStore.rows.filter { row in
@@ -419,216 +304,6 @@ public struct WorkspaceHomeView: View {
                 .scrollClipDisabled()
             }
         }
-    }
-
-    private var heroComposerCard: some View {
-        let hasText = !heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let canSend = hasText && !isSendingHero && defaultPostChannel != nil
-        let isListening = voice.dictationState == .listening
-        let borderColor: Color = heroFocused
-            ? theme.primary.opacity(theme.isLight ? 0.48 : 0.44)
-            : (isHeroHovered ? theme.borderEmphasis : theme.landingLine)
-
-        return VStack(alignment: .leading, spacing: 6) {
-            ExpandingTextView(
-                text: $heroDraftText,
-                placeholder: "Describe the work — @mention a Buddy to start it",
-                minHeight: isCompactLayout ? 54 : 62,
-                maxHeight: 152,
-                isFocused: $heroFocused,
-                onSubmit: sendFromHero
-            )
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-
-            HStack(spacing: 8) {
-                heroPlusMenu
-
-                Button {
-                    Haptics.selection()
-                    insertMentionTrigger()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("@")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.textSecondary)
-                            .frame(width: 20, height: 20)
-                            .background(
-                                theme.rawTextBright.withAlpha(0.06).color,
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(theme.landingLine, lineWidth: 1)
-                            }
-
-                        Text("Mention")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    .padding(.vertical, 4)
-                    .padding(.trailing, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(LandingScaleButtonStyle())
-                .accessibilityLabel("Mention a Buddy")
-
-                if let targetChannel = defaultPostChannel {
-                    let info = Self.publicChannelInfo(targetChannel)
-                    Text("· #\(info.name)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    Haptics.impact(.light)
-                    toggleDictation()
-                } label: {
-                    Image(systemName: isListening ? "waveform" : "mic")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(isListening ? theme.danger : theme.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            isListening
-                                ? theme.dangerSoft
-                                : theme.rawTextBright.withAlpha(0.07).color,
-                            in: Circle()
-                        )
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    isListening ? theme.danger.opacity(0.38) : theme.landingLine,
-                                    lineWidth: 1
-                                )
-                        }
-                        .shadow(
-                            color: isListening ? theme.danger.opacity(0.35) : .clear,
-                            radius: 6
-                        )
-                }
-                .buttonStyle(LandingScaleButtonStyle())
-                .accessibilityLabel(isListening ? "Stop dictation" : "Dictate prompt")
-
-                Button {
-                    sendFromHero()
-                } label: {
-                    Group {
-                        if isSendingHero {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(theme.textOnAccent)
-                        } else {
-                            Text("Send")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(canSend ? theme.textOnAccent : theme.textMuted)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(height: 32)
-                    .background(
-                        canSend ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-                    .overlay {
-                        if !canSend {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(theme.landingLine, lineWidth: 1)
-                        }
-                    }
-                    .shadow(
-                        color: canSend ? theme.primary.opacity(theme.isLight ? 0.25 : 0.35) : .clear,
-                        radius: 8,
-                        x: 0,
-                        y: 2
-                    )
-                }
-                .buttonStyle(LandingScaleButtonStyle())
-                .disabled(!canSend)
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
-        }
-        .buddiesElevation(
-            heroFocused ? .level3 : .level2,
-            cornerRadius: BuddiesTheme.Radius.lg,
-            showBorder: true,
-            borderColor: borderColor,
-            specularTop: true
-        )
-        .shadow(
-            color: heroFocused ? theme.primary.opacity(theme.isLight ? 0.12 : 0.20) : .clear,
-            radius: 16,
-            x: 0,
-            y: 4
-        )
-        .onHover { hovering in
-            isHeroHovered = hovering
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: heroFocused)
-        .animation(.easeOut(duration: 0.16), value: isHeroHovered)
-        .animation(.spring(response: 0.24, dampingFraction: 0.85), value: canSend)
-        .animation(.easeOut(duration: 0.18), value: isListening)
-    }
-
-    private var heroPlusMenu: some View {
-        Menu {
-            Button {
-                Haptics.selection()
-                insertMentionTrigger()
-            } label: {
-                Label("Mention a Buddy", systemImage: "at")
-            }
-
-            Button {
-                Haptics.impact(.light)
-                toggleDictation()
-            } label: {
-                Label(
-                    voice.dictationState == .listening ? "Stop dictation" : "Dictate prompt",
-                    systemImage: voice.dictationState == .listening ? "waveform" : "mic"
-                )
-            }
-
-            if publicChannels.count > 1 {
-                Divider()
-                Menu {
-                    ForEach(publicChannels) { channel in
-                        let info = Self.publicChannelInfo(channel)
-                        Button {
-                            Haptics.selection()
-                            selectedHeroChannelId = channel.id
-                        } label: {
-                            HStack {
-                                Text("#\(info.name)")
-                                if channel.id == defaultPostChannel?.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Label("Target channel", systemImage: "number")
-                }
-            }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
-                .overlay {
-                    Circle().strokeBorder(theme.landingLine, lineWidth: 1)
-                }
-        }
-        #if os(macOS)
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        #endif
-        .accessibilityLabel("Quick actions")
     }
 
     @ViewBuilder
@@ -847,7 +522,7 @@ public struct WorkspaceHomeView: View {
     }
 
     private func channelRow(_ channel: Channel) -> some View {
-        let info = Self.publicChannelInfo(channel)
+        let info = ChannelFeedHelpers.publicChannelInfo(channel)
         let hasUnread = unreadThreadChannelIds.contains(channel.id)
 
         return Button {
@@ -902,7 +577,7 @@ public struct WorkspaceHomeView: View {
             .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
-        .buttonStyle(LandingRowButtonStyle())
+        .buttonStyle(InteractiveRowButtonStyle(hoverColor: theme.landingCardHover, pressColor: theme.landingCardHover))
     }
 
     // MARK: - Missing Workspace
@@ -973,32 +648,24 @@ public struct WorkspaceHomeView: View {
 
     // MARK: - Actions
 
-    private func insertMentionTrigger() {
-        if heroDraftText.isEmpty || heroDraftText.last?.isWhitespace == true {
-            heroDraftText += "@"
-        } else {
-            heroDraftText += " @"
-        }
-        heroFocused = true
-    }
-
-    private func toggleDictation() {
-        Task {
-            if voice.dictationState == .listening {
-                let spoken = await voice.stopDictation()
-                let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    heroDraftText = heroDraftText.isEmpty ? trimmed : "\(heroDraftText) \(trimmed)"
-                }
-            } else {
-                await voice.startDictation()
-            }
-        }
-    }
-
     private func sendFromHero() {
-        let body = heroDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, !isSendingHero, let targetChannel = defaultPostChannel else { return }
+        let staged = heroAttachments
+        guard !isSendingHero, let targetChannel = defaultPostChannel else { return }
+        let prepared: PostSubmission.Prepared
+        switch PostSubmission.prepare(
+            rawText: heroDraftText,
+            hasAttachments: !staged.isEmpty,
+            buddies: activeBuddies,
+            mentionPicks: heroMentionPicks
+        ) {
+        case .empty:
+            return
+        case .foreignMention(let message):
+            actionError = message
+            return
+        case .ready(let ready):
+            prepared = ready
+        }
 
         isSendingHero = true
         actionError = nil
@@ -1009,12 +676,16 @@ public struct WorkspaceHomeView: View {
             do {
                 _ = try await connection.channelsStore.sendPost(
                     channelId: targetChannel.id,
-                    body: body,
+                    body: prepared.body,
                     replyToId: nil,
-                    kind: .inform
+                    kind: .inform,
+                    attachments: staged,
+                    mentionConfigs: prepared.mentionConfigs
                 )
                 heroDraftText = ""
-                heroFocused = false
+                let sent = Set(staged.map(\.id))
+                heroAttachments.removeAll { sent.contains($0.id) }
+                heroMentionPicks = [:]
                 Haptics.notification(.success)
                 onOpenChannel(targetChannel)
             } catch {
@@ -1022,13 +693,6 @@ public struct WorkspaceHomeView: View {
                 Haptics.notification(.error)
             }
         }
-    }
-
-    private func switchWorkspace(to workspaceId: String) {
-        guard workspaceId != activeWorkspaceId else { return }
-        Haptics.selection()
-        selectedHeroChannelId = nil
-        connection.selectWorkspace(workspaceId)
     }
 
     private func openBuddyDirect(_ buddy: Buddy) {
@@ -1049,11 +713,11 @@ public struct WorkspaceHomeView: View {
     }
 
     private func openWebSheet(for buddy: Buddy, tab: BuddyWebTab) {
-        guard let url = connection.authenticatedWebURL(forPath: tab.path(for: buddy.id)) else {
+        guard let item = BuddyWebSheetItem.make(buddy: buddy, tab: tab, connection: connection) else {
             actionError = "Could not build web URL for \(buddy.name)."
             return
         }
-        activeWebSheet = BuddyWebSheet(buddyName: buddy.name, tab: tab, url: url)
+        activeWebSheet = item
     }
 
     private func loadWorkspaceContent() async {
@@ -1079,13 +743,6 @@ public struct WorkspaceHomeView: View {
 
     // MARK: - Formatting Helpers
 
-    private static func publicChannelInfo(_ channel: Channel) -> (name: String, purpose: String) {
-        if case let .public(name, purpose) = channel.kind {
-            return (name, purpose)
-        }
-        return (channel.id, "")
-    }
-
     private static func conversationTitle(for row: ConversationRow, connection: AppConnectionStore) -> String {
         let trimmed = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
@@ -1098,34 +755,7 @@ public struct WorkspaceHomeView: View {
     }
 }
 
-// MARK: - Landing Interaction Styles
-
-/// Subtle press and hover wash for grouped rows inside glass cards.
-private struct LandingRowButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        LandingRowBody(configuration: configuration)
-    }
-
-    private struct LandingRowBody: View {
-        @Environment(\.buddiesTheme) private var theme
-        @State private var isHovered = false
-        let configuration: ButtonStyle.Configuration
-
-        var body: some View {
-            configuration.label
-                .background(
-                    (configuration.isPressed || isHovered)
-                        ? theme.landingCardHover
-                        : Color.clear
-                )
-                .onHover { hovering in
-                    isHovered = hovering
-                }
-                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
-                .animation(.easeOut(duration: 0.14), value: isHovered)
-        }
-    }
-}
+// MARK: - Landing Card Style
 
 /// Sleek glass card with hover/press highlight, specular top edge, and subtle tactile scale.
 private struct LandingCardButtonStyle: ButtonStyle {
@@ -1206,15 +836,5 @@ private struct LandingLinkButtonStyle: ButtonStyle {
                 .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
                 .animation(.easeOut(duration: 0.14), value: isHovered)
         }
-    }
-}
-
-/// Crisp micro-scale spring feedback for compact composer controls.
-private struct LandingScaleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
-            .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }

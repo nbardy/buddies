@@ -43,6 +43,7 @@ public enum ComposerMode: Sendable, Equatable {
     case channel(channelName: String)
     case thread
     case conversation(isRunning: Bool, queueCount: Int)
+    case workspaceHome(channelName: String)
 }
 
 /// Desktop-unified Material 3 elevated composer bar (`--elev-surface-2` at rest,
@@ -76,6 +77,10 @@ public struct NativeComposerBar: View {
     public let draftKey: String?
     /// When set, hides the composer and shows any read-only notice (e.g. legacy group DMs).
     public let readOnly: ComposerReadOnlyReason?
+    /// Optional channel selector shown in `.workspaceHome` mode when multiple public channels exist.
+    public let targetChannels: [Channel]
+    public let selectedTargetChannelId: String?
+    public let onSelectTargetChannel: ((String) -> Void)?
 
     @State private var loadingAttachments = false
 
@@ -99,7 +104,10 @@ public struct NativeComposerBar: View {
         seats: ThreadSeatsState = .loaded([]),
         loadSeats: (() -> Void)? = nil,
         draftKey: String? = nil,
-        readOnly: ComposerReadOnlyReason? = nil
+        readOnly: ComposerReadOnlyReason? = nil,
+        targetChannels: [Channel] = [],
+        selectedTargetChannelId: String? = nil,
+        onSelectTargetChannel: ((String) -> Void)? = nil
     ) {
         self._text = text
         self.mode = mode
@@ -117,6 +125,9 @@ public struct NativeComposerBar: View {
         self.loadSeats = loadSeats
         self.draftKey = draftKey
         self.readOnly = readOnly
+        self.targetChannels = targetChannels
+        self.selectedTargetChannelId = selectedTargetChannelId
+        self.onSelectTargetChannel = onSelectTargetChannel
     }
 
     private var referenceResolution: ReferenceResolution? {
@@ -149,17 +160,29 @@ public struct NativeComposerBar: View {
 
     private var allowsMentions: Bool {
         switch mode {
-        case .channel, .thread: true
+        case .channel, .thread, .workspaceHome: true
         case .conversation: false
         }
+    }
+
+    private var isEmbeddedHero: Bool {
+        if case .workspaceHome = mode { return true }
+        return false
     }
 
     private var hasDraftContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
+    private var hasTargetChannel: Bool {
+        if case let .workspaceHome(channelName) = mode {
+            return !channelName.isEmpty
+        }
+        return true
+    }
+
     private var canSend: Bool {
-        hasDraftContent && !isSending && !loadingAttachments && foreignMentions.isEmpty
+        hasDraftContent && hasTargetChannel && !isSending && !loadingAttachments && foreignMentions.isEmpty
     }
 
     private var isConversationRunning: Bool {
@@ -184,6 +207,8 @@ public struct NativeComposerBar: View {
             "Reply in thread…"
         case .conversation(let isRunning, _):
             isRunning ? "Queue follow-up…" : "Message…"
+        case .workspaceHome:
+            "Describe the work — @mention a Buddy to start it"
         }
     }
 
@@ -191,6 +216,7 @@ public struct NativeComposerBar: View {
         switch mode {
         case .thread: theme.paneRaised
         case .channel, .conversation: theme.paneCenter
+        case .workspaceHome: .clear
         }
     }
 
@@ -275,18 +301,20 @@ public struct NativeComposerBar: View {
 
             // 4. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
             composerCard
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
+                .padding(.horizontal, isEmbeddedHero ? 0 : 12)
+                .padding(.top, isEmbeddedHero ? 0 : 8)
+                .padding(.bottom, isEmbeddedHero ? 0 : 10)
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .background(containerBackground)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(theme.borderSubtle.opacity(0.75))
-                .frame(height: 1 / max(displayScale, 1))
-                .allowsHitTesting(false)
+            if !isEmbeddedHero {
+                Rectangle()
+                    .fill(theme.borderSubtle.opacity(0.75))
+                    .frame(height: 1 / max(displayScale, 1))
+                    .allowsHitTesting(false)
+            }
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: voice.dictationState)
@@ -416,14 +444,14 @@ public struct NativeComposerBar: View {
             ExpandingTextView(
                 text: $text,
                 placeholder: placeholderText,
-                minHeight: 38,
+                minHeight: isEmbeddedHero ? 54 : 38,
                 maxHeight: 152,
                 isFocused: $isFocused,
                 onSubmit: handleSubmit,
                 onPasteAttachments: { attachments.append(contentsOf: $0) }
             )
             .padding(.horizontal, 14)
-            .padding(.top, 6)
+            .padding(.top, isEmbeddedHero ? 10 : 6)
 
             HStack(spacing: 4) {
                 AttachmentPicker(attachments: $attachments, loading: $loadingAttachments, onError: onAttachmentError)
@@ -459,8 +487,12 @@ public struct NativeComposerBar: View {
                         .frame(minHeight: 36)
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(ComposerPressStyle())
+                    .buttonStyle(PressScaleButtonStyle())
                     .accessibilityLabel("Mention a Buddy")
+                }
+
+                if case let .workspaceHome(channelName) = mode, !channelName.isEmpty, mentioned.isEmpty {
+                    workspaceChannelSelector(currentName: channelName)
                 }
 
                 if mentioned.isEmpty {
@@ -473,15 +505,52 @@ public struct NativeComposerBar: View {
                 trailingActionButtons
             }
             .padding(.horizontal, 8)
-            .padding(.bottom, 4)
+            .padding(.bottom, isEmbeddedHero ? 8 : 4)
         }
         .buddiesElevation(
             isElevated ? .level3 : .level2,
-            cornerRadius: 12,
+            cornerRadius: isEmbeddedHero ? BuddiesTheme.Radius.lg : 12,
             showBorder: true,
             borderColor: composerBorderColor,
             specularTop: true
         )
+    }
+
+    @ViewBuilder
+    private func workspaceChannelSelector(currentName: String) -> some View {
+        if targetChannels.count > 1, let onSelectTargetChannel {
+            Menu {
+                ForEach(targetChannels) { channel in
+                    let info = ChannelFeedHelpers.publicChannelInfo(channel)
+                    Button {
+                        Haptics.selection()
+                        onSelectTargetChannel(channel.id)
+                    } label: {
+                        HStack {
+                            Text("#\(info.name)")
+                            if channel.id == selectedTargetChannelId {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text("· #\(currentName)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .lineLimit(1)
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            #endif
+            .accessibilityLabel("Target channel #\(currentName)")
+        } else {
+            Text("· #\(currentName)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.textMuted)
+                .lineLimit(1)
+        }
     }
 
     private var micButton: some View {
@@ -521,7 +590,7 @@ public struct NativeComposerBar: View {
             .frame(width: 36, height: 36)
             .contentShape(Circle())
         }
-        .buttonStyle(ComposerPressStyle())
+        .buttonStyle(PressScaleButtonStyle())
         .disabled(voice.dictationState == .preparing || voice.dictationState == .finalizing)
         .accessibilityLabel(micAccessibilityLabel)
     }
@@ -543,7 +612,7 @@ public struct NativeComposerBar: View {
                             .frame(width: 36, height: 36)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(ComposerPressStyle())
+                    .buttonStyle(PressScaleButtonStyle())
                     .disabled(isSending || loadingAttachments)
                     .accessibilityLabel("Interrupt and send immediately")
                 }
@@ -564,7 +633,7 @@ public struct NativeComposerBar: View {
                         .frame(width: 36, height: 36)
                         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(ComposerPressStyle())
+                .buttonStyle(PressScaleButtonStyle())
                 .accessibilityLabel("Stop running turn")
             }
         } else {
@@ -596,7 +665,7 @@ public struct NativeComposerBar: View {
             .frame(minHeight: 36)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(ComposerPressStyle())
+        .buttonStyle(PressScaleButtonStyle())
         .disabled(!canSend)
         .padding(.leading, 2)
         .padding(.trailing, 2)
@@ -686,18 +755,9 @@ private struct MentionReplyChip: View {
             .overlay(Capsule().strokeBorder(isChosen ? theme.primary.opacity(0.5) : theme.borderSubtle, lineWidth: 0.75))
             .contentShape(Capsule())
         }
-        .buttonStyle(ComposerPressStyle())
+        .buttonStyle(PressScaleButtonStyle())
         .accessibilityLabel("\(buddy.name) replies on \(label)")
         .accessibilityHint("Choose the model for this reply")
-    }
-}
-
-private struct ComposerPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -742,7 +802,7 @@ private struct AttachmentChip: View {
                     .frame(width: 28, height: 28)
                     .contentShape(Circle())
             }
-            .buttonStyle(ComposerPressStyle())
+            .buttonStyle(PressScaleButtonStyle())
             .offset(x: 9, y: -9)
             .accessibilityLabel("Remove \(attachment.filename)")
         }
@@ -821,7 +881,7 @@ private struct AttachmentPicker: View {
             .frame(width: 44, height: 36)
             .contentShape(Rectangle())
         }
-        .buttonStyle(ComposerPressStyle())
+        .buttonStyle(PressScaleButtonStyle())
         .accessibilityLabel("Attach photo or file")
         .confirmationDialog(
             "Add Attachment",

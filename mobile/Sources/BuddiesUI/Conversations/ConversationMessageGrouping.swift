@@ -29,18 +29,18 @@ public enum ConversationTranscriptPresentation {
         public let displayText: String?
         public let status: String?
 
-        var isHelperRequest: Bool {
+        public var isHelperRequest: Bool {
             name == "invoke_subagent" || name == "spawn_agent"
         }
 
-        var failed: Bool {
+        public var failed: Bool {
             switch status?.lowercased() {
             case "error", "failed": true
             default: false
             }
         }
 
-        var title: String {
+        public var title: String {
             if isHelperRequest { return "Request subagent" }
             let action = name.components(separatedBy: "__").last ?? name
             let label = action.replacingOccurrences(of: "_", with: " ")
@@ -67,10 +67,12 @@ public enum ConversationTranscriptPresentation {
         public let timestamp: FlexibleTimestamp
         public let completionReason: CompletionReason?
 
-        // One control per reply. The 32 calls in a Gemini DM filled the screen even
-        // after grouping. Preserve their places among prose and receipts on expansion.
+        /// Single-line activity disclosure summary per reply (matches flattened DM / Channel rhythm).
+        /// Preserves tool call positions among prose and receipts when expanded.
         public var activitySummary: String? {
-            var count = 0, helpers = 0, failures = 0
+            var count = 0
+            var helpers = 0
+            var failures = 0
             for case let .toolCalls(tools) in segments {
                 count += tools.count
                 for tool in tools {
@@ -83,7 +85,9 @@ public enum ConversationTranscriptPresentation {
             if helpers > 0 {
                 parts.append(helpers == 1 ? "1 subagent request" : "\(helpers) subagent requests")
             }
-            if failures > 0 { parts.append("\(failures) failed") }
+            if failures > 0 {
+                parts.append("\(failures) failed")
+            }
             return parts.joined(separator: " · ")
         }
 
@@ -114,6 +118,33 @@ public enum ConversationTranscriptPresentation {
                 return "assistant-\(group.firstIndex)"
             }
         }
+
+        public var date: Date {
+            switch self {
+            case let .single(_, message): message.timestamp.date
+            case let .assistant(group): group.timestamp.date
+            }
+        }
+    }
+
+    /// Day separator predicate matching `ChannelFeedHelpers.shouldShowDaySeparator`.
+    public static func shouldShowDaySeparator(
+        previous: MessageGroup?,
+        current: MessageGroup,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let previous else { return true }
+        return !calendar.isDate(previous.date, inSameDayAs: current.date)
+    }
+
+    /// Continuation grouping for consecutive user messages within 5 minutes (same 300s window as `PostGrouping`).
+    public static func isContinuation(previous: MessageGroup?, current: MessageGroup) -> Bool {
+        guard case let .single(_, prev) = previous,
+              case let .single(_, curr) = current,
+              prev.role == .user, curr.role == .user else {
+            return false
+        }
+        return curr.timestamp.date.timeIntervalSince(prev.timestamp.date) < PostGrouping.windowSeconds
     }
 
     /// Resolves the author identity for assistant bubbles. Never falls back to `row.label`
@@ -155,7 +186,7 @@ public enum ConversationTranscriptPresentation {
         return trimmed
     }
 
-    /// Folds consecutive `.assistant` messages into a single reply and merges adjacent `.tool`
+    /// Folds consecutive `.assistant` messages into a single card and merges adjacent `.tool`
     /// parts (across message boundaries too) into one `.toolCalls` segment, omitting empty
     /// whitespace-only text parts.
     public static func groupMessages(_ messages: [ConversationMessage]) -> [MessageGroup] {

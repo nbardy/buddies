@@ -490,15 +490,9 @@ public struct RootTabView: View {
 
     @ToolbarContentBuilder
     private var settingsToolbarItem: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .buddiesTrailing) {
             settingsButton
         }
-        #else
-        ToolbarItem(placement: .automatic) {
-            settingsButton
-        }
-        #endif
     }
 
     private var settingsButton: some View {

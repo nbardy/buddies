@@ -229,11 +229,7 @@ public struct PostRowHost {
     /// Every Buddy's current name, archived and other workspaces' included, so an @mention
     /// renders as the Buddy is called now rather than the link text written at post time.
     public var buddyNames: [String: String] {
-        var names: [String: String] = [:]
-        for workspace in connection.workspaces {
-            for buddy in workspace.buddies { names[buddy.id] = buddy.name }
-        }
-        return names
+        ChannelFeedHelpers.allBuddyNames(connection: connection)
     }
 
     public var baseURL: URL? {

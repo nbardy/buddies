@@ -8,35 +8,6 @@ import SwiftUI
 /// glowing Workspace emblem switcher, bold-bright unread vs muted-read channels,
 /// and glowing bioluminescent Buddy sigils with quick actions.
 public struct ChannelListView: View {
-    private enum BuddyWebTab: String, Identifiable {
-        case memory
-        case schedules
-
-        var id: String { rawValue }
-
-        var titleSuffix: String {
-            switch self {
-            case .memory: "Memory"
-            case .schedules: "Schedules"
-            }
-        }
-
-        func path(for buddyId: String) -> String {
-            let encoded = buddyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? buddyId
-            switch self {
-            case .memory: return "/buddies/\(encoded)/memory"
-            case .schedules: return "/buddies/\(encoded)/schedules"
-            }
-        }
-    }
-
-    private struct BuddyWebSheet: Identifiable {
-        let id = UUID()
-        let buddyName: String
-        let tab: BuddyWebTab
-        let url: URL
-    }
-
     private enum CreateField: Hashable {
         case name
         case purpose
@@ -56,7 +27,7 @@ public struct ChannelListView: View {
     @State private var newChannelPurpose = ""
     @State private var createError: String?
     @State private var isCreatingChannel = false
-    @State private var activeWebSheet: BuddyWebSheet?
+    @State private var activeWebSheet: BuddyWebSheetItem?
     @FocusState private var focusedCreateField: CreateField?
 
     public init(
@@ -83,28 +54,17 @@ public struct ChannelListView: View {
 
     private var publicChannels: [Channel] {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return connection.channelsStore.channels(for: workspaceId).filter { channel in
-            guard channel.archivedAt == nil else { return false }
-            if case .public = channel.kind { return true }
-            return false
-        }
+        return ChannelFeedHelpers.publicChannels(in: workspaceId, connection: connection)
     }
 
     private var activeBuddies: [Buddy] {
-        guard let workspace = activeWorkspace else { return [] }
-        return workspace.buddies.filter { buddy in
-            !buddy.isArchived && !connection.archivedBuddyIds.contains(buddy.id)
-        }
+        guard let workspaceId = activeWorkspaceId else { return [] }
+        return ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
     }
 
     private var unreadThreadChannelIds: Set<String> {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return Set(connection.channelsStore.followedThreads(for: workspaceId).compactMap { thread in
-            if case .unread = thread.tail {
-                return thread.channel.id
-            }
-            return nil
-        })
+        return ChannelFeedHelpers.unreadThreadChannelIds(in: workspaceId, connection: connection)
     }
 
     private var totalUnreadThreads: Int {
@@ -114,21 +74,7 @@ public struct ChannelListView: View {
     }
 
     private var taskCountByBuddyId: [String: TaskCount] {
-        guard let workspace = activeWorkspace else { return [:] }
-        var map: [String: TaskCount] = [:]
-        map.reserveCapacity(workspace.taskCounts.count)
-        for count in workspace.taskCounts {
-            map[count.buddyId] = count
-        }
-        return map
-    }
-
-    private var rowHoverColor: Color {
-        theme.rawTextBright.withAlpha(0.05).color
-    }
-
-    private var rowPressColor: Color {
-        theme.rawTextBright.withAlpha(0.09).color
+        ChannelFeedHelpers.taskCountByBuddyId(in: activeWorkspace)
     }
 
     public var body: some View {
@@ -157,35 +103,19 @@ public struct ChannelListView: View {
         .navigationTitle("")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                workspaceSwitcherMenu
-            }
-        }
-        #else
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                workspaceSwitcherMenu
-            }
-        }
         #endif
+        .toolbar {
+            ToolbarItem(placement: .buddiesLeading) {
+                WorkspaceSwitcherMenu(connection: connection)
+            }
+        }
         .task(id: activeWorkspaceId) {
             await loadWorkspaceData()
         }
         .sheet(isPresented: $showCreateChannelSheet) {
             createChannelSheet
         }
-        .sheet(item: $activeWebSheet) { item in
-            WebFallbackSheet(
-                title: "\(item.buddyName) · \(item.tab.titleSuffix)",
-                url: item.url,
-                authToken: connection.activeProfile?.token,
-                sessionCookie: connection.activeProfile?.cookieHeader
-            )
-            .environment(\.buddiesTheme, theme)
-            .preferredColorScheme(theme.colorScheme)
-            .tint(theme.primary)
-        }
+        .buddyWebSheet(item: $activeWebSheet, connection: connection)
     }
 
     // MARK: - Desktop-Unified Rail Content
@@ -283,7 +213,7 @@ public struct ChannelListView: View {
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(RailIconButtonStyle(highlight: rowPressColor, hoverHighlight: rowHoverColor))
+                .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
                 .disabled(activeWorkspaceId == nil)
                 .accessibilityLabel("New channel")
             }
@@ -322,11 +252,11 @@ public struct ChannelListView: View {
             .frame(minHeight: 42)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
+        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
     }
 
     private func channelRow(_ channel: Channel) -> some View {
-        let info = Self.publicChannelInfo(channel)
+        let info = ChannelFeedHelpers.publicChannelInfo(channel)
         let hasUnread = unreadThreadChannelIds.contains(channel.id)
 
         return Button {
@@ -358,7 +288,7 @@ public struct ChannelListView: View {
             .frame(minHeight: 40)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
+        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
     }
 
     private func buddyRow(_ buddy: Buddy) -> some View {
@@ -414,7 +344,7 @@ public struct ChannelListView: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(RailRowButtonStyle(pressHighlight: rowPressColor, hoverHighlight: rowHoverColor))
+        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
         .contextMenu {
             Button {
                 Haptics.selection()
@@ -435,43 +365,6 @@ public struct ChannelListView: View {
                 Label("Schedules", systemImage: "calendar.badge.clock")
             }
         }
-    }
-
-    // MARK: - Toolbar Controls
-
-    private var workspaceSwitcherMenu: some View {
-        Menu {
-            if connection.workspaces.isEmpty {
-                Text("No workspaces available")
-            } else {
-                ForEach(connection.workspaces) { workspace in
-                    Button {
-                        guard workspace.id != activeWorkspaceId else { return }
-                        Haptics.selection()
-                        connection.selectWorkspace(workspace.id)
-                    } label: {
-                        HStack {
-                            Text(workspace.name)
-                            if workspace.id == activeWorkspaceId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                WorkspaceEmblemView(name: activeWorkspace?.name ?? "Buddies", size: 24)
-                Text(activeWorkspace?.name ?? "Workspace")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.textMuted)
-            }
-        }
-        .accessibilityLabel("Switch workspace")
     }
 
     // MARK: - Create Channel Sheet
@@ -614,11 +507,11 @@ public struct ChannelListView: View {
     // MARK: - Actions
 
     private func openWebSheet(for buddy: Buddy, tab: BuddyWebTab) {
-        guard let url = connection.authenticatedWebURL(forPath: tab.path(for: buddy.id)) else {
+        guard let item = BuddyWebSheetItem.make(buddy: buddy, tab: tab, connection: connection) else {
             connection.channelsStore.lastError = "Could not build web URL for \(buddy.name)."
             return
         }
-        activeWebSheet = BuddyWebSheet(buddyName: buddy.name, tab: tab, url: url)
+        activeWebSheet = item
     }
 
     private func prepareAndOpenCreateSheet() {
@@ -672,93 +565,5 @@ public struct ChannelListView: View {
             async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
             _ = await (channels, threads)
         }
-    }
-
-    private static func publicChannelInfo(_ channel: Channel) -> (name: String, purpose: String) {
-        if case let .public(name, purpose) = channel.kind {
-            return (name, purpose)
-        }
-        return (channel.id, "")
-    }
-}
-
-// MARK: - Rail Button Styles
-
-private struct RailRowButtonStyle: ButtonStyle {
-    let pressHighlight: Color
-    let hoverHighlight: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        RailRowHighlightContainer(
-            configuration: configuration,
-            pressHighlight: pressHighlight,
-            hoverHighlight: hoverHighlight
-        )
-    }
-}
-
-private struct RailRowHighlightContainer: View {
-    let configuration: ButtonStyleConfiguration
-    let pressHighlight: Color
-    let hoverHighlight: Color
-
-    @State private var isHovered = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let fill: Color = configuration.isPressed
-            ? pressHighlight
-            : (isHovered ? hoverHighlight : .clear)
-
-        configuration.label
-            .background {
-                shape
-                    .fill(fill)
-                    .padding(.horizontal, 8)
-            }
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
-    }
-}
-
-private struct RailIconButtonStyle: ButtonStyle {
-    let highlight: Color
-    let hoverHighlight: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        RailIconHighlightContainer(
-            configuration: configuration,
-            highlight: highlight,
-            hoverHighlight: hoverHighlight
-        )
-    }
-}
-
-private struct RailIconHighlightContainer: View {
-    let configuration: ButtonStyleConfiguration
-    let highlight: Color
-    let hoverHighlight: Color
-
-    @State private var isHovered = false
-
-    var body: some View {
-        let fill: Color = configuration.isPressed
-            ? highlight
-            : (isHovered ? hoverHighlight : .clear)
-
-        configuration.label
-            .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(fill)
-                    .frame(width: 28, height: 28)
-            }
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }

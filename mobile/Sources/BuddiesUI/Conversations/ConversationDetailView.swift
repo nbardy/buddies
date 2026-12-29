@@ -3,27 +3,25 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Full conversation transcript view with live streaming text, inline tool activity,
-/// AskUserQuestion cards, expedition receipts, Kokoro read-aloud, sub-agent strip,
-/// token usage pill, queue controls, model config sheet, and pinned composer bar.
+/// Unified flat conversation / DM transcript view sharing `MessageRowView`, `DaySeparatorView`,
+/// `TypingDotsView`, `ImageLightboxSheet`, and `ModelConfigSheet` with Channels and Threads.
 public struct ConversationDetailView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
 
     public let conversationId: String
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
     private let onOpenConversation: (String) -> Void
 
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var composerText: String = ""
+    @State private var composerText = ""
     @State private var attachments: [MediaAttachmentUpload] = []
-    @State private var lightboxItem: ChannelFeedLightboxItem?
+    @State private var lightboxItem: ImageLightboxItem?
     @State private var nextChat: String?
-    @State private var isPresentingConfig: Bool = false
-    @State private var isConfirmingDelete: Bool = false
+    @State private var isPresentingConfig = false
+    @State private var isConfirmingDelete = false
     @State private var actionError: String?
-    @State private var isLoadingInitial: Bool = false
+    @State private var isLoadingInitial = false
 
     public init(
         conversationId: String,
@@ -37,38 +35,20 @@ public struct ConversationDetailView: View {
         self.voice = voice
     }
 
-    private var store: ConversationsStore {
-        connection.conversationsStore
-    }
+    private var store: ConversationsStore { connection.conversationsStore }
+    private var row: ConversationRow? { store.rowById[conversationId] ?? store.details[conversationId]?.row }
+    private var detail: ConversationDetail? { store.details[conversationId] }
+    private var messages: [ConversationMessage] { store.messagesByConversation[conversationId] ?? [] }
+    private var streamingText: String { store.streamingText[conversationId] ?? "" }
+    private var isRunning: Bool { row?.run == .running || row?.run == .streaming }
+    private var queuedMessages: [QueuedMessage] { detail?.queue ?? [] }
 
-    private var row: ConversationRow? {
-        store.rowById[conversationId] ?? store.details[conversationId]?.row
-    }
-
-    private var detail: ConversationDetail? {
-        store.details[conversationId]
-    }
-
-    private var messages: [ConversationMessage] {
-        store.messagesByConversation[conversationId] ?? []
-    }
-
-    private var streamingText: String {
-        store.streamingText[conversationId] ?? ""
-    }
-
-    private var isRunning: Bool {
-        row?.run == .running || row?.run == .streaming
-    }
-
-    private var queuedMessages: [QueuedMessage] {
-        detail?.queue ?? []
-    }
-
-    private var resolvedBuddyName: String? {
+    private var resolvedBuddyId: String? {
         guard let row, case let .buddy(buddyId, _, _) = row.kind else { return nil }
-        return connection.buddy(for: buddyId)?.name
+        return buddyId
     }
+
+    private var resolvedBuddy: Buddy? { resolvedBuddyId.flatMap { connection.buddy(for: $0) } }
 
     private var resolvedProviderName: String? {
         guard let providerId = row?.provider ?? detail?.config.config.provider else { return nil }
@@ -80,21 +60,14 @@ public struct ConversationDetailView: View {
 
     private var assistantAuthor: ConversationTranscriptPresentation.AuthorIdentity {
         ConversationTranscriptPresentation.assistantAuthor(
-            row: row,
-            buddyName: resolvedBuddyName,
-            providerName: resolvedProviderName
+            row: row, buddyName: resolvedBuddy?.name, providerName: resolvedProviderName
         )
     }
 
     private var displayTitle: String {
-        if case .buddy(_, _, .foreground) = row?.kind, let resolvedBuddyName {
-            return resolvedBuddyName
-        }
-        let fallback = resolvedBuddyName ?? "Conversation"
-        if let label = row?.label {
-            return ConversationTranscriptPresentation.cleanNavigationTitle(label, fallback: fallback)
-        }
-        return fallback
+        if case .buddy(_, _, .foreground) = row?.kind, let name = resolvedBuddy?.name { return name }
+        let fallback = resolvedBuddy?.name ?? "Conversation"
+        return row.map { ConversationTranscriptPresentation.cleanNavigationTitle($0.label, fallback: fallback) } ?? fallback
     }
 
     private var directMessageModelNote: String? {
@@ -102,36 +75,28 @@ public struct ConversationDetailView: View {
         return "Changing the model or provider in a direct message starts a new chat. Go back to see this one."
     }
 
+    private var buddyNamesById: [String: String] { ChannelFeedHelpers.allBuddyNames(connection: connection) }
+
     private var activeModelChipLabel: String {
-        if let observed = detail?.latestTurn.observedModel, !observed.isEmpty {
-            return observed
-        }
-        if let resolved = detail?.config.resolution.resolvedValue?.modelId, !resolved.isEmpty {
-            return resolved
-        }
-        if let providerId = row?.provider ?? detail?.config.config.provider {
-            if let provider = connection.providerCatalog?.providers.first(where: { $0.id == providerId }) {
-                return provider.shortName.isEmpty ? provider.displayName : provider.shortName
-            }
-            return providerId
-        }
-        return "Model"
+        if let observed = detail?.latestTurn.observedModel, !observed.isEmpty { return observed }
+        if let resolved = detail?.config.resolution.resolvedValue?.modelId, !resolved.isEmpty { return resolved }
+        return resolvedProviderName ?? "Model"
     }
 
     public var body: some View {
+        screen.presentsBuddiesDestinations(connection: connection, voice: voice)
+    }
+
+    @ViewBuilder
+    private var screen: some View {
         VStack(spacing: 0) {
             statusHeaderStrip
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xl) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         if isLoadingInitial && messages.isEmpty && streamingText.isEmpty {
-                            VStack(spacing: BuddiesTheme.Spacing.md) {
-                                SkeletonRowView(showsAvatar: false, lineCount: 2)
-                                SkeletonRowView(showsAvatar: true, lineCount: 3)
-                                SkeletonRowView(showsAvatar: false, lineCount: 2)
-                            }
-                            .padding(.top, BuddiesTheme.Spacing.md)
+                            FeedSkeletonView(count: 3, showsAvatar: true)
                         } else if messages.isEmpty && streamingText.isEmpty && !isRunning {
                             EmptyStateView(
                                 icon: "text.bubble",
@@ -144,41 +109,42 @@ public struct ConversationDetailView: View {
                                 messages: messages,
                                 conversationId: conversationId,
                                 author: assistantAuthor,
+                                authorBuddy: resolvedBuddy,
+                                tappableBuddyId: resolvedBuddyId,
+                                buddyNames: buddyNamesById,
                                 voice: voice,
                                 resolveMediaURL: { connection.mediaURL(for: $0) },
-                                onOpenImage: { lightboxItem = ChannelFeedLightboxItem(url: $0, alt: $1) }
+                                onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                             )
 
-                            if !streamingText.isEmpty {
-                                LiveStreamingBubble(text: streamingText)
-                                    .id("live-stream")
-                            } else if isRunning {
-                                ThinkingIndicatorRow(runState: row?.run ?? .running)
-                                    .id("live-thinking")
+                            if !streamingText.isEmpty || isRunning {
+                                LiveResponseRow(
+                                    streamingText: streamingText,
+                                    runState: row?.run ?? .running,
+                                    author: assistantAuthor,
+                                    authorBuddy: resolvedBuddy,
+                                    buddyNames: buddyNamesById,
+                                    resolveMediaURL: { connection.mediaURL(for: $0) },
+                                    onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
+                                )
+                                .id(streamingText.isEmpty ? "live-thinking" : "live-stream")
                             }
                         }
 
-                        Color.clear
-                            .frame(height: 1)
-                            .id("bottom-anchor")
+                        Color.clear.frame(height: 1).id("bottom-anchor")
                     }
-                    .frame(maxWidth: 820)
+                    .frame(maxWidth: 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                    .padding(.vertical, BuddiesTheme.Spacing.md)
+                    .padding(.vertical, BuddiesTheme.Spacing.sm)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .background(theme.paneCenter)
-                .onChange(of: messages.count) { _, _ in
-                    scrollToBottom(proxy: proxy, animated: true)
-                }
+                .onChange(of: messages.count) { _, _ in scrollToBottom(proxy: proxy, animated: true) }
                 .onChange(of: streamingText) { _, newValue in
-                    guard !newValue.isEmpty else { return }
-                    scrollToBottom(proxy: proxy, animated: false)
+                    if !newValue.isEmpty { scrollToBottom(proxy: proxy, animated: false) }
                 }
                 .onChange(of: isLoadingInitial) { _, loading in
-                    if !loading {
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
+                    if !loading { scrollToBottom(proxy: proxy, animated: false) }
                 }
             }
         }
@@ -190,89 +156,30 @@ public struct ConversationDetailView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 6) {
-                    Button {
-                        Haptics.impact(.light)
-                        isPresentingConfig = true
-                    } label: {
-                        let providerTint = theme.providerColor(for: row?.provider ?? detail?.config.config.provider ?? "")
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(providerTint)
-                                .frame(width: 6, height: 6)
-                            Text(activeModelChipLabel)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(theme.primary.opacity(0.85))
-                        }
-                        .foregroundStyle(theme.textEmphasis)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(theme.elevSurface2, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(providerTint.opacity(0.32), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Configure provider and model")
-                    .disabled(detail == nil)
-
-                    Menu {
-                        Button {
-                            Task { await store.openConversation(id: conversationId) }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-
-                        if let row {
-                            Button {
-                                toggleDone(row)
-                            } label: {
-                                Label(
-                                    row.done ? "Reopen" : "Mark Done",
-                                    systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle"
-                                )
-                            }
-                        }
-
-                        Button {
-                            ClipboardHelper.copy(conversationId)
-                            Haptics.notification(.success)
-                        } label: {
-                            Label("Copy ID", systemImage: "doc.on.doc")
-                        }
-
-                        Divider()
-
-                        Button(role: .destructive) {
-                            isConfirmingDelete = true
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    .accessibilityLabel("Conversation actions")
+                    modelToolbarChip
+                    actionsMenu
                 }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if let actionError {
-                    InlineErrorCard(message: actionError, retryTitle: "Dismiss") { self.actionError = nil }
-                        .padding(.horizontal, BuddiesTheme.Spacing.md)
-                }
+                ComposerErrorBanner(message: $actionError, paneTier: .center)
+
                 if !queuedMessages.isEmpty {
                     QueuedMessagesStrip(
                         messages: queuedMessages,
-                        onPromote: promoteQueuedMessage,
-                        onCancel: cancelQueuedMessage,
-                        onClearAll: clearAllQueued
+                        onPromote: { id in
+                            Haptics.impact(.light)
+                            runAction { try await store.promoteQueuedMessage(conversationId: conversationId, messageId: id) }
+                        },
+                        onCancel: { id in
+                            Haptics.impact(.light)
+                            runAction { try await store.cancelQueuedMessage(conversationId: conversationId, messageId: id) }
+                        },
+                        onClearAll: {
+                            Haptics.impact(.medium)
+                            runAction { try await store.clearQueue(conversationId: conversationId) }
+                        }
                     )
                 }
 
@@ -285,14 +192,17 @@ public struct ConversationDetailView: View {
                     isSending: store.uploading.contains(conversationId),
                     onSend: { sendDraft(interrupt: false) },
                     onInterruptAndSend: { sendDraft(interrupt: true) },
-                    onStop: stopRunningTurn,
+                    onStop: {
+                        runAction {
+                            try await store.stopConversation(id: conversationId)
+                            Haptics.impact(.medium)
+                        }
+                    },
                     onAttachmentError: { actionError = $0 }
                 )
             }
         }
-        .sheet(item: $lightboxItem) { item in
-            ChannelFeedImageLightboxSheet(item: item)
-        }
+        .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
         .sheet(isPresented: $isPresentingConfig, onDismiss: {
             // Push after the sheet closes so Back returns to the original chat, including its draft.
             if let nextChat {
@@ -307,8 +217,8 @@ public struct ConversationDetailView: View {
                         ?? connection.providerCatalog?.providers.first?.id ?? "claude"
                 ),
                 providers: connection.providerCatalog?.providers ?? [],
-                status: detail.flatMap { detail -> String? in
-                    if case let .unavailable(_, error, _) = detail.config.resolution { return error.message }
+                status: detail.flatMap {
+                    if case let .unavailable(_, error, _) = $0.config.resolution { return error.message }
                     return nil
                 },
                 note: directMessageModelNote,
@@ -325,13 +235,13 @@ public struct ConversationDetailView: View {
             .tint(theme.primary)
             .presentationBackground(theme.paneRaised)
         }
-        .confirmationDialog(
-            "Delete Conversation?",
-            isPresented: $isConfirmingDelete,
-            titleVisibility: .visible
-        ) {
+        .confirmationDialog("Delete Conversation?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                deleteConversation()
+                runAction {
+                    try await store.deleteConversation(id: conversationId)
+                    Haptics.notification(.success)
+                    dismiss()
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -344,7 +254,70 @@ public struct ConversationDetailView: View {
         }
     }
 
-    // MARK: - Top Status Strip (Sub-agents & Turn Usage)
+    // MARK: - Toolbar Controls
+
+    private var modelToolbarChip: some View {
+        let providerTint = theme.providerColor(for: row?.provider ?? detail?.config.config.provider ?? "")
+        return Button {
+            Haptics.impact(.light)
+            isPresentingConfig = true
+        } label: {
+            HStack(spacing: 5) {
+                Circle().fill(providerTint).frame(width: 6, height: 6)
+                Text(activeModelChipLabel)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.primary.opacity(0.85))
+            }
+            .foregroundStyle(theme.textEmphasis)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(theme.elevSurface2, in: Capsule())
+            .overlay { Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1) }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Configure provider and model")
+        .disabled(detail == nil)
+    }
+
+    private var actionsMenu: some View {
+        Menu {
+            Button { Task { await store.openConversation(id: conversationId) } } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            if let row {
+                Button {
+                    Haptics.impact(.medium)
+                    runAction {
+                        try await store.setDone(conversationId: conversationId, done: !row.done)
+                        Haptics.notification(.success)
+                    }
+                } label: {
+                    Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
+                }
+            }
+            Button {
+                ClipboardHelper.copy(conversationId)
+                Haptics.notification(.success)
+            } label: {
+                Label("Copy ID", systemImage: "doc.on.doc")
+            }
+            Divider()
+            Button(role: .destructive) { isConfirmingDelete = true } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+        }
+        .accessibilityLabel("Conversation actions")
+    }
+
+    // MARK: - Top Status Strip
 
     @ViewBuilder
     private var statusHeaderStrip: some View {
@@ -353,27 +326,20 @@ public struct ConversationDetailView: View {
         let hasUsage = latestTurn?.usage != nil || (latestTurn?.observedModel?.isEmpty == false)
 
         if !subAgents.isEmpty || hasUsage {
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
-                    if hasUsage, let latestTurn {
-                        TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
-                    }
-
-                    if !subAgents.isEmpty {
-                        SubAgentsStrip(subAgents: subAgents)
-                    }
+            VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
+                if hasUsage, let latestTurn {
+                    TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
                 }
-                .frame(maxWidth: 820)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, BuddiesTheme.Spacing.lg)
-                .padding(.vertical, BuddiesTheme.Spacing.sm)
+                if !subAgents.isEmpty {
+                    SubAgentsStrip(subAgents: subAgents)
+                }
             }
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, BuddiesTheme.Spacing.lg)
+            .padding(.vertical, BuddiesTheme.Spacing.sm)
             .background(theme.paneRaised)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(theme.borderSubtle)
-                    .frame(height: 1)
-            }
+            .overlay(alignment: .bottom) { HairlineDivider(thickness: 1) }
         }
     }
 
@@ -384,7 +350,6 @@ public struct ConversationDetailView: View {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = attachments
         guard !trimmed.isEmpty || !staged.isEmpty else { return }
-        // Clear before awaiting admission. On rejection restore this send without erasing later edits.
         composerText = ""
         attachments = []
         actionError = nil
@@ -403,73 +368,10 @@ public struct ConversationDetailView: View {
         }
     }
 
-    private func stopRunningTurn() {
+    private func runAction(_ work: @escaping () async throws -> Void) {
         Task {
             do {
-                try await store.stopConversation(id: conversationId)
-                Haptics.impact(.medium)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func promoteQueuedMessage(_ messageId: String) {
-        Haptics.impact(.light)
-        Task {
-            do {
-                try await store.promoteQueuedMessage(conversationId: conversationId, messageId: messageId)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func cancelQueuedMessage(_ messageId: String) {
-        Haptics.impact(.light)
-        Task {
-            do {
-                try await store.cancelQueuedMessage(conversationId: conversationId, messageId: messageId)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func clearAllQueued() {
-        Haptics.impact(.medium)
-        Task {
-            do {
-                try await store.clearQueue(conversationId: conversationId)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func toggleDone(_ row: ConversationRow) {
-        Haptics.impact(.medium)
-        Task {
-            do {
-                try await store.setDone(conversationId: conversationId, done: !row.done)
-                Haptics.notification(.success)
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func deleteConversation() {
-        Task {
-            do {
-                try await store.deleteConversation(id: conversationId)
-                Haptics.notification(.success)
-                dismiss()
+                try await work()
             } catch {
                 actionError = error.localizedDescription
                 Haptics.notification(.error)
@@ -479,138 +381,180 @@ public struct ConversationDetailView: View {
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
         if animated {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo("bottom-anchor", anchor: .bottom)
-            }
+            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
         } else {
             proxy.scrollTo("bottom-anchor", anchor: .bottom)
         }
     }
 }
 
-// MARK: - Transcript rows
+// MARK: - Unified Transcript Rows (Same MessageRowView as Channels/Threads)
 
 struct ConversationTranscriptRows: View {
     @Environment(\.buddiesTheme) private var theme
+
     let messages: [ConversationMessage]
     let conversationId: String
     let author: ConversationTranscriptPresentation.AuthorIdentity
+    let authorBuddy: Buddy?
+    let tappableBuddyId: String?
+    let buddyNames: [String: String]
     let voice: VoiceCoordinator
     let resolveMediaURL: (String) -> URL?
     let onOpenImage: (URL, String) -> Void
 
     var body: some View {
-        ForEach(ConversationTranscriptPresentation.groupMessages(messages), id: \.id) { group in
+        let groups = ConversationTranscriptPresentation.groupMessages(messages)
+        ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+            let previous = index > 0 ? groups[index - 1] : nil
+            let needsDay = ConversationTranscriptPresentation.shouldShowDaySeparator(previous: previous, current: group)
+            let isContinuation = !needsDay && ConversationTranscriptPresentation.isContinuation(previous: previous, current: group)
+
+            if needsDay { DaySeparatorView(date: group.date) }
+
             switch group {
-            case let .single(_, message):
+            case let .single(msgIndex, message):
                 switch message.role {
                 case .user:
-                    userRow(message)
+                    UserMessageRow(
+                        message: message,
+                        messageKey: "\(conversationId):\(msgIndex)",
+                        isContinuation: isContinuation,
+                        buddyNames: buddyNames,
+                        voice: voice,
+                        resolveMediaURL: resolveMediaURL,
+                        onOpenImage: onOpenImage
+                    )
+                    .id(group.id)
                 case .system:
                     Label(message.body.plainText, systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(theme.textSecondary)
                         .textSelection(.enabled)
+                        .padding(.leading, MessageRowMetrics.contentLeadingInset)
+                        .padding(.trailing, MessageRowMetrics.horizontalPadding)
+                        .padding(.vertical, 6)
+                        .id(group.id)
                 case .assistant:
-                    EmptyView() // Always grouped by groupMessages.
+                    EmptyView()
                 }
             case let .assistant(reply):
-                AssistantMessageGroupRow(
+                AssistantMessageRow(
                     group: reply,
                     messageKey: "\(conversationId):\(reply.firstIndex)",
                     author: author,
+                    authorBuddy: authorBuddy,
+                    tappableBuddyId: tappableBuddyId,
+                    buddyNames: buddyNames,
                     voice: voice,
                     resolveMediaURL: resolveMediaURL,
                     onOpenImage: onOpenImage
                 )
-            }
-        }
-    }
-
-    private func userRow(_ message: ConversationMessage) -> some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                Text("You")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(theme.user)
-                RelativeTimestampText(date: message.timestamp.date, style: .compact)
-            }
-            let text = message.body.plainText
-            if text.contains("![") {
-                MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
-            } else {
-                Text(text)
-                    .font(BuddiesTheme.postBodyFont)
-                    .foregroundStyle(theme.textBright)
-                    .textSelection(.enabled)
+                .id(group.id)
             }
         }
     }
 }
 
-private struct AssistantMessageGroupRow: View {
+private struct UserMessageRow: View {
+    let message: ConversationMessage
+    let messageKey: String
+    let isContinuation: Bool
+    let buddyNames: [String: String]
+    let voice: VoiceCoordinator
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
+
+    @State private var didCopy = false
+
+    private var text: String { message.body.plainText }
+    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
+
+    var body: some View {
+        MessageRowView(isContinuation: isContinuation) {
+            MessageAvatarView(isOwner: true, fallbackId: "owner", fallbackName: "You")
+        } header: {
+            if !isContinuation {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    MessageAuthorLabel("You")
+                    RelativeTimestampText(date: message.timestamp.date, style: .compact)
+                    Spacer(minLength: 0)
+                }
+            }
+        } body: {
+            MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
+        } footer: {
+            if didCopy || isSpeaking {
+                HStack(spacing: 14) {
+                    if isSpeaking { MessageSpeakButton(isSpeaking: true) { voice.stopSpeaking() } }
+                    if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 1)
+            }
+        }
+        .contextMenu {
+            MessageTextContextMenuItems(
+                text: text,
+                isSpeaking: isSpeaking,
+                onCopy: {
+                    ClipboardHelper.copy(text)
+                    Haptics.notification(.success)
+                    didCopy = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        didCopy = false
+                    }
+                },
+                onToggleSpeak: {
+                    if isSpeaking { voice.stopSpeaking() }
+                    else { voice.speak(text: text, sourceId: messageKey, authorName: "You") }
+                }
+            )
+        }
+    }
+}
+
+private struct AssistantMessageRow: View {
     @Environment(\.buddiesTheme) private var theme
 
     let group: ConversationTranscriptPresentation.AssistantGroup
     let messageKey: String
     let author: ConversationTranscriptPresentation.AuthorIdentity
+    let authorBuddy: Buddy?
+    let tappableBuddyId: String?
+    let buddyNames: [String: String]
     let voice: VoiceCoordinator
     let resolveMediaURL: (String) -> URL?
     let onOpenImage: (URL, String) -> Void
 
     @State private var showsActivity = false
+    @State private var didCopy = false
+
+    private var prose: String { group.proseForSpeech }
+    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
 
     var body: some View {
-        let prose = group.proseForSpeech
-        let isSpeakingThis = voice.isSpeaking && voice.currentItem?.sourceId == messageKey
-
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                AvatarView(id: author.id, name: author.name, size: 22, shape: .squircle)
-
-                Text(author.name)
-                    .font(.subheadline.bold())
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-
+        MessageRowView {
+            MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name, tappableBuddyId: tappableBuddyId)
+        } header: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                MessageAuthorLabel(author.name, tappableBuddyId: tappableBuddyId)
                 RelativeTimestampText(date: group.timestamp.date, style: .compact)
-
-                if let reason = group.completionReason {
-                    completionBadge(reason)
-                }
-
-                Spacer(minLength: 4)
-
-                if !prose.isEmpty {
-                    Button {
-                        Haptics.impact(.light)
-                        if isSpeakingThis {
-                            voice.stopSpeaking()
-                        } else {
-                            voice.speak(text: prose, sourceId: messageKey, authorName: author.name)
-                        }
-                    } label: {
-                        Image(systemName: isSpeakingThis ? "stop.circle.fill" : "speaker.wave.2")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isSpeakingThis ? theme.danger : theme.textSecondary)
-                            .frame(width: 36, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isSpeakingThis ? "Stop reading aloud" : "Read aloud")
-                }
+                if let reason = group.completionReason, reason != .success { completionPill(reason) }
+                Spacer(minLength: 0)
             }
-
+        } body: {
             if let summary = group.activitySummary {
                 Button {
-                    showsActivity.toggle()
+                    Haptics.impact(.light)
+                    withAnimation(.easeInOut(duration: 0.18)) { showsActivity.toggle() }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: showsActivity ? "chevron.down" : "chevron.right")
                             .font(.caption2.bold())
                             .frame(width: 12)
-                        Text(summary)
-                            .font(.footnote)
+                        Text(summary).font(.footnote)
                     }
                     .foregroundStyle(theme.textSecondary)
                     .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
@@ -623,46 +567,63 @@ private struct AssistantMessageGroupRow: View {
             ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
                 switch segment {
                 case let .content(part):
-                    ContentPartView(
-                        part: part,
-                        resolveMediaURL: resolveMediaURL,
-                        onOpenImage: onOpenImage
-                    )
+                    ContentPartView(part: part, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
                 case let .toolCalls(tools):
                     if showsActivity {
-                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
-                            ToolCallRow(tool: tool)
-                        }
+                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in ToolCallRow(tool: tool) }
                     }
                 }
             }
+        } footer: {
+            if !prose.isEmpty || didCopy {
+                HStack(spacing: 14) {
+                    if !prose.isEmpty { MessageSpeakButton(isSpeaking: isSpeaking, action: toggleSpeak) }
+                    if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 1)
+            }
+        }
+        .contextMenu {
+            MessageTextContextMenuItems(
+                text: prose,
+                isSpeaking: isSpeaking,
+                onCopy: {
+                    ClipboardHelper.copy(prose)
+                    Haptics.notification(.success)
+                    didCopy = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        didCopy = false
+                    }
+                },
+                onToggleSpeak: toggleSpeak
+            )
         }
     }
 
-    private func completionBadge(_ reason: CompletionReason) -> some View {
-        let (label, color): (String, Color) = switch reason {
+    private func toggleSpeak() {
+        if isSpeaking { voice.stopSpeaking() }
+        else { voice.speak(text: prose, sourceId: messageKey, authorName: author.name) }
+    }
+
+    private func completionPill(_ reason: CompletionReason) -> some View {
+        let (label, tint): (String, Color) = switch reason {
         case .success: ("Done", theme.success)
         case .error: ("Error", theme.danger)
         case .outOfTokens: ("Token limit", theme.warning)
         case .killed: ("Stopped", theme.warning)
         }
-        return Text(label)
-            .font(.system(size: 10, weight: .semibold, design: .rounded))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(color.opacity(0.30), lineWidth: 1)
-            }
+        return StatusPill(text: label, tint: tint, borderOpacity: 0.30)
     }
 }
 
-// MARK: - Content parts
+// MARK: - Content Parts (Flat Tool Rows, Questions, Receipts)
 
 private struct ContentPartView: View {
     @Environment(\.buddiesTheme) private var theme
     let part: ContentPart
+    let buddyNames: [String: String]
     let resolveMediaURL: (String) -> URL?
     let onOpenImage: (URL, String) -> Void
 
@@ -670,34 +631,22 @@ private struct ContentPartView: View {
         switch part {
         case let .text(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+                MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
             }
         case let .tool(name, input, displayText, status):
             ToolCallRow(tool: .init(name: name, input: input, displayText: displayText, status: status))
         case let .question(question):
-            AskUserQuestionCard(question: question)
+            AskUserQuestionView(question: question)
         case let .expedition(id):
             ExpeditionReceiptChip(id: id)
         case let .buddyBuilderResult(event):
-            BuddyBuilderReceiptCard(event: event)
+            BuddyBuilderReceiptRow(event: event)
         case let .buddyWorkerThread(thread):
-            BuddyWorkerThreadChip(thread: thread)
+            ReceiptChip(icon: "arrow.branch", tint: theme.primary, text: thread.label)
         case let .swarmLaunch(command):
-            SwarmLaunchChip(command: command)
+            ReceiptChip(icon: "square.grid.2x2.fill", tint: theme.meta, text: command, monospaced: true)
         case let .unknown(kind):
-            HStack(spacing: 5) {
-                Image(systemName: "questionmark.square.dashed")
-                    .font(.caption2)
-                Text("Part: \(kind)")
-                    .font(.caption2.monospaced())
-            }
-            .foregroundStyle(theme.textMuted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(theme.codeBackground, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-            }
+            ReceiptChip(icon: "questionmark.square.dashed", tint: theme.textMuted, text: "Part: \(kind)", monospaced: true)
         }
     }
 }
@@ -710,13 +659,8 @@ private struct ToolCallRow: View {
     var body: some View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-                Text(tool.name)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(theme.textSecondary)
-                if let text = tool.displayText, !text.isEmpty {
-                    Text(text)
-                        .font(.footnote)
-                }
+                Text(tool.name).font(.caption.monospaced()).foregroundStyle(theme.textSecondary)
+                if let text = tool.displayText, !text.isEmpty { Text(text).font(.footnote) }
                 if let input = tool.input, !input.isNull {
                     let payload = Self.prettyJSON(input)
                     Button {
@@ -731,8 +675,7 @@ private struct ToolCallRow: View {
                         Label(copiedPayload ? "Copied" : "Copy input", systemImage: copiedPayload ? "checkmark" : "doc.on.doc")
                             .font(.caption)
                     }
-                    Text(payload)
-                        .font(.caption.monospaced())
+                    Text(payload).font(.caption.monospaced())
                 }
             }
             .textSelection(.enabled)
@@ -740,12 +683,10 @@ private struct ToolCallRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
             HStack {
-                Text(tool.title)
-                    .foregroundStyle(theme.textEmphasis)
+                Text(tool.title).foregroundStyle(theme.textEmphasis)
                 Spacer()
                 if let status = tool.status, !status.isEmpty {
-                    Text(status)
-                        .foregroundStyle(tool.failed ? theme.danger : theme.textSecondary)
+                    Text(status).foregroundStyle(tool.failed ? theme.danger : theme.textSecondary)
                 }
             }
             .font(.footnote)
@@ -753,97 +694,79 @@ private struct ToolCallRow: View {
             .contentShape(Rectangle())
         }
         .tint(theme.textSecondary)
-        .padding(.leading, BuddiesTheme.Spacing.lg)
+        .padding(.leading, BuddiesTheme.Spacing.md)
     }
 
     private static func prettyJSON(_ value: JSONValue) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(value),
-              let string = String(data: data, encoding: .utf8) else {
+        guard let data = try? encoder.encode(value), let string = String(data: data, encoding: .utf8) else {
             return String(describing: value)
         }
         return string
     }
 }
 
-private struct AskUserQuestionCard: View {
+private struct AskUserQuestionView: View {
     @Environment(\.buddiesTheme) private var theme
     let question: AskUserQuestion
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous)
         VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: 6) {
-                Image(systemName: "questionmark.bubble.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(theme.aiBright)
-                Text(question.questions.count == 1 ? "QUESTION" : "QUESTIONS (\(question.questions.count))")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.aiBright)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(theme.aiSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
+            StatusPill(
+                text: question.questions.count == 1 ? "QUESTION" : "QUESTIONS (\(question.questions.count))",
+                tint: theme.aiBright, background: theme.aiSoft, monospaced: true, shape: .rounded(5)
+            )
             ForEach(Array(question.questions.enumerated()), id: \.offset) { _, item in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        if let header = item.header, !header.isEmpty {
-                            Text(header.uppercased())
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(theme.ai)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(theme.aiSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
-                        if item.multiSelect == true {
-                            Text("Multi-select")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(theme.textMuted)
+                VStack(alignment: .leading, spacing: 5) {
+                    if let header = item.header, !header.isEmpty {
+                        HStack(spacing: 6) {
+                            StatusPill(text: header.uppercased(), tint: theme.ai, background: theme.aiSoft.opacity(0.65), monospaced: true, shape: .rounded(4))
+                            if item.multiSelect == true { Text("Multi-select").font(.caption2).foregroundStyle(theme.textMuted) }
                         }
                     }
-
-                    Text(item.question)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(theme.textEmphasis)
-                        .textSelection(.enabled)
-
-                    if !item.options.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
-                                let optShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(option.label)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(theme.textEmphasis)
-                                    if let desc = option.description, !desc.isEmpty {
-                                        Text(desc)
-                                            .font(.caption2)
-                                            .foregroundStyle(theme.textMuted)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(theme.elevSurface2, in: optShape)
-                                .overlay {
-                                    optShape.strokeBorder(theme.borderSubtle, lineWidth: 1)
-                                }
+                    Text(item.question).font(.subheadline.weight(.medium)).foregroundStyle(theme.textEmphasis).textSelection(.enabled)
+                    ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("• \(option.label)").font(.caption.weight(.semibold)).foregroundStyle(theme.textEmphasis)
+                            if let desc = option.description, !desc.isEmpty {
+                                Text(desc).font(.caption2).foregroundStyle(theme.textMuted).padding(.leading, 10)
                             }
                         }
                     }
                 }
             }
         }
-        .padding(BuddiesTheme.Spacing.md)
-        .background(theme.aiSoft.opacity(theme.isLight ? 0.36 : 0.24), in: shape)
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.md,
-            borderColor: theme.ai.opacity(0.32),
-            specularTop: true
-        )
+        .padding(.leading, 10)
+        .overlay(alignment: .leading) { Rectangle().fill(theme.ai.opacity(0.55)).frame(width: 2) }
+    }
+}
+
+private struct ReceiptChip: View {
+    @Environment(\.buddiesTheme) private var theme
+    let icon: String
+    let tint: Color
+    let text: String
+    var detail: String? = nil
+    var background: Color? = nil
+    var borderColor: Color? = nil
+    var monospaced = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).font(.caption2.weight(.semibold)).foregroundStyle(tint)
+            Text(text)
+                .font(monospaced ? .caption2.monospaced() : .caption2.weight(.semibold))
+                .foregroundStyle(theme.textEmphasis)
+                .lineLimit(1)
+            if let detail {
+                Text(detail).font(.caption2.monospaced()).foregroundStyle(theme.textSecondary).lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(background ?? theme.elevSurface1, in: Capsule())
+        .overlay { Capsule().strokeBorder(borderColor ?? theme.borderSubtle, lineWidth: 1) }
     }
 }
 
@@ -863,29 +786,13 @@ private struct ExpeditionReceiptChip: View {
                 copied = false
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: copied ? "checkmark" : "map.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tint)
-                Text("Expedition")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(theme.textEmphasis)
-                Text(id)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(copied ? theme.successSoft : theme.primarySoft, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 1)
-            }
-            .shadow(
-                color: Color.black.opacity(theme.keyShadowOpacity * 0.35),
-                radius: 2,
-                x: 0,
-                y: 1
+            ReceiptChip(
+                icon: copied ? "checkmark" : "map.fill",
+                tint: tint,
+                text: "Expedition",
+                detail: id,
+                background: copied ? theme.successSoft : theme.primarySoft,
+                borderColor: tint.opacity(0.32)
             )
         }
         .buttonStyle(.plain)
@@ -893,178 +800,79 @@ private struct ExpeditionReceiptChip: View {
     }
 }
 
-private struct BuddyBuilderReceiptCard: View {
+private struct BuddyBuilderReceiptRow: View {
     @Environment(\.buddiesTheme) private var theme
     let event: BuddyBuilderEvent
 
     var body: some View {
-        let (kicker, kickerColor, icon, title, subtitle): (String, Color, String, String, String?) = switch event {
-        case let .created(result):
-            ("CREATED", theme.success, "person.badge.plus", result.buddy.name, result.buddy.role)
-        case let .updated(result, revision):
-            ("UPDATED · R\(revision)", theme.ai, "person.crop.circle.badge.checkmark", result.buddy.name, result.buddy.role)
-        case let .workCreated(result, project):
-            ("WORK", theme.primary, "briefcase.fill", project.title, result.buddy.name)
-        case let .unknown(action):
-            ("BUILDER", theme.meta, "sparkles", action, nil)
+        let (kicker, tint, icon, title, subtitle): (String, Color, String, String, String?) = switch event {
+        case let .created(r): ("CREATED", theme.success, "person.badge.plus", r.buddy.name, r.buddy.role)
+        case let .updated(r, rev): ("UPDATED · R\(rev)", theme.ai, "person.crop.circle.badge.checkmark", r.buddy.name, r.buddy.role)
+        case let .workCreated(r, p): ("WORK", theme.primary, "briefcase.fill", p.title, r.buddy.name)
+        case let .unknown(action): ("BUILDER", theme.meta, "sparkles", action, nil)
         }
-
         return HStack(spacing: BuddiesTheme.Spacing.sm) {
             Image(systemName: icon)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(kickerColor)
-                .frame(width: 28, height: 28)
-                .background(
-                    kickerColor.opacity(0.16),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Text(kicker)
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(kickerColor)
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.textEmphasis)
-                        .lineLimit(1)
+                    Text(kicker).font(.system(size: 9.5, weight: .bold, design: .monospaced)).foregroundStyle(tint)
+                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(theme.textEmphasis).lineLimit(1)
                 }
                 if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(2)
+                    Text(subtitle).font(.caption2).foregroundStyle(theme.textSecondary).lineLimit(2)
                 }
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .buddiesElevation(
-            .level1,
-            cornerRadius: BuddiesTheme.Radius.sm,
-            borderColor: kickerColor.opacity(0.28),
-            specularTop: true
-        )
+        .padding(.vertical, 4)
     }
 }
 
-private struct BuddyWorkerThreadChip: View {
+// MARK: - Flat Live Response & Thinking Row (Reuses MessageRowView + TypingDotsView)
+
+private struct LiveResponseRow: View {
     @Environment(\.buddiesTheme) private var theme
-    let thread: BuddyWorkerThread
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.branch")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(theme.primary)
-            Text(thread.label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(theme.textEmphasis)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(theme.elevSurface1, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-        }
-        .shadow(
-            color: Color.black.opacity(theme.keyShadowOpacity * 0.35),
-            radius: 2,
-            x: 0,
-            y: 1
-        )
-    }
-}
-
-private struct SwarmLaunchChip: View {
-    @Environment(\.buddiesTheme) private var theme
-    let command: String
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "square.grid.2x2.fill")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(theme.meta)
-            Text(command)
-                .font(.caption2.monospaced())
-                .foregroundStyle(theme.textPrimary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(theme.elevSurface1, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(theme.meta.opacity(0.30), lineWidth: 1)
-        }
-        .shadow(
-            color: Color.black.opacity(theme.keyShadowOpacity * 0.35),
-            radius: 2,
-            x: 0,
-            y: 1
-        )
-    }
-}
-
-// MARK: - Live response
-
-struct LiveStreamingBubble: View {
-    @Environment(\.buddiesTheme) private var theme
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-            Label("Writing…", systemImage: "pencil")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.aiBright)
-            MarkdownContentView(text)
-        }
-    }
-}
-
-struct ThinkingIndicatorRow: View {
-    @Environment(\.buddiesTheme) private var theme
+    let streamingText: String
     let runState: RunState
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase = false
+    let author: ConversationTranscriptPresentation.AuthorIdentity
+    let authorBuddy: Buddy?
+    let buddyNames: [String: String]
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
 
     var body: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { index in
-                    Circle()
-                        .fill(index == 1 ? theme.primaryBright : theme.aiBright)
-                        .frame(width: 6, height: 6)
-                        .scaleEffect(reduceMotion ? 1.0 : (phase ? 1.15 : 0.65))
-                        .opacity(reduceMotion ? 0.85 : (phase ? 1.0 : 0.35))
-                        .animation(
-                            reduceMotion
-                                ? .none
-                                : .easeInOut(duration: 0.62)
-                                    .repeatForever(autoreverses: true)
-                                    .delay(Double(index) * 0.16),
-                            value: phase
-                        )
+        MessageRowView {
+            MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name)
+        } header: {
+            HStack(spacing: 7) {
+                MessageAuthorLabel(author.name)
+                if !streamingText.isEmpty {
+                    TypingDotsView(size: .sm, tint: theme.aiBright)
+                    Text("Writing…").font(BuddiesTheme.captionFont.italic()).foregroundStyle(theme.aiBright)
                 }
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 2)
-
-            Text(runState == .streaming ? "Streaming response…" : "Working…")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.textSecondary)
-
-            Spacer()
-        }
-        .onAppear {
-            guard !reduceMotion else { return }
-            phase = true
+        } body: {
+            if !streamingText.isEmpty {
+                MarkdownContentView(streamingText, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
+            } else {
+                HStack(spacing: BuddiesTheme.Spacing.sm) {
+                    TypingDotsView(size: .md, tint: theme.aiBright)
+                    Text(runState == .streaming ? "Streaming response…" : "Working…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .padding(.top, 2)
+            }
         }
     }
 }
 
-// MARK: - Usage & Sub-agents Strips
+// MARK: - Usage, Sub-agents & Queued Strips
 
 private struct TurnUsageBar: View {
     @Environment(\.buddiesTheme) private var theme
@@ -1075,62 +883,36 @@ private struct TurnUsageBar: View {
         HStack(spacing: BuddiesTheme.Spacing.sm) {
             if let model = turn.observedModel, !model.isEmpty {
                 HStack(spacing: 4.5) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.primary)
-                    Text(model)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.textEmphasis)
-                        .lineLimit(1)
+                    Image(systemName: "cpu").font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.primary)
+                    Text(model).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(theme.textEmphasis).lineLimit(1)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(theme.elevSurface2, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-                }
+                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
             }
-
             Spacer(minLength: 4)
-
             if let usage = turn.usage {
-                let ctxColor = contextTint(usage)
                 HStack(spacing: 5) {
-                    Text(contextLabel(usage))
-                        .foregroundStyle(ctxColor)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    Text("·")
-                        .foregroundStyle(theme.textMuted)
-                    Text("out \(formatTokens(usage.outputTokens))")
-                        .foregroundStyle(theme.textSecondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
+                    Text(contextLabel(usage)).foregroundStyle(contextTint(usage)).monospacedDigit().lineLimit(1)
+                    Text("·").foregroundStyle(theme.textMuted)
+                    Text("out \(formatTokens(usage.outputTokens))").foregroundStyle(theme.textSecondary).monospacedDigit().lineLimit(1)
                 }
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(theme.codeBackground, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-                }
+                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
             }
         }
     }
 
     private func contextTint(_ usage: ProviderTurnUsage) -> Color {
-        guard provider != "gemini", let window = usage.contextWindow, window > 0 else {
-            return theme.textSecondary
-        }
+        guard provider != "gemini", let window = usage.contextWindow, window > 0 else { return theme.textSecondary }
         let ratio = Double(usage.contextTokens) / Double(window)
-        if ratio >= 0.90 { return theme.danger }
-        if ratio >= 0.75 { return theme.warning }
-        return theme.textSecondary
+        return ratio >= 0.90 ? theme.danger : (ratio >= 0.75 ? theme.warning : theme.textSecondary)
     }
 
     private func contextLabel(_ usage: ProviderTurnUsage) -> String {
-        // agy totals all requests in the turn, including repeated cache reads (5.9M in one DM).
         if provider == "gemini" { return "total in \(formatTokens(usage.contextTokens))" }
         if let window = usage.contextWindow, window > 0 {
             let pct = Int(round((Double(usage.contextTokens) / Double(window)) * 100))
@@ -1141,12 +923,10 @@ private struct TurnUsageBar: View {
 
     private func formatTokens(_ count: Int) -> String {
         if count >= 1_000_000 {
-            let value = Double(count) / 1_000_000.0
-            return count % 1_000_000 == 0 ? "\(count / 1_000_000)M" : String(format: "%.1fM", value)
+            return count % 1_000_000 == 0 ? "\(count / 1_000_000)M" : String(format: "%.1fM", Double(count) / 1_000_000.0)
         }
         if count >= 1_000 {
-            let value = Double(count) / 1_000.0
-            return count % 1_000 == 0 ? "\(count / 1_000)k" : String(format: "%.1fk", value)
+            return count % 1_000 == 0 ? "\(count / 1_000)k" : String(format: "%.1fk", Double(count) / 1_000.0)
         }
         return "\(count)"
     }
@@ -1162,32 +942,16 @@ private struct SubAgentsStrip: View {
                 ForEach(subAgents) { agent in
                     let tint = color(for: agent.status)
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 6.5, height: 6.5)
-                        Text(agent.description)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(theme.textEmphasis)
-                            .lineLimit(1)
-                            .frame(maxWidth: 160)
+                        Circle().fill(tint).frame(width: 6.5, height: 6.5)
+                        Text(agent.description).font(.caption2.weight(.semibold)).foregroundStyle(theme.textEmphasis).lineLimit(1).frame(maxWidth: 160)
                         if agent.toolUses > 0 {
-                            Text("\(agent.toolUses) tools")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(theme.textMuted)
-                                .monospacedDigit()
+                            Text("\(agent.toolUses) tools").font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(theme.textMuted).monospacedDigit()
                         }
                     }
-                    .padding(.horizontal, 8.5)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8.5).padding(.vertical, 4)
                     .background(theme.elevSurface2, in: Capsule())
                     .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                agent.status == .running || agent.status == .error
-                                    ? tint.opacity(0.35)
-                                    : theme.borderSubtle,
-                                lineWidth: 1
-                            )
+                        Capsule().strokeBorder(agent.status == .running || agent.status == .error ? tint.opacity(0.35) : theme.borderSubtle, lineWidth: 1)
                     }
                 }
             }
@@ -1204,8 +968,6 @@ private struct SubAgentsStrip: View {
     }
 }
 
-// MARK: - Queued Messages Strip
-
 private struct QueuedMessagesStrip: View {
     @Environment(\.buddiesTheme) private var theme
     let messages: [QueuedMessage]
@@ -1214,86 +976,44 @@ private struct QueuedMessagesStrip: View {
     let onClearAll: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    HStack(spacing: 5) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(theme.queueBright)
-                        Text("QUEUED (\(messages.count))")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.queueBright)
-                    }
-
-                    Spacer()
-
-                    if messages.count > 1 {
-                        Button("Clear all", action: onClearAll)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(theme.danger)
-                            .buttonStyle(.plain)
-                    }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath").font(.caption2.weight(.semibold)).foregroundStyle(theme.queueBright)
+                    Text("QUEUED (\(messages.count))").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(theme.queueBright)
                 }
-
-                ForEach(messages) { item in
-                    let itemShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                    HStack(spacing: BuddiesTheme.Spacing.sm) {
-                        Text(item.content)
-                            .font(.caption)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if item.status == .sending {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(theme.queueBright)
-                        } else {
-                            Button {
-                                onPromote(item.id)
-                            } label: {
-                                Image(systemName: "arrow.up.circle.fill")
-                                    .font(.body)
-                                    .foregroundStyle(theme.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Promote queued message")
-
-                            Button {
-                                onCancel(item.id)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.body)
-                                    .foregroundStyle(theme.textMuted)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Cancel queued message")
+                Spacer()
+                if messages.count > 1 {
+                    Button("Clear all", action: onClearAll).font(.caption2.weight(.semibold)).foregroundStyle(theme.danger).buttonStyle(.plain)
+                }
+            }
+            ForEach(messages) { item in
+                let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                HStack(spacing: BuddiesTheme.Spacing.sm) {
+                    Text(item.content).font(.caption).foregroundStyle(theme.textPrimary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                    if item.status == .sending {
+                        ProgressView().controlSize(.mini).tint(theme.queueBright)
+                    } else {
+                        Button { onPromote(item.id) } label: {
+                            Image(systemName: "arrow.up.circle.fill").font(.body).foregroundStyle(theme.primary)
                         }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6.5)
-                    .background(theme.elevSurface1, in: itemShape)
-                    .overlay {
-                        itemShape.strokeBorder(theme.borderSubtle, lineWidth: 1)
+                        .buttonStyle(.plain).accessibilityLabel("Promote queued message")
+                        Button { onCancel(item.id) } label: {
+                            Image(systemName: "xmark.circle.fill").font(.body).foregroundStyle(theme.textMuted)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Cancel queued message")
                     }
                 }
-            }
-            .frame(maxWidth: 820)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, BuddiesTheme.Spacing.sm)
-        }
-        .background {
-            ZStack {
-                theme.paneBase
-                theme.queueSoft.opacity(theme.isLight ? 0.55 : 0.45)
+                .padding(.horizontal, 10).padding(.vertical, 6.5)
+                .background(theme.elevSurface1, in: shape)
+                .overlay { shape.strokeBorder(theme.borderSubtle, lineWidth: 1) }
             }
         }
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(theme.queue.opacity(0.32))
-                .frame(height: 1)
-        }
+        .frame(maxWidth: 820)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, BuddiesTheme.Spacing.md)
+        .padding(.vertical, BuddiesTheme.Spacing.sm)
+        .background { ZStack { theme.paneBase; theme.queueSoft.opacity(theme.isLight ? 0.55 : 0.45) } }
+        .overlay(alignment: .top) { HairlineDivider(color: theme.queue.opacity(0.32), thickness: 1) }
     }
 }

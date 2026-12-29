@@ -188,57 +188,50 @@ public struct PostRowView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            if isContinuation {
-                Color.clear
-                    .frame(width: 36, height: 1)
-            } else {
-                avatarView
-                    .padding(.top, 2)
+        MessageRowView(isContinuation: isContinuation) {
+            MessageAvatarView(
+                isOwner: isOwner,
+                buddy: authorBuddy,
+                fallbackId: post.author.actorKey,
+                fallbackName: authorName,
+                tappableBuddyId: post.author.buddyId
+            )
+        } header: {
+            if !isContinuation {
+                headerRow
+            } else if isEdited || showBroadcastMeta || purposeLabel != nil {
+                continuationMetaRow
+            }
+        } body: {
+            postBodyContent
+
+            if !post.evidence.isEmpty {
+                PostEvidenceList(evidence: post.evidence)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                if !isContinuation {
-                    headerRow
-                } else if isEdited || showBroadcastMeta || purposeLabel != nil {
-                    continuationMetaRow
-                }
+            // Existing reactions strip (shown only when reactions exist — zero empty chrome)
+            if !reactionGroups.isEmpty {
+                reactionsStrip
+            }
 
-                postBodyContent
-
-                if !post.evidence.isEmpty {
-                    PostEvidenceList(evidence: post.evidence)
-                }
-
-                // Existing reactions strip (shown only when reactions exist — zero empty chrome)
-                if !reactionGroups.isEmpty {
-                    reactionsStrip
-                }
-
-                if let reactionError {
-                    InlineErrorCard(message: reactionError, retryTitle: "Dismiss") {
-                        self.reactionError = nil
-                    }
-                }
-
-                // Thread footer strictly outside any message fold (AGENTS.md / c262968)
-                // A 0-reply root with a reply under way gets its "Open thread" from the feed's
-                // ChannelFeedThreadRespondingRow, which also says who is replying; not here too.
-                if !isInThread, let stat = threadStat, stat.replies > 0 {
-                    threadFooter(stat: stat)
-                }
-
-                // Quiet, slim utility footer (Speak / Reply / Eye / Copy feedback)
-                if shouldShowQuietFooter {
-                    quietActionFooter
+            if let reactionError {
+                InlineErrorCard(message: reactionError, retryTitle: "Dismiss") {
+                    self.reactionError = nil
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Thread footer strictly outside any message fold (AGENTS.md / c262968)
+            // A 0-reply root with a reply under way gets its "Open thread" from the feed's
+            // ChannelFeedThreadRespondingRow, which also says who is replying; not here too.
+            if !isInThread, let stat = threadStat, stat.replies > 0 {
+                threadFooter(stat: stat)
+            }
+        } footer: {
+            // Quiet, slim utility footer (Speak / Reply / Eye / Copy feedback)
+            if shouldShowQuietFooter {
+                quietActionFooter
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, isContinuation ? 3 : 12)
-        .padding(.bottom, isContinuation ? 3 : 5)
-        .contentShape(Rectangle())
         .contextMenu {
             contextMenuItems
         }
@@ -355,57 +348,11 @@ public struct PostRowView: View {
         return nil
     }
 
-    // MARK: - Avatar & Header
-
-    @ViewBuilder
-    private var avatarView: some View {
-        let content = Group {
-            if isOwner {
-                AvatarView.owner(size: 36)
-            } else if let authorBuddy {
-                AvatarView(buddy: authorBuddy, size: 36)
-            } else {
-                AvatarView(
-                    id: post.author.actorKey,
-                    name: authorName,
-                    size: 36
-                )
-            }
-        }
-        if !isOwner, let buddyId = post.author.buddyId {
-            Button {
-                Haptics.selection()
-                openDestination(.buddy(id: buddyId))
-            } label: {
-                content
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open \(authorName)")
-        } else {
-            content
-        }
-    }
+    // MARK: - Header
 
     private var headerRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
-            if !isOwner, let buddyId = post.author.buddyId {
-                Button {
-                    Haptics.selection()
-                    openDestination(.buddy(id: buddyId))
-                } label: {
-                    Text(authorName)
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(theme.textBright)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Opens Buddy profile")
-            } else {
-                Text(authorName)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(theme.textBright)
-                    .lineLimit(1)
-            }
+            MessageAuthorLabel(authorName, tappableBuddyId: isOwner ? nil : post.author.buddyId)
 
             if let conversationId = post.conversationId {
                 instanceTag(conversationId: conversationId)
@@ -422,17 +369,12 @@ public struct PostRowView: View {
             }
 
             if let purposeLabel {
-                purposePill(purposeLabel)
+                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
             }
 
             if showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
                 let tint = requestTint(for: badge)
-                Text(badge.label)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                StatusPill(text: badge.label, tint: tint, background: tint.opacity(0.15), monospaced: true, shape: .rounded(4))
             }
 
             Spacer(minLength: 0)
@@ -448,7 +390,7 @@ public struct PostRowView: View {
                 broadcastMetaButton
             }
             if let purposeLabel {
-                purposePill(purposeLabel)
+                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
             }
             Spacer(minLength: 0)
         }
@@ -474,15 +416,6 @@ public struct PostRowView: View {
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)
-    }
-
-    private func purposePill(_ label: String) -> some View {
-        Text(label)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(theme.aiBright)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(theme.ai.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
     @ViewBuilder
@@ -562,27 +495,7 @@ public struct PostRowView: View {
     private var quietActionFooter: some View {
         HStack(spacing: 14) {
             if let onSpeak {
-                Button {
-                    Haptics.impact(.light)
-                    onSpeak()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
-                            .symbolEffect(.variableColor, isActive: isSpeaking)
-                        if isSpeaking {
-                            Text("Speaking")
-                                .font(.caption2.weight(.semibold))
-                        }
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isSpeaking ? theme.primary : theme.textMuted.opacity(0.85))
-                    .padding(.vertical, 2)
-                    .padding(.horizontal, isSpeaking ? 7 : 0)
-                    .background(isSpeaking ? theme.primarySoft : Color.clear, in: Capsule())
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isSpeaking ? "Stop reading aloud" : "Read aloud with Kokoro")
+                MessageSpeakButton(isSpeaking: isSpeaking, action: onSpeak)
             }
 
             if let conversationId = post.conversationId, isConversationAvailable {
@@ -614,12 +527,7 @@ public struct PostRowView: View {
             }
 
             if let copyFeedback {
-                HStack(spacing: 3) {
-                    Image(systemName: "checkmark")
-                    Text(copyFeedback)
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(theme.success)
+                MessageCopyFeedbackLabel(text: copyFeedback)
             }
 
             Spacer(minLength: 0)
@@ -817,44 +725,5 @@ public struct PostRowView: View {
         case .cancelled: theme.textMuted
         case .unknown: theme.textSecondary
         }
-    }
-}
-
-// MARK: - Elevated Day Separator Pill (Matches desktop .channel-browser-day)
-
-/// Centered elevated date pill over a subtle hairline rule (`--elev-surface-1` + `--elev-1`),
-/// matching desktop's `.channel-browser-day` in `ChannelBrowser.css`.
-struct ChannelDaySeparator: View {
-    @Environment(\.buddiesTheme) private var theme
-    let date: Date
-
-    private static let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "EEEE, MMMM d"
-        return f
-    }()
-
-    private var label: String {
-        let calendar = Calendar.current
-        if calendar.isDateInToday(date) { return "Today" }
-        if calendar.isDateInYesterday(date) { return "Yesterday" }
-        return Self.formatter.string(from: date)
-    }
-
-    var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(theme.borderSubtle)
-                .frame(height: 1)
-
-            Text(label)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.pill)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 }

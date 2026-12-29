@@ -46,7 +46,7 @@ public struct ThreadsInboxView: View {
 
         VStack(spacing: 0) {
             filters
-            Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+            HairlineDivider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !failures.isEmpty {
@@ -276,10 +276,8 @@ struct FollowedThreadRow: View {
             .overlay(alignment: .leading) {
                 if emphasized { Rectangle().fill(needsReply ? theme.queue : theme.user).frame(width: 3) }
             }
-            // Fix-guard: SwiftUI's Divider() inside .overlay(alignment: .bottom) inherits the
-            // enclosing horizontal axis on iOS 26 and draws vertically through the row center.
             .overlay(alignment: .bottom) {
-                Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
+                HairlineDivider()
             }
             .contentShape(Rectangle())
         }
