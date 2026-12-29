@@ -6,6 +6,20 @@ import Testing
 
 @Suite("MarkdownBlockParser")
 struct MarkdownBlockParserTests {
+    @Test("Thread topics skip leading links only when a readable title follows")
+    @MainActor
+    func threadTopicPrefersTextAfterLinks() {
+        let link = "https://www.figma.com/community/icons?utm_source=test"
+        let topic = "\(link) Icon dataset"
+        #expect(ChannelFeedHelpers.plainSnippet(from: topic, topic: true) == "Icon dataset")
+        #expect(ChannelFeedHelpers.plainSnippet(from: topic) == "figma.com/community/icons Icon dataset")
+        #expect(ChannelFeedHelpers.plainSnippet(from: "\(link)\nhttp://example.org/docs", topic: true)
+                == "figma.com/community/icons example.org/docs")
+        #expect(ChannelFeedHelpers.plainSnippet(from: "[@Lead](buddy:b) \(link) — **Icons** at \(link)", topic: true)
+                == "Icons at figma.com/community/icons")
+        #expect(ChannelFeedHelpers.plainSnippet(from: "[Icon dataset](\(link)) update", topic: true) == "Icon dataset update")
+    }
+
     @Test("Thread previews preserve labels and count only unread replies")
     @MainActor
     func threadPreviewAndUnreadCounts() {
