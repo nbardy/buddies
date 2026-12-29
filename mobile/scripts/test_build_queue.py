@@ -1,5 +1,6 @@
 """Exercise real queue clients across Git worktrees without Xcode or a host build slot."""
 
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from build_queue import wait
 
 
 class MobileQueue(unittest.TestCase):
@@ -149,6 +152,15 @@ fi
             p, log = client
             self.assertNotEqual(p.wait(timeout=15), 0, log.read_text())
         self.assertEqual(self.events.read_text(), "")
+
+    def test_release_completed_ticket(self):
+        # An exclusive probe detects a retained reader without depending on kernel wake order.
+        ticket = self.events.parent / "completed.job"
+        ticket.write_text('{}\n17\n')
+        with ticket.open() as reader, ticket.open("r+") as probe:
+            ticket.unlink()
+            self.assertEqual(wait(reader), 17)
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_killed_owner_does_not_stall_the_queue(self):
         self.hold.touch()

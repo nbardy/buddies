@@ -115,11 +115,12 @@ def unchanged(key, args):
 
 def wait(ticket):
     # Pattern: wake-on-write (docs/patterns.md#wake-on-write)
-    # Wait for the owner's file descriptor to close. Readers keep their
-    # reference even after the result is unlinked, so there is no polling.
-    fcntl.flock(ticket, fcntl.LOCK_SH)
-    ticket.readline()
-    return int(ticket.readline() or 75)
+    # macOS woke just one of six shared readers. Holding its lock while waiting
+    # for an earlier reader deadlocked the queue. Guard: test_release_completed_ticket.
+    with ticket:
+        fcntl.flock(ticket, fcntl.LOCK_SH)
+        ticket.readline()
+        return int(ticket.readline() or 75)
 
 
 # Pattern: one-write-path (docs/patterns.md#one-write-path)
