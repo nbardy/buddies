@@ -318,17 +318,20 @@ public actor BuddiesHTTPClient {
         taskId: String? = nil,
         purpose: String? = nil,
         evidence: [String] = [],
+        mentionConfigs: [OwnerPostMentionConfig] = [],
         asBuddyId: String? = nil,
         answers: String? = nil,
         key: String = UUID().uuidString
     ) async throws -> Post {
-        let payload = PostBody(
+        // CreatePostRequest is the one encoding of PostBody; an empty list is omitted (server default).
+        let payload = CreatePostRequest(
             body: body,
             kind: kind,
             replyToId: replyToId,
             taskId: taskId,
             purpose: purpose,
             evidence: evidence,
+            mentionConfigs: mentionConfigs.isEmpty ? nil : mentionConfigs,
             asBuddyId: asBuddyId,
             answers: answers,
             key: key
@@ -842,18 +845,6 @@ private struct ArchiveBody: Encodable {
 
 private struct RenameBody: Encodable {
     let name: String
-    let key: String
-}
-
-private struct PostBody: Encodable {
-    let body: String
-    let kind: PostKind?
-    let replyToId: String?
-    let taskId: String?
-    let purpose: String?
-    let evidence: [String]
-    let asBuddyId: String?
-    let answers: String?
     let key: String
 }
 

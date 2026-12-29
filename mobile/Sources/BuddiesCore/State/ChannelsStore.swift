@@ -79,6 +79,7 @@ public final class ChannelsStore {
 
     private var loadingChannels: Set<String> = []
     private var loadingThreads: Set<String> = []
+    private var seatsByRoot: [String: ThreadSeatsState] = [:]
 
     // Debounce bookkeeping (not read by views)
     @ObservationIgnored private var pendingChannelInvalidations: [String: PendingChannelInvalidation] = [:]
@@ -117,6 +118,11 @@ public final class ChannelsStore {
     /// Returns thread replies sorted oldest-first and deduplicated by `id`.
     public func threadReplies(for postId: String) -> [Post] {
         threadRepliesByPost[postId] ?? []
+    }
+
+    /// A thread's Buddy seats, read only once its composer holds an @mention (`loadSeats`).
+    public func seats(for rootId: String) -> ThreadSeatsState {
+        seatsByRoot[rootId] ?? .idle
     }
 
     public func followedThreads(for workspaceId: String) -> [FollowedThread] {
@@ -420,6 +426,29 @@ public final class ChannelsStore {
         }
     }
 
+    public func loadSeats(rootId: String) async {
+        if case .loading = seats(for: rootId) { return }
+        guard let httpClient else {
+            seatsByRoot[rootId] = .failed(ChannelsStoreError.notConnected.localizedDescription)
+            return
+        }
+        let generation = storeGeneration
+        seatsByRoot[rootId] = .loading
+        let next: ThreadSeatsState
+        do {
+            switch try await httpClient.fetchThreadSeats(roots: [rootId])[rootId] {
+            case .seats(let seats): next = .loaded(seats)
+            case .failed(let message): next = .failed(message)
+            case .unknown(let kind): next = .failed("Unknown seats answer: \(kind)")
+            case nil: next = .failed("No seats were returned")
+            }
+        } catch {
+            next = .failed(error.localizedDescription)
+        }
+        guard generation == storeGeneration else { return }
+        seatsByRoot[rootId] = next
+    }
+
     // MARK: - Mutations
 
     /// Uploads any attachments first, appends markdown image/file links to `body`, submits with a
@@ -430,7 +459,8 @@ public final class ChannelsStore {
         body: String,
         replyToId: String? = nil,
         kind: PostKind = .inform,
-        attachments: [MediaAttachmentUpload] = []
+        attachments: [MediaAttachmentUpload] = [],
+        mentionConfigs: [OwnerPostMentionConfig] = []
     ) async throws -> Post {
         guard let httpClient else {
             let error = ChannelsStoreError.notConnected
@@ -449,10 +479,13 @@ public final class ChannelsStore {
                 body: composedBody,
                 replyToId: replyToId,
                 kind: kind,
+                mentionConfigs: mentionConfigs,
                 key: idempotencyKey
             )
             if generation == storeGeneration {
                 insertCreatedPost(post, channelId: channelId, replyToId: replyToId)
+                // A post with mentions can open or move seats; the next mention reads them again.
+                if let replyToId { seatsByRoot[replyToId] = nil }
             }
             return post
         } catch {
@@ -681,6 +714,7 @@ public final class ChannelsStore {
         threadRepliesByPost.removeAll()
         threadNextCursorByPost.removeAll()
         paginatedThreads.removeAll()
+        seatsByRoot.removeAll()
         inboxRefresh?.cancel()
         inboxRefresh = nil
         respondingRequest = nil
@@ -891,4 +925,13 @@ public final class ChannelsStore {
             return lhs.id < rhs.id
         }
     }
+}
+
+/// A thread's Buddy seats as a composer holds them (desktop `ThreadSeats`, channel-text.ts).
+public enum ThreadSeatsState: Sendable, Equatable {
+    /// Not read yet, or invalidated by a post in the thread.
+    case idle
+    case loading
+    case loaded([ThreadSeat])
+    case failed(String)
 }

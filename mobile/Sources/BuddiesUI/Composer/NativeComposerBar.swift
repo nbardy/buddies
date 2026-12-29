@@ -22,7 +22,8 @@ public enum ComposerMode: Sendable, Equatable {
 
 /// Desktop-unified Material 3 elevated composer bar (`--elev-surface-2` at rest,
 /// lifting to `--elev-surface-3` on focus, top specular edge, crisp hairline,
-/// `@mention` autocomplete, live Parakeet dictation, and attachments).
+/// `@mention` autocomplete with a reply-model chip per mentioned Buddy, live Parakeet dictation,
+/// and attachments).
 public struct NativeComposerBar: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.displayScale) private var displayScale
@@ -37,10 +38,20 @@ public struct NativeComposerBar: View {
     public let onInterruptAndSend: (() -> Void)?
     public let onStop: (() -> Void)?
     public let onAttachmentError: (String) -> Void
+    /// The owner's reply-model picks by Buddy id; the parent sends them with
+    /// `MentionReplyChoice.mentionConfigs(for:picks:)` and clears them with the draft.
+    @Binding public var mentionPicks: [String: ConversationConfig]
+    public let catalog: ProviderCatalog?
+    /// The thread's seats; a top-level channel post has none (`.loaded([])`).
+    public let seats: ThreadSeatsState
+    /// Reads the seats: called once the draft mentions someone while they are `.idle`, and as
+    /// a failed chip's retry.
+    public let loadSeats: (() -> Void)?
 
     @State private var loadingAttachments = false
 
     @State private var isFocused: Bool = false
+    @State private var choosingFor: Buddy?
 
     public init(
         text: Binding<String>,
@@ -52,7 +63,11 @@ public struct NativeComposerBar: View {
         onSend: @escaping () -> Void,
         onInterruptAndSend: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
-        onAttachmentError: @escaping (String) -> Void
+        onAttachmentError: @escaping (String) -> Void,
+        mentionPicks: Binding<[String: ConversationConfig]> = .constant([:]),
+        catalog: ProviderCatalog? = nil,
+        seats: ThreadSeatsState = .loaded([]),
+        loadSeats: (() -> Void)? = nil
     ) {
         self._text = text
         self.mode = mode
@@ -64,6 +79,18 @@ public struct NativeComposerBar: View {
         self.onInterruptAndSend = onInterruptAndSend
         self.onStop = onStop
         self.onAttachmentError = onAttachmentError
+        self._mentionPicks = mentionPicks
+        self.catalog = catalog
+        self.seats = seats
+        self.loadSeats = loadSeats
+    }
+
+    private var mentioned: [Buddy] {
+        allowsMentions ? MentionParser.mentionedBuddies(in: text, among: buddies) : []
+    }
+
+    private var needsSeats: Bool {
+        seats == .idle && !mentioned.isEmpty
     }
 
     private var activeMention: (query: String, range: Range<String.Index>)? {
@@ -174,6 +201,47 @@ public struct NativeComposerBar: View {
         .animation(.easeInOut(duration: 0.18), value: attachments.count)
         .animation(.easeOut(duration: 0.18), value: isFocused)
         .animation(.easeOut(duration: 0.16), value: hasDraftContent)
+        .onChange(of: needsSeats, initial: true) { _, needed in
+            if needed { loadSeats?() }
+        }
+        .sheet(item: $choosingFor) { buddy in
+            let choice = choice(for: buddy)
+            ModelConfigSheet(
+                title: "\(buddy.name)’s reply",
+                initial: choice.config ?? ConversationConfig(provider: catalog?.providers.first?.id ?? "claude"),
+                providers: catalog?.providers ?? [],
+                onReset: resetAction(for: buddy, choice: choice),
+                onApply: { config in mentionPicks[buddy.id] = config }
+            )
+        }
+    }
+
+    private func resetAction(for buddy: Buddy, choice: MentionReplyChoice) -> (() -> Void)? {
+        guard choice.isChosen else { return nil }
+        return { mentionPicks[buddy.id] = nil }
+    }
+
+    private func choice(for buddy: Buddy) -> MentionReplyChoice {
+        MentionReplyChoice.resolve(buddy: buddy, picks: mentionPicks, seats: seats, catalog: catalog)
+    }
+
+    // Desktop `.channel-composer-mentions`: each mentioned Buddy's reply model, tap to change it.
+    private var mentionChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(mentioned) { buddy in
+                    let choice = choice(for: buddy)
+                    MentionReplyChip(buddy: buddy, label: choice.label(catalog: catalog), isChosen: choice.isChosen) {
+                        Haptics.selection()
+                        if case .failed = choice { loadSeats?() } else { choosingFor = buddy }
+                    }
+                    .disabled(choice == .loading)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .frame(height: 36)
+        .transition(.opacity)
     }
 
     private var attachmentStrip: some View {
@@ -230,8 +298,11 @@ public struct NativeComposerBar: View {
                                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                                         .strokeBorder(theme.borderSubtle, lineWidth: 0.75)
                                 )
-                            Text("Mention")
-                                .font(.system(size: 12.5, weight: .medium))
+                            // The chips need the row's width once someone is mentioned.
+                            if mentioned.isEmpty {
+                                Text("Mention")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
                         }
                         .foregroundStyle(theme.textSecondary)
                         .padding(.horizontal, 6)
@@ -242,7 +313,11 @@ public struct NativeComposerBar: View {
                     .accessibilityLabel("Mention a Buddy")
                 }
 
-                Spacer(minLength: 4)
+                if mentioned.isEmpty {
+                    Spacer(minLength: 4)
+                } else {
+                    mentionChips
+                }
 
                 micButton
                 trailingActionButtons
@@ -428,6 +503,42 @@ public struct NativeComposerBar: View {
             return theme.primary.opacity(0.6)
         }
         return theme.borderSubtle
+    }
+}
+
+private struct MentionReplyChip: View {
+    @Environment(\.buddiesTheme) private var theme
+    let buddy: Buddy
+    let label: String
+    let isChosen: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                AvatarView(buddy: buddy, size: 16, shape: .circle)
+                Text(buddy.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 110, alignment: .leading)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isChosen ? theme.primary : theme.textSecondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary.opacity(0.8))
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(isChosen ? theme.primarySoft : theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
+            .overlay(Capsule().strokeBorder(isChosen ? theme.primary.opacity(0.5) : theme.borderSubtle, lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ComposerPressStyle())
+        .accessibilityLabel("\(buddy.name) replies on \(label)")
+        .accessibilityHint("Choose the model for this reply")
     }
 }
 

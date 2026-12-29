@@ -22,6 +22,7 @@ public struct ChannelFeedView: View {
 
     @State private var draftText = ""
     @State private var attachments: [MediaAttachmentUpload] = []
+    @State private var mentionPicks: [String: ConversationConfig] = [:]
     @State private var isSending = false
     @State private var composerError: String?
 
@@ -377,7 +378,9 @@ public struct ChannelFeedView: View {
                 attachments: $attachments,
                 isSending: isSending,
                 onSend: sendMessage,
-                onAttachmentError: { composerError = $0 }
+                onAttachmentError: { composerError = $0 },
+                mentionPicks: $mentionPicks,
+                catalog: connection.providerCatalog
             )
         }
     }
@@ -473,10 +476,12 @@ public struct ChannelFeedView: View {
                     body: body,
                     replyToId: nil,
                     kind: .inform,
-                    attachments: staged
+                    attachments: staged,
+                    mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
                 )
                 draftText = ""
                 attachments = []
+                mentionPicks = [:]
                 lastMarkedReadPostId = created.id
                 await channelsStore.markChannelRead(channelId: channel.id, postId: created.id)
             } catch {

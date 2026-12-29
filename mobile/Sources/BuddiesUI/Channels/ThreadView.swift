@@ -21,6 +21,7 @@ public struct ThreadView: View {
 
     @State private var draftText = ""
     @State private var attachments: [MediaAttachmentUpload] = []
+    @State private var mentionPicks: [String: ConversationConfig] = [:]
     @State private var isSending = false
     @State private var composerError: String?
 
@@ -398,7 +399,11 @@ public struct ThreadView: View {
                 attachments: $attachments,
                 isSending: isSending,
                 onSend: sendReply,
-                onAttachmentError: { composerError = $0 }
+                onAttachmentError: { composerError = $0 },
+                mentionPicks: $mentionPicks,
+                catalog: connection.providerCatalog,
+                seats: channelsStore.seats(for: rootPostId),
+                loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } }
             )
         }
     }
@@ -485,10 +490,12 @@ public struct ThreadView: View {
                     body: body,
                     replyToId: rootPostId,
                     kind: .inform,
-                    attachments: staged
+                    attachments: staged,
+                    mentionConfigs: MentionReplyChoice.mentionConfigs(for: body, picks: mentionPicks)
                 )
                 draftText = ""
                 attachments = []
+                mentionPicks = [:]
                 lastMarkedReadPostId = created.id
                 // Posting already advances the author's cursor on the server.
                 await connection.refreshUnread()

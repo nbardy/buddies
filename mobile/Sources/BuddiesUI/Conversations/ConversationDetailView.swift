@@ -98,6 +98,11 @@ public struct ConversationDetailView: View {
         ConversationTranscriptPresentation.groupMessages(messages)
     }
 
+    private var directMessageModelNote: String? {
+        guard case .buddy(_, _, .foreground) = row?.kind else { return nil }
+        return "Changing the model or provider in a direct message starts a new chat. Go back to see this one."
+    }
+
     private var activeModelChipLabel: String {
         if let observed = detail?.latestTurn.observedModel, !observed.isEmpty {
             return observed
@@ -312,10 +317,23 @@ public struct ConversationDetailView: View {
                 onOpenConversation(nextChat)
             }
         }) {
-            ConversationConfigSheet(
-                conversationId: conversationId,
-                connection: connection,
-                onNewChat: { nextChat = $0 }
+            ModelConfigSheet(
+                title: "Model Settings",
+                initial: detail?.config.config ?? ConversationConfig(
+                    provider: row.flatMap { $0.provider.isEmpty ? nil : $0.provider }
+                        ?? connection.providerCatalog?.providers.first?.id ?? "claude"
+                ),
+                providers: connection.providerCatalog?.providers ?? [],
+                status: detail.flatMap { detail -> String? in
+                    if case let .unavailable(_, error, _) = detail.config.resolution { return error.message }
+                    return nil
+                },
+                modelNote: directMessageModelNote,
+                onApply: { config in
+                    // A started DM cannot change provider or model in place; show the chat it moved to.
+                    let target = try await store.applyConfig(config, to: conversationId)
+                    if target != conversationId { nextChat = target }
+                }
             )
             .environment(\.buddiesTheme, theme)
             .preferredColorScheme(theme.colorScheme)
@@ -1617,320 +1635,6 @@ private struct QueuedMessagesStrip: View {
             Rectangle()
                 .fill(theme.queue.opacity(0.32))
                 .frame(height: 1)
-        }
-    }
-}
-
-// MARK: - Model / Provider Config Sheet
-
-private struct ConversationConfigSheet: View {
-    @Environment(\.buddiesTheme) private var theme
-    let conversationId: String
-    let connection: AppConnectionStore
-    let onNewChat: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var selectedProviderId: String = ""
-    @State private var selectedModelId: String = ""
-    @State private var reasoningMode: ReasoningModeChoice = .default
-    @State private var selectedEffort: String = ""
-    @State private var isSaving: Bool = false
-    @State private var errorMessage: String?
-
-    private enum ReasoningModeChoice: String, CaseIterable, Identifiable {
-        case `default` = "Default"
-        case disabled = "Disabled"
-        case explicit = "Custom"
-
-        var id: String { rawValue }
-    }
-
-    private var store: ConversationsStore {
-        connection.conversationsStore
-    }
-
-    private var currentState: ConversationConfigState? {
-        store.details[conversationId]?.config
-    }
-
-    private var providers: [CatalogProvider] {
-        connection.providerCatalog?.providers ?? []
-    }
-
-    // Reset dependent choices only for a user edit. Hydrating a non-Claude DM used to clear
-    // its saved model and effort on the first render.
-    private var providerSelection: Binding<String> {
-        Binding(get: { selectedProviderId }, set: { provider in
-            guard provider != selectedProviderId else { return }
-            selectedProviderId = provider
-            selectedModelId = ""
-            reasoningMode = .default
-            selectedEffort = ""
-        })
-    }
-
-    private var activeProvider: CatalogProvider? {
-        providers.first(where: { $0.id == selectedProviderId }) ?? providers.first
-    }
-
-    private var activeModel: CatalogModel? {
-        guard let provider = activeProvider else { return nil }
-        if !selectedModelId.isEmpty {
-            return provider.models.first(where: { $0.id == selectedModelId })
-        }
-        return provider.models.first(where: { $0.id == provider.defaultModelId })
-    }
-
-    private var effortLevels: [String] {
-        activeModel?.reasoning?.levels ?? []
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if let errorMessage {
-                    Section {
-                        InlineErrorCard(message: errorMessage)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    }
-                }
-
-                if let currentState, case let .unavailable(_, configError, _) = currentState.resolution {
-                    Section {
-                        InlineErrorCard(message: configError.message)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    } header: {
-                        Text("CURRENT STATUS")
-                            .font(BuddiesTheme.sectionLabelFont)
-                            .foregroundStyle(theme.danger)
-                    }
-                }
-
-                Section {
-                    if !providers.isEmpty {
-                        Picker("Provider", selection: providerSelection) {
-                            ForEach(providers) { provider in
-                                Text(provider.displayName).tag(provider.id)
-                            }
-                        }
-                        .foregroundStyle(theme.textPrimary)
-                        .listRowBackground(theme.elevSurface1)
-                    } else {
-                        TextField("Provider ID", text: providerSelection)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            #endif
-                            .foregroundStyle(theme.textPrimary)
-                            .listRowBackground(theme.elevSurface1)
-                    }
-                } header: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(theme.providerColor(for: selectedProviderId))
-                            .frame(width: 6, height: 6)
-                        Text("PROVIDER")
-                            .font(BuddiesTheme.sectionLabelFont)
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                }
-
-                Section {
-                    if let provider = activeProvider {
-                        Picker("Model", selection: $selectedModelId) {
-                            Text("Default (\(provider.defaultModelId))").tag("")
-                            ForEach(provider.models) { model in
-                                Text(
-                                    model.supersededBy == nil
-                                        ? model.displayName
-                                        : "\(model.displayName) (older)"
-                                )
-                                .tag(model.id)
-                            }
-                        }
-                        .foregroundStyle(theme.textPrimary)
-                        .onChange(of: selectedModelId) { _, _ in
-                            if !effortLevels.contains(selectedEffort) {
-                                selectedEffort = effortLevels.first ?? ""
-                            }
-                        }
-                        .listRowBackground(theme.elevSurface1)
-                    } else {
-                        TextField("Model ID (blank for default)", text: $selectedModelId)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            #endif
-                            .font(BuddiesTheme.monoFont)
-                            .foregroundStyle(theme.textPrimary)
-                            .listRowBackground(theme.elevSurface1)
-                    }
-                } header: {
-                    Text("MODEL")
-                        .font(BuddiesTheme.sectionLabelFont)
-                        .foregroundStyle(theme.textSecondary)
-                } footer: {
-                    if case .buddy(_, _, .foreground) = (store.rowById[conversationId] ?? store.details[conversationId]?.row)?.kind {
-                        Text("Changing the model or provider in a direct message starts a new chat. Go back to see this one.")
-                    }
-                }
-
-                Section {
-                    Picker("Mode", selection: $reasoningMode) {
-                        ForEach(ReasoningModeChoice.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .tint(theme.primary)
-                    .onChange(of: reasoningMode) { _, newValue in
-                        if newValue == .explicit && selectedEffort.isEmpty {
-                            selectedEffort = effortLevels.first ?? ""
-                        }
-                    }
-                    .listRowBackground(theme.elevSurface1)
-
-                    if reasoningMode == .explicit {
-                        if !effortLevels.isEmpty {
-                            Picker("Level", selection: $selectedEffort) {
-                                ForEach(effortLevels, id: \.self) { level in
-                                    Text(level).tag(level)
-                                }
-                            }
-                            .foregroundStyle(theme.textPrimary)
-                            .listRowBackground(theme.elevSurface1)
-                        } else {
-                            TextField("Effort value", text: $selectedEffort)
-                                #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                #endif
-                                .font(BuddiesTheme.monoFont)
-                                .foregroundStyle(theme.textPrimary)
-                                .listRowBackground(theme.elevSurface1)
-                        }
-                    }
-                } header: {
-                    Text("REASONING EFFORT")
-                        .font(BuddiesTheme.sectionLabelFont)
-                        .foregroundStyle(theme.textSecondary)
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .buddiesPane(.raised)
-            .navigationTitle("Model Settings")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                    .foregroundStyle(theme.textSecondary)
-                    .disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        save()
-                    } label: {
-                        if isSaving {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(theme.primary)
-                        } else {
-                            Text("Apply")
-                                .fontWeight(.semibold)
-                        }
-                    }
-                    .disabled(isSaving || selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            #if os(macOS)
-            .frame(minWidth: 420, minHeight: 360)
-            #endif
-            .onAppear {
-                loadInitialSelection()
-            }
-            .interactiveDismissDisabled(isSaving)
-        }
-        .environment(\.buddiesTheme, theme)
-        .preferredColorScheme(theme.colorScheme)
-        .tint(theme.primary)
-        .presentationBackground(theme.paneRaised)
-    }
-
-    private func loadInitialSelection() {
-        guard let config = currentState?.config else { return }
-        selectedProviderId = config.provider
-
-        switch config.model {
-        case .default:
-            selectedModelId = ""
-        case let .explicit(modelId, _):
-            selectedModelId = modelId
-        }
-
-        switch config.reasoning {
-        case .default:
-            reasoningMode = .default
-            selectedEffort = ""
-        case .disabled:
-            reasoningMode = .disabled
-            selectedEffort = ""
-        case let .explicit(effort):
-            reasoningMode = .explicit
-            selectedEffort = effort
-        }
-    }
-
-    private func save() {
-        isSaving = true
-        errorMessage = nil
-
-        let trimmedProvider = selectedProviderId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = selectedModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelSelection: ModelSelection
-        if let current = currentState?.config, current.provider == trimmedProvider,
-           case .explicit(let saved, _) = current.model, saved == trimmedModel {
-            modelSelection = current.model
-        } else {
-            modelSelection = trimmedModel.isEmpty ? .default : .explicit(modelId: trimmedModel)
-        }
-
-        let reasoningSelection: ReasoningSelection
-        switch reasoningMode {
-        case .default:
-            reasoningSelection = .default
-        case .disabled:
-            reasoningSelection = .disabled
-        case .explicit:
-            let trimmedEffort = selectedEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-            reasoningSelection = trimmedEffort.isEmpty ? .default : .explicit(effort: trimmedEffort)
-        }
-
-        let newConfig = ConversationConfig(
-            provider: trimmedProvider,
-            model: modelSelection,
-            reasoning: reasoningSelection
-        )
-
-        Task {
-            do {
-                let target = try await store.applyConfig(newConfig, to: conversationId)
-                if target != conversationId { onNewChat(target) }
-                isSaving = false
-                Haptics.notification(.success)
-                dismiss()
-            } catch {
-                isSaving = false
-                errorMessage = error.localizedDescription
-                Haptics.notification(.error)
-            }
         }
     }
 }
