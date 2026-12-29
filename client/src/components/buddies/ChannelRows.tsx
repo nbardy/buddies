@@ -236,13 +236,17 @@ export function Replying({ note, className = '' }: { note: ReplyingNote; classNa
       aria-live="polite"
     >
       <TypingDots />
-      {note.text}
-      {note.silence && (
-        <Link to={`/chat/${encodeURIComponent(note.silence.conversationId)}`}>
-          {' · '}
-          {note.silence.text}
-        </Link>
-      )}
+      {/* One truncating item: a long silence notice once crushed the Buddy's name into a
+          one-word column (post_01a2c265). `ui-truncate`'s overflow lets the item shrink. */}
+      <span className="ui-truncate" title={note.silence?.text}>
+        {note.text}
+        {note.silence && (
+          <Link to={`/chat/${encodeURIComponent(note.silence.conversationId)}`}>
+            {' · '}
+            {note.silence.text}
+          </Link>
+        )}
+      </span>
     </span>
   );
 }

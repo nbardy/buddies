@@ -207,8 +207,33 @@ pub fn tree_of(table: &str, root: u32) -> Option<(Tree, Option<String>)> {
             frontier.push(*pid);
         }
     }
-    let command = newest.map(|(_, c)| c.to_string()).filter(|c| !c.is_empty());
+    let command = newest.map(|(_, c)| summarize(c)).filter(|c| !c.is_empty());
     Some((Tree { children, cpu_seconds: cpu }, command))
+}
+
+/// Longest command the owner is shown, in characters.
+const COMMAND_CHARS: usize = 80;
+
+/// A command line as the owner reads it: the program's basename, then arguments up to
+/// `COMMAND_CHARS`, then "…". Fix guard (owner, 2026-12-30, post_01a2c265): the raw `ps` line of
+/// a swift-frontend child (~40 KB of paths and flags) was published whole and filled the thread's
+/// replying row. Guard: `a_long_command_is_cut_to_what_the_owner_reads`.
+fn summarize(command: &str) -> String {
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else { return String::new() };
+    let mut text = program.rsplit('/').next().unwrap_or(program).to_string();
+    for word in words {
+        if text.chars().count() + 1 + word.chars().count() > COMMAND_CHARS {
+            text.push_str(" …");
+            break;
+        }
+        text.push(' ');
+        text.push_str(word);
+    }
+    if text.chars().count() > COMMAND_CHARS + 2 {
+        text = text.chars().take(COMMAND_CHARS).collect::<String>() + "…";
+    }
+    text
 }
 
 /// `[dd-][hh:]mm:ss[.cc]` (Linux and macOS `ps` cputime).
@@ -325,8 +350,20 @@ mod tests {
     #[test]
     fn the_newest_child_names_what_the_turn_waits_on() {
         let table = "  10     1   0:01.50 claude -p\n 11    10   0:00.25 sh -c find ~/Downloads\n 12    11   0:00.01   find /a  /b\n 20     1   9:00.00 other\n";
-        assert_eq!(tree_of(table, 10).and_then(|t| t.1), Some("find /a  /b".to_string()));
+        assert_eq!(tree_of(table, 10).and_then(|t| t.1), Some("find /a /b".to_string()));
         assert_eq!(tree_of(table, 12).and_then(|t| t.1), None, "no child, no command");
+    }
+
+    #[test]
+    fn a_long_command_is_cut_to_what_the_owner_reads() {
+        let paths = (0..400).map(|i| format!("/Users/me/git/_wt/x/mobile/Sources/File{i}.swift")).collect::<Vec<_>>();
+        let raw = format!("/Applications/Xcode.app/Contents/Developer/usr/bin/swift-frontend -frontend -c {}", paths.join(" "));
+        let shown = summarize(&raw);
+        assert!(shown.starts_with("swift-frontend -frontend -c /Users/me/"), "{shown}");
+        assert!(shown.ends_with(" …") && shown.chars().count() <= COMMAND_CHARS + 2, "{shown}");
+        assert_eq!(summarize("/usr/bin/find ~/Downloads -name x"), "find ~/Downloads -name x");
+        let one_word = format!("/bin/{}", "a".repeat(200));
+        assert_eq!(summarize(&one_word).chars().count(), COMMAND_CHARS + 1);
     }
 
     #[test]
