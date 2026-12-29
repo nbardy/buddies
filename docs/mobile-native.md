@@ -134,14 +134,40 @@ This uses `xcodegen generate --spec project.yml` when `xcodegen` is installed an
 `mobile/scripts/build-ios.sh` auto-detects `DEVELOPER_DIR` (checking the environment, `xcode-select`, `/Applications/Xcode*.app`, and `$HOME/Applications/*/Xcode*.app`) and writes build artifacts to the gitignored `mobile/.derived-data/` directory.
 
 ```bash
-bash mobile/scripts/build-ios.sh --test     # swift test on macOS
+mobile/scripts/build-ios.sh --status        # Active job, pending requests and last RC
+mobile/scripts/build-ios.sh --filter BuddiesUITests
+mobile/scripts/build-ios.sh --test          # Full SwiftPM suite on macOS
+mobile/scripts/build-ios.sh --rc            # Release tests + unsigned iOS device build
 bash mobile/scripts/build-ios.sh --macos    # macOS companion build (unsigned)
 bash mobile/scripts/build-ios.sh --sim      # iOS Simulator build (generic/platform=iOS Simulator)
 bash mobile/scripts/build-ios.sh --device   # iOS Device build (generic/platform=iOS, unsigned)
 bash mobile/scripts/build-ios.sh --all      # Run all four sequentially
 ```
 
-Pass `-c Release` for release builds, or override `DEVELOPER_DIR` / `DERIVED_DATA_PATH` via environment variables. On shared multi-agent machines, wrap heavy invocations with `agent-build -- bash mobile/scripts/build-ios.sh ...`.
+Run the script directly with Git and uv installed. It admits one build at a time across
+linked worktrees in submission order. Only the front request asks agent-build for host
+resources (three CPU cores, 1.5 GiB of startup memory). The Swift and Xcode job counts
+follow the granted CPU budget. Each stage has its own host time limit. The mobile queue
+keeps the same order across stages. A caller already holding an agent-build slot is rejected
+to avoid a lock inversion. Direct Xcode and SwiftPM calls bypass this queue.
+
+Use a focused test in each feature worktree. Identical pending or running `--test`,
+`--filter PATTERN` and `--rc` checks on the same clean commit and matching settings share
+the first caller's verdict, including failures. No completed result is reused. Dirty
+checks and requests for local products such as `--sim` always get their own turn.
+Pass `-c Release` for Xcode Release builds, or override `DEVELOPER_DIR` and
+`DERIVED_DATA_PATH` in the environment.
+
+The integrator submits `--rc` once on the integrated commit. Keep `mobile/` clean while
+it waits and runs. A changed revision or modified mobile tree invalidates the verdict.
+The terminal and local macOS notifications report the pending commit and its result
+(desktop alerts are suppressed in CI). `--status` works from any linked checkout and
+shows the last RC with its commit and time. An RC never signs or uploads anything.
+Simulator, gallery and TestFlight build phases use the same queue. Apple processing
+and distribution happen outside the build lock.
+
+Run `uv run --offline --no-project python mobile/scripts/test_build_queue.py` to exercise
+the queue with isolated tools and two linked worktrees.
 
 ### Running on Targets
 - **iOS Simulator:** Open `mobile/Buddies.xcodeproj` in Xcode 26, select the `Buddies` scheme and an iOS 18+ Simulator destination, then Run (`⌘R`). If no Simulator runtime is installed yet, download one first:

@@ -351,6 +351,8 @@ def _archive_max_minutes_args():
 
 
 def managed(out, phase, *args):
+    from scripts.build_queue import managed as run_scheduled, queued
+
     log = out / (phase + ".log")
     print(log, flush=True)
     resources = ["--light", "--cpu-cores", "1"] if phase in ("upload", "export") else ["--cpu-cores", "5"]
@@ -370,10 +372,16 @@ def managed(out, phase, *args):
         *args,
     ]
     with log.open("x") as stream:
-        result = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
+        # Keep the queue lease with the scheduler even if this client exits.
+        code = queued(
+            "TestFlight " + phase,
+            lambda lease, _: run_scheduled(
+                lease, command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT
+            ),
+        )
     require(
-        result.returncode == 0,
-        f"{phase} failed (exit {result.returncode}). Inspect {log}.",
+        code == 0,
+        f"{phase} failed (exit {code}). Inspect {log}.",
     )
 
 
