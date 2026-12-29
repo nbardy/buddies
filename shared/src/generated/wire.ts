@@ -1468,7 +1468,7 @@ export const SearchResultsSchema: z.ZodType<SearchResults> = z.object({
   posts: z.array(PostSchema),
 });
 
-/** What one Buddy MCP tool boundary of a live thread turn got (`deliveries.rs::take_steering`). */
+/** What one boundary of a live thread turn got (`deliveries.rs::take_steering`). */
 export type Steering =
   | { kind: 'taken'; posts: Post[]; unshown: number }
   | { kind: 'pick_queued' }

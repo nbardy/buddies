@@ -2709,7 +2709,7 @@ fn a_request_message_sent_inside_a_boundary_window_is_never_lost() {
     s.write_post(&buddy("mid"), to_worker(), msg("second", "m2")).unwrap();
     s.post(&Actor::Owner, me_only(), PostInput { kind: PostKind::Inform, reply_to_id: Some(a.id.clone()), ..request("owner aside", "o1") })
         .unwrap();
-    let took = s.take_steering(&buddy("mid"), &ca.run.id, &a.id, 20).unwrap();
+    let took = s.take_steering(&buddy("mid"), &ca.run.id, &a.id, SteeringBoundary::BuddyTool).unwrap();
     assert!(matches!(&took, Steering::Taken { posts, .. } if bodies(posts) == ["owner aside"]), "{took:?}");
     assert_eq!(s.acknowledge_messages("worker-a", &shown).unwrap(), 1);
     let left: Vec<String> = s.pending_messages("worker-a").unwrap().into_iter().map(|m| m.post.body).collect();
@@ -2762,6 +2762,55 @@ fn post_interactions_preserve_threads_and_deliveries_and_survive_reopen() {
     assert_eq!(reopened.react_post(&Actor::Owner, &root.id, "🚀", false, "remove").unwrap().reactions.unwrap().len(), 0);
 }
 
+#[test]
+fn a_live_prompt_needs_acknowledgement_before_a_reply_counts() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    let mention = |config| vec![Mention { buddy_id: "peer".into(), config }];
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: mention(None), ..reply("start", "start") }).unwrap();
+    let live = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    let run = &live.run.id;
+    s.bind_run(run, &live.lease_token, "seat-peer").unwrap();
+    s.deliver_posts(run).unwrap();
+    s.mark_executing(run, &live.lease_token).unwrap();
+
+    let push = |s: &mut Store| s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt).unwrap();
+    let correction = s.post(&Actor::Owner, channel.clone(), reply("use nine", "n")).unwrap();
+    assert_eq!(queued(s, "peer"), 1, "untagged reply before the first Buddy post");
+    assert!(matches!(push(s), Steering::Taken { posts, .. } if bodies(&posts) == ["use nine"]));
+    assert!(matches!(s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::BuddyTool).unwrap(), Steering::Quiet));
+    s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("old answer", "old") })
+        .unwrap();
+    assert_eq!(s.responding(&root.channel_id).unwrap().len(), 2);
+    s.finish_steering(run, &root.id, &correction.ord, PromptDelivery::Accepted).unwrap();
+    assert_eq!(s.responding(&root.channel_id).unwrap().len(), 1);
+    assert_eq!(s.responding_all().unwrap().len(), 1);
+    assert!(matches!(push(s), Steering::Quiet));
+    s.settle_run(run, &live.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
+    assert_eq!(queued(s, "peer"), 1, "the stale answer cannot consume the correction");
+
+    // That queued correction starts a clean turn. A disconnect releases the next one for MCP.
+    let live = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    let run = &live.run.id;
+    s.bind_run(run, &live.lease_token, "seat-peer").unwrap();
+    s.deliver_posts(run).unwrap();
+    s.mark_executing(run, &live.lease_token).unwrap();
+    let push = |s: &mut Store| s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt).unwrap();
+    let later = s.post(&Actor::Owner, channel.clone(), reply("also check costs", "cost")).unwrap();
+    assert!(matches!(push(s), Steering::Taken { .. }));
+    s.finish_steering(run, &root.id, &later.ord, PromptDelivery::Disconnected).unwrap();
+    assert!(matches!(s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::BuddyTool).unwrap(),
+        Steering::Taken { posts, .. } if bodies(&posts) == ["also check costs"]));
+    let pick = RunConfig { provider: "codex".into(), model: None, reasoning_effort: None };
+    s.post(&Actor::Owner, channel, PostInput { mentions: mention(Some(pick)), ..reply("new model", "pick") }).unwrap();
+    assert!(matches!(push(s), Steering::PickQueued));
+    assert_eq!(s.responding_all().unwrap().len(), 2);
+    s.settle_run(run, &live.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
+    assert_eq!(queued(s, "peer"), 2, "unanswered correction and model pick stay queued");
+}
+
 // Zero-race live steering guard (2026-12-29):
 // 1. Live `take_steering` shows unread posts of THIS thread once without prematurely fencing them.
 // 2. If the Buddy posts strictly AFTER `steered_after_ord`, `settle_steering` fences them `consumed`
@@ -2783,9 +2832,12 @@ fn live_steering_fences_only_when_answered_after_steer_and_never_drops_owner_pos
 
     // Case A: Owner posts mid-turn; Buddy sees it via take_steering, then replies -> fenced on settle.
     s.post(&Actor::Owner, channel.clone(), PostInput { mentions: peer(), ..reply("also check X", "s1") }).unwrap();
-    let took = s.take_steering(&buddy("peer"), &live.run.id, &root.id, 20).unwrap();
+    let took = s.take_steering(&buddy("peer"), &live.run.id, &root.id, SteeringBoundary::BuddyTool).unwrap();
     assert!(matches!(&took, Steering::Taken { posts, .. } if bodies(posts) == ["also check X"]), "{took:?}");
-    assert!(matches!(s.take_steering(&buddy("peer"), &live.run.id, &root.id, 20).unwrap(), Steering::Quiet), "shown once per turn");
+    assert!(
+        matches!(s.take_steering(&buddy("peer"), &live.run.id, &root.id, SteeringBoundary::BuddyTool).unwrap(), Steering::Quiet),
+        "shown once per turn"
+    );
     // Buddy replies after seeing it:
     s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("checked X", "r1") }).unwrap();
     s.settle_run(&live.run.id, &live.lease_token, Outcome::Complete { text: "done".into() }).unwrap();
@@ -2803,7 +2855,7 @@ fn live_steering_fences_only_when_answered_after_steer_and_never_drops_owner_pos
     // Buddy calls its final `post()` BEFORE seeing "wait, change Y":
     s.post(&buddy("peer"), channel, PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("done with old plan", "r2") }).unwrap();
     // Now live_delivery runs after that `post()` returned:
-    let took2 = s.take_steering(&buddy("peer"), &live2.run.id, &root.id, 20).unwrap();
+    let took2 = s.take_steering(&buddy("peer"), &live2.run.id, &root.id, SteeringBoundary::BuddyTool).unwrap();
     assert!(matches!(&took2, Steering::Taken { posts, .. } if bodies(posts) == ["wait, change Y"]), "{took2:?}");
     // Buddy ends turn without posting again:
     s.settle_run(&live2.run.id, &live2.lease_token, Outcome::Complete { text: "done".into() }).unwrap();

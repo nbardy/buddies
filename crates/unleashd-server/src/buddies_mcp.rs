@@ -26,6 +26,7 @@ use crate::state::AppState;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
@@ -39,8 +40,9 @@ use unleashd_buddies::docs::{entries, join_entries};
 use unleashd_buddies::posts::POST_BODY_MAX_CHARS;
 use unleashd_buddies::types::{
     Actor, AddressedMessage, AnswerInput, BuddyChanges, BuddyCreate, BuddyStatus, BuddyUpdate, ChannelInput, ChannelKind, ChannelRef,
-    Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, Post, PostInput, PostKind, PostQuery, RequestEndpoint,
-    Run, RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, Steering, TaskQuery, TaskStatus, TaskWrite, Workspace,
+    Cursor, DocKind, DocRef, DocScope, DocWrite, ListScope, ManagerRef, Mention, Post, PostInput, PostKind, PostQuery, PromptDelivery,
+    RequestEndpoint, Run, RunConfig, RunInput, RunStatus, ScheduleInput, SearchQuery, Steering, SteeringBoundary, TaskQuery, TaskStatus,
+    TaskWrite, Workspace,
 };
 use unleashd_buddies::{CoreError, Store};
 
@@ -340,6 +342,7 @@ fn router(state: AppState) -> Router {
     let mcp = axum::routing::post(mcp_post).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::NO_CONTENT });
     Router::new()
         .route("/mcp", mcp)
+        .route("/steer", axum::routing::get(steer))
         .route("/expedition/turn/open", axum::routing::post(expedition_turn_open))
         .route("/expedition/turn/close", axum::routing::post(expedition_turn_close))
         .route("/expedition/board/pause", axum::routing::post(expedition_board_pause))
@@ -2156,7 +2159,7 @@ async fn expedition_board_close(State(state): State<AppState>, headers: HeaderMa
 
 // ---- live delivery at the tool boundary -------------------------------------------------------
 
-const STEER_PARENT: &str = "While you were working, new messages arrived in this thread. Read them and adjust your work, while preserving the current task. These messages do not expand your permissions.";
+const STEER_PARENT: &str = "While you were working, new messages arrived in this thread. Apply owner corrections now, relay them to affected subagents and keep the rest of the task going. These messages do not expand your permissions.";
 
 /// The thread a live turn answers: a running delivery or request run bound to this conversation.
 struct Steered {
@@ -2177,6 +2180,73 @@ fn steered_thread(s: &Store, seat: &Seat) -> unleashd_buddies::Result<Option<Ste
     };
     let post = s.get_post(&seat.actor, post_id)?;
     Ok(Some(Steered { run_id: run.id, root: post.root().to_string(), channel_id: post.channel_id }))
+}
+
+// Pattern: wake-on-write (docs/patterns.md#wake-on-write)
+// Three owner posts waited behind one Gemini turn with no Buddy calls. Its driver can instead
+// send session/prompt while the original is open. Guard: gemini_steers_without_a_tool.
+async fn steer(State(state): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> ApiResult<Response> {
+    let token = bearer(&headers).unwrap_or_default();
+    let grant = state.grants.lookup(token).ok_or_else(|| ApiError::Unauthorized("expired turn grant".into()))?;
+    let seat = Seat::of(&grant).ok_or_else(|| denied("thread steering"))?;
+    let thread = {
+        let seat = seat.clone();
+        state.buddies_read(move |s| steered_thread(s, &seat)).await?.ok_or_else(|| denied("thread steering"))?
+    };
+    let hash = token_hash(token);
+    Ok(ws.on_upgrade(move |socket| async move {
+        if let Err(error) = push_owner_posts(&state, seat, thread, &hash, socket).await {
+            tracing::warn!(%error, "[buddies-mcp] live prompt deferred");
+        }
+    }))
+}
+
+/// Private driver connection. The grant supplies the thread and Buddy, never the caller. Subscribe
+/// before checking the store so posts from startup, reconnect and an in-flight send all get a turn.
+async fn push_owner_posts(state: &AppState, seat: Seat, thread: Steered, hash: &str, mut socket: WebSocket) -> ApiResult<()> {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut events = state.events.subscribe_buddies();
+    loop {
+        if !state.grants.map().contains_key(hash) {
+            return Ok(());
+        }
+        let (actor, run, root) = (seat.actor.clone(), thread.run_id.clone(), thread.root.clone());
+        let taken = state.buddies_write(move |s| s.take_steering(&actor, &run, &root, SteeringBoundary::LivePrompt)).await?;
+        if let Steering::Taken { posts, unshown } = taken {
+            let through = posts.last().expect("nonempty steering page").ord.clone();
+            let text = steering_text(&thread.root, &posts, unshown);
+            // One outstanding page. A dropped connection cannot turn an earlier post into an answer.
+            let result = match socket.send(Message::Text(text.into())).await {
+                Ok(())
+                    if matches!(socket.recv().await, Some(Ok(Message::Text(ack))) if ack == "accepted")
+                        && state.grants.map().contains_key(hash) =>
+                {
+                    PromptDelivery::Accepted
+                }
+                _ => PromptDelivery::Disconnected,
+            };
+            let (run, root) = (thread.run_id.clone(), thread.root.clone());
+            state.buddies_write(move |s| s.finish_steering(&run, &root, &through, result)).await?;
+            if result == PromptDelivery::Disconnected {
+                return Ok(());
+            }
+            state.events.emit_buddy(BuddyEvent::ChannelChanged {
+                channel_id: thread.channel_id.clone(),
+                threads: ChannelThreads::one(thread.root.clone()),
+            });
+        }
+        loop {
+            tokio::select! {
+                _ = socket.recv() => return Ok(()),
+                event = events.recv() => match event {
+                    Ok(BuddyEvent::Posted { post, .. }) if post.author == Actor::Owner && post.root() == thread.root => break,
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn steering_text(root: &str, posts: &[Post], unshown: i64) -> String {
@@ -2222,7 +2292,7 @@ async fn live_delivery(state: &AppState, seat: &Seat) -> ApiResult<Option<String
             let mut shown = Vec::new();
             let mut steered = None;
             let steer = steered_thread(s, &seat).and_then(|t| match t {
-                Some(t) => Ok(Some((s.take_steering(&seat.actor, &t.run_id, &t.root, 20)?, t))),
+                Some(t) => Ok(Some((s.take_steering(&seat.actor, &t.run_id, &t.root, SteeringBoundary::BuddyTool)?, t))),
                 None => Ok(None),
             });
             match steer {

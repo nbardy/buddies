@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use tungstenite::client::{IntoClientRequest, connect_with_config};
 
 /// The first argument that selects the driver instead of the server.
 pub const SUBCOMMAND: &str = "agy-acp";
@@ -43,6 +44,9 @@ pub struct Launch {
     /// Absent in a launch written before this field: `Bypass`, what every turn ran with.
     #[serde(default)]
     pub permissions: Permissions,
+    /// Only a Buddy answering a thread can receive owner prompts over its loopback grant.
+    #[serde(default)]
+    pub steer: bool,
 }
 
 /// What agy may do without asking, and what the driver answers when it asks.
@@ -107,13 +111,16 @@ pub fn main(launch: &str) -> i32 {
         return 1;
     };
     let (tx, lines) = channel();
+    let steering = tx.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
+            if tx.send(Input::Line(line)).is_err() {
                 break;
             }
         }
+        // The steering reader can outlive agy's stdout, so EOF needs its own signal.
+        let _ = tx.send(Input::Closed);
     });
     let mut acp = Acp {
         stdin: Some(stdin),
@@ -127,7 +134,7 @@ pub fn main(launch: &str) -> i32 {
         spoke_since_denial: false,
         session_gone: false,
     };
-    let ran = acp.turn(&launch, authorization, &prompt);
+    let ran = acp.turn(&launch, authorization, &prompt, steering);
     let code = match &ran {
         Ok(()) => {
             emit(&json!({ "event": "result", "result": { "status": "SUCCESS" } }));
@@ -226,9 +233,50 @@ fn permits(params: &Value, server: Option<&str>) -> bool {
 /// How many times a turn that ended on a refusal is told to carry on.
 const MAX_CONTINUES: usize = 3;
 
+// Pattern: sum-types (docs/patterns.md#sum-types)
+enum Input {
+    Line(String),
+    Closed,
+    Steer { text: String, accepted: Sender<()> },
+}
+
+// Pattern: execution-adoption (docs/patterns.md#execution-adoption)
+// The driver survives the backend. Reconnect on the same loopback port after adoption, with
+// the same grant, without forwarding the bearer on redirects or passing it to agy's shell.
+fn listen_for_posts(url: &str, authorization: &str, tx: Sender<Input>) {
+    let Some(port) = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.strip_suffix("/mcp")).and_then(|s| s.parse::<u16>().ok()) else {
+        eprintln!("agy-acp: steering requires a loopback Buddy endpoint");
+        return;
+    };
+    let Ok(mut request) = format!("ws://127.0.0.1:{port}/steer").into_client_request() else { return };
+    let Ok(auth) = authorization.parse() else { return };
+    request.headers_mut().insert("Authorization", auth);
+    std::thread::spawn(move || {
+        loop {
+            match connect_with_config(request.clone(), None, 0) {
+                Ok((mut socket, _)) => {
+                    while let Ok(tungstenite::Message::Text(text)) = socket.read() {
+                        let (accepted, ack) = channel();
+                        if tx.send(Input::Steer { text: text.to_string(), accepted }).is_err() || ack.recv().is_err() {
+                            return;
+                        }
+                        if socket.send(tungstenite::Message::text("accepted")).is_err() {
+                            break;
+                        }
+                    }
+                }
+                // A revoked grant, a non-thread run or an older host. Normal MCP delivery still works.
+                Err(tungstenite::Error::Http(_)) => return,
+                Err(error) => eprintln!("agy-acp: steering unavailable, retrying: {error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+}
+
 struct Acp {
     stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
+    lines: Receiver<Input>,
     next_id: u64,
     session: Option<String>,
     prompting: bool,
@@ -266,7 +314,7 @@ fn not_stored(id: &str) -> bool {
 }
 
 impl Acp {
-    fn turn(&mut self, launch: &Launch, authorization: Option<String>, prompt: &str) -> Result<(), String> {
+    fn turn(&mut self, launch: &Launch, authorization: Option<String>, prompt: &str, steering: Sender<Input>) -> Result<(), String> {
         self.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))?;
         let cwd = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
         let params = json!({ "cwd": cwd, "mcpServers": mcp_servers(launch.mcp.as_ref(), authorization.as_deref()) });
@@ -307,6 +355,11 @@ impl Acp {
         }
         emit(&json!({ "event": "init", "conversation_id": session }));
         self.prompting = true;
+        if let (true, Permissions::Bypass, Some(mcp), Some(auth)) =
+            (launch.steer, launch.permissions, &launch.mcp, authorization.as_deref())
+        {
+            listen_for_posts(&mcp.url, auth, steering);
+        }
         let mut text = prompt.to_string();
         for round in 0..=MAX_CONTINUES {
             let result = self.request("session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }))?;
@@ -357,10 +410,26 @@ impl Acp {
     /// Send one request and wait for its answer, handling what arrives meanwhile.
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
-        let id = self.next_id;
+        let mut id = self.next_id;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let mut replaced = None;
         loop {
-            let line = self.lines.recv().map_err(|_| format!("agy acp exited during {method}"))?;
+            let line = match self.lines.recv() {
+                Ok(Input::Line(line)) => line,
+                Ok(Input::Closed) | Err(_) => return Err(format!("agy acp exited during {method}")),
+                Ok(Input::Steer { text, accepted }) => {
+                    // agy 1.6.5 ends the prior request as soon as it accepts a steering prompt
+                    // (22 ms in the live probe). Only the newest id can finish the turn.
+                    // Guard: gemini_steers_without_a_tool.
+                    self.next_id += 1;
+                    self.send(&json!({ "jsonrpc": "2.0", "id": self.next_id, "method": "session/prompt",
+                        "params": { "sessionId": self.session, "prompt": [{ "type": "text", "text": text }] }
+                    }))?;
+                    replaced = Some((id, accepted));
+                    id = self.next_id;
+                    continue;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -385,8 +454,21 @@ impl Acp {
                     };
                     self.send(&reply)?;
                 }
+                (Some(answer), None) if replaced.as_ref().is_some_and(|(old, _)| answer.as_u64() == Some(*old)) => {
+                    if let Some((_, accepted)) = replaced.take()
+                        && message["result"]["stopReason"] == "end_turn"
+                    {
+                        let _ = accepted.send(());
+                    }
+                }
                 (Some(answer), None) if answer.as_u64() == Some(id) => {
                     if let Some(error) = message.get("error") {
+                        // A refused correction leaves the original prompt running and the post queued.
+                        if let Some((old, _)) = replaced.take() {
+                            eprintln!("agy-acp: steering prompt rejected, keeping original turn");
+                            id = old;
+                            continue;
+                        }
                         return Err(error["message"].as_str().unwrap_or("agy acp request failed").to_string());
                     }
                     return Ok(message.get("result").cloned().unwrap_or_else(|| json!({})));

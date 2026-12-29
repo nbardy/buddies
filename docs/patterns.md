@@ -285,16 +285,24 @@ Three orthogonal primitives now own all routing:
    `messages.rs` (`deliver_return` / `write` → `RunInput::Message`), coalescing per destination
    `conversation_id` without ever subscribing a conversation to foreign DM threads. Closing a
    request cancels queued `to_worker` runs. `from_own_worker` and `deliver_to_spawner` are deleted.
-3. **Zero-race live notification at Buddy MCP tool boundaries (`take_steering` + `settle_steering`):**
-   Live turns never kill or interrupt thinking. At each Buddy MCP tool response (`buddies_mcp::live_delivery`),
+3. **Live thread notifications (`take_steering` + `settle_steering`):**
+   Steering leaves the driver and its session running. At each Buddy MCP tool response (`buddies_mcp::live_delivery`),
    `take_pending_messages` delivers addressed messages for `seat.conversation_id`, and `take_steering`
    shows unread posts of THIS thread (`root_id`) past `max(last_ord, steered_through_ord)` unless a
    queued pick exists (`PickQueued`), recording `(steered_through_ord, steered_after_ord = max(ord))`
    without prematurely fencing queued runs. On `Complete`, `settle_steering` advances `last_ord` to
    `steered_through_ord` (fencing them `consumed`) only when the turn replied strictly past
    `steered_after_ord` (monotonic UUIDv7 `ord`) or no shown post was the owner's; unanswered owner
-   posts stay `queued` for a clean follow-up turn. Dead Node-era `SteerBoundary::{NativeTool, HeldStop}`,
-   `notice_sub_agent`, `redeliver_unanswered` are deleted.
+   posts stay `queued` for a clean follow-up turn.
+   Gemini also accepts another ACP `session/prompt` during the live turn. Three corrections waited
+   behind a single turn with no Buddy tool calls. The driver now listens on the turn's authenticated
+   loopback connection. On connect and on owner writes, it takes the same page only for a queued
+   owner delivery to this Buddy. A sole running Buddy counts as a participant before its first post.
+   `noticed_ord` reserves that page until agy ends the superseded prompt. Only then does
+   `finish_steering` record the reply boundary and remove those queued copies from the responding
+   indicator. A disconnect releases the reservation. A new driver connection after adoption checks
+   the queue again. Explicit picks keep their own turn.
+   Guards: `gemini_steers_without_a_tool`, `a_live_prompt_needs_acknowledgement_before_a_reply_counts`.
 Guards: crate `a_burst_in_one_thread_coalesces_while_two_threads_stay_strictly_siloed`,
 `through_ord_cap_and_explicit_picks_are_never_swallowed`,
 `deterministic_owner_follow_up_routing_without_llm_gate`,

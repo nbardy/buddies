@@ -10,6 +10,7 @@ unleashd-ingest = { path = "../unleashd-ingest" }
 
 axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
 tokio = { version = "1", features = ["full"] }
+tungstenite = "0.29"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "trace", "limit"] }
 futures-util = "0.3"

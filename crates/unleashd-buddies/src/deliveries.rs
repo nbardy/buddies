@@ -10,8 +10,8 @@
 //! - Worker request returns (answers, failures, parent↔worker messages) live in `messages.rs` via
 //!   `post.return_conversation_id` + `RunInput::Message` so spawning workers never subscribes a
 //!   conversation to foreign DM threads.
-//! - Live mid-turn notifications (`take_steering`) show unread posts of THIS thread at Buddy MCP
-//!   tool boundaries without killing thinking or prematurely fencing queued owner posts: at settle
+//! - Live mid-turn notifications (`take_steering`) show unread posts of THIS thread on an owner
+//!   write or at a Buddy tool boundary without killing thinking or prematurely fencing queued owner posts: at settle
 //!   (`settle_steering`), if the turn replied after seeing them (strict monotonic `ord`), `last_ord`
 //!   advances and fences them `consumed`; otherwise queued owner posts run as a clean follow-up.
 
@@ -133,7 +133,7 @@ pub(crate) fn wake(tx: &Transaction, channel: &Channel, post: &Post, mention: &M
 /// - Only fires when the owner posted without explicit `@mentions` (`skip` empty).
 /// - Task channel: wakes the active task owner.
 /// - Public thread reply: wakes the replied-to post's active Buddy (if replying directly to a reply),
-///   else the sole active Buddy who has posted in this thread. Multi-Buddy threads require `@mention`.
+///   else the sole active Buddy replying or already heard in this thread. Multi-Buddy threads require `@mention`.
 pub(crate) fn implicit_owner_wake(tx: &Transaction, channel: &Channel, post: &Post, skip: &[String]) -> Result<()> {
     if post.author != Actor::Owner
         || !skip.is_empty()
@@ -162,6 +162,8 @@ pub(crate) fn implicit_owner_wake(tx: &Transaction, channel: &Channel, post: &Po
             match replied_buddy {
                 Some(id) => Some(id),
                 None => {
+                    // Before its first post a running Buddy is already a participant. Otherwise an
+                    // untagged correction has no queued backup. Guard: gemini_steers_without_a_tool.
                     let participants = collect(
                         tx.prepare_cached(
                             "SELECT p.author_id FROM post p JOIN buddy b ON b.id = p.author_id
@@ -170,7 +172,13 @@ pub(crate) fn implicit_owner_wake(tx: &Transaction, channel: &Channel, post: &Po
                              UNION
                              SELECT p.author_id FROM post p JOIN buddy b ON b.id = p.author_id
                               WHERE p.id = ?1 AND p.author_id IS NOT NULL AND coalesce(p.purpose, '') <> 'reply_failed'
-                                AND b.workspace_id = ?2 AND b.status = 'active'",
+                                AND b.workspace_id = ?2 AND b.status = 'active'
+                             UNION
+                             SELECT r.buddy_id FROM run r JOIN post p ON p.id = r.input_id JOIN buddy b ON b.id = r.buddy_id
+                              WHERE r.workspace_id = ?2 AND r.status IN ('queued','running','cancel_requested')
+                                -- Match the partial run_workspace_live index before narrowing to running.
+                                AND r.status = 'running' AND r.input_kind = 'deliver'
+                                AND r.delivery_scope = 'thread' AND coalesce(p.root_id, p.id) = ?1 AND b.status = 'active'",
                         )?
                         .query_map(params![root_id, channel.workspace_id], |r| r.get::<_, String>(0))?,
                     )?;
@@ -270,7 +278,7 @@ fn pick_queued(tx: &Transaction, buddy_id: &str, root_id: &str) -> Result<bool> 
 
 fn live_turn(tx: &Transaction, buddy_id: &str, run_id: &str) -> Result<bool> {
     Ok(tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM run WHERE id = ?1 AND buddy_id = ?2 AND status IN ('running','cancel_requested'))")?
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM run WHERE id = ?1 AND buddy_id = ?2 AND status = 'running')")?
         .query_row(params![run_id, buddy_id], |r| r.get(0))?)
 }
 
@@ -334,13 +342,27 @@ fn readable_root(tx: &Transaction, actor: &Actor, root_id: &str) -> Result<Post>
     Ok(root)
 }
 
+fn latest_ord(tx: &Transaction, root: &str) -> Result<String> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT max(ord) FROM (SELECT p.ord FROM post p WHERE p.root_id = ?1 UNION ALL SELECT p.ord FROM post p WHERE p.id = ?1)",
+        )?
+        .query_row([root], |r| r.get(0))?)
+}
+
+// The queued copy is insurance until settle. Once shown it no longer waits for a tool call.
+// Both channel views must keep showing explicit picks, retries and unrelated threads.
+const NOT_ALREADY_SHOWN: &str = "NOT (r.status = 'queued' AND r.delivery_scope = 'thread' AND r.config IS NULL
+    AND r.attempt = 1 AND EXISTS (
+        SELECT 1 FROM run live JOIN post trigger_post ON trigger_post.id = live.input_id
+         WHERE live.buddy_id = r.buddy_id AND live.status = 'running' AND live.input_kind = 'deliver'
+           AND live.delivery_scope = 'thread' AND live.steered_through_ord >= p.ord AND live.steered_after_ord IS NOT NULL
+           AND coalesce(trigger_post.root_id,trigger_post.id) = coalesce(p.root_id,p.id)))";
+
 impl Store {
-    /// One Buddy MCP tool boundary of a live thread turn: returns unread posts of THIS thread
-    /// (`root_id`) past both `thread_read.last_ord` and `run.steered_through_ord` unless a queued
-    /// delivery carries an explicit pick (`PickQueued`). Does NOT fence queued deliveries yet —
-    /// `settle_steering` fences them on `Complete` once answered, so a last-tool-call race or turn
-    /// failure never drops an owner message.
-    pub fn take_steering(&mut self, actor: &Actor, run_id: &str, root_id: &str, limit: i64) -> Result<Steering> {
+    /// Take one unread page. Both transports share the pick guard and the once-per-run cursor.
+    /// Only a reply after delivery can consume an owner post at settle.
+    pub fn take_steering(&mut self, actor: &Actor, run_id: &str, root_id: &str, boundary: SteeringBoundary) -> Result<Steering> {
         let Actor::Buddy { id: buddy_id } = actor else {
             return Err(CoreError::Invalid("only a Buddy turn takes live thread notifications".into()));
         };
@@ -354,10 +376,28 @@ impl Store {
                 return Ok(Steering::PickQueued);
             }
             let mark = read_mark(tx, &buddy_id, &root.id)?;
-            let shown: String = tx
-                .prepare_cached("SELECT coalesce(steered_through_ord, '') FROM run WHERE id = ?1")?
-                .query_row([run_id], |r| r.get(0))?;
-            let floor = if shown > mark { shown } else { mark };
+            let (shown, pending): (String, bool) = tx
+                .prepare_cached("SELECT coalesce(steered_through_ord, ''), noticed_ord IS NOT NULL FROM run WHERE id = ?1")?
+                .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            // Only one page can be in flight on the driver connection. A reconnect after a
+            // backend crash may retry an unacknowledged page, never an acknowledged one.
+            if pending && boundary == SteeringBoundary::BuddyTool {
+                return Ok(Steering::Quiet);
+            }
+            let floor = shown.max(mark);
+            // Only wake on owner input actually routed here. The page still includes intervening
+            // posts, because there is just one read cursor for the whole thread.
+            if boundary == SteeringBoundary::LivePrompt
+                && !tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM run d JOIN post p ON d.input_id = p.id
+                 WHERE d.buddy_id = ?1 AND d.status = 'queued' AND d.input_kind = 'deliver' AND d.delivery_scope = 'thread'
+                   AND d.attempt = 1 AND p.author_id IS NULL AND coalesce(p.root_id, p.id) = ?2 AND p.ord > ?3)",
+                    )?
+                    .query_row(params![buddy_id, root.id, floor], |r| r.get::<_, bool>(0))?
+            {
+                return Ok(Steering::Quiet);
+            }
             let cond = concat!("p.author_id IS NOT ?1 AND p.ord > ?3 AND ", not_addressed!());
             let mut posts = collect(
                 tx.prepare_cached(&format!(
@@ -367,7 +407,7 @@ impl Store {
                          SELECT {POST_COLS} FROM post p WHERE p.id = ?2 AND {cond}
                      ) ORDER BY +ord DESC LIMIT ?4"
                 ))?
-                .query_map(params![buddy_id, root.id, floor, limit], post_row)?,
+                .query_map(params![buddy_id, root.id, floor, SHOWN], post_row)?,
             )?;
             let Some(newest) = posts.first() else { return Ok(Steering::Quiet) };
             let total: i64 = tx
@@ -376,16 +416,38 @@ impl Store {
                           + (SELECT count(*) FROM post p WHERE p.id = ?2 AND {cond})"
                 ))?
                 .query_row(params![buddy_id, root.id, floor], |r| r.get(0))?;
-            let after: String = tx
-                .prepare_cached(
-                    "SELECT max(ord) FROM (SELECT p.ord FROM post p WHERE p.root_id = ?1 UNION ALL SELECT p.ord FROM post p WHERE p.id = ?1)",
-                )?
-                .query_row([&root.id], |r| r.get(0))?;
-            tx.prepare_cached("UPDATE run SET steered_through_ord = ?2, steered_after_ord = ?3 WHERE id = ?1")?
-                .execute(params![run_id, newest.ord, after])?;
+            // A reply already in flight when the prompt went out must not consume it.
+            // Guard: a_live_prompt_needs_acknowledgement_before_a_reply_counts.
+            match boundary {
+                SteeringBoundary::BuddyTool => tx
+                    .prepare_cached("UPDATE run SET steered_through_ord = ?2, steered_after_ord = ?3 WHERE id = ?1")?
+                    .execute(params![run_id, newest.ord, latest_ord(tx, &root.id)?])?,
+                SteeringBoundary::LivePrompt => {
+                    tx.prepare_cached("UPDATE run SET noticed_ord = ?2 WHERE id = ?1")?.execute(params![run_id, newest.ord])?
+                }
+            };
             posts.reverse();
             hydrate_posts(tx, &mut posts)?;
             Ok(Steering::Taken { unshown: total - posts.len() as i64, posts })
+        })
+    }
+
+    /// Only acceptance sets the reply boundary. A disconnect releases the page for MCP or
+    /// the next run, without erasing an earlier, successful delivery.
+    pub fn finish_steering(&mut self, run_id: &str, root: &str, through: &str, result: PromptDelivery) -> Result<()> {
+        self.write(|tx| {
+            match result {
+                PromptDelivery::Accepted => tx
+                    .prepare_cached(
+                        "UPDATE run SET steered_through_ord = noticed_ord, steered_after_ord = ?3, noticed_ord = NULL
+                     WHERE id = ?1 AND noticed_ord = ?2 AND status = 'running'",
+                    )?
+                    .execute(params![run_id, through, latest_ord(tx, root)?])?,
+                PromptDelivery::Disconnected => tx
+                    .prepare_cached("UPDATE run SET noticed_ord = NULL WHERE id = ?1 AND noticed_ord = ?2")?
+                    .execute(params![run_id, through])?,
+            };
+            Ok(())
         })
     }
 
@@ -438,7 +500,7 @@ impl Store {
                      LEFT JOIN worker_launch launch ON launch.request_id = p.reply_to_id
                      LEFT JOIN post receipt ON receipt.id = launch.receipt_id AND receipt.author_id = r.buddy_id
                      WHERE r.workspace_id = ?3 AND r.input_kind = 'deliver'
-                       AND r.status IN ('queued','running','cancel_requested')
+                       AND r.status IN ('queued','running','cancel_requested') AND {NOT_ALREADY_SHOWN}
                        AND ((r.delivery_scope = 'thread' AND p.channel_id = ?2)
                             OR (r.delivery_scope = 'to_parent' AND receipt.channel_id = ?2))
                      ORDER BY r.created_at"
@@ -489,7 +551,7 @@ impl Store {
                      LEFT JOIN worker_launch launch ON launch.request_id = p.reply_to_id
                      LEFT JOIN post receipt ON receipt.id = launch.receipt_id AND receipt.author_id = r.buddy_id
                      WHERE r.workspace_id = workspace.id AND r.input_kind = 'deliver' AND r.delivery_scope = 'thread'
-                       AND r.status IN ('queued','running','cancel_requested')
+                       AND r.status IN ('queued','running','cancel_requested') AND {NOT_ALREADY_SHOWN}
                      ORDER BY r.created_at"
                 ))?
                 .query_map(params![now_iso()], |r| {
