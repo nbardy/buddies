@@ -42,7 +42,7 @@ struct StoresStateTests {
                   "id":"dm","sessionId":"started",
                   "row":{"id":"dm","kind":{"t":"buddy","visibility":"foreground","buddyId":"b","workspaceId":"w"},
                          "provider":"codex","cwd":"/repo","label":"DM","createdAt":1,"activityAt":2,"messageCount":1,"run":"idle","done":false},
-                  "config":{"config":{"provider":"codex","model":{"mode":"default"},"reasoning":{"mode":"default"}},
+                  "config":{"config":{"provider":"codex","model":{"mode":"explicit","modelId":"original"},"reasoning":{"mode":"default"}},
                             "revision":1,"resolution":{"status":"resolved","catalogRevision":"v",
                             "value":{"provider":"codex","modelId":"original"}}},
                   "queue":[],"subAgents":[],"latestTurn":{}
@@ -64,24 +64,43 @@ struct StoresStateTests {
             session.finishTasksAndInvalidate()
             CoreMockURLProtocol.unregister(host: host)
         }
+        let providers = [CatalogProvider(
+            id: "codex", displayName: "Codex", shortName: "Codex",
+            models: [
+                CatalogModel(id: "original", displayName: "Original"),
+                CatalogModel(id: "old", displayName: "Old", supersededBy: "original"),
+                CatalogModel(id: "another", displayName: "Another"),
+            ],
+            defaultModelId: "original"
+        )]
         let store = ConversationsStore()
         store.attach(httpClient: BuddiesHTTPClient(baseURL: baseURL, session: session), wsClient: nil)
         await store.openConversation(id: "dm")
         let current = try #require(store.details["dm"]?.config.config)
-        let unchanged = try await store.applyConfig(current, to: "dm")
+        let unchanged = try await store.applyConfig(current, to: "dm", providers: providers)
         #expect(unchanged == "dm")
         var effort = current
         effort.reasoning = .disabled
         // An effort change stays on the socket. This fixture deliberately has none.
         await #expect(throws: ConversationCommandError.notConnected) {
-            _ = try await store.applyConfig(effort, to: "dm")
+            _ = try await store.applyConfig(effort, to: "dm", providers: providers)
+        }
+        // The same replier stays in place (on the socket, absent here): pinning the model that
+        // answers, or naming an older one that rolls up to it.
+        for sameReplier in [ModelSelection.explicit(modelId: "original", exact: true), .explicit(modelId: "old")] {
+            var config = current
+            config.model = sameReplier
+            await #expect(throws: ConversationCommandError.notConnected) {
+                _ = try await store.applyConfig(config, to: "dm", providers: providers)
+            }
         }
         let picks = [
+            ConversationConfig(provider: "codex", model: .explicit(modelId: "old", exact: true)),
             ConversationConfig(provider: "codex", model: .explicit(modelId: "another")),
             ConversationConfig(provider: "claude", model: .explicit(modelId: "opus"), reasoning: .explicit(effort: "high")),
         ]
         for pick in picks {
-            let next = try await store.applyConfig(pick, to: "dm")
+            let next = try await store.applyConfig(pick, to: "dm", providers: providers)
             #expect(next == "next")
         }
         let bodies = requests.withLock { $0 }

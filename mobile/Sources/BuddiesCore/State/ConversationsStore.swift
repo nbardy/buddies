@@ -257,7 +257,11 @@ public final class ConversationsStore {
     }
 
     /// Returns the conversation to show. Only a confirmed owner DM can advance the Buddy's chain.
-    public func applyConfig(_ config: ConversationConfig, to conversationId: String) async throws -> String {
+    public func applyConfig(
+        _ config: ConversationConfig,
+        to conversationId: String,
+        providers: [CatalogProvider]
+    ) async throws -> String {
         guard let detail = details[conversationId] else {
             throw ConversationCommandError.missingConversationState(conversationId: conversationId)
         }
@@ -266,7 +270,16 @@ public final class ConversationsStore {
         // Pattern: fix-guards (docs/patterns.md#fix-guards)
         // Updating a started DM in place hit provider_locked. A thread seat is also a Buddy row,
         // so check the actual chain before creating a chat. Guard: directModelChange.
-        if config.provider != current.provider || config.model != current.model,
+        // A new chat is for a different replier, not a different selection: pinning the model that
+        // already answers opened a new DM and dropped the chat's context (2026-12-29). Without a
+        // catalog or a resolution to compare, the selected model id decides. Guard: directModelChange.
+        let replierChanges: Bool = if let next = config.replyingModelId(in: providers),
+                                      let now = detail.config.resolution.resolvedValue?.modelId {
+            next != now
+        } else {
+            Self.pickedModelId(config.model) != Self.pickedModelId(current.model)
+        }
+        if config.provider != current.provider || replierChanges,
            case let .buddy(buddyId, _, .foreground) = (rowById[conversationId] ?? detail.row)?.kind {
             guard let httpClient else { throw ConversationCommandError.notConnected }
             let chain = try await httpClient.fetchDirectChain(buddyId: buddyId)
@@ -294,6 +307,13 @@ public final class ConversationsStore {
         )
         try handleAckResult(result)
         return conversationId
+    }
+
+    private static func pickedModelId(_ selection: ModelSelection) -> String? {
+        switch selection {
+        case .default: nil
+        case let .explicit(modelId, _): modelId
+        }
     }
 
     @discardableResult

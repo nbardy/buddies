@@ -331,7 +331,9 @@ public struct ConversationDetailView: View {
                 note: directMessageModelNote,
                 onApply: { config in
                     // A started DM cannot change provider or model in place; show the chat it moved to.
-                    let target = try await store.applyConfig(config, to: conversationId)
+                    let target = try await store.applyConfig(
+                        config, to: conversationId, providers: connection.providerCatalog?.providers ?? []
+                    )
                     if target != conversationId { nextChat = target }
                 }
             )

@@ -769,11 +769,25 @@ extension MediaAttachmentUpload {
     static func photo(_ data: Data) -> MediaAttachmentUpload? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let identifier = CGImageSourceGetType(source),
-              let type = UTType(identifier as String),
-              let ext = type.preferredFilenameExtension, let mimeType = type.preferredMIMEType
+              let type = UTType(identifier as String)
         else { return nil }
-        return MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).\(ext)", mimeType: mimeType, data: data)
+        // A pasted or picked iPhone photo is HEIC, which Chrome cannot show, so the desktop
+        // client rendered a broken image. Anything a browser cannot show is sent as JPEG.
+        // Guard: MediaAttachmentPhotoTests.
+        if webImageTypes.contains(type), let ext = type.preferredFilenameExtension, let mimeType = type.preferredMIMEType {
+            return MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).\(ext)", mimeType: mimeType, data: data)
+        }
+        let jpeg = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImageFromSource(
+            destination, source, 0, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return MediaAttachmentUpload(filename: "Photo-\(UUID().uuidString).jpg", mimeType: "image/jpeg", data: jpeg as Data)
     }
+
+    private static let webImageTypes: Set<UTType> = [.png, .jpeg, .gif, .webP]
 }
 
 // Pattern: one-definition (docs/patterns.md#one-definition)

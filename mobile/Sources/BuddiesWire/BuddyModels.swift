@@ -995,6 +995,22 @@ public struct CatalogProvider: Codable, Sendable, Equatable, Hashable, Identifia
     }
 }
 
+extension ConversationConfig {
+    /// The model that answers the next turn: a pin runs as named, anything else rolls to its
+    /// family's newest (docs/patterns.md#model-family), and a catalog default is already its
+    /// family's newest. Nil when the catalog does not list the provider.
+    public func replyingModelId(in providers: [CatalogProvider]) -> String? {
+        guard let provider = providers.first(where: { $0.id == self.provider }) else { return nil }
+        switch model {
+        case .default:
+            return provider.defaultModelId
+        case let .explicit(id, exact):
+            if exact == true { return id }
+            return provider.models.first { $0.id == id }?.supersededBy ?? id
+        }
+    }
+}
+
 /// Response from `GET /api/provider-catalog`.
 public struct ProviderCatalog: Codable, Sendable, Equatable, Hashable {
     public var revision: String
