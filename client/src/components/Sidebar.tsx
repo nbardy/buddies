@@ -24,6 +24,7 @@ import {
 } from '../atoms/conversations';
 import { openSetupAt, prefsAtom, toggleGalleryCollapsed } from '../atoms/ui';
 import { useBuddyOverview } from '../hooks/useBuddyData';
+import { usePolledFetch } from '../hooks/usePolledFetch';
 import { useProviderCatalog } from '../hooks/useProviderCatalog';
 import { useScrollActivity } from '../hooks/useScrollActivity';
 import { shortenHomePath } from '../utils/directories';
@@ -36,6 +37,7 @@ import {
 import { useBuddyDirectActions } from './buddies/buddy-direct-actions';
 import { buddyTabPath } from './buddies/buddy-tabs';
 import { createBuddyViaBuilder } from './buddies/create-buddy-builder';
+import { expeditionsResource, summarizeExpeditions } from './buddies/expedition-data';
 import { anyUnread, ownerUnreadTotal, useOwnerUnread } from './buddies/owner-unread';
 import { DmIcon, WakeIcon, WakeIndicator } from './buddies/WakeIndicator';
 import './Sidebar.css';
@@ -243,6 +245,9 @@ export function Sidebar() {
     channels: channelsWorkspaces,
   } = useAtomValue(buddySidebarAtom);
   const ownerUnread = useOwnerUnread().data;
+  const expeditionCounts = summarizeExpeditions(
+    usePolledFetch(expeditionsResource(), 10_000).data ?? []
+  );
   const runningCountByFolder = useAtomValue(listField('runningByFolder'));
   // Keys are disjoint: `buddy:<ws>:<id>`, a directory path, `__builder__`, `__older__`.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -420,6 +425,33 @@ export function Sidebar() {
               onClick={() => navigate(`/chat/${creation.conversationId}`)}
             />
           ))}
+        <div className="sidebar-section">
+          <div className="folder-group">
+            <div
+              className={`folder-group-header ui-control ui-row sidebar-channels-row ${location.pathname === '/expeditions' ? 'active' : ''}`}
+            >
+              <Link
+                className="folder-group-name ui-truncate sidebar-project-link ui-row"
+                to="/expeditions"
+                aria-current={location.pathname === '/expeditions' ? 'page' : undefined}
+                title="All expeditions running"
+              >
+                <span className="folder-group-name ui-truncate">◎ Expeditions</span>
+              </Link>
+              {expeditionCounts.needsAttention > 0 ? (
+                <span
+                  className="sidebar-channels-badge"
+                  role="img"
+                  aria-label={`${expeditionCounts.needsAttention} expeditions waiting on you`}
+                >
+                  {expeditionCounts.needsAttention}
+                </span>
+              ) : expeditionCounts.active > 0 ? (
+                <span className="folder-group-count ui-muted">{expeditionCounts.active}</span>
+              ) : null}
+            </div>
+          </div>
+        </div>
         {channelsWorkspaces.length > 0 && (
           <div className="sidebar-section">
             <div className="folder-group">

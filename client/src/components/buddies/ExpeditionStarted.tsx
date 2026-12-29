@@ -1,28 +1,55 @@
 import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
 import '../../ui/chat-activity.css';
+import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
+import { channelsHref } from './channels-view';
 import {
   EXPEDITION_STATE,
+  EXPEDITION_STATE_SHORT,
+  type WorkspaceRef,
   answerExpedition,
   approveExpedition,
   declineExpedition,
+  expeditionProjectLabel,
   expeditionResource,
+  expeditionStepCounts,
+  expeditionTone,
+  formatUsd,
   isSettled,
+  pauseExpedition,
+  resumeExpedition,
 } from './expedition-data';
 import { ModalDialog } from './ModalDialog';
 import './ExpeditionStarted.css';
 
 // The chip a Buddy's expedition leaves in a channel or on the Activity panel (the sibling of
-// WorkersStarted): one line of status, and a modal with the read-only overview (steps, step
-// transcripts) and the owner's Answer control while a question is pending. A closed chip follows
-// its run slowly until the run is over (a poll starts no process); an open modal follows it closely.
+// WorkersStarted), plus the shared `ExpeditionDetail` surface reused by the Expeditions view.
+// A closed chip follows its run slowly until the run is over (a poll starts no process); an open
+// modal or selected detail pane follows it closely.
 
 type Question = ExpeditionRow['questions'][number];
+type Step = ExpeditionRow['steps'][number];
+type StepFilter = 'all' | 'active' | 'failed' | 'passed';
+
+export function ExpeditionStateBadge({
+  row,
+}: {
+  row: Pick<ExpeditionRow, 'status' | 'questions'>;
+}) {
+  const state = expeditionState(row);
+  const tone = expeditionTone(state);
+  return (
+    <span className={`expedition-pill expedition-pill--${tone}`}>
+      <span className="expedition-pill-dot" aria-hidden="true" />
+      {EXPEDITION_STATE_SHORT[state]}
+    </span>
+  );
+}
 
 function AnswerForm({
   id,
@@ -98,30 +125,54 @@ function AnswerForm({
   );
 }
 
-function StepRow({
-  step,
-  available,
-}: {
-  step: ExpeditionRow['steps'][number];
-  available: boolean;
-}) {
-  const body = (
-    <>
-      <span className="expedition-step-key ui-truncate">{step.key}</span>
-      <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
-      <span className="expedition-step-state">
+const stepTone = (state: string) => {
+  if (state === 'running' || state === 'queued') return 'running';
+  if (state === 'failed' || state === 'errored') return 'failed';
+  if (state === 'passed') return 'passed';
+  return 'muted';
+};
+
+function StepRow({ step, available }: { step: Step; available: boolean }) {
+  const tone = stepTone(step.state);
+  const main = (
+    <div className="expedition-step-main">
+      <span className={`expedition-step-dot expedition-step-dot--${tone}`} aria-hidden="true" />
+      <span className="expedition-step-key ui-truncate" title={step.key}>
+        {step.key}
+      </span>
+      <span className="expedition-step-who ui-muted ui-truncate" title={step.who}>
+        {step.who}
+      </span>
+      <span className={`expedition-step-state expedition-step-state--${tone}`}>
         {step.state}
         {step.attempt ? ` · try ${step.attempt}` : ''}
       </span>
-      <span className="ui-muted">${step.cost.toFixed(2)}</span>
+      <span className="expedition-step-cost ui-muted">
+        {step.cost > 0 ? `$${step.cost.toFixed(2)}` : '—'}
+        {available && <span aria-hidden="true"> ›</span>}
+      </span>
+    </div>
+  );
+  const why = step.why?.trim();
+  const content = (
+    <>
+      {main}
+      {why && (
+        <p className="expedition-step-why ui-muted" title={why}>
+          {why}
+        </p>
+      )}
     </>
   );
   return step.conversationId && available ? (
-    <Link className="expedition-step" to={`/chat/${encodeURIComponent(step.conversationId)}`}>
-      {body}
+    <Link
+      className="expedition-step expedition-step--link ui-stack"
+      to={`/chat/${encodeURIComponent(step.conversationId)}`}
+    >
+      {content}
     </Link>
   ) : (
-    <div className="expedition-step">{body}</div>
+    <div className="expedition-step ui-stack">{content}</div>
   );
 }
 
@@ -134,10 +185,12 @@ function Proposal({
   row,
   proposal,
   refetch,
+  showGoal = true,
 }: {
   row: ExpeditionRow;
   proposal: NonNullable<ExpeditionRow['proposal']>;
   refetch: () => Promise<void>;
+  showGoal?: boolean;
 }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -158,7 +211,14 @@ function Proposal({
   };
   return (
     <section className="expedition-proposal ui-card ui-stack" aria-label="Proposal">
-      <p>{preview.goal}</p>
+      {showGoal ? (
+        <p>{preview.goal}</p>
+      ) : (
+        <div className="expedition-detail-top ui-row">
+          <ExpeditionStateBadge row={row} />
+          <span className="expedition-detail-id ui-muted">{row.id}</span>
+        </div>
+      )}
       <dl className="expedition-facts">
         <dt>Budget</dt>
         <dd>
@@ -183,11 +243,17 @@ function Proposal({
       <section aria-label="First steps">
         {preview.firstWave.length ? (
           preview.firstWave.map((step) => (
-            <div className="expedition-step" key={step.key}>
-              <span className="expedition-step-key ui-truncate">{step.key}</span>
-              <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
-              <span className="expedition-step-state">first</span>
-              <span className="ui-muted">≤ ${step.usd.toFixed(2)}</span>
+            <div className="expedition-step ui-stack" key={step.key}>
+              <div className="expedition-step-main">
+                <span
+                  className="expedition-step-dot expedition-step-dot--muted"
+                  aria-hidden="true"
+                />
+                <span className="expedition-step-key ui-truncate">{step.key}</span>
+                <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
+                <span className="expedition-step-state">first</span>
+                <span className="expedition-step-cost ui-muted">≤ ${step.usd.toFixed(2)}</span>
+              </div>
             </div>
           ))
         ) : (
@@ -198,7 +264,7 @@ function Proposal({
         <div className="ui-row expedition-actions">
           <button
             type="button"
-            className="ui-card ui-control"
+            className="ui-card ui-control expedition-control-btn expedition-control-btn--primary"
             disabled={sending}
             onClick={() => void decide(() => approveExpedition(row.id, proposal.hash))}
           >
@@ -206,7 +272,7 @@ function Proposal({
           </button>
           <button
             type="button"
-            className="ui-card ui-control"
+            className="ui-card ui-control expedition-control-btn"
             disabled={sending}
             onClick={() => void decide(() => declineExpedition(row.id))}
           >
@@ -228,12 +294,189 @@ function Proposal({
 }
 
 /** "step 3/7": steps that have settled over the steps the run has begun. */
-const progress = (row: ExpeditionRow) =>
-  `step ${row.steps.filter((s) => !['running', 'queued'].includes(s.state)).length}/${row.steps.length}`;
+export const expeditionProgressText = (row: ExpeditionRow) => {
+  const counts = expeditionStepCounts(row);
+  return `step ${counts.settled}/${counts.total}`;
+};
+
+function orderStepsForReview(steps: readonly Step[], filter: StepFilter): Step[] {
+  const filtered = steps.filter((step) => {
+    if (filter === 'active') return step.state === 'running' || step.state === 'queued';
+    if (filter === 'failed') return step.state === 'failed' || step.state === 'errored';
+    if (filter === 'passed') return step.state === 'passed';
+    return true;
+  });
+  // Keep running/queued steps pinned at top so live work is immediately visible on long runs.
+  const active: Step[] = [];
+  const rest: Step[] = [];
+  for (const step of filtered) {
+    if (step.state === 'running' || step.state === 'queued') active.push(step);
+    else rest.push(step);
+  }
+  return [...active, ...rest.reverse()];
+}
+
+/**
+ * Full live detail body for one expedition: proposal approval or run telemetry, Pause/Resume
+ * controls, pending owner questions, and filterable step list with transcript links.
+ */
+export function ExpeditionDetail({
+  row,
+  refetch,
+  workspaces = [],
+  showWorkspaceLink = false,
+  showProposalGoal = true,
+}: {
+  row: ExpeditionRow;
+  refetch: () => Promise<void>;
+  workspaces?: readonly WorkspaceRef[];
+  showWorkspaceLink?: boolean;
+  showProposalGoal?: boolean;
+}) {
+  const ids = useAtomValue(listField('idSet'));
+  const [stepFilter, setStepFilter] = useState<StepFilter>('all');
+  const [controlBusy, setControlBusy] = useState(false);
+  const [controlError, setControlError] = useState<string | null>(null);
+  const state = expeditionState(row);
+  const counts = useMemo(() => expeditionStepCounts(row), [row]);
+  const visibleSteps = useMemo(
+    () => orderStepsForReview(row.steps, stepFilter),
+    [row.steps, stepFilter]
+  );
+  const project = expeditionProjectLabel(row, workspaces);
+  const canPause = state === 'running' || state === 'waiting';
+  const canResume = state === 'paused' || state === 'held';
+  const runControl = async (act: () => Promise<void>) => {
+    setControlBusy(true);
+    setControlError(null);
+    try {
+      await act();
+      await refetch();
+    } catch (e) {
+      setControlError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setControlBusy(false);
+    }
+  };
+
+  if (row.proposal) {
+    return (
+      <Proposal row={row} proposal={row.proposal} refetch={refetch} showGoal={showProposalGoal} />
+    );
+  }
+
+  const activeCount = counts.running + counts.queued;
+  const stepTabs: readonly { id: StepFilter; label: string; count: number }[] = [
+    { id: 'all', label: 'All', count: counts.total },
+    ...(activeCount > 0 ? [{ id: 'active' as const, label: 'Running', count: activeCount }] : []),
+    ...(counts.failed > 0
+      ? [{ id: 'failed' as const, label: 'Failed', count: counts.failed }]
+      : []),
+    ...(counts.passed > 0
+      ? [{ id: 'passed' as const, label: 'Passed', count: counts.passed }]
+      : []),
+  ];
+
+  return (
+    <div className="expedition-detail ui-stack">
+      <div className="expedition-detail-top ui-row">
+        <ExpeditionStateBadge row={row} />
+        <span className="expedition-detail-id ui-muted">{row.id}</span>
+        {(canPause || canResume) && (
+          <div className="expedition-detail-controls ui-row">
+            {canPause && (
+              <button
+                type="button"
+                className="ui-card ui-control expedition-control-btn"
+                disabled={controlBusy}
+                onClick={() => void runControl(() => pauseExpedition(row.id))}
+              >
+                Pause
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className="ui-card ui-control expedition-control-btn"
+                disabled={controlBusy}
+                onClick={() => void runControl(() => resumeExpedition(row.id))}
+              >
+                Resume
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {controlError && (
+        <p className="expedition-control-error" role="alert">
+          {controlError}
+        </p>
+      )}
+      <p className="expedition-meta ui-muted">
+        {showWorkspaceLink && project.workspaceId ? (
+          <Link
+            to={channelsHref(project.workspaceId, { kind: 'expeditions', expeditionId: row.id })}
+          >
+            {project.name}
+          </Link>
+        ) : (
+          <span>{project.name}</span>
+        )}
+        {row.repo && <span title={row.repo}>{shortenHomePath(row.repo)}</span>}
+        {row.managerName && (
+          <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>{row.managerName}</Link>
+        )}
+        <span>started {formatTimeAgo(new Date(row.at))}</span>
+        {row.updatedAt && <span>updated {formatTimeAgo(new Date(row.updatedAt))}</span>}
+        <span>
+          {formatUsd(row.spend)} / {formatUsd(row.budget.usd)} · {row.budget.hours}h
+        </span>
+        <span>
+          {counts.settled}/{counts.total} steps
+          {counts.running > 0 ? ` · ${counts.running} active` : ''}
+        </span>
+      </p>
+      {row.reason && <p className="expedition-reason ui-muted">{row.reason}</p>}
+      {row.questions.map((q) => (
+        <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
+      ))}
+      <section className="ui-card expedition-steps" aria-label="Steps">
+        {counts.total > 0 && stepTabs.length > 1 && (
+          <div className="expedition-step-filters ui-row" role="tablist" aria-label="Filter steps">
+            {stepTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={stepFilter === tab.id}
+                className="expedition-step-filter ui-control"
+                onClick={() => setStepFilter(tab.id)}
+              >
+                {tab.label} <span className="ui-muted">{tab.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {visibleSteps.length ? (
+          visibleSteps.map((step) => (
+            <StepRow
+              key={step.key}
+              step={step}
+              available={!!step.conversationId && ids.has(step.conversationId)}
+            />
+          ))
+        ) : (
+          <p className="ui-muted expedition-note">
+            {counts.total === 0 ? 'No steps yet.' : 'No matching steps.'}
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
 
 export function ExpeditionStarted({ id }: { id: string }) {
   const [open, setOpen] = useState(false);
-  const ids = useAtomValue(listField('idSet'));
   const [over, setOver] = useState(false);
   const run = usePolledFetch(expeditionResource(id), open ? 3_000 : over ? 0 : 10_000);
   const row = run.data;
@@ -245,7 +488,7 @@ export function ExpeditionStarted({ id }: { id: string }) {
       ? 'Expedition unavailable'
       : 'Expedition';
   const state = row ? EXPEDITION_STATE[expeditionState(row)] : '';
-  const summary = row ? (row.proposal ? state : `${progress(row)} · ${state}`) : '';
+  const summary = row ? (row.proposal ? state : `${expeditionProgressText(row)} · ${state}`) : '';
   return (
     <>
       <button
@@ -275,41 +518,7 @@ export function ExpeditionStarted({ id }: { id: string }) {
           {(run.kind === 'failed' || run.kind === 'stale') && (
             <p role="alert">{run.error.message}</p>
           )}
-          {row?.proposal && <Proposal row={row} proposal={row.proposal} refetch={run.refetch} />}
-          {row && !row.proposal && (
-            <>
-              <p className="expedition-meta ui-muted">
-                {row.managerName && (
-                  <Link to={`/buddies/${encodeURIComponent(row.managerId)}`}>
-                    {row.managerName}
-                  </Link>
-                )}
-                <span>started {formatTimeAgo(new Date(row.at))}</span>
-                {row.updatedAt && <span>updated {formatTimeAgo(new Date(row.updatedAt))}</span>}
-                <span>
-                  ${row.spend.toFixed(2)} of ${row.budget.usd.toFixed(2)}
-                </span>
-                <span>{summary}</span>
-              </p>
-              {row.reason && <p className="ui-muted">{row.reason}</p>}
-              {row.questions.map((q) => (
-                <AnswerForm key={q.key} id={row.id} question={q} refetch={run.refetch} />
-              ))}
-              <section className="ui-card expedition-steps" aria-label="Steps">
-                {row.steps.length ? (
-                  row.steps.map((step) => (
-                    <StepRow
-                      key={step.key}
-                      step={step}
-                      available={!!step.conversationId && ids.has(step.conversationId)}
-                    />
-                  ))
-                ) : (
-                  <p className="ui-muted expedition-note">No steps yet.</p>
-                )}
-              </section>
-            </>
-          )}
+          {row && <ExpeditionDetail row={row} refetch={run.refetch} />}
         </ModalDialog>
       )}
     </>

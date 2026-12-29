@@ -8,7 +8,12 @@ import { usePolledFetch, wire } from '../../hooks/usePolledFetch';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
 import { ExpeditionStarted } from './ExpeditionStarted';
-import { expeditionsResource, isSettled } from './expedition-data';
+import {
+  type WorkspaceRef,
+  expeditionInWorkspace,
+  expeditionsResource,
+  isSettled,
+} from './expedition-data';
 import { activeBuddies, findWorkspace } from './roster';
 import type { Run, RunInput, RunStatus } from './types';
 import { initials } from './ui-contract';
@@ -69,21 +74,15 @@ function RunRow({ run, available }: { run: Run; available: boolean }) {
   );
 }
 
-/**
- * The workspace's expeditions still in play: running, waiting on the owner, or held. A standalone
- * run has no workspace ('local'); it belongs to the workspace whose folder holds its repo, or the
- * main checkout of the git worktree it ran in (`mainRepo`, read by the server from the worktree's
- * `.git` file).
- */
-const inWorkspace = (row: ExpeditionRow, workspaceId: string, rootPath?: string) =>
-  row.workspaceId === workspaceId ||
-  (row.workspaceId === 'local' &&
-    !!rootPath &&
-    [row.repo, row.mainRepo].some(
-      (repo) => !!repo && (repo === rootPath || repo.startsWith(`${rootPath}/`))
-    ));
-
-function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPath?: string }) {
+function ExpeditionRows({
+  workspaceId,
+  rootPath,
+  workspaces,
+}: {
+  workspaceId: string;
+  rootPath?: string;
+  workspaces?: readonly WorkspaceRef[];
+}) {
   const expeditions = usePolledFetch(expeditionsResource(), 10_000);
   if (expeditions.kind === 'failed')
     return (
@@ -92,7 +91,7 @@ function ExpeditionRows({ workspaceId, rootPath }: { workspaceId: string; rootPa
       </p>
     );
   const live = (expeditions.data ?? NO_EXPEDITIONS).filter(
-    (row) => inWorkspace(row, workspaceId, rootPath) && !isSettled(row)
+    (row) => expeditionInWorkspace(row, workspaceId, rootPath, workspaces) && !isSettled(row)
   );
   if (!live.length) return null;
   return (
@@ -160,7 +159,11 @@ export function BuddyWorkspaceActivity() {
           </button>
         </div>
       )}
-      <ExpeditionRows workspaceId={workspaceId} rootPath={workspace?.rootPath} />
+      <ExpeditionRows
+        workspaceId={workspaceId}
+        rootPath={workspace?.rootPath}
+        workspaces={overview.data ?? undefined}
+      />
       {workspace && (
         <section className="buddy-workspace-members" aria-label="Buddies and live runs">
           {activeBuddies(workspace).map((member) => {

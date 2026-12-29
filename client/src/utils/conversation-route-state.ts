@@ -1,11 +1,12 @@
 import type { ConversationRow } from '@unleashd/shared';
 
-export type MobilePrimarySection = 'chats' | 'channels' | 'buddies' | 'search';
+export type MobilePrimarySection = 'chats' | 'channels' | 'expeditions' | 'buddies' | 'search';
 
 // First match wins, so channels precedes buddies. Channels live under
 // /buddies/workspaces/:id/channels; /channels is the tab's entry point.
 const SECTION_PATHS: Record<Exclude<MobilePrimarySection, 'chats'>, RegExp> = {
   channels: /^\/channels$|^\/buddies\/workspaces\/[^/]+\/channels\/?$/,
+  expeditions: /^\/expeditions(\/|$)/,
   buddies: /^\/buddies(\/|$)/,
   search: /^\/search(\/|$)/,
 };
