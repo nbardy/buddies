@@ -47,6 +47,16 @@ Instead of wrapping the React web client in a `WKWebView` or building a custom c
 
 ---
 
+## Mobile Threads
+
+The native tabs are Home, Channels, Threads and Search. Threads opens across all projects. Home and Channels open the current project's threads. Switching the inbox filter leaves the project picked in Channels alone. Each row links to its own project, channel and root. Buddy DMs and existing chat links still open their transcripts. Search looks up channels and posts in the selected project.
+
+Incoming requests to the owner sort first among loaded threads, then unread threads, then the most recent activity within each group. The badge counts unread threads across projects. A row counts unread replies, or total replies when caught up. The list never advances read cursors. Thread detail marks through the latest reply when its end is visible in the active scene. A server silence notice takes precedence over a live reply indicator.
+
+The global inbox uses `GET /api/buddies/threads` and `GET /api/buddies/responding`. A 404 on the global threads route enables compatibility with older servers, loading up to four project pages concurrently. Each endpoint starts with 30 rows. Show older threads increases the limit up to the server maximum of 200. The project selector and Search can narrow a longer history. Older servers omit the exact unread count, so a capped unread tail with older history displays “20+ unread”. The hidden count includes read history.
+
+Use `--debug-gallery threads` for All projects and `--debug-gallery projectthreads` for the Channels stack in a Debug build. Both start the production tab shell with sample posts on an isolated loopback server.
+
 ## Wire Protocol Parity (`crates/unleashd-server`)
 
 The client mirrors the existing Rust server contract defined in `shared/src/generated/wire.ts` and `crates/unleashd-server/src/`:
@@ -66,7 +76,7 @@ All GET endpoints that support caching send `If-None-Match` and reuse the cached
 - **Channels & posts:** `GET/POST /api/buddies/workspaces/{workspaceId}/channels`, `POST /api/buddies/channels/{channelId}/{archive,rename}`, `GET/POST /api/buddies/channels/{channelId}/posts`, `PATCH /api/buddies/posts/{postId}`, `GET /api/buddies/posts/{postId}/thread`, `GET /api/buddies/threads/seats`, `GET /api/buddies/workspaces/{workspaceId}/threads`, `POST /api/buddies/posts/{postId}/{reaction,retry}`, `GET /api/buddies/channels/{channelId}/responding`, `POST /api/buddies/read`, `POST /api/buddies/channels/{channelId}/media` (multipart)
 - **Direct Buddy chats:** `POST /api/buddies/{buddyId}/direct`, `GET /api/buddies/{buddyId}/direct/chain`, `POST /api/buddies/{buddyId}/direct/new-chat`, `POST /api/buddies/{buddyId}/wake`
 - **Conversations & files:** `GET /api/conversations`, `GET /api/conversations/{id}`, `GET /api/conversations/{id}/messages`, `POST /api/upload` (multipart), authenticated `/api/serve/<path>` URL builder
-- **Search & expeditions:** `GET /api/buddies/workspaces/{workspaceId}/search`, `GET /api/search`, `GET /api/expeditions`
+- **Search & expeditions:** `GET /api/buddies/workspaces/{workspaceId}/search`, `GET /api/expeditions`
 
 ### Pairing & Auth (`/__auth/pair`)
 `PairingClient.parse(_:)` accepts:
