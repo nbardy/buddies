@@ -26,6 +26,50 @@ public struct MediaAttachmentUpload: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Status of an optimistic outgoing post in ``ChannelsStore``.
+public enum OutboxStatus: Sendable, Equatable {
+    case sending
+    case failed(String)
+}
+
+/// Optimistic owner post shown immediately before the server confirms creation.
+public struct OutboxEntry: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let channelId: String
+    public let rootId: String?
+    public let body: String
+    public let kind: PostKind
+    public let answers: String?
+    public let attachments: [MediaAttachmentUpload]
+    public let mentionConfigs: [OwnerPostMentionConfig]
+    public var status: OutboxStatus
+    public let createdAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        channelId: String,
+        rootId: String? = nil,
+        body: String,
+        kind: PostKind = .inform,
+        answers: String? = nil,
+        attachments: [MediaAttachmentUpload] = [],
+        mentionConfigs: [OwnerPostMentionConfig] = [],
+        status: OutboxStatus = .sending,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.channelId = channelId
+        self.rootId = rootId
+        self.body = body
+        self.kind = kind
+        self.answers = answers
+        self.attachments = attachments
+        self.mentionConfigs = mentionConfigs
+        self.status = status
+        self.createdAt = createdAt
+    }
+}
+
 /// Errors thrown by ``ChannelsStore`` mutation methods when preconditions are not met.
 public enum ChannelsStoreError: Error, LocalizedError, Sendable, Equatable {
     case notConnected
@@ -54,6 +98,8 @@ public final class ChannelsStore {
     private static let defaultFollowedThreadsLimit = 30
     private static let invalidationDebounce: Duration = .milliseconds(150)
     private static let hiddenThreadsKey = "buddies.threads.hiddenOrds"
+    private static let readBatchDebounce: Duration = .milliseconds(50)
+    private static let readBatchMaxItems = 200
 
     @ObservationIgnored private let defaults: UserDefaults
     private var httpClient: BuddiesHTTPClient?
@@ -91,11 +137,15 @@ public final class ChannelsStore {
     private var channelRefreshErrors: [String: String] = [:]
     private var threadRefreshErrors: [String: String] = [:]
     private var seatsByRoot: [String: ThreadSeatsState] = [:]
+    public private(set) var outboxEntries: [OutboxEntry] = []
+    public private(set) var arrivalLastReadOrdByChannel: [String: String] = [:]
 
     // Debounce bookkeeping (not read by views)
     @ObservationIgnored private var pendingChannelInvalidations: [String: PendingChannelInvalidation] = [:]
     @ObservationIgnored private var channelDebounceTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var buddiesChangedDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingThreadReads: [String: PendingThreadRead] = [:]
+    @ObservationIgnored private var readBatchTask: Task<Void, Never>?
 
     public var lastError: String?
 
@@ -120,6 +170,75 @@ public final class ChannelsStore {
     /// `reply_failed` posts hidden.
     public func posts(for channelId: String) -> [Post] {
         Self.withoutSupersededFailures(postsByChannel[channelId] ?? [])
+    }
+
+    /// Returns channel posts optionally filtered to a single `taskId`.
+    public func posts(for channelId: String, taskId: String?) -> [Post] {
+        Self.filterPosts(posts(for: channelId), byTaskId: taskId)
+    }
+
+    /// Returns optimistic outbox entries for a channel (`rootId == nil`) or a specific thread.
+    public func outbox(for channelId: String, rootId: String? = nil) -> [OutboxEntry] {
+        outboxEntries.filter { $0.channelId == channelId && $0.rootId == rootId }
+    }
+
+    /// Returns the arrival `lastReadOrd` snapshot captured when opening `channelId`.
+    public func arrivalLastReadOrd(for channelId: String) -> String? {
+        arrivalLastReadOrdByChannel[channelId]
+    }
+
+    /// Records the arrival `lastReadOrd` snapshot for `channelId` so the `"New messages"`
+    /// divider stays anchored while the visit marks new posts read.
+    public func setArrivalLastReadOrd(_ ord: String?, for channelId: String) {
+        if let ord, !ord.isEmpty {
+            arrivalLastReadOrdByChannel[channelId] = ord
+        } else {
+            arrivalLastReadOrdByChannel.removeValue(forKey: channelId)
+        }
+    }
+
+    public func resetArrivalLastReadOrd(for channelId: String) {
+        arrivalLastReadOrdByChannel.removeValue(forKey: channelId)
+    }
+
+    /// Returns the oldest unread non-owner post index in an oldest-first post list, or `nil`
+    /// when caught up. Mirrors `firstUnreadPostId` in `client/src/components/buddies/channel-data.ts`.
+    public nonisolated static func firstUnreadPostIndex(posts: [Post], lastReadOrd: String?) -> Int? {
+        let cursor = lastReadOrd.flatMap { $0.isEmpty ? nil : $0 }
+        return posts.firstIndex { post in
+            guard !post.author.isOwner else { return false }
+            guard let cursor else { return true }
+            return post.ord > cursor
+        }
+    }
+
+    /// Whether a thread's latest reply (by someone else) landed after the arrival cursor.
+    public nonisolated static func isThreadUnread(stat: ThreadStat, lastReadOrd: String?) -> Bool {
+        guard !stat.lastReplyAuthor.isOwner else { return false }
+        guard let cursor = lastReadOrd, !cursor.isEmpty else { return true }
+        return stat.lastReplyOrd > cursor
+    }
+
+    /// Filters posts to those matching `taskId` when non-empty.
+    public nonisolated static func filterPosts(_ posts: [Post], byTaskId taskId: String?) -> [Post] {
+        guard let taskId, !taskId.isEmpty else { return posts }
+        return posts.filter { $0.taskId == taskId }
+    }
+
+    /// Distinct non-empty `taskId` values referenced by `posts`, preserving order and optionally
+    /// appending a deep-linked `selectedTaskId` not yet present in loaded posts.
+    public nonisolated static func taskIds(in posts: [Post], including selectedTaskId: String? = nil) -> [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for post in posts {
+            if let taskId = post.taskId, !taskId.isEmpty, seen.insert(taskId).inserted {
+                ordered.append(taskId)
+            }
+        }
+        if let selectedTaskId, !selectedTaskId.isEmpty, seen.insert(selectedTaskId).inserted {
+            ordered.append(selectedTaskId)
+        }
+        return ordered
     }
 
     public func threadStats(for channelId: String) -> [String: ThreadStat] {
@@ -450,6 +569,42 @@ public final class ChannelsStore {
         }
     }
 
+    /// Loads a thread anchored around a permalinked reply (`?from=<postId>`) so deep links
+    /// can render and highlight the target post regardless of age.
+    public func loadThreadAroundPost(channelId: String, rootId: String, postId: String) async {
+        guard let httpClient else { return }
+        let generation = storeGeneration
+        loadingThreads.insert(rootId)
+        defer {
+            if generation == storeGeneration {
+                loadingThreads.remove(rootId)
+            }
+        }
+
+        do {
+            let page = try await httpClient.fetchThread(
+                postId: rootId,
+                from: postId,
+                limit: Self.defaultPageLimit
+            )
+            guard generation == storeGeneration else { return }
+
+            threadRootByPost[rootId] = page.root
+            let existing = threadRepliesByPost[rootId] ?? []
+            threadRepliesByPost[rootId] = Self.mergeOldestFirst(existing: existing, incoming: page.posts)
+            if threadNextCursorByPost[rootId] == nil {
+                threadNextCursorByPost[rootId] = page.next
+            }
+            threadRefreshErrors[rootId] = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == storeGeneration else { return }
+            threadRefreshErrors[rootId] = error.localizedDescription
+            lastError = error.localizedDescription
+        }
+    }
+
     // Pattern: one-store-one-index (docs/patterns.md#one-store-one-index)
     // Both scopes read the same pages. UUIDv7 ord, not the root's date, orders recent activity.
     public func followedThreads(in scopes: [ThreadScope], includeHidden: Bool = false) -> [FollowedThread] {
@@ -633,7 +788,8 @@ public final class ChannelsStore {
         replyToId: String? = nil,
         kind: PostKind = .inform,
         attachments: [MediaAttachmentUpload] = [],
-        mentionConfigs: [OwnerPostMentionConfig] = []
+        mentionConfigs: [OwnerPostMentionConfig] = [],
+        answers: String? = nil
     ) async throws -> Post {
         guard let httpClient else {
             let error = ChannelsStoreError.notConnected
@@ -653,6 +809,7 @@ public final class ChannelsStore {
                 replyToId: replyToId,
                 kind: kind,
                 mentionConfigs: mentionConfigs,
+                answers: answers,
                 key: idempotencyKey
             )
             if generation == storeGeneration {
@@ -667,6 +824,116 @@ public final class ChannelsStore {
             }
             throw error
         }
+    }
+
+    /// Inserts an optimistic `.sending` outbox entry, uploads and posts in the background, and
+    /// drops the entry on success or marks it `.failed` with Retry/Dismiss.
+    @discardableResult
+    public func sendChannelMessage(
+        channelId: String,
+        body: String,
+        kind: PostKind? = nil,
+        answers: String? = nil,
+        attachments: [MediaAttachmentUpload] = [],
+        mentionConfigs: [OwnerPostMentionConfig] = []
+    ) async -> Post? {
+        let entry = OutboxEntry(
+            channelId: channelId,
+            rootId: nil,
+            body: body,
+            kind: kind ?? .inform,
+            answers: answers,
+            attachments: attachments,
+            mentionConfigs: mentionConfigs,
+            status: .sending
+        )
+        outboxEntries.append(entry)
+        return await deliverOutboxEntry(entry)
+    }
+
+    /// Inserts an optimistic `.sending` outbox entry in a thread, uploads and posts in the
+    /// background, and drops the entry on success or marks it `.failed` with Retry/Dismiss.
+    @discardableResult
+    public func sendThreadReply(
+        channelId: String,
+        rootId: String,
+        body: String,
+        kind: PostKind? = nil,
+        answers: String? = nil,
+        attachments: [MediaAttachmentUpload] = [],
+        mentionConfigs: [OwnerPostMentionConfig] = []
+    ) async -> Post? {
+        let entry = OutboxEntry(
+            channelId: channelId,
+            rootId: rootId,
+            body: body,
+            kind: kind ?? .inform,
+            answers: answers,
+            attachments: attachments,
+            mentionConfigs: mentionConfigs,
+            status: .sending
+        )
+        outboxEntries.append(entry)
+        return await deliverOutboxEntry(entry)
+    }
+
+    /// Retries a failed optimistic outbox entry using its original idempotency key.
+    @discardableResult
+    public func retryOutboxEntry(id: String) async -> Post? {
+        guard let index = outboxEntries.firstIndex(where: { $0.id == id }) else { return nil }
+        outboxEntries[index].status = .sending
+        let entry = outboxEntries[index]
+        return await deliverOutboxEntry(entry)
+    }
+
+    /// Dismisses an outbox entry (typically after a failed send).
+    public func dismissOutboxEntry(id: String) {
+        outboxEntries.removeAll { $0.id == id }
+    }
+
+    private func deliverOutboxEntry(_ entry: OutboxEntry) async -> Post? {
+        guard let httpClient else {
+            let error = ChannelsStoreError.notConnected
+            lastError = error.localizedDescription
+            updateOutboxStatus(id: entry.id, status: .failed(error.localizedDescription))
+            return nil
+        }
+
+        let generation = storeGeneration
+        do {
+            let composedBody = try await httpClient.attach(
+                entry.attachments,
+                to: entry.body,
+                in: .channel(entry.channelId)
+            )
+            let post = try await httpClient.createPost(
+                channelId: entry.channelId,
+                body: composedBody,
+                replyToId: entry.rootId,
+                kind: entry.kind,
+                mentionConfigs: entry.mentionConfigs,
+                answers: entry.answers,
+                key: entry.id
+            )
+            guard generation == storeGeneration else { return nil }
+            insertCreatedPost(post, channelId: entry.channelId, replyToId: entry.rootId)
+            if let rootId = entry.rootId {
+                seatsByRoot[rootId] = nil
+            }
+            outboxEntries.removeAll { $0.id == entry.id }
+            return post
+        } catch {
+            guard generation == storeGeneration else { return nil }
+            let message = error.localizedDescription
+            lastError = message
+            updateOutboxStatus(id: entry.id, status: .failed(message))
+            return nil
+        }
+    }
+
+    private func updateOutboxStatus(id: String, status: OutboxStatus) {
+        guard let index = outboxEntries.firstIndex(where: { $0.id == id }) else { return }
+        outboxEntries[index].status = status
     }
 
     @discardableResult
@@ -862,17 +1129,90 @@ public final class ChannelsStore {
         }
     }
 
+    /// Coalesces thread read marks within a 50ms window and sends one batched
+    /// `markThreadsRead` request. A thread marked twice keeps the later `postId`.
     public func markThreadRead(rootId: String, postId: String) async -> Bool {
-        guard let httpClient else { return false }
+        guard httpClient != nil else { return false }
         let generation = storeGeneration
-        do {
-            let result = try await httpClient.markThreadRead(rootId: rootId, postId: postId)
-            guard generation == storeGeneration, result.ok else { return false }
-            updateReadTail(rootId: rootId, postId: postId)
-            return true
-        } catch {
-            if generation == storeGeneration, !Task.isCancelled { lastError = error.localizedDescription }
-            return false
+        return await withCheckedContinuation { continuation in
+            var entry = pendingThreadReads[rootId] ?? PendingThreadRead(postId: postId, waiters: [])
+            entry.postId = postId
+            entry.waiters.append(continuation)
+            pendingThreadReads[rootId] = entry
+
+            guard readBatchTask == nil else { return }
+            readBatchTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: Self.readBatchDebounce)
+                } catch {
+                    self?.cancelPendingThreadReads(expectedGeneration: generation)
+                    return
+                }
+                await self?.flushThreadReads(generation: generation)
+            }
+        }
+    }
+
+    private struct PendingThreadRead {
+        var postId: String
+        var waiters: [CheckedContinuation<Bool, Never>]
+    }
+
+    private func cancelPendingThreadReads(expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration, expectedGeneration != storeGeneration { return }
+        readBatchTask = nil
+        let batch = pendingThreadReads
+        pendingThreadReads.removeAll()
+        for entry in batch.values {
+            for waiter in entry.waiters {
+                waiter.resume(returning: false)
+            }
+        }
+    }
+
+    private func flushThreadReads(generation: UInt64) async {
+        readBatchTask = nil
+        let batch = pendingThreadReads
+        pendingThreadReads.removeAll()
+        guard !batch.isEmpty else { return }
+
+        guard let httpClient, generation == storeGeneration else {
+            for entry in batch.values {
+                for waiter in entry.waiters {
+                    waiter.resume(returning: false)
+                }
+            }
+            return
+        }
+
+        let ordered = batch.map { (rootId: $0.key, postId: $0.value.postId, waiters: $0.value.waiters) }
+        var offset = 0
+        while offset < ordered.count {
+            let end = min(offset + Self.readBatchMaxItems, ordered.count)
+            let chunk = ordered[offset..<end]
+            offset = end
+
+            let reads = chunk.map { (rootId: $0.rootId, postId: $0.postId) }
+            let ok: Bool
+            do {
+                let result = try await httpClient.markThreadsRead(reads)
+                ok = generation == storeGeneration && result.ok
+                if ok {
+                    for item in chunk {
+                        updateReadTail(rootId: item.rootId, postId: item.postId)
+                    }
+                }
+            } catch {
+                ok = false
+                if generation == storeGeneration, !Task.isCancelled {
+                    lastError = error.localizedDescription
+                }
+            }
+            for item in chunk {
+                for waiter in item.waiters {
+                    waiter.resume(returning: ok)
+                }
+            }
         }
     }
 
@@ -922,6 +1262,8 @@ public final class ChannelsStore {
         pendingChannelInvalidations.removeAll()
         buddiesChangedDebounceTask?.cancel()
         buddiesChangedDebounceTask = nil
+        readBatchTask?.cancel()
+        cancelPendingThreadReads()
 
         channelsByWorkspace.removeAll()
         postsByChannel.removeAll()
@@ -933,6 +1275,8 @@ public final class ChannelsStore {
         threadNextCursorByPost.removeAll()
         paginatedThreads.removeAll()
         seatsByRoot.removeAll()
+        outboxEntries.removeAll()
+        arrivalLastReadOrdByChannel.removeAll()
         inboxRefresh?.cancel()
         inboxRefresh = nil
         respondingRequest = nil

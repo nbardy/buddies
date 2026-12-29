@@ -18,16 +18,27 @@ public struct ThreadView: View {
     public let workspaceId: String
     public let connection: AppConnectionStore
     public let voice: VoiceCoordinator
+    public let linkedPostId: String?
 
     private static let topAnchorID = "thread-top"
     private static let maxQueuedReplies = 12
 
+    @AppStorage("buddies.preferences.autoReadReplies") private var autoReadReplies = false
+
     @State private var draft = PostSubmission()
+    @State private var composerKind: PostKind = .inform
+    @State private var answeringRequest: Post?
     @State private var composerError: String?
+
+    @State private var copiedPermalink = false
+    @State private var copyPermalinkResetTask: Task<Void, Never>?
 
     @State private var editingPost: Post?
     @State private var lightboxItem: ImageLightboxItem?
 
+    @State private var didLoad = false
+    @State private var highlightedPostId: String?
+    @State private var lastObservedReplyId: String?
     @State private var lastMarkedReadPostId: String?
     @State private var visibleEnd: String?
     @State private var markingPostId: String?
@@ -37,17 +48,36 @@ public struct ThreadView: View {
         rootPostId: String,
         workspaceId: String,
         connection: AppConnectionStore,
-        voice: VoiceCoordinator
+        voice: VoiceCoordinator,
+        linkedPostId: String? = nil
     ) {
         self.channelId = channelId
         self.rootPostId = rootPostId
         self.workspaceId = workspaceId
         self.connection = connection
         self.voice = voice
+        self.linkedPostId = linkedPostId
     }
 
     private var channelsStore: ChannelsStore {
         connection.channelsStore
+    }
+
+    private var channel: Channel? {
+        channelsStore.channels(for: workspaceId).first { $0.id == channelId }
+            ?? followedThread?.channel
+    }
+
+    private var isGroupDM: Bool {
+        channel.map(ChannelFeedHelpers.isGroupDM) ?? false
+    }
+
+    private var outboxEntries: [OutboxEntry] {
+        channelsStore.outbox(for: channelId, rootId: rootPostId)
+    }
+
+    private var readMarkTargetId: String? {
+        replies.last?.id ?? rootPost?.id
     }
 
     private var rootPost: Post? {
@@ -140,6 +170,15 @@ public struct ThreadView: View {
                             .padding(.vertical, 4)
                             .background(theme.elevSurface1.opacity(theme.isLight ? 0.55 : 0.36))
 
+                        if case .awaiting = rootPost.request, !rootPost.author.isOwner, !isGroupDM {
+                            ChannelInlineAnswerRequestBar(
+                                isSelected: answeringRequest?.id == rootPost.id,
+                                onToggle: {
+                                    answeringRequest = (answeringRequest?.id == rootPost.id) ? nil : rootPost
+                                }
+                            )
+                        }
+
                         replyCountDivider
 
                         if hasMoreOlderReplies {
@@ -168,6 +207,29 @@ public struct ThreadView: View {
                                 DaySeparatorView(date: date)
                             }
                             postRow(for: reply, isContinuation: isCont)
+
+                            if case .awaiting = reply.request, !reply.author.isOwner, !isGroupDM {
+                                ChannelInlineAnswerRequestBar(
+                                    isSelected: answeringRequest?.id == reply.id,
+                                    onToggle: {
+                                        answeringRequest = (answeringRequest?.id == reply.id) ? nil : reply
+                                    }
+                                )
+                            }
+                        }
+
+                        ForEach(outboxEntries) { entry in
+                            ChannelOutboxRowView(
+                                entry: entry,
+                                onRetry: {
+                                    Task {
+                                        await channelsStore.retryOutboxEntry(id: entry.id)
+                                    }
+                                },
+                                onDismiss: {
+                                    channelsStore.dismissOutboxEntry(id: entry.id)
+                                }
+                            )
                         }
                     } else if isLoading {
                         FeedSkeletonView(count: 4)
@@ -185,20 +247,20 @@ public struct ThreadView: View {
                         .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
                     }
 
-                    // Tie visibility to a specific reply. An offscreen arrival must not inherit
-                    // the previous end's visibility or advance the cursor while reading history.
-                    if let last = replies.last {
+                    // Tie visibility to the newest reply — or the root post when there are no
+                    // replies yet — so root-only threads still mark read when viewed.
+                    if let targetId = readMarkTargetId {
                         Color.clear
                             .frame(height: 12)
                             .onScrollVisibilityChange(threshold: 0.1) { visible in
                                 if visible {
-                                    visibleEnd = last.id
+                                    visibleEnd = targetId
                                     markVisibleReply()
-                                } else if visibleEnd == last.id {
+                                } else if visibleEnd == targetId {
                                     visibleEnd = nil
                                 }
                             }
-                            .id("end-\(last.id)")
+                            .id("end-\(targetId)")
                     }
                     Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                 }
@@ -207,7 +269,12 @@ public struct ThreadView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .buddiesPane(.raised)
-            .modifier(FeedScroll(proxy: proxy, latest: replies.last?.id, isOwner: replies.last?.author.isOwner == true))
+            .modifier(FeedScroll(
+                proxy: proxy,
+                latest: linkedPostId == nil || didLoad ? replies.last?.id : nil,
+                isOwner: replies.last?.author.isOwner == true,
+                linkedPostId: highlightedPostId
+            ))
             .id(rootPostId)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomChrome
@@ -245,32 +312,55 @@ public struct ThreadView: View {
                 }
 
                 ToolbarItem(placement: .buddiesTrailing) {
-                    Button {
-                        toggleSpeakThread()
-                    } label: {
-                        Image(systemName: isSpeakingThisThread ? "stop.circle.fill" : "speaker.wave.2")
-                            .foregroundStyle(isSpeakingThisThread ? theme.primary : theme.textSecondary)
+                    HStack(spacing: 6) {
+                        Button {
+                            copyThreadPermalink()
+                        } label: {
+                            Image(systemName: copiedPermalink ? "checkmark" : "link")
+                                .foregroundStyle(copiedPermalink ? theme.success : theme.textSecondary)
+                        }
+                        .accessibilityLabel(copiedPermalink ? "Link copied" : "Copy thread link")
+
+                        Button {
+                            toggleSpeakThread()
+                        } label: {
+                            Image(systemName: isSpeakingThisThread ? "stop.circle.fill" : "speaker.wave.2")
+                                .foregroundStyle(isSpeakingThisThread ? theme.primary : theme.textSecondary)
+                        }
+                        .disabled(rootPost == nil && replies.isEmpty && !isSpeakingThisThread)
+                        .accessibilityLabel(isSpeakingThisThread ? "Stop reading thread" : "Read thread aloud")
                     }
-                    .disabled(rootPost == nil && replies.isEmpty && !isSpeakingThisThread)
-                    .accessibilityLabel(isSpeakingThisThread ? "Stop reading thread" : "Read thread aloud")
                 }
             }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .task(id: rootPostId) {
+            .task(id: "\(rootPostId):\(linkedPostId ?? "")") {
                 await loadInitial()
+            }
+            .onChange(of: replies.last?.id) { _, id in
+                guard didLoad, id != lastObservedReplyId else { return }
+                lastObservedReplyId = id
+                if autoReadReplies && scenePhase == .active {
+                    ChannelFeedHelpers.readIncoming(replies.last, connection: connection, voice: voice)
+                }
             }
             .refreshable {
                 await refreshThread()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await refreshThread() } }
+                if phase == .active {
+                    Task { await refreshThread() }
+                    markVisibleReply()
+                }
             }
             .onChange(of: connection.connectionState) { _, state in
                 if state == .connected && scenePhase == .active { Task { await refreshThread() } }
             }
-            .onDisappear { visibleEnd = nil }
+            .onDisappear {
+                visibleEnd = nil
+                copyPermalinkResetTask?.cancel()
+            }
             .sheet(item: $editingPost) { post in
                 ChannelFeedEditPostSheet(post: post) { updatedBody in
                     try await channelsStore.editPost(
@@ -313,7 +403,9 @@ public struct ThreadView: View {
     #endif
 
     private func postRow(for post: Post, isContinuation: Bool = false) -> some View {
-        ChannelFeedHelpers.postRow(
+        let isHighlighted = highlightedPostId == post.id
+
+        return ChannelFeedHelpers.postRow(
             for: post,
             workspaceId: workspaceId,
             connection: connection,
@@ -323,6 +415,19 @@ public struct ThreadView: View {
             onEdit: { editingPost = post },
             onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
         )
+        .background {
+            if isHighlighted {
+                RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                    .fill(theme.primary.opacity(0.14))
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(theme.primary)
+                            .frame(width: 3)
+                    }
+                    .padding(.horizontal, 4)
+            }
+        }
+        .animation(.easeOut(duration: 0.35), value: highlightedPostId)
     }
 
     private var replyCountDivider: some View {
@@ -348,34 +453,67 @@ public struct ThreadView: View {
                 )
             }
 
-            NativeComposerBar(
-                text: $draft.text,
-                mode: .thread,
-                buddies: workspaceBuddies,
-                voice: voice,
-                attachments: $draft.attachments,
-                isSending: draft.isSending,
-                onSend: sendReply,
-                onAttachmentError: { composerError = $0 },
-                mentionPicks: $draft.mentionPicks,
-                catalog: connection.providerCatalog,
-                seats: channelsStore.seats(for: rootPostId),
-                loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } },
-                draftKey: ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId),
-                readOnly: (channelsStore.channels(for: workspaceId).first { $0.id == channelId }
-                    ?? followedThread?.channel)
-                    .flatMap(ComposerReadOnlyReason.forChannel)
-            )
+            if isGroupDM {
+                ChannelGroupDMNoticeView(paneTier: .raised)
+            } else {
+                if channel?.archivedAt == nil {
+                    ChannelRequestControlsBar(
+                        composerKind: $composerKind,
+                        answeringRequest: $answeringRequest,
+                        connection: connection,
+                        paneTier: .raised
+                    )
+                }
+
+                NativeComposerBar(
+                    text: $draft.text,
+                    mode: .thread,
+                    buddies: workspaceBuddies,
+                    voice: voice,
+                    attachments: $draft.attachments,
+                    isSending: draft.isSending,
+                    onSend: sendReply,
+                    onAttachmentError: { composerError = $0 },
+                    mentionPicks: $draft.mentionPicks,
+                    catalog: connection.providerCatalog,
+                    seats: channelsStore.seats(for: rootPostId),
+                    loadSeats: { Task { await channelsStore.loadSeats(rootId: rootPostId) } },
+                    draftKey: ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId),
+                    readOnly: channel.flatMap(ComposerReadOnlyReason.forChannel)
+                )
+            }
         }
     }
 
     // MARK: - Actions & Lifecycle
 
     private func loadInitial() async {
+        didLoad = false
+        highlightedPostId = nil
         lastMarkedReadPostId = nil
         composerError = nil
 
-        await refreshThread()
+        if let targetId = linkedPostId, !targetId.isEmpty {
+            async let threadTask: Void = channelsStore.loadThreadAroundPost(
+                channelId: channelId, rootId: rootPostId, postId: targetId
+            )
+            async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
+            _ = await (threadTask, respondingTask)
+        } else {
+            await refreshThread()
+        }
+        guard !Task.isCancelled else { return }
+        lastObservedReplyId = replies.last?.id
+        didLoad = true
+        guard let targetId = linkedPostId, targetId == rootPost?.id || replies.contains(where: { $0.id == targetId }) else {
+            markVisibleReply()
+            return
+        }
+        highlightedPostId = targetId
+        try? await Task.sleep(for: .seconds(3.5))
+        guard !Task.isCancelled else { return }
+        highlightedPostId = nil
+        markVisibleReply()
     }
 
     private func refreshThread() async {
@@ -387,8 +525,11 @@ public struct ThreadView: View {
     }
 
     private func markVisibleReply() {
-        guard scenePhase == .active, let targetId = visibleEnd, targetId == replies.last?.id,
-              targetId != lastMarkedReadPostId, markingPostId == nil else { return }
+        guard (linkedPostId == nil || didLoad), scenePhase == .active,
+              let targetId = visibleEnd,
+              targetId == readMarkTargetId,
+              targetId != lastMarkedReadPostId,
+              markingPostId == nil else { return }
         markingPostId = targetId
         Task {
             let saved = await channelsStore.markThreadRead(rootId: rootPostId, postId: targetId)
@@ -405,11 +546,30 @@ public struct ThreadView: View {
         PostSubmission.send(
             $draft, using: channelsStore, channelId: channelId, replyToId: rootPostId, buddies: workspaceBuddies,
             draftKey: ComposerDraftStore.channelDraftId(channelId: channelId, rootId: rootPostId),
-            errorMessage: $composerError
+            errorMessage: $composerError, delivery: .outbox(kind: $composerKind, answering: $answeringRequest)
         ) { created in
             lastMarkedReadPostId = created.id
             // Posting already advances the author's cursor on the server.
             await connection.refreshUnread()
+        }
+    }
+
+    private func copyThreadPermalink() {
+        let link = ChannelFeedHelpers.threadPermalink(
+            workspaceId: workspaceId,
+            channelId: channelId,
+            rootId: rootPostId,
+            postId: linkedPostId,
+            baseURL: connection.activeProfile?.baseURL
+        )
+        ClipboardHelper.copy(link)
+        Haptics.notification(.success)
+        copiedPermalink = true
+        copyPermalinkResetTask?.cancel()
+        copyPermalinkResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedPermalink = false
         }
     }
 

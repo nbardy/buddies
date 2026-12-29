@@ -8,7 +8,7 @@ import UIKit
 import AppKit
 #endif
 
-/// Pure merge and one-tap send rules shared by every unified dictation composer.
+/// Merge and send rules shared by the dictation composers.
 public enum DictationDraftComposer {
     /// Joins existing typed draft text with newly finalized dictated text without
     /// duplicating whitespace or mutating the draft when dictation is empty.
@@ -37,6 +37,16 @@ public enum DictationDraftComposer {
         return hasContent && !hasForeignMentions && !isSending && hasTarget
     }
 
+    // A cancelled or silent recording must not dispatch an earlier draft or its attachments.
+    // Guard: cancelledDictationDoesNotSend.
+    @MainActor
+    static func finish(_ voice: VoiceCoordinator, apply: (String) -> Void) async {
+        guard voice.dictationState == .listening else { return }
+        let transcript = await voice.stopDictation()
+        guard !Task.isCancelled, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        apply(transcript)
+    }
+
     /// Formats elapsed dictation duration as `M:SS`.
     public static func formatDuration(_ totalSeconds: Int) -> String {
         let clamped = max(0, totalSeconds)
@@ -46,12 +56,7 @@ public enum DictationDraftComposer {
     }
 }
 
-/// Unified full-bleed dictation surface rendered directly inside the composer card while
-/// `voice.dictationState != .idle`.
-///
-/// The shader waveform occupies the entire card form, keeping the upper reading zone calm
-/// for live transcript text and floating the elapsed timer and compact pause/send controls
-/// over the bottom-right corner.
+/// Dictation replaces the editor, sharing the same card and independent action row.
 public struct VoiceDictationSurface: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -62,6 +67,7 @@ public struct VoiceDictationSurface: View {
     public let cornerRadius: CGFloat
     public let canSendImmediately: Bool
     public let isSending: Bool
+    public let queuesMessage: Bool
     public let onInsert: (String) -> Void
     public let onStopAndSend: (String) -> Void
 
@@ -77,6 +83,7 @@ public struct VoiceDictationSurface: View {
         cornerRadius: CGFloat = 12,
         canSendImmediately: Bool = true,
         isSending: Bool = false,
+        queuesMessage: Bool = false,
         onInsert: @escaping (String) -> Void,
         onStopAndSend: @escaping (String) -> Void
     ) {
@@ -86,6 +93,7 @@ public struct VoiceDictationSurface: View {
         self.cornerRadius = cornerRadius
         self.canSendImmediately = canSendImmediately
         self.isSending = isSending
+        self.queuesMessage = queuesMessage
         self.onInsert = onInsert
         self.onStopAndSend = onStopAndSend
     }
@@ -93,41 +101,29 @@ public struct VoiceDictationSurface: View {
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
-        transcriptLayer
-            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
-            .background {
-                VoiceWaveformBackdrop(
-                    level: voice.audioLevel,
-                    state: voice.dictationState
-                )
+        VStack(spacing: 0) {
+            transcriptLayer
+                .frame(maxWidth: .infinity, minHeight: max(0, minHeight - 48), alignment: .topLeading)
+            // A bottom overlay clipped controls when the transcript grew above the keyboard.
+            // The row owns its height and only the live transcript scrolls.
+            controls
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
+        }
+        .background {
+            VoiceWaveformBackdrop(level: voice.audioLevel, state: voice.dictationState)
                 .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                // Bottom-right floating HUD (elapsed timer + compact cancel, pause-to-insert, send).
-                floatingHUD
-                    .padding(.trailing, 8)
-                    .padding(.bottom, 8)
-            }
-            .frame(maxWidth: .infinity)
-            .clipShape(shape)
-        .onChange(of: voice.dictationState) { _, newState in
+        }
+        .clipShape(shape)
+        .onChange(of: voice.dictationState, initial: true) { _, newState in
             switch newState {
             case .preparing, .listening:
-                if sessionStartDate == nil {
-                    sessionStartDate = Date()
-                }
+                if sessionStartDate == nil { sessionStartDate = Date() }
             case .idle, .error:
                 sessionStartDate = nil
-                isFinishingAction = false
             case .finalizing:
                 break
-            }
-        }
-        .onAppear {
-            if voice.dictationState == .preparing || voice.dictationState == .listening {
-                if sessionStartDate == nil {
-                    sessionStartDate = Date()
-                }
             }
         }
     }
@@ -177,17 +173,20 @@ public struct VoiceDictationSurface: View {
                         .foregroundStyle(theme.textSecondary.opacity(0.86))
                         .lineLimit(1)
                 } else {
-                    composedTranscript(existing: existing, confirmed: confirmed, volatile: volatile)
-                        .font(.subheadline)
-                        .lineLimit(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ScrollView(.vertical) {
+                        composedTranscript(existing: existing, confirmed: confirmed, volatile: volatile)
+                            .font(.subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .defaultScrollAnchor(.bottom)
+                    .defaultScrollAnchor(.top, for: .alignment)
+                    .frame(maxHeight: isAccessibilitySize ? 100 : 60)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.top, 11)
-        // Reserve the bottom band for the luminous focal ribbon and floating bottom-right HUD.
-        .padding(.bottom, 48)
     }
 
     private func composedTranscript(existing: String, confirmed: String, volatile: String) -> Text {
@@ -230,183 +229,113 @@ public struct VoiceDictationSurface: View {
         )
     }
 
-    // MARK: - Floating Bottom-Right HUD
+    // MARK: - Actions
 
-    private var floatingHUD: some View {
-        let hudTint = theme.isLight
-            ? theme.rawCanvas.mixedOKLCH(with: .white, selfWeight: 0.25).withAlpha(0.46).color
-            : theme.rawCanvas.mixedOKLCH(with: .black, selfWeight: 0.70).withAlpha(0.38).color
-        let hudBorder = theme.isLight
-            ? Color.black.opacity(0.10)
-            : theme.rawTextBright.withAlpha(0.16).color
+    private var canSend: Bool {
+        voice.dictationState == .listening && canSendImmediately && !isSending && !isFinishingAction
+    }
 
-        return HStack(spacing: 4) {
-            elapsedTimer
-
-            cancelButton
+    private var controls: some View {
+        HStack(spacing: 4) {
+            if let start = sessionStartDate {
+                TimelineView(.periodic(from: start, by: 1)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
+                    Text(DictationDraftComposer.formatDuration(elapsed))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .padding(.leading, 6)
+                        .accessibilityLabel("Elapsed time \(elapsed) seconds")
+                }
+            }
+            Spacer(minLength: 0)
+            Button {
+                finish { await voice.cancelDictation() }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Cancel dictation")
 
             if case .error = voice.dictationState {
-                retryButton
+                Button {
+                    Haptics.impact(.light)
+                    Task { await voice.startDictation() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.textOnAccent)
+                        .frame(width: 34, height: 34)
+                        .background(theme.primary, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Retry dictation")
             } else {
-                pauseToInsertButton
-                sendFromDictationButton
+                Button {
+                    guard voice.dictationState == .listening else { return }
+                    finish { await DictationDraftComposer.finish(voice, apply: onInsert) }
+                } label: {
+                    Group {
+                        if voice.dictationState == .listening {
+                            Image(systemName: "pause.fill")
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .foregroundStyle(theme.textBright)
+                    .frame(width: 34, height: 34)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(voice.dictationState != .listening)
+                .accessibilityLabel("Pause dictation and insert text")
+
+                Button {
+                    guard canSend else { return }
+                    finish { await DictationDraftComposer.finish(voice, apply: onStopAndSend) }
+                } label: {
+                    Group {
+                        if isSending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                Text(queuesMessage ? "Queue" : "Send").fixedSize()
+                                Image(systemName: queuesMessage ? "clock" : "arrow.up")
+                            }
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(canSend ? theme.textOnAccent : theme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 34)
+                    .background(canSend ? theme.primary : theme.elevSurface1, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .disabled(!canSend)
+                .accessibilityLabel(queuesMessage ? "Stop dictation and queue message" : "Stop dictation and send message")
             }
         }
-        .padding(.leading, showsTimer ? 11 : 5)
-        .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .background {
-            ZStack {
-                Capsule().fill(.ultraThinMaterial)
-                Capsule().fill(hudTint)
-            }
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(hudBorder, lineWidth: 0.75)
-        }
-        .shadow(
-            color: Color.black.opacity(theme.isLight ? 0.06 : 0.20),
-            radius: 6,
-            x: 0,
-            y: 1.5
-        )
-        // Floating HUD is chrome, so cap it like a toolbar; transcript above stays uncapped at AX3.
+        .buttonStyle(PressScaleButtonStyle())
+        .disabled(isFinishingAction || voice.dictationState == .finalizing)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
-    private var showsTimer: Bool {
-        sessionStartDate != nil && (voice.dictationState == .listening || voice.dictationState == .preparing)
-    }
-
-    @ViewBuilder
-    private var elapsedTimer: some View {
-        if let start = sessionStartDate,
-           voice.dictationState == .listening || voice.dictationState == .preparing
-        {
-            TimelineView(.periodic(from: start, by: 1.0)) { context in
-                let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
-                Text(DictationDraftComposer.formatDuration(elapsed))
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundStyle(theme.textPrimary.opacity(0.84))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.trailing, 3)
-                    .accessibilityLabel("Elapsed time \(elapsed) seconds")
-            }
+    // Cancel, Insert and Send all claim the action before the first async hop.
+    private func finish(_ action: @escaping @MainActor () async -> Void) {
+        guard !isFinishingAction, voice.dictationState != .idle, voice.dictationState != .finalizing else { return }
+        isFinishingAction = true
+        Haptics.impact(.light)
+        Task {
+            defer { isFinishingAction = false }
+            await action()
         }
-    }
-
-    private var cancelButton: some View {
-        Button {
-            Haptics.impact(.light)
-            Task { await voice.cancelDictation() }
-        } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(theme.textSecondary.opacity(0.9))
-                .frame(width: 26, height: 28)
-                .contentShape(Circle())
-        }
-        .buttonStyle(FloatingHUDPressStyle())
-        .disabled(isFinishingAction)
-        .accessibilityLabel("Cancel dictation")
-    }
-
-    private var retryButton: some View {
-        Button {
-            Haptics.impact(.light)
-            Task { await voice.startDictation() }
-        } label: {
-            Image(systemName: "arrow.clockwise")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(theme.textOnAccent)
-                .frame(width: 28, height: 28)
-                .background(theme.primary, in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(FloatingHUDPressStyle())
-        .accessibilityLabel("Retry dictation")
-    }
-
-    private var pauseToInsertButton: some View {
-        let isBusy = voice.dictationState == .preparing || voice.dictationState == .finalizing || isFinishingAction
-
-        return Button {
-            guard !isBusy else { return }
-            isFinishingAction = true
-            Haptics.impact(.light)
-            Task {
-                let result = await voice.stopDictation()
-                isFinishingAction = false
-                onInsert(result)
-            }
-        } label: {
-            Group {
-                if voice.dictationState == .preparing || voice.dictationState == .finalizing {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(theme.primary)
-                } else {
-                    Image(systemName: "pause.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(theme.textBright)
-                }
-            }
-            .frame(width: 28, height: 28)
-            .background(theme.rawTextBright.withAlpha(theme.isLight ? 0.11 : 0.14).color, in: Circle())
-            .contentShape(Circle())
-        }
-        .buttonStyle(FloatingHUDPressStyle())
-        .disabled(isBusy)
-        .opacity(isBusy ? 0.65 : 1)
-        .accessibilityLabel("Pause dictation and insert text")
-    }
-
-    private var sendFromDictationButton: some View {
-        let isListening = voice.dictationState == .listening
-        let isEnabled = isListening && canSendImmediately && !isSending && !isFinishingAction
-
-        return Button {
-            guard isEnabled else { return }
-            isFinishingAction = true
-            Haptics.impact(.medium)
-            Task {
-                let result = await voice.stopDictation()
-                isFinishingAction = false
-                onStopAndSend(result)
-            }
-        } label: {
-            Group {
-                if isSending {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(theme.textOnAccent)
-                } else {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(isEnabled ? theme.textOnAccent : theme.textSecondary.opacity(0.55))
-                }
-            }
-            .frame(width: 28, height: 28)
-            .background(
-                isEnabled ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
-                in: Circle()
-            )
-            .contentShape(Circle())
-        }
-        .buttonStyle(FloatingHUDPressStyle())
-        .disabled(!isEnabled)
-        .accessibilityLabel("Stop dictation and send message")
-    }
-}
-
-private struct FloatingHUDPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .animation(.easeOut(duration: 0.11), value: configuration.isPressed)
     }
 }
 

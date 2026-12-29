@@ -330,6 +330,19 @@ public struct ExpeditionDiscussion: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Persistent owner chat thread for an expedition (`POST /api/expeditions/{id}/chat`).
+public struct ExpeditionChatRef: Codable, Sendable, Equatable, Hashable {
+    public var channelId: String
+    public var rootId: String
+    public var buddyId: String
+
+    public init(channelId: String, rootId: String, buddyId: String) {
+        self.channelId = channelId
+        self.rootId = rootId
+        self.buddyId = buddyId
+    }
+}
+
 /// Forward-compatible expedition status (`shared/src/expedition.ts` & `crates/unleashd-server/src/expedition.rs`).
 /// Unknown status strings decode to `.unknown(raw)` instead of rejecting the whole list.
 public enum ExpeditionStatus: Codable, Sendable, Equatable, Hashable {
@@ -423,6 +436,7 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
     /// Omitted by the server on unapproved proposals (`proposal_row`); defaults to `[]`.
     public var versions: [Int]
     public var discussion: ExpeditionDiscussion?
+    public var chat: ExpeditionChatRef?
     public var reason: String?
     public var mainRepo: String?
     public var proposal: ExpeditionProposalInfo?
@@ -445,7 +459,7 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, workspaceId, at, repo, managerId, status, goal, budget
-        case spend, reserved, steps, questions, versions, discussion, reason
+        case spend, reserved, steps, questions, versions, discussion, chat, reason
         case mainRepo, proposal, updatedAt, workspaceName, managerName
     }
 
@@ -465,6 +479,7 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
         questions = try container.decodeIfPresent([ExpeditionQuestion].self, forKey: .questions) ?? []
         versions = try container.decodeIfPresent([Int].self, forKey: .versions) ?? []
         discussion = try container.decodeIfPresent(ExpeditionDiscussion.self, forKey: .discussion)
+        chat = try container.decodeIfPresent(ExpeditionChatRef.self, forKey: .chat)
         reason = try container.decodeIfPresent(String.self, forKey: .reason)
         mainRepo = try container.decodeIfPresent(String.self, forKey: .mainRepo)
         proposal = try container.decodeIfPresent(ExpeditionProposalInfo.self, forKey: .proposal)
@@ -493,7 +508,8 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
         proposal: ExpeditionProposalInfo? = nil,
         updatedAt: Double? = nil,
         workspaceName: String? = nil,
-        managerName: String? = nil
+        managerName: String? = nil,
+        chat: ExpeditionChatRef? = nil
     ) {
         self.id = id
         self.workspaceId = workspaceId
@@ -509,6 +525,7 @@ public struct ExpeditionView: Codable, Sendable, Equatable, Identifiable {
         self.questions = questions
         self.versions = versions
         self.discussion = discussion
+        self.chat = chat
         self.reason = reason
         self.mainRepo = mainRepo
         self.proposal = proposal
@@ -535,6 +552,7 @@ public struct ExpeditionRow: Codable, Sendable, Equatable, Identifiable {
     public var questions: [ExpeditionQuestion]
     public var versions: [Int]?
     public var discussion: ExpeditionDiscussion?
+    public var chat: ExpeditionChatRef?
     public var mainRepo: String?
     public var proposal: ExpeditionProposalInfo?
     /// Epoch milliseconds when the run's state last changed.
@@ -574,7 +592,8 @@ public struct ExpeditionRow: Codable, Sendable, Equatable, Identifiable {
         proposal: ExpeditionProposalInfo? = nil,
         updatedAt: Double? = nil,
         workspaceName: String? = nil,
-        managerName: String? = nil
+        managerName: String? = nil,
+        chat: ExpeditionChatRef? = nil
     ) {
         self.id = id
         self.workspaceId = workspaceId
@@ -591,6 +610,7 @@ public struct ExpeditionRow: Codable, Sendable, Equatable, Identifiable {
         self.questions = questions
         self.versions = versions
         self.discussion = discussion
+        self.chat = chat
         self.mainRepo = mainRepo
         self.proposal = proposal
         self.updatedAt = updatedAt

@@ -42,7 +42,7 @@ public enum ComposerReadOnlyReason: Sendable, Equatable {
 public enum ComposerMode: Sendable, Equatable {
     case channel(channelName: String)
     case thread
-    case conversation(isRunning: Bool, queueCount: Int)
+    case conversation(isRunning: Bool)
     case workspaceHome(channelName: String)
 }
 
@@ -84,7 +84,11 @@ public struct NativeComposerBar: View {
 
     @State private var loadingAttachments = false
 
-    @State private var isFocused: Bool = false
+    @State private var isFocused = false
+    private let onEditingChange: ((Bool) -> Void)?
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var choosingFor: Buddy?
     @State private var loadedDraftKey: String?
 
@@ -107,7 +111,8 @@ public struct NativeComposerBar: View {
         readOnly: ComposerReadOnlyReason? = nil,
         targetChannels: [Channel] = [],
         selectedTargetChannelId: String? = nil,
-        onSelectTargetChannel: ((String) -> Void)? = nil
+        onSelectTargetChannel: ((String) -> Void)? = nil,
+        onEditingChange: ((Bool) -> Void)? = nil
     ) {
         self._text = text
         self.mode = mode
@@ -128,6 +133,7 @@ public struct NativeComposerBar: View {
         self.targetChannels = targetChannels
         self.selectedTargetChannelId = selectedTargetChannelId
         self.onSelectTargetChannel = onSelectTargetChannel
+        self.onEditingChange = onEditingChange
     }
 
     private var referenceResolution: ReferenceResolution? {
@@ -158,6 +164,11 @@ public struct NativeComposerBar: View {
         return MentionParser.activeMentionQuery(in: text)
     }
 
+    private var activeEmoji: EmojiTrigger? {
+        guard activeMention == nil else { return nil }
+        return EmojiCompletionEngine.activeQuery(in: text)
+    }
+
     private var allowsMentions: Bool {
         switch mode {
         case .channel, .thread, .workspaceHome: true
@@ -186,17 +197,27 @@ public struct NativeComposerBar: View {
     }
 
     private var isConversationRunning: Bool {
-        if case .conversation(let isRunning, _) = mode {
+        if case .conversation(let isRunning) = mode {
             return isRunning
         }
         return false
     }
 
-    private var queueCount: Int {
-        if case .conversation(_, let count) = mode {
-            return count
-        }
-        return 0
+    // Keep the action row reachable with the software keyboard and a long draft.
+    // In landscape the attachment menu also offers removal in place of the strip.
+    private var compactEditing: Bool {
+        #if os(iOS)
+        isFocused && verticalSizeClass == .compact && !isEmbeddedHero
+        #else
+        false
+        #endif
+    }
+
+    private var editorHeight: CGFloat {
+        #if os(iOS)
+        if isFocused && !isEmbeddedHero { return compactEditing ? 42 : 84 }
+        #endif
+        return 152
     }
 
     private var placeholderText: String {
@@ -205,7 +226,7 @@ public struct NativeComposerBar: View {
             channelName.isEmpty ? "Message channel…" : "Message #\(channelName)"
         case .thread:
             "Reply in thread…"
-        case .conversation(let isRunning, _):
+        case .conversation(let isRunning):
             isRunning ? "Queue follow-up…" : "Message…"
         case .workspaceHome:
             "Describe the work — @mention a Buddy to start it"
@@ -247,7 +268,7 @@ public struct NativeComposerBar: View {
     private var activeBody: some View {
         VStack(spacing: 0) {
             // 1. Mention autocomplete tray (desktop .channel-composer-picker)
-            if let activeMention {
+            if voice.dictationState == .idle, let activeMention {
                 MentionAutocompleteBar(
                     query: activeMention.query,
                     buddies: buddies,
@@ -257,10 +278,21 @@ public struct NativeComposerBar: View {
                 )
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+            } else if voice.dictationState == .idle, let activeEmoji {
+                // 1b. Emoji shortcode autocomplete strip (desktop .channel-composer-picker for :query)
+                EmojiAutocompleteBar(query: activeEmoji.query) { choice in
+                    text = EmojiCompletionEngine.splice(
+                        emoji: choice.emoji,
+                        into: text,
+                        replacing: activeEmoji
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
 
             // 2. Staged attachments strip
-            if !attachments.isEmpty {
+            if !attachments.isEmpty && !compactEditing {
                 attachmentStrip
                     .padding(.top, 8)
             }
@@ -280,21 +312,7 @@ public struct NativeComposerBar: View {
                 )
             }
 
-            // Optional subtle queue badge
-            if queueCount > 0 {
-                HStack(spacing: 5) {
-                    Image(systemName: "clock")
-                        .font(.caption2)
-                    Text("\(queueCount) queued")
-                        .font(.caption2.weight(.medium))
-                    Spacer()
-                }
-                .foregroundStyle(theme.queue)
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-            }
-
-            // 4. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
+            // 3. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
             composerCard
                 .padding(.horizontal, isEmbeddedHero ? 0 : 12)
                 .padding(.top, isEmbeddedHero ? 0 : 8)
@@ -312,10 +330,18 @@ public struct NativeComposerBar: View {
             }
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: voice.dictationState)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeEmoji?.query)
         .animation(.easeInOut(duration: 0.18), value: attachments.count)
         .animation(.easeOut(duration: 0.18), value: isFocused)
         .animation(.easeOut(duration: 0.16), value: hasDraftContent)
+        .onChange(of: voice.dictationState) { _, state in
+            // Inserting dictated text remounts the editor. A stale focus request reopened
+            // the keyboard over the controls even after the owner dismissed it.
+            if state != .idle { isFocused = false }
+        }
+        .onChange(of: isFocused || voice.dictationState != .idle, initial: true) { _, editing in
+            onEditingChange?(editing)
+        }
         .onChange(of: draftKey, initial: true) { _, key in
             loadDraft(for: key)
         }
@@ -337,7 +363,7 @@ public struct NativeComposerBar: View {
                 title: "\(buddy.name)’s reply",
                 initial: choice.config ?? ConversationConfig(provider: defaultProvider),
                 providers: catalog?.providers ?? [],
-                providerFilter: { $0.supportsRequiredMcp },
+                requiresMcpSupport: true,
                 note: choice.isSeat
                     ? "Updates this thread’s current harness, model, and thinking level."
                     : "Applies to future replies in this thread.",
@@ -403,11 +429,15 @@ public struct NativeComposerBar: View {
             HStack(spacing: 6) {
                 ForEach(mentioned) { buddy in
                     let choice = choice(for: buddy)
-                    MentionReplyChip(buddy: buddy, label: choice.label(catalog: catalog), isChosen: choice.isChosen) {
+                    MentionReplyChip(
+                        buddy: buddy,
+                        label: choice.label(catalog: catalog),
+                        choice: choice
+                    ) {
                         Haptics.selection()
                         if case .failed = choice { loadSeats?() } else { choosingFor = buddy }
                     }
-                    .disabled(choice == .loading)
+                    .disabled(!choice.isInteractive)
                 }
             }
             .padding(.horizontal, 2)
@@ -446,6 +476,7 @@ public struct NativeComposerBar: View {
                     cornerRadius: cardCornerRadius,
                     canSendImmediately: hasTargetChannel && !isSending && !loadingAttachments && foreignMentions.isEmpty,
                     isSending: isSending,
+                    queuesMessage: isConversationRunning,
                     onInsert: { dictated in
                         appendDictatedText(dictated)
                     },
@@ -459,7 +490,7 @@ public struct NativeComposerBar: View {
                         text: $text,
                         placeholder: placeholderText,
                         minHeight: isEmbeddedHero ? 54 : 38,
-                        maxHeight: 152,
+                        maxHeight: editorHeight,
                         isFocused: $isFocused,
                         onSubmit: handleSubmit,
                         onPasteAttachments: { attachments.append(contentsOf: $0) }
@@ -468,7 +499,10 @@ public struct NativeComposerBar: View {
                     .padding(.top, isEmbeddedHero ? 10 : 6)
 
                     HStack(spacing: 4) {
-                        AttachmentPicker(attachments: $attachments, loading: $loadingAttachments, onError: onAttachmentError)
+                        AttachmentPicker(
+                            attachments: $attachments, loading: $loadingAttachments,
+                            compact: compactEditing, onError: onAttachmentError
+                        )
                             .disabled(loadingAttachments || isSending)
 
                         if allowsMentions && !buddies.isEmpty {
@@ -571,50 +605,26 @@ public struct NativeComposerBar: View {
 
     private var micButton: some View {
         Button {
-            handleMicTap()
+            Haptics.impact(.light)
+            isFocused = false
+            Task { await voice.startDictation() }
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Group {
-                    switch voice.dictationState {
-                    case .preparing, .finalizing:
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(theme.primary)
-                    case .listening:
-                        Image(systemName: "waveform")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.danger)
-                    case .idle, .error:
-                        Image(systemName: "mic")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                }
+            Image(systemName: "mic")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
                 .frame(width: 30, height: 30)
-                .background(
-                    voice.dictationState == .listening ? theme.dangerSoft : theme.rawTextBright.withAlpha(0.06).color,
-                    in: Circle()
-                )
-
-                if voice.dictationState == .listening {
-                    Circle()
-                        .fill(theme.danger)
-                        .frame(width: 7, height: 7)
-                        .offset(x: -1, y: 1)
-                }
-            }
-            .frame(width: 36, height: 36)
-            .contentShape(Circle())
+                .background(theme.rawTextBright.withAlpha(0.06).color, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleButtonStyle())
-        .disabled(voice.dictationState == .preparing || voice.dictationState == .finalizing)
-        .accessibilityLabel(micAccessibilityLabel)
+        .accessibilityLabel("Start voice dictation")
     }
 
     @ViewBuilder
     private var trailingActionButtons: some View {
         if isConversationRunning {
-            if hasDraftContent {
+            if hasDraftContent || isSending {
                 if let onInterruptAndSend {
                     Button {
                         Haptics.impact(.medium)
@@ -625,7 +635,7 @@ public struct NativeComposerBar: View {
                             .foregroundStyle(theme.warning)
                             .frame(width: 30, height: 30)
                             .background(theme.warningSoft, in: Circle())
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
                     .buttonStyle(PressScaleButtonStyle())
@@ -646,7 +656,7 @@ public struct NativeComposerBar: View {
                         .foregroundStyle(.white)
                         .frame(width: 30, height: 30)
                         .background(theme.danger, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(PressScaleButtonStyle())
@@ -667,18 +677,17 @@ public struct NativeComposerBar: View {
                         .controlSize(.small)
                         .tint(theme.textOnAccent)
                 } else {
-                    Text("Send")
+                    Text(isConversationRunning ? "Queue" : "Send")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(canSend ? theme.textOnAccent : theme.textSecondary.opacity(0.7))
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(height: 30)
+            .frame(width: 68, height: 32)
             .background(
                 canSend ? theme.primary : theme.rawTextBright.withAlpha(0.08).color,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
-            .frame(minHeight: 36)
+            .frame(minHeight: 44)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(PressScaleButtonStyle())
@@ -692,21 +701,6 @@ public struct NativeComposerBar: View {
         guard canSend else { return }
         Haptics.impact(.light)
         onSend()
-    }
-
-    private func handleMicTap() {
-        Haptics.impact(.light)
-        Task {
-            switch voice.dictationState {
-            case .listening:
-                let finalText = await voice.stopDictation()
-                appendDictatedText(finalText)
-            case .idle, .error:
-                await voice.startDictation()
-            case .preparing, .finalizing:
-                break
-            }
-        }
     }
 
     private func appendDictatedText(_ dictated: String) {
@@ -730,15 +724,6 @@ public struct NativeComposerBar: View {
         }
     }
 
-    private var micAccessibilityLabel: String {
-        switch voice.dictationState {
-        case .listening: "Pause dictation and insert"
-        case .preparing: "Preparing dictation"
-        case .finalizing: "Finalizing dictation"
-        case .idle, .error: "Start voice dictation"
-        }
-    }
-
     private var composerBorderColor: Color {
         switch voice.dictationState {
         case .listening:
@@ -757,8 +742,28 @@ private struct MentionReplyChip: View {
     @Environment(\.buddiesTheme) private var theme
     let buddy: Buddy
     let label: String
-    let isChosen: Bool
+    let choice: MentionReplyChoice
     let onTap: () -> Void
+
+    private var labelColor: Color {
+        if choice.isWarning { return theme.warning }
+        if choice.isChosen { return theme.primary }
+        if case .failed = choice { return theme.danger }
+        if case .unreported = choice { return theme.textMuted }
+        return theme.textSecondary
+    }
+
+    private var fillColor: Color {
+        if choice.isWarning { return theme.warningSoft }
+        if choice.isChosen { return theme.primarySoft }
+        return theme.rawTextBright.withAlpha(0.06).color
+    }
+
+    private var strokeColor: Color {
+        if choice.isWarning { return theme.warning.opacity(0.45) }
+        if choice.isChosen { return theme.primary.opacity(0.5) }
+        return theme.borderSubtle
+    }
 
     var body: some View {
         Button(action: onTap) {
@@ -769,23 +774,31 @@ private struct MentionReplyChip: View {
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .frame(maxWidth: 110, alignment: .leading)
+                if choice.isWarning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.warning)
+                        .accessibilityHidden(true)
+                }
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isChosen ? theme.primary : theme.textSecondary)
+                    .foregroundStyle(labelColor)
                     .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary.opacity(0.8))
+                if choice.isInteractive {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary.opacity(0.8))
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 28)
-            .background(isChosen ? theme.primarySoft : theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
-            .overlay(Capsule().strokeBorder(isChosen ? theme.primary.opacity(0.5) : theme.borderSubtle, lineWidth: 0.75))
+            .background(fillColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(PressScaleButtonStyle())
         .accessibilityLabel("\(buddy.name) replies on \(label)")
-        .accessibilityHint("Choose the model for this reply")
+        .accessibilityHint(choice.chipHint)
     }
 }
 
@@ -831,7 +844,7 @@ private struct AttachmentChip: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressScaleButtonStyle())
-            .offset(x: 9, y: -9)
+            .offset(x: 4, y: -4)
             .accessibilityLabel("Remove \(attachment.filename)")
         }
         .padding(.top, 4)
@@ -884,6 +897,7 @@ private struct AttachmentPicker: View {
     @Environment(\.buddiesTheme) private var theme
     @Binding var attachments: [MediaAttachmentUpload]
     @Binding var loading: Bool
+    let compact: Bool
     let onError: (String) -> Void
     @State private var showAttachmentMenu = false
     @State private var showPhotoPicker = false
@@ -898,6 +912,9 @@ private struct AttachmentPicker: View {
             Group {
                 if loading {
                     ProgressView().controlSize(.small)
+                } else if compact && !attachments.isEmpty {
+                    Label("\(attachments.count)", systemImage: "paperclip")
+                        .font(.caption2.bold())
                 } else {
                     Image(systemName: "plus")
                         .font(.system(size: 13.5, weight: .semibold))
@@ -906,7 +923,7 @@ private struct AttachmentPicker: View {
             }
             .frame(width: 28, height: 28)
             .background(theme.rawTextBright.withAlpha(0.08).color, in: Circle())
-            .frame(width: 44, height: 36)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleButtonStyle())
@@ -921,6 +938,13 @@ private struct AttachmentPicker: View {
             }
             Button("Choose File") {
                 showFileImporter = true
+            }
+            if compact {
+                ForEach(attachments) { attachment in
+                    Button("Remove \(attachment.filename)", role: .destructive) {
+                        attachments.removeAll { $0.id == attachment.id }
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
         }

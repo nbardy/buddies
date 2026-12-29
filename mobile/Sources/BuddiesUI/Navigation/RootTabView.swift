@@ -65,94 +65,41 @@ public enum DeepLinkDestination: Equatable, Sendable {
 }
 
 /// Pure parser for incoming `buddies://` and server-relative web deep links.
+///
+/// Wraps ``DeepLinkRoute/parse(_:)`` to preserve the narrower ``DeepLinkDestination`` contract
+/// for pairing, chat, channel, and thread links.
 public enum DeepLinkRouter {
     /// Parses supported pairing, chat, channel, and thread URLs.
-    ///
-    /// Supported forms:
-    /// - `buddies://pair?...` or `/__auth/pair?code=...` → `.pair(urlString:)`
-    /// - `buddies://chat/<id>` or `/chat/<id>` → `.conversation(id:)`
-    /// - `buddies://channels/<workspaceId>/<channelId>` or
-    ///   `/buddies/workspaces/<ws>/channels?channel=<ch>&thread=<root>` → `.channel(workspaceId:channelId:threadId:)`
     public static func parse(_ url: URL) -> DeepLinkDestination? {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        guard let route = DeepLinkRoute.parse(url) else {
             return nil
         }
 
-        let scheme = components.scheme?.lowercased()
-        let host = components.host?.lowercased()
-        let segments = components.path
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map(String.init)
-        let queryItems = components.queryItems ?? []
-
-        // 1. Pairing deep links: buddies://pair?... or buddies:///pair?...
-        if scheme == "buddies" {
-            if host == "pair" || (host.isEmptyOrNil && segments.first?.lowercased() == "pair") {
-                return .pair(urlString: url.absoluteString)
-            }
-
-            if host == "chat", let id = nonEmpty(segments.first) {
-                return .conversation(id: id)
-            }
-
-            if host == "channels",
-               segments.count >= 2,
-               let workspaceId = nonEmpty(segments[0]),
-               let channelId = nonEmpty(segments[1]) {
-                let threadId = nonEmptyQueryValue("thread", in: queryItems)
-                return .channel(workspaceId: workspaceId, channelId: channelId, threadId: threadId)
-            }
-        }
-
-        // 2. HTTP(S) or path-only pairing link: /__auth/pair?code=...
-        let normalizedPath = components.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if normalizedPath == "__auth/pair" || normalizedPath.hasSuffix("/__auth/pair") {
-            if nonEmptyQueryValue("code", in: queryItems) != nil {
-                return .pair(urlString: url.absoluteString)
-            }
+        switch route {
+        case .pair(let urlString):
+            return .pair(urlString: urlString)
+        case .chat(let id):
+            return .conversation(id: id)
+        case .channel(let workspaceId, let channelId):
+            return .channel(workspaceId: workspaceId, channelId: channelId, threadId: nil)
+        case .thread(let workspaceId, let channelId, let rootId, _):
+            return .channel(workspaceId: workspaceId, channelId: channelId, threadId: rootId)
+        case .chats,
+             .channelsIndex,
+             .workspaceChannels,
+             .workspaceHome,
+             .workspaceThreads,
+             .workspaceExpeditions,
+             .task,
+             .dm,
+             .workers,
+             .workspaceActivity,
+             .buddyDirectory,
+             .buddy,
+             .expeditions,
+             .expedition:
             return nil
         }
-
-        // 3. Path-based chat link: /chat/<id> (also matches buddies:///chat/<id>)
-        if segments.count >= 2,
-           segments[0].lowercased() == "chat",
-           let conversationId = nonEmpty(segments[1]) {
-            return .conversation(id: conversationId)
-        }
-
-        // 4. Path-based channel/thread link: /buddies/workspaces/<ws>/channels?channel=<ch>&thread=<root>
-        if segments.count >= 4,
-           segments[0].lowercased() == "buddies",
-           segments[1].lowercased() == "workspaces",
-           segments[3].lowercased() == "channels",
-           let workspaceId = nonEmpty(segments[2]),
-           let channelId = nonEmptyQueryValue("channel", in: queryItems) {
-            let threadId = nonEmptyQueryValue("thread", in: queryItems)
-            return .channel(workspaceId: workspaceId, channelId: channelId, threadId: threadId)
-        }
-
-        return nil
-    }
-
-    private static func nonEmpty(_ value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
-    }
-
-    private static func nonEmptyQueryValue(_ name: String, in items: [URLQueryItem]) -> String? {
-        guard let raw = items.first(where: { $0.name == name })?.value else {
-            return nil
-        }
-        return nonEmpty(raw)
-    }
-}
-
-private extension Optional where Wrapped == String {
-    var isEmptyOrNil: Bool {
-        self?.isEmpty ?? true
     }
 }
 
@@ -172,6 +119,7 @@ public struct RootTabView: View {
     @State private var expeditionsPath = NavigationPath()
     @State private var searchPath = NavigationPath()
     @State private var showSettings = false
+    @State private var channelNavGeneration: UInt64 = 0
 
     public init(
         connection: AppConnectionStore,
@@ -222,9 +170,14 @@ public struct RootTabView: View {
         Group {
             if connection.isAuthenticated {
                 authenticatedTabView(theme: theme)
+                    .modifier(DeepLinkURLObserver(handler: handleOpenURL))
+                    .presentsBuddiesDestinations(connection: connection, voice: voice)
             } else {
                 NavigationStack {
                     PairingOnboardingView(connection: connection)
+                }
+                .onOpenURL { url in
+                    handleOpenURL(url, openDestination: OpenBuddiesDestination { _ in })
                 }
             }
         }
@@ -271,9 +224,6 @@ public struct RootTabView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             handleScenePhaseChange(newPhase)
-        }
-        .onOpenURL { url in
-            handleOpenURL(url)
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -479,6 +429,7 @@ public struct RootTabView: View {
                     )
                 }
             )
+            .hidesTabBarImmersively()
         case .thread(let channelId, let rootPostId, let workspaceId):
             ThreadView(
                 channelId: channelId,
@@ -487,6 +438,7 @@ public struct RootTabView: View {
                 connection: connection,
                 voice: voice
             )
+            .hidesTabBarImmersively()
         case .threadsInbox(let workspaceId):
             ThreadsInboxView(connection: connection, workspaceId: workspaceId)
         case .conversation(let conversationId):
@@ -496,6 +448,7 @@ public struct RootTabView: View {
                 voice: voice,
                 onOpenConversation: { push(.conversation(id: $0), on: tab) }
             )
+            .hidesTabBarImmersively()
         case .expeditions(let workspaceId):
             ExpeditionsListView(
                 connection: connection,
@@ -566,10 +519,10 @@ public struct RootTabView: View {
         }
     }
 
-    private func handleOpenURL(_ url: URL) {
-        guard let destination = DeepLinkRouter.parse(url) else { return }
+    private func handleOpenURL(_ url: URL, openDestination: OpenBuddiesDestination) {
+        guard let route = DeepLinkRoute.parse(url) else { return }
 
-        switch destination {
+        switch route {
         case .pair(let urlString):
             Task {
                 do {
@@ -579,45 +532,199 @@ public struct RootTabView: View {
                 }
             }
 
-        case .conversation(let conversationId):
+        case .chat(let conversationId):
             guard connection.isAuthenticated else { return }
-            selectedTab = .channels
-            var nextPath = NavigationPath()
-            nextPath.append(AppRoute.conversation(id: conversationId))
-            channelsPath = nextPath
+            push(.conversation(id: conversationId), on: selectedTab)
 
-        case .channel(let workspaceId, let channelId, let threadId):
+        case .chats(let done):
             guard connection.isAuthenticated else { return }
+            openDestination(.chats(done: done))
+
+        case .channelsIndex:
+            guard connection.isAuthenticated else { return }
+            channelNavGeneration &+= 1
+            selectedTab = .channels
+            if let workspaceId = mostRecentlyActiveWorkspaceId() {
+                connection.selectWorkspace(workspaceId)
+            }
+            channelsPath = NavigationPath()
+
+        case .workspaceChannels(let workspaceId):
+            guard connection.isAuthenticated else { return }
+            channelNavGeneration &+= 1
             selectedTab = .channels
             connection.selectWorkspace(workspaceId)
+            channelsPath = NavigationPath()
 
-            if let existing = connection.channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) {
-                var nextPath = NavigationPath()
-                nextPath.append(AppRoute.channel(existing, workspaceId: workspaceId))
-                if let threadId {
-                    nextPath.append(AppRoute.thread(channelId: channelId, rootPostId: threadId, workspaceId: workspaceId))
-                }
-                channelsPath = nextPath
-                return
+        case .workspaceHome(let workspaceId):
+            guard connection.isAuthenticated else { return }
+            connection.selectWorkspace(workspaceId)
+            selectedTab = .home
+            homePath = NavigationPath()
+
+        case .workspaceThreads(let workspaceId):
+            guard connection.isAuthenticated else { return }
+            channelNavGeneration &+= 1
+            connection.selectWorkspace(workspaceId)
+            selectedTab = .channels
+            var nextPath = NavigationPath()
+            nextPath.append(AppRoute.threadsInbox(workspaceId: workspaceId))
+            channelsPath = nextPath
+
+        case .workspaceExpeditions(let workspaceId, let expeditionId):
+            guard connection.isAuthenticated else { return }
+            connection.selectWorkspace(workspaceId)
+            selectedTab = .expeditions
+            var nextPath = NavigationPath()
+            nextPath.append(AppRoute.expeditions(workspaceId: workspaceId))
+            if let expeditionId {
+                nextPath.append(AppRoute.expedition(id: expeditionId))
+            }
+            expeditionsPath = nextPath
+
+        case .channel(let workspaceId, let channelId):
+            navigateToChannel(
+                workspaceId: workspaceId,
+                channelId: channelId,
+                threadId: nil,
+                linkedPostId: nil,
+                openDestination: openDestination
+            )
+
+        case .thread(let workspaceId, let channelId, let rootId, let linkedPostId):
+            navigateToChannel(
+                workspaceId: workspaceId,
+                channelId: channelId,
+                threadId: rootId,
+                linkedPostId: linkedPostId,
+                openDestination: openDestination
+            )
+
+        case .task(let workspaceId, _, let taskId):
+            guard connection.isAuthenticated else { return }
+            if let workspaceId {
+                connection.selectWorkspace(workspaceId)
+            }
+            openDestination(.task(id: taskId))
+
+        case .dm(let workspaceId, let conversationId):
+            guard connection.isAuthenticated else { return }
+            if let workspaceId {
+                connection.selectWorkspace(workspaceId)
+            }
+            push(.conversation(id: conversationId), on: selectedTab)
+
+        case .workers(let workspaceId, let buddyId):
+            guard connection.isAuthenticated else { return }
+            if let workspaceId {
+                connection.selectWorkspace(workspaceId)
+            }
+            openDestination(.buddyWorkers(id: buddyId))
+
+        case .workspaceActivity(let workspaceId):
+            guard connection.isAuthenticated else { return }
+            connection.selectWorkspace(workspaceId)
+            openDestination(.workspaceActivity(workspaceId: workspaceId))
+
+        case .buddyDirectory:
+            guard connection.isAuthenticated else { return }
+            openDestination(.buddyDirectory)
+
+        case .buddy(let id, let tab):
+            guard connection.isAuthenticated else { return }
+            if let tab {
+                openDestination(.buddyTab(id: id, tab: tab))
+            } else {
+                openDestination(.buddy(id: id))
             }
 
+        case .expeditions:
+            guard connection.isAuthenticated else { return }
+            selectedTab = .expeditions
+            expeditionsPath = NavigationPath()
+
+        case .expedition(let id):
+            guard connection.isAuthenticated else { return }
+            selectedTab = .expeditions
+            var nextPath = NavigationPath()
+            nextPath.append(AppRoute.expedition(id: id))
+            expeditionsPath = nextPath
+        }
+    }
+
+    private func navigateToChannel(
+        workspaceId: String,
+        channelId: String,
+        threadId: String?,
+        linkedPostId: String?,
+        openDestination: OpenBuddiesDestination
+    ) {
+        guard connection.isAuthenticated else { return }
+        channelNavGeneration &+= 1
+        let generation = channelNavGeneration
+        selectedTab = .channels
+        connection.selectWorkspace(workspaceId)
+
+        if let existing = connection.channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) {
+            var nextPath = NavigationPath()
+            nextPath.append(AppRoute.channel(existing, workspaceId: workspaceId))
             if let threadId {
-                var nextPath = NavigationPath()
-                nextPath.append(AppRoute.thread(channelId: channelId, rootPostId: threadId, workspaceId: workspaceId))
-                channelsPath = nextPath
-                return
-            }
-
-            Task {
-                await connection.channelsStore.loadChannels(workspaceId: workspaceId)
-                guard let loaded = connection.channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) else {
+                if let linkedPostId {
+                    channelsPath = nextPath
+                    openDestination(.thread(channelId: channelId, rootId: threadId, linkedPostId: linkedPostId))
                     return
                 }
-                var nextPath = NavigationPath()
+                nextPath.append(AppRoute.thread(channelId: channelId, rootPostId: threadId, workspaceId: workspaceId))
+            }
+            channelsPath = nextPath
+            return
+        }
+
+        // Load workspace channels first so ChannelFeedView sits beneath ThreadView on Back.
+        Task {
+            await connection.channelsStore.loadChannels(workspaceId: workspaceId)
+            guard channelNavGeneration == generation else { return }
+
+            var nextPath = NavigationPath()
+            if let loaded = connection.channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) {
                 nextPath.append(AppRoute.channel(loaded, workspaceId: workspaceId))
+            }
+            if let threadId {
+                if let linkedPostId {
+                    if !nextPath.isEmpty {
+                        channelsPath = nextPath
+                    }
+                    openDestination(.thread(channelId: channelId, rootId: threadId, linkedPostId: linkedPostId))
+                    return
+                }
+                nextPath.append(AppRoute.thread(channelId: channelId, rootPostId: threadId, workspaceId: workspaceId))
+            }
+            if !nextPath.isEmpty {
                 channelsPath = nextPath
             }
         }
+    }
+
+    /// Mirrors `overviewWorkspaces` in `client/src/components/buddies/workspace-order.ts`.
+    private func mostRecentlyActiveWorkspaceId() -> String? {
+        guard !connection.workspaces.isEmpty else { return nil }
+        var lastActiveByWorkspace: [String: Double] = [:]
+        for row in connection.conversationsStore.rows {
+            if case .buddy(_, let workspaceId, _) = row.kind {
+                let previous = lastActiveByWorkspace[workspaceId] ?? 0
+                if row.activityAt > previous {
+                    lastActiveByWorkspace[workspaceId] = row.activityAt
+                }
+            }
+        }
+        return connection.workspaces.min { lhs, rhs in
+            let lhsActivity = lastActiveByWorkspace[lhs.id] ?? 0
+            let rhsActivity = lastActiveByWorkspace[rhs.id] ?? 0
+            if lhsActivity != rhsActivity {
+                return lhsActivity > rhsActivity
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }?.id
     }
 
     // MARK: - Sync & Lifecycle
@@ -642,5 +749,27 @@ public struct RootTabView: View {
         case .connecting, .authFailed, .protocolOutdated:
             break
         }
+    }
+}
+
+private struct DeepLinkURLObserver: ViewModifier {
+    @Environment(\.openDestination) private var openDestination
+    let handler: @MainActor (URL, OpenBuddiesDestination) -> Void
+
+    func body(content: Content) -> some View {
+        content.onOpenURL { url in
+            handler(url, openDestination)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func hidesTabBarImmersively() -> some View {
+        #if os(iOS)
+        toolbar(.hidden, for: .tabBar)
+        #else
+        self
+        #endif
     }
 }

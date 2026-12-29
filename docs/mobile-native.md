@@ -61,6 +61,15 @@ send clears only the submitted draft. Direct chats use the conversation queue an
 command. Reloading history fetches messages without resending anything. Retrying a reply sends
 the eligible unanswered owner text and leaves any new draft alone.
 
+Chats and Buddy DMs share `ConversationComposer`. Keep the queue and recovery actions inside
+the scrolling transcript. The queue opens from one row and counts only waiting messages.
+Only the input is pinned. Typing and dictation share that space. Starting dictation resigns
+keyboard focus and Insert leaves the keyboard closed until the owner taps the draft.
+
+In the iPhone `chat` gallery, stage a photo and a multiline draft while a turn runs. Check the
+keyboard, then record, insert and edit again. The action row must stay visible and the draft
+must scroll. See `queueSummary` and `failedVoiceUpload` for the queue and recovery cases.
+
 For regression coverage see `conversationHistoryRecovery`, `unansweredDirectMessage`,
 `receiptsOncePerReply` and `draftEditedDuringUpload`. The debug gallery's `chat`, `channel`,
 `thread` and `home` screens use the production views with sample content.

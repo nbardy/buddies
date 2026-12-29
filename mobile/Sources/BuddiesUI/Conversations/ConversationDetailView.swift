@@ -4,25 +4,35 @@ import BuddiesWire
 import SwiftUI
 
 /// Unified flat conversation / DM transcript view sharing `MessageRowView`, `DaySeparatorView`,
-/// `TypingDotsView`, `ImageLightboxSheet`, and `ModelConfigSheet` with Channels and Threads.
+/// `TypingDotsView`, `ImageLightboxSheet`, and `ModelConfigSheet` with Channels and Threads,
+/// plus turn diagnostics, out-of-tokens retry, restart recovery, DM chain notice,
+/// token usage pill, and queue controls.
 public struct ConversationDetailView: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openDestination) private var openDestination
 
     public let conversationId: String
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
     private let onOpenConversation: (String) -> Void
 
-    @State private var composerText = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
+    @State private var drafts: [String: ConversationDraft] = [:]
+    @State private var editing = false
     @State private var lightboxItem: ImageLightboxItem?
     @State private var nextChat: String?
     @State private var isPresentingConfig = false
+    @State private var isPresentingOutOfTokensRetry = false
     @State private var isConfirmingDelete = false
+    @State private var isForking = false
+    @State private var isCopyingThread = false
+    @State private var copiedThreadToast = false
+    @State private var isResumingRestart = false
+    @State private var dismissedRestartAttemptId: String?
+    @State private var dmChainGenerations: [String] = []
+    @State private var isRefreshingDmContext = false
     @State private var actionError: String?
     @State private var isLoadingInitial = false
-    @State private var retriedAttempt: String?
 
     public init(
         conversationId: String,
@@ -41,19 +51,84 @@ public struct ConversationDetailView: View {
     private var detail: ConversationDetail? { store.details[conversationId] }
     private var messages: [ConversationMessage] { store.messagesByConversation[conversationId] ?? [] }
     private var streamingText: String { store.streamingText[conversationId] ?? "" }
-    private var isRunning: Bool { row?.run == .running || row?.run == .streaming }
-    private var queuedMessages: [QueuedMessage] { detail?.queue ?? [] }
+
+    private var pendingQueuedMessages: [QueuedMessage] {
+        (detail?.queue ?? []).filter { $0.status == .pending }
+    }
+
+    private var optimisticSendingText: String? { drafts[conversationId]?.sending }
+
+    private var isRunning: Bool {
+        store.hasActiveTurn(conversationId: conversationId) || optimisticSendingText != nil
+    }
+
+    private var buddyKindInfo: (buddyId: String, workspaceId: String, visibility: BuddyVisibility)? {
+        guard case let .buddy(buddyId, workspaceId, visibility) = row?.kind else { return nil }
+        return (buddyId, workspaceId, visibility)
+    }
 
     private var resolvedBuddyId: String? {
-        guard let row, case let .buddy(buddyId, _, _) = row.kind else { return nil }
-        return buddyId
+        buddyKindInfo?.buddyId
+    }
+
+    private var isForegroundBuddyDM: Bool {
+        guard let info = buddyKindInfo, info.visibility == .foreground else { return false }
+        return dmChainGenerations.contains(conversationId)
+    }
+
+    private var requiresBuddyMcp: Bool {
+        guard let kind = row?.kind else { return false }
+        switch kind {
+        case .buddy, .builder: return true
+        case .chat, .worker, .unknown: return false
+        }
+    }
+
+    private var hasStarted: Bool {
+        (row?.messageCount ?? 0) > 0 || !messages.isEmpty || !(detail?.sessionId.isEmpty ?? true)
+    }
+
+    private var canChangeHarness: Bool {
+        if case .buddy(_, _, .foreground) = row?.kind {
+            return true
+        }
+        return !hasStarted
+    }
+
+    private var providers: [CatalogProvider] {
+        connection.providerCatalog?.providers ?? []
+    }
+
+    private var headerModel: HeaderModelLabel {
+        store.headerModelLabel(for: conversationId, providers: providers, trimVendorPrefix: true)
+    }
+
+    private var outOfTokensRetryText: String? {
+        guard !isRunning, detail?.latestAttempt?.terminalCause == .outOfTokens else { return nil }
+        if case .buddy(_, _, .foreground) = row?.kind, let row {
+            guard detail?.queue.isEmpty == true, store.historyErrors[conversationId] == nil else { return nil }
+            return ConversationTranscriptPresentation.retryMessage(row: row, attempt: detail?.latestAttempt, messages: messages)
+        }
+        return ConversationsStore.lastUserMessageText(in: messages)
+    }
+
+    private var restartRecoveryPrompt: (attemptId: String, message: String, queuedCount: Int)? {
+        guard !isRunning,
+              let attempt = detail?.latestAttempt,
+              attempt.state == .interrupted,
+              attempt.terminalCause == .serverRestart,
+              dismissedRestartAttemptId != attempt.attemptId,
+              let lastMessage = ConversationsStore.lastUserMessageText(in: messages) else {
+            return nil
+        }
+        return (attempt.attemptId, lastMessage, pendingQueuedMessages.count)
     }
 
     private var resolvedBuddy: Buddy? { resolvedBuddyId.flatMap { connection.buddy(for: $0) } }
 
     private var resolvedProviderName: String? {
         guard let providerId = row?.provider ?? detail?.config.config.provider else { return nil }
-        if let provider = connection.providerCatalog?.providers.first(where: { $0.id == providerId }) {
+        if let provider = providers.first(where: { $0.id == providerId }) {
             return provider.shortName.isEmpty ? provider.displayName : provider.shortName
         }
         return providerId
@@ -71,24 +146,27 @@ public struct ConversationDetailView: View {
         return row.map { ConversationTranscriptPresentation.cleanNavigationTitle($0.label, fallback: fallback) } ?? fallback
     }
 
-    private var directMessageModelNote: String? {
-        guard case .buddy(_, _, .foreground) = row?.kind else { return nil }
-        return "Changing the model or provider in a direct message starts a new chat. Go back to see this one."
+    private var configSheetNote: String? {
+        if case .buddy(_, _, .foreground) = row?.kind {
+            return "Changing the model or provider in a direct message starts a new chat. Go back to see this one."
+        }
+        if !canChangeHarness {
+            return "Harness is fixed once a conversation starts."
+        }
+        return nil
     }
 
     private var buddyNamesById: [String: String] { ChannelFeedHelpers.allBuddyNames(connection: connection) }
 
-    private var retryMessage: String? {
-        guard store.historyErrors[conversationId] == nil, let row, let detail, detail.queue.isEmpty, streamingText.isEmpty,
-              !store.inFlightCommands.contains(conversationId), !store.uploading.contains(conversationId),
-              retriedAttempt != detail.latestAttempt?.attemptId else { return nil }
-        return ConversationTranscriptPresentation.retryMessage(row: row, attempt: detail.latestAttempt, messages: messages)
-    }
-
-    private var activeModelChipLabel: String {
-        if let observed = detail?.latestTurn.observedModel, !observed.isEmpty { return observed }
-        if let resolved = detail?.config.resolution.resolvedValue?.modelId, !resolved.isEmpty { return resolved }
-        return resolvedProviderName ?? "Model"
+    private var configProviderFilter: ((CatalogProvider) -> Bool)? {
+        let currentProviderId = row?.provider ?? detail?.config.config.provider
+        if !canChangeHarness, let currentProviderId, !currentProviderId.isEmpty {
+            return { $0.id == currentProviderId }
+        }
+        if requiresBuddyMcp {
+            return { $0.supportsRequiredMcp || $0.id == currentProviderId }
+        }
+        return nil
     }
 
     public var body: some View {
@@ -98,7 +176,7 @@ public struct ConversationDetailView: View {
     @ViewBuilder
     private var screen: some View {
         VStack(spacing: 0) {
-            statusHeaderStrip
+            if !editing { statusHeaderStrip }
             if let error = store.historyErrors[conversationId] {
                 HStack(spacing: 12) {
                     Label("Couldn’t load messages. \(error)", systemImage: "exclamationmark.circle")
@@ -149,13 +227,12 @@ public struct ConversationDetailView: View {
                                     onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
                                 .id(streamingText.isEmpty ? "live-thinking" : "live-stream")
-                            } else if let retryMessage {
-                                retryActions(for: retryMessage)
-                                    .padding(.leading, MessageRowMetrics.contentLeadingInset)
-                                    .padding(.trailing, MessageRowMetrics.horizontalPadding)
+                            } else if outOfTokensRetryText == nil && restartRecoveryPrompt == nil {
+                                UnansweredReply(id: conversationId, store: store, error: $actionError) { isPresentingConfig = true }
                             }
                         }
 
+                        conversationFooter
                         Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                     }
                     .frame(maxWidth: 820, alignment: .leading)
@@ -166,6 +243,9 @@ public struct ConversationDetailView: View {
                 .background(theme.paneCenter)
                 .modifier(FeedScroll(proxy: proxy, latest: messages.last?.timestamp, isOwner: messages.last?.role == .user))
                 .id(conversationId)
+                .onChange(of: messages.count) { _, count in
+                    if count > 0 { store.markMessagesSeen(conversationId: conversationId) }
+                }
             }
         }
         .buddiesPane(.center)
@@ -182,45 +262,10 @@ public struct ConversationDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                ComposerErrorBanner(message: $actionError, paneTier: .center)
-
-                if !queuedMessages.isEmpty {
-                    QueuedMessagesStrip(
-                        messages: queuedMessages,
-                        onPromote: { id in
-                            Haptics.impact(.light)
-                            runAction { try await store.promoteQueuedMessage(conversationId: conversationId, messageId: id) }
-                        },
-                        onCancel: { id in
-                            Haptics.impact(.light)
-                            runAction { try await store.cancelQueuedMessage(conversationId: conversationId, messageId: id) }
-                        },
-                        onClearAll: {
-                            Haptics.impact(.medium)
-                            runAction { try await store.clearQueue(conversationId: conversationId) }
-                        }
-                    )
-                }
-
-                NativeComposerBar(
-                    text: $composerText,
-                    mode: .conversation(isRunning: isRunning, queueCount: queuedMessages.count),
-                    buddies: [],
-                    voice: voice,
-                    attachments: $attachments,
-                    isSending: store.uploading.contains(conversationId),
-                    onSend: { sendDraft(interrupt: false) },
-                    onInterruptAndSend: { sendDraft(interrupt: true) },
-                    onStop: {
-                        runAction {
-                            try await store.stopConversation(id: conversationId)
-                            Haptics.impact(.medium)
-                        }
-                    },
-                    onAttachmentError: { actionError = $0 }
-                )
-            }
+            ConversationComposer(
+                id: conversationId, store: store, voice: voice, drafts: $drafts, error: $actionError, editing: $editing
+            )
+            .id(conversationId)
         }
         .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
         .sheet(isPresented: $isPresentingConfig, onDismiss: {
@@ -234,20 +279,73 @@ public struct ConversationDetailView: View {
                 title: "Model Settings",
                 initial: detail?.config.config ?? ConversationConfig(
                     provider: row.flatMap { $0.provider.isEmpty ? nil : $0.provider }
-                        ?? connection.providerCatalog?.providers.first?.id ?? "claude"
+                        ?? providers.first?.id ?? "claude"
                 ),
-                providers: connection.providerCatalog?.providers ?? [],
-                status: detail.flatMap {
-                    if case let .unavailable(_, error, _) = $0.config.resolution { return error.message }
+                providers: providers,
+                status: detail.flatMap { detail -> String? in
+                    if case let .unavailable(_, error, _) = detail.config.resolution { return error.message }
                     return nil
                 },
-                note: directMessageModelNote,
+                providerFilter: configProviderFilter,
+                requiresMcpSupport: requiresBuddyMcp,
+                lockedProviderId: canChangeHarness ? nil : (row?.provider ?? detail?.config.config.provider),
+                note: configSheetNote,
                 onApply: { config in
                     // A started DM cannot change provider or model in place; show the chat it moved to.
                     let target = try await store.applyConfig(
-                        config, to: conversationId, providers: connection.providerCatalog?.providers ?? []
+                        config, to: conversationId, providers: providers
                     )
                     if target != conversationId { nextChat = target }
+                }
+            )
+            .environment(\.buddiesTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
+            .tint(theme.primary)
+            .presentationBackground(theme.paneRaised)
+        }
+        .sheet(isPresented: $isPresentingOutOfTokensRetry, onDismiss: {
+            if let nextChat {
+                self.nextChat = nil
+                onOpenConversation(nextChat)
+            }
+        }) {
+            let currentProvider = row?.provider ?? detail?.config.config.provider ?? ""
+            let candidates = providers.filter {
+                $0.id != currentProvider && (!requiresBuddyMcp || $0.supportsRequiredMcp)
+            }
+            let fallbackProvider = candidates.first?.id
+                ?? providers.first(where: { !requiresBuddyMcp || $0.supportsRequiredMcp })?.id
+                ?? currentProvider
+            ModelConfigSheet(
+                title: "Retry on Another Model",
+                initial: ConversationConfig(provider: fallbackProvider),
+                providers: providers,
+                providerFilter: candidates.isEmpty
+                    ? (requiresBuddyMcp ? { $0.supportsRequiredMcp || $0.id == currentProvider } : nil)
+                    : (requiresBuddyMcp
+                        ? { $0.supportsRequiredMcp && $0.id != currentProvider }
+                        : { $0.id != currentProvider }),
+                note: "This harness is out of tokens. Retry starts a new chat on the model you choose and sends your last message there.",
+                onApply: { config in
+                    guard let retryText = outOfTokensRetryText else { return }
+                    if isForegroundBuddyDM, let info = buddyKindInfo {
+                        let response = try await store.newBuddyDirectChat(
+                            buddyId: info.buddyId,
+                            config: config,
+                            message: retryText
+                        )
+                        nextChat = response.conversationId
+                    } else if let cwd = row?.cwd {
+                        let created = try await store.createConversation(
+                            workingDirectory: cwd,
+                            config: config,
+                            initialMessage: retryText,
+                            kind: .chat
+                        )
+                        if let id = created?.id {
+                            nextChat = id
+                        }
+                    }
                 }
             )
             .environment(\.buddiesTheme, theme)
@@ -269,13 +367,37 @@ public struct ConversationDetailView: View {
         }
         .task(id: conversationId) {
             await loadHistory()
+            if !Task.isCancelled { await loadDmChainIfNeeded() }
         }
     }
 
     private func loadHistory() async {
-        isLoadingInitial = true
+        isLoadingInitial = messages.isEmpty
         await store.openConversation(id: conversationId)
-        if !Task.isCancelled { isLoadingInitial = false }
+        guard !Task.isCancelled else { return }
+        if !messages.isEmpty { store.markMessagesSeen(conversationId: conversationId) }
+        isLoadingInitial = false
+    }
+
+    @ViewBuilder
+    private var conversationFooter: some View {
+        if let recovery = restartRecoveryPrompt {
+            RestartRecoveryBanner(
+                message: recovery.message,
+                queuedCount: recovery.queuedCount,
+                isResuming: isResumingRestart,
+                onContinue: { resumeFromRestart(recovery.message) },
+                onDismiss: { dismissedRestartAttemptId = recovery.attemptId }
+            )
+        }
+        if outOfTokensRetryText != nil {
+            OutOfTokensRetryBanner {
+                Haptics.impact(.light)
+                isPresentingOutOfTokensRetry = true
+            }
+        }
+        ConversationQueue(id: conversationId, store: store, sending: optimisticSendingText)
+        ComposerErrorBanner(message: $actionError, paneTier: .center)
     }
 
     // MARK: - Toolbar Controls
@@ -288,7 +410,7 @@ public struct ConversationDetailView: View {
         } label: {
             HStack(spacing: 5) {
                 Circle().fill(providerTint).frame(width: 6, height: 6)
-                Text(activeModelChipLabel)
+                Text(headerModel.compactLabel)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -303,33 +425,57 @@ public struct ConversationDetailView: View {
             .overlay { Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1) }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Configure provider and model")
+        .accessibilityLabel("Configure model: \(headerModel.fullLabel)")
         .disabled(detail == nil)
     }
 
     private var actionsMenu: some View {
         Menu {
-            Button { Task { await store.openConversation(id: conversationId) } } label: {
+            Button { forkCurrentThread() } label: {
+                Label(isForking ? "Forking…" : "Fork thread", systemImage: "arrow.branch")
+            }
+            .disabled(detail == nil || isForking)
+
+            Button { copyFullThread() } label: {
+                Label(
+                    copiedThreadToast ? "Copied thread" : "Copy full thread",
+                    systemImage: copiedThreadToast ? "checkmark" : "doc.on.clipboard"
+                )
+            }
+            .disabled(detail == nil || isCopyingThread)
+
+            if !pendingQueuedMessages.isEmpty {
+                Button(role: .destructive) { clearAllQueued() } label: {
+                    Label("Clear queue (\(pendingQueuedMessages.count))", systemImage: "trash.slash")
+                }
+            }
+
+            Divider()
+
+            Button {
+                Task {
+                    await store.openConversation(id: conversationId)
+                    await loadDmChainIfNeeded()
+                }
+            } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
+
             if let row {
-                Button {
-                    Haptics.impact(.medium)
-                    runAction {
-                        try await store.setDone(conversationId: conversationId, done: !row.done)
-                        Haptics.notification(.success)
-                    }
-                } label: {
+                Button { toggleDone(row) } label: {
                     Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
                 }
             }
+
             Button {
                 ClipboardHelper.copy(conversationId)
                 Haptics.notification(.success)
             } label: {
                 Label("Copy ID", systemImage: "doc.on.doc")
             }
+
             Divider()
+
             Button(role: .destructive) { isConfirmingDelete = true } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -341,19 +487,43 @@ public struct ConversationDetailView: View {
         .accessibilityLabel("Conversation actions")
     }
 
-    // MARK: - Top Status Strip
+    // MARK: - Top Status Strip (DM Notice, Diagnostics, Sub-agents, Usage)
 
     @ViewBuilder
     private var statusHeaderStrip: some View {
         let subAgents = detail?.subAgents ?? []
         let latestTurn = detail?.latestTurn
+        let latestAttempt = detail?.latestAttempt
         let hasUsage = latestTurn?.usage != nil || (latestTurn?.observedModel?.isEmpty == false)
+        let shouldTick = isRunning || (latestAttempt.map { TurnDiagnosticsSnapshot.isNonterminal($0.state) } ?? false)
+        let showStrip = isForegroundBuddyDM || !subAgents.isEmpty || hasUsage || latestAttempt != nil || isRunning
 
-        if !subAgents.isEmpty || hasUsage {
+        if showStrip {
             VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
+                if isForegroundBuddyDM, let info = buddyKindInfo {
+                    DmChannelsNoticeBar(
+                        isRefreshing: isRefreshingDmContext,
+                        onOpenDm: {
+                            openDestination(.directMessages(buddyId: info.buddyId))
+                        },
+                        onRefreshContext: {
+                            refreshDmContext(buddyId: info.buddyId)
+                        }
+                    )
+                }
+
+                if shouldTick {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        diagnosticsRow(now: context.date)
+                    }
+                } else if latestAttempt != nil {
+                    diagnosticsRow(now: Date())
+                }
+
                 if hasUsage, let latestTurn {
                     TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
                 }
+
                 if !subAgents.isEmpty {
                     SubAgentsStrip(subAgents: subAgents)
                 }
@@ -367,69 +537,116 @@ public struct ConversationDetailView: View {
         }
     }
 
+    @ViewBuilder
+    private func diagnosticsRow(now: Date) -> some View {
+        let diagnostics = TurnDiagnosticsSnapshot.build(
+            attempt: detail?.latestAttempt,
+            isTurnActive: isRunning,
+            now: now
+        )
+        if let diagnostics {
+            TurnDiagnosticsPill(snapshot: diagnostics)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if isRunning {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini).tint(theme.aiBright)
+                Text(optimisticSendingText != nil ? "Sending…" : "Running")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.aiBright)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     // MARK: - Actions
 
-    private func sendDraft(interrupt: Bool) {
-        let draft = composerText
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staged = attachments
-        guard !trimmed.isEmpty || !staged.isEmpty else { return }
-        composerText = ""
-        attachments = []
+    private func loadDmChainIfNeeded() async {
+        guard let info = buddyKindInfo, info.visibility == .foreground else {
+            dmChainGenerations = []
+            return
+        }
+        if let chain = try? await store.fetchDirectChain(buddyId: info.buddyId) {
+            dmChainGenerations = chain.generations
+        }
+    }
+
+    private func refreshDmContext(buddyId: String) {
+        guard !isRefreshingDmContext else { return }
+        isRefreshingDmContext = true
         actionError = nil
         Task {
+            defer { isRefreshingDmContext = false }
             do {
-                try await store.sendMessage(
-                    conversationId: conversationId, content: trimmed, attachments: staged, interrupt: interrupt
-                )
+                let config = detail?.config.config
+                let response = try await store.newBuddyDirectChat(buddyId: buddyId, config: config)
                 Haptics.notification(.success)
+                onOpenConversation(response.conversationId)
             } catch {
-                composerText = [draft, composerText].filter { !$0.isEmpty }.joined(separator: "\n")
-                attachments.insert(contentsOf: staged, at: 0)
                 actionError = error.localizedDescription
                 Haptics.notification(.error)
             }
         }
     }
 
-    private func retryActions(for text: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if messages.last?.role != .system {
-                Label(
-                    detail?.latestAttempt?.state == .succeeded
-                        ? "Gemini ended the turn without a reply."
-                        : "The reply was interrupted.",
-                    systemImage: "exclamationmark.circle"
-                )
-                .foregroundStyle(theme.danger)
-            }
-            MessageRetryActions {
-                Button { retryLastMessage(text) } label: {
-                    Label("Retry last message", systemImage: "arrow.clockwise").frame(minHeight: 44)
-                }
-                Button { isPresentingConfig = true } label: {
-                    Text("Change model…").frame(minHeight: 44)
-                }
-            }
-        }
-        .font(.subheadline)
-    }
-
-    private func retryLastMessage(_ text: String) {
-        guard let attempt = detail?.latestAttempt, retryMessage == text else { return }
-        retriedAttempt = attempt.attemptId
+    private func forkCurrentThread() {
+        guard !isForking else { return }
+        isForking = true
         actionError = nil
         Task {
+            defer { isForking = false }
             do {
-                // Uploaded images are already in this message's Markdown. Leave any draft alone.
-                try await store.sendMessage(conversationId: conversationId, content: text)
+                let forkedId = try await store.forkConversation(from: conversationId)
                 Haptics.notification(.success)
+                onOpenConversation(forkedId)
             } catch {
-                retriedAttempt = nil
                 actionError = error.localizedDescription
                 Haptics.notification(.error)
             }
         }
+    }
+
+    private func copyFullThread() {
+        guard !isCopyingThread else { return }
+        isCopyingThread = true
+        Task {
+            defer { isCopyingThread = false }
+            let transcript = await store.copyFullTranscript(id: conversationId)
+            ClipboardHelper.copy(transcript)
+            Haptics.notification(.success)
+            copiedThreadToast = true
+            try? await Task.sleep(for: .seconds(1.6))
+            copiedThreadToast = false
+        }
+    }
+
+    private func resumeFromRestart(_ message: String) {
+        guard !isResumingRestart else { return }
+        isResumingRestart = true
+        actionError = nil
+        Task {
+            defer { isResumingRestart = false }
+            do {
+                try await store.sendMessage(conversationId: conversationId, content: message, interrupt: false)
+                dismissedRestartAttemptId = detail?.latestAttempt?.attemptId
+                Haptics.notification(.success)
+            } catch {
+                actionError = error.localizedDescription
+                Haptics.notification(.error)
+            }
+        }
+    }
+
+    private func toggleDone(_ row: ConversationRow) {
+        Haptics.impact(.medium)
+        runAction {
+            try await store.setDone(conversationId: conversationId, done: !row.done)
+            Haptics.notification(.success)
+        }
+    }
+
+    private func clearAllQueued() {
+        Haptics.impact(.medium)
+        runAction { try await store.clearQueue(conversationId: conversationId) }
     }
 
     private func runAction(_ work: @escaping () async throws -> Void) {
@@ -749,29 +966,32 @@ private struct ReceiptLine: View {
 
 private struct ExpeditionReceiptLine: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
     let id: String
-    @State private var copied = false
 
     var body: some View {
-        let tint = copied ? theme.success : theme.primary
+        let tint = theme.primary
         Button {
-            ClipboardHelper.copy(id)
-            Haptics.notification(.success)
-            copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.4))
-                copied = false
-            }
+            Haptics.impact(.light)
+            openDestination(.expedition(id: id))
         } label: {
             ReceiptLine(
-                icon: copied ? "checkmark" : "map.fill",
+                icon: "map.fill",
                 tint: tint,
                 text: "Expedition",
                 detail: id
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Copy expedition ID \(id)")
+        .contextMenu {
+            Button {
+                ClipboardHelper.copy(id)
+                Haptics.notification(.success)
+            } label: {
+                Label("Copy Expedition ID", systemImage: "doc.on.doc")
+            }
+        }
+        .accessibilityLabel("Open expedition \(id)")
     }
 }
 
@@ -809,7 +1029,7 @@ private struct BuddyBuilderReceiptRow: View {
 
 // MARK: - Flat Live Response & Thinking Row (Reuses MessageRowView + TypingDotsView)
 
-private struct LiveResponseRow: View {
+struct LiveResponseRow: View {
     @Environment(\.buddiesTheme) private var theme
     let isContinuation: Bool
     let streamingText: String
@@ -848,7 +1068,7 @@ private struct LiveResponseRow: View {
     }
 }
 
-// MARK: - Usage, Sub-agents & Queued Strips
+// MARK: - Usage and subagents
 
 private struct TurnUsageBar: View {
     @Environment(\.buddiesTheme) private var theme
@@ -944,52 +1164,238 @@ private struct SubAgentsStrip: View {
     }
 }
 
-private struct QueuedMessagesStrip: View {
+private struct DmChannelsNoticeBar: View {
     @Environment(\.buddiesTheme) private var theme
-    let messages: [QueuedMessage]
-    let onPromote: (String) -> Void
-    let onCancel: (String) -> Void
-    let onClearAll: () -> Void
+    let isRefreshing: Bool
+    let onOpenDm: () -> Void
+    let onRefreshContext: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "clock.arrow.circlepath").font(.caption2.weight(.semibold)).foregroundStyle(theme.queueBright)
-                    Text("QUEUED (\(messages.count))").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(theme.queueBright)
-                }
-                Spacer()
-                if messages.count > 1 {
-                    Button("Clear all", action: onClearAll).font(.caption2.weight(.semibold)).foregroundStyle(theme.danger).buttonStyle(.plain)
+        HStack(spacing: BuddiesTheme.Spacing.sm) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(theme.primary)
+
+            Text("Buddy DM generation")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button("Open DM", action: onOpenDm)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(theme.primary)
+                .buttonStyle(.plain)
+
+            Text("·")
+                .font(.caption2)
+                .foregroundStyle(theme.textMuted)
+
+            Button(action: onRefreshContext) {
+                if isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(theme.textSecondary)
+                } else {
+                    Text("Refresh context")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.textEmphasis)
                 }
             }
-            ForEach(messages) { item in
-                let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                HStack(spacing: BuddiesTheme.Spacing.sm) {
-                    Text(item.content).font(.caption).foregroundStyle(theme.textPrimary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    if item.status == .sending {
-                        ProgressView().controlSize(.mini).tint(theme.queueBright)
-                    } else {
-                        Button { onPromote(item.id) } label: {
-                            Image(systemName: "arrow.up.circle.fill").font(.body).foregroundStyle(theme.primary)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Promote queued message")
-                        Button { onCancel(item.id) } label: {
-                            Image(systemName: "xmark.circle.fill").font(.body).foregroundStyle(theme.textMuted)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Cancel queued message")
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6.5)
-                .background(theme.elevSurface1, in: shape)
-                .overlay { shape.strokeBorder(theme.borderSubtle, lineWidth: 1) }
+            .buttonStyle(.plain)
+            .disabled(isRefreshing)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(theme.elevSurface2, in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                .strokeBorder(theme.borderSubtle, lineWidth: 1)
+        }
+    }
+}
+
+private struct TurnDiagnosticsPill: View {
+    @Environment(\.buddiesTheme) private var theme
+    let snapshot: TurnDiagnosticsSnapshot
+
+    private var tint: Color {
+        switch snapshot.tone {
+        case .neutral: theme.textSecondary
+        case .active: theme.aiBright
+        case .success: theme.success
+        case .warning: theme.warning
+        case .danger: theme.danger
+        }
+    }
+
+    private var background: Color {
+        switch snapshot.tone {
+        case .neutral: theme.elevSurface2
+        case .active: theme.aiSoft
+        case .success: theme.successSoft
+        case .warning: theme.warningSoft
+        case .danger: theme.dangerSoft
+        }
+    }
+
+    private var showsTrail: Bool {
+        snapshot.tone == .warning || snapshot.tone == .danger || snapshot.isSilenceNotice
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+
+            Text(snapshot.label)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+
+            if let duration = snapshot.durationText, !duration.isEmpty {
+                Text(duration)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textEmphasis)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+
+            if showsTrail, let activity = snapshot.lastActivityText, !activity.isEmpty {
+                Text("· \(activity)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            if showsTrail, let reason = snapshot.reasonText, !reason.isEmpty {
+                Text("· \(reason)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(tint.opacity(0.9))
+                    .lineLimit(1)
             }
         }
-        .frame(maxWidth: 820)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
-        .background { ZStack { theme.paneBase; theme.queueSoft.opacity(theme.isLight ? 0.55 : 0.45) } }
-        .overlay(alignment: .top) { HairlineDivider(color: theme.queue.opacity(0.32), thickness: 1) }
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 3.5)
+        .background(background, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(tint.opacity(0.3), lineWidth: 1)
+        }
+        .accessibilityLabel(snapshot.title)
+    }
+}
+
+private struct OutOfTokensRetryBanner: View {
+    @Environment(\.buddiesTheme) private var theme
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: BuddiesTheme.Spacing.sm) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.warning)
+
+                Text("This harness is out of tokens.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.textEmphasis)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button("Retry with model…", action: onRetry)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.elevSurface2, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(theme.primary.opacity(0.32), lineWidth: 1)
+                    }
+                    .buttonStyle(.plain)
+            }
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, BuddiesTheme.Spacing.md)
+            .padding(.vertical, 8)
+        }
+        .background(theme.warningSoft.opacity(theme.isLight ? 0.72 : 0.5))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(theme.warning.opacity(0.35))
+                .frame(height: 1)
+        }
+    }
+}
+
+private struct RestartRecoveryBanner: View {
+    @Environment(\.buddiesTheme) private var theme
+    let message: String
+    let queuedCount: Int
+    let isResuming: Bool
+    let onContinue: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: BuddiesTheme.Spacing.sm) {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.warning)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Interrupted by server restart")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.textEmphasis)
+                    Text(message)
+                        .font(.caption2)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                    if queuedCount > 0 {
+                        Text("Resubmit last message (\(queuedCount) queued)")
+                            .font(.caption2)
+                            .foregroundStyle(theme.textMuted)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button(action: onContinue) {
+                    if isResuming {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(theme.primary)
+                    } else {
+                        Text("Continue")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.primary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(theme.elevSurface2, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(theme.primary.opacity(0.32), lineWidth: 1)
+                }
+                .buttonStyle(.plain)
+                .disabled(isResuming)
+
+                Button("Dismiss", action: onDismiss)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                    .buttonStyle(.plain)
+                    .disabled(isResuming)
+            }
+            .frame(maxWidth: 820)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, BuddiesTheme.Spacing.md)
+            .padding(.vertical, 8)
+        }
+        .background(theme.warningSoft.opacity(theme.isLight ? 0.65 : 0.45))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(theme.warning.opacity(0.35))
+                .frame(height: 1)
+        }
     }
 }

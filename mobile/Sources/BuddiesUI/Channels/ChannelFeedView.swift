@@ -17,15 +17,30 @@ public struct ChannelFeedView: View {
     public let connection: AppConnectionStore
     public let voice: VoiceCoordinator
     public let onOpenThread: (Post) -> Void
+    public let linkedPostId: String?
+    public let initialTaskFilter: String?
+    public let arrivalLastReadOrd: String?
 
     private static let topAnchorID = "channel-feed-top"
 
+    @AppStorage("buddies.preferences.autoReadReplies") private var autoReadReplies = false
+
     @State private var draft = PostSubmission()
+    @State private var composerKind: PostKind = .inform
+    @State private var answeringRequest: Post?
     @State private var composerError: String?
+
+    @State private var selectedTaskId: String?
+    @State private var showChannelInfo = false
+    @State private var copiedPermalink = false
+    @State private var copyPermalinkResetTask: Task<Void, Never>?
 
     @State private var editingPost: Post?
     @State private var lightboxItem: ImageLightboxItem?
 
+    @State private var didLoad = false
+    @State private var highlightedPostId: String?
+    @State private var lastObservedPostId: String?
     @State private var lastMarkedReadPostId: String?
     @State private var visibleEnd: String?
     @State private var markingPostId: String?
@@ -35,21 +50,58 @@ public struct ChannelFeedView: View {
         workspaceId: String,
         connection: AppConnectionStore,
         voice: VoiceCoordinator,
-        onOpenThread: @escaping (Post) -> Void
+        onOpenThread: @escaping (Post) -> Void,
+        linkedPostId: String? = nil,
+        initialTaskFilter: String? = nil,
+        arrivalLastReadOrd: String? = nil
     ) {
         self.channel = channel
         self.workspaceId = workspaceId
         self.connection = connection
         self.voice = voice
         self.onOpenThread = onOpenThread
+        self.linkedPostId = linkedPostId
+        self.initialTaskFilter = initialTaskFilter
+        self.arrivalLastReadOrd = arrivalLastReadOrd
+        self._selectedTaskId = State(initialValue: initialTaskFilter)
     }
 
     private var channelsStore: ChannelsStore {
         connection.channelsStore
     }
 
-    private var posts: [Post] {
+    private var allPosts: [Post] {
         channelsStore.posts(for: channel.id)
+    }
+
+    private var posts: [Post] {
+        ChannelsStore.filterPosts(allPosts, byTaskId: selectedTaskId)
+    }
+
+    private var availableTaskIds: [String] {
+        ChannelsStore.taskIds(in: allPosts, including: selectedTaskId)
+    }
+
+    private var outboxEntries: [OutboxEntry] {
+        channelsStore.outbox(for: channel.id, rootId: nil)
+    }
+
+    private var arrivalCursor: String? {
+        channelsStore.arrivalLastReadOrd(for: channel.id) ?? arrivalLastReadOrd
+    }
+
+    private var firstUnreadPostId: String? {
+        guard selectedTaskId == nil, let cursor = arrivalCursor, !cursor.isEmpty else {
+            return nil
+        }
+        guard let index = ChannelsStore.firstUnreadPostIndex(posts: posts, lastReadOrd: cursor) else {
+            return nil
+        }
+        return posts[index].id
+    }
+
+    private var isGroupDM: Bool {
+        ChannelFeedHelpers.isGroupDM(channel)
     }
 
     private var threadStats: [String: ThreadStat] {
@@ -114,6 +166,13 @@ public struct ChannelFeedView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomChrome
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let activeTaskId = selectedTaskId {
+                    ChannelActiveTaskFilterChip(taskId: activeTaskId) {
+                        selectedTaskId = nil
+                    }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Button {
@@ -141,21 +200,88 @@ public struct ChannelFeedView: View {
                 }
 
                 ToolbarItem(placement: .buddiesTrailing) {
-                    Button {
-                        toggleSpeakLatestPost()
-                    } label: {
-                        Image(systemName: isSpeakingLatestPost ? "stop.circle.fill" : "speaker.wave.2")
-                            .foregroundStyle(isSpeakingLatestPost ? theme.primary : theme.textSecondary)
+                    HStack(spacing: 6) {
+                        if !availableTaskIds.isEmpty || selectedTaskId != nil {
+                            Menu {
+                                Button {
+                                    selectedTaskId = nil
+                                } label: {
+                                    Label(
+                                        "All posts",
+                                        systemImage: selectedTaskId == nil ? "checkmark" : "line.3.horizontal"
+                                    )
+                                }
+                                Divider()
+                                ForEach(availableTaskIds, id: \.self) { taskId in
+                                    Button {
+                                        selectedTaskId = taskId
+                                    } label: {
+                                        Label(
+                                            "Task \(taskId.prefix(8))",
+                                            systemImage: selectedTaskId == taskId ? "checkmark" : "checklist"
+                                        )
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: selectedTaskId == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                                    .foregroundStyle(selectedTaskId == nil ? theme.textSecondary : theme.primary)
+                            }
+                            .accessibilityLabel("Filter by task")
+                        }
+
+                        Button {
+                            toggleSpeakLatestPost()
+                        } label: {
+                            Image(systemName: isSpeakingLatestPost ? "stop.circle.fill" : "speaker.wave.2")
+                                .foregroundStyle(isSpeakingLatestPost ? theme.primary : theme.textSecondary)
+                        }
+                        .disabled(latestSpeakablePost == nil && !isSpeakingLatestPost)
+                        .accessibilityLabel(isSpeakingLatestPost ? "Stop reading" : "Read latest post aloud")
+
+                        Button {
+                            showChannelInfo.toggle()
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .accessibilityLabel("Channel details")
+                        .popover(isPresented: $showChannelInfo) {
+                            ChannelDescriptionPopover(
+                                title: channelTitle,
+                                channel: channel,
+                                connection: connection
+                            )
+                        }
+
+                        Menu {
+                            Button {
+                                copyChannelPermalink()
+                            } label: {
+                                Label(
+                                    copiedPermalink ? "Link copied" : "Copy link",
+                                    systemImage: copiedPermalink ? "checkmark" : "link"
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .accessibilityLabel("Channel actions")
                     }
-                    .disabled(latestSpeakablePost == nil && !isSpeakingLatestPost)
-                    .accessibilityLabel(isSpeakingLatestPost ? "Stop reading" : "Read latest post aloud")
                 }
             }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .task(id: channel.id) {
+            .task(id: "\(channel.id):\(linkedPostId ?? "")") {
                 await loadInitial()
+            }
+            .onChange(of: allPosts.last?.id) { _, id in
+                guard didLoad, id != lastObservedPostId else { return }
+                lastObservedPostId = id
+                if autoReadReplies && scenePhase == .active {
+                    ChannelFeedHelpers.readIncoming(allPosts.last, connection: connection, voice: voice)
+                }
             }
             .refreshable {
                 await refreshChannel()
@@ -171,7 +297,10 @@ public struct ChannelFeedView: View {
                     Task { await refreshChannel() }
                 }
             }
-            .onDisappear { visibleEnd = nil }
+            .onDisappear {
+                visibleEnd = nil
+                copyPermalinkResetTask?.cancel()
+            }
             .sheet(item: $editingPost) { post in
                 ChannelFeedEditPostSheet(post: post) { updatedBody in
                     try await channelsStore.editPost(
@@ -217,18 +346,20 @@ public struct ChannelFeedView: View {
                     .padding(.top, BuddiesTheme.Spacing.sm)
                 }
 
-                if posts.isEmpty && isLoading {
+                if posts.isEmpty && outboxEntries.isEmpty && isLoading {
                     FeedSkeletonView(count: 6)
-                } else if posts.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) ?? channelsStore.lastError {
+                } else if posts.isEmpty && outboxEntries.isEmpty, let error = channelsStore.channelRefreshError(for: channel.id) ?? channelsStore.lastError {
                     InlineErrorCard(message: error) {
                         Task { await refreshChannel() }
                     }
                     .padding(BuddiesTheme.Spacing.lg)
-                } else if posts.isEmpty {
+                } else if posts.isEmpty && outboxEntries.isEmpty {
                     EmptyStateView(
                         icon: "bubble.left.and.bubble.right",
-                        title: "No messages in \(channelTitle)",
-                        message: channelSubtitle ?? "Start a conversation or @mention a Buddy to get things moving."
+                        title: selectedTaskId == nil ? "No messages in \(channelTitle)" : "No messages for this task",
+                        message: selectedTaskId == nil
+                            ? (channelSubtitle ?? "Start a conversation or @mention a Buddy to get things moving.")
+                            : "Clear the task filter to view all channel messages."
                     )
                     .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
                 } else {
@@ -242,9 +373,15 @@ public struct ChannelFeedView: View {
                             previous: previous,
                             current: post
                         )
+                        let isHighlighted = highlightedPostId == post.id
+                        let showsNewDivider = firstUnreadPostId == post.id
 
                         if needsDayDivider, let date = post.createdDate {
                             DaySeparatorView(date: date)
+                        }
+
+                        if showsNewDivider {
+                            ChannelNewMessagesDivider()
                         }
 
                         ChannelFeedHelpers.postRow(
@@ -252,7 +389,7 @@ public struct ChannelFeedView: View {
                             workspaceId: workspaceId,
                             connection: connection,
                             voice: voice,
-                            isContinuation: isContinuation,
+                            isContinuation: isContinuation && !showsNewDivider,
                             threadStat: threadStats[post.id],
                             isInThread: false,
                             onReply: { onOpenThread(post) },
@@ -260,6 +397,28 @@ public struct ChannelFeedView: View {
                             onEdit: { editingPost = post },
                             onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                         )
+                        .background {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
+                                    .fill(theme.primary.opacity(0.14))
+                                    .overlay(alignment: .leading) {
+                                        Rectangle()
+                                            .fill(theme.primary)
+                                            .frame(width: 3)
+                                    }
+                                    .padding(.horizontal, 4)
+                            }
+                        }
+                        .animation(.easeOut(duration: 0.35), value: highlightedPostId)
+
+                        if case .awaiting = post.request, !post.author.isOwner, !isGroupDM {
+                            ChannelInlineAnswerRequestBar(
+                                isSelected: answeringRequest?.id == post.id,
+                                onToggle: {
+                                    answeringRequest = (answeringRequest?.id == post.id) ? nil : post
+                                }
+                            )
+                        }
 
                         // Per-root responding status inline beneath the root (and "Open thread" when
                         // the root has 0 replies yet), matching web ChannelRows ThreadSummary.
@@ -272,11 +431,26 @@ public struct ChannelFeedView: View {
                             )
                         }
                     }
+
+                    ForEach(outboxEntries) { entry in
+                        ChannelOutboxRowView(
+                            entry: entry,
+                            onRetry: {
+                                Task {
+                                    await channelsStore.retryOutboxEntry(id: entry.id)
+                                }
+                            },
+                            onDismiss: {
+                                channelsStore.dismissOutboxEntry(id: entry.id)
+                            }
+                        )
+                    }
                 }
 
                 // Tie read-mark visibility to the newest post so scrolled-up history or background
                 // loads never advance the channel's read cursor (matching ThreadView.markVisibleReply).
-                if let last = posts.last {
+                // A task filter can leave the real channel tail outside the visible list.
+                if let last = posts.last, last.id == allPosts.last?.id {
                     Color.clear
                         .frame(height: 12)
                         .onScrollVisibilityChange(threshold: 0.1) { visible in
@@ -297,7 +471,13 @@ public struct ChannelFeedView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .modifier(FeedScroll(proxy: proxy, latest: posts.last?.id, isOwner: posts.last?.author.isOwner == true, countArrivals: true))
+        .modifier(FeedScroll(
+            proxy: proxy,
+            latest: linkedPostId == nil || didLoad ? posts.last?.id : nil,
+            isOwner: posts.last?.author.isOwner == true,
+            countArrivals: true,
+            linkedPostId: highlightedPostId
+        ))
         .id(channel.id)
     }
 
@@ -313,32 +493,63 @@ public struct ChannelFeedView: View {
                 )
             }
 
-            NativeComposerBar(
-                text: $draft.text,
-                mode: .channel(channelName: channelComposerName),
-                buddies: workspaceBuddies,
-                voice: voice,
-                attachments: $draft.attachments,
-                isSending: draft.isSending,
-                onSend: sendMessage,
-                onAttachmentError: { composerError = $0 },
-                mentionPicks: $draft.mentionPicks,
-                catalog: connection.providerCatalog,
-                draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
-                readOnly: ComposerReadOnlyReason.forChannel(channel)
-            )
+            if isGroupDM {
+                ChannelGroupDMNoticeView(paneTier: .center)
+            } else {
+                if channel.archivedAt == nil {
+                    ChannelRequestControlsBar(
+                        composerKind: $composerKind,
+                        answeringRequest: $answeringRequest,
+                        connection: connection,
+                        paneTier: .center
+                    )
+                }
+
+                NativeComposerBar(
+                    text: $draft.text,
+                    mode: .channel(channelName: channelComposerName),
+                    buddies: workspaceBuddies,
+                    voice: voice,
+                    attachments: $draft.attachments,
+                    isSending: draft.isSending,
+                    onSend: sendMessage,
+                    onAttachmentError: { composerError = $0 },
+                    mentionPicks: $draft.mentionPicks,
+                    catalog: connection.providerCatalog,
+                    draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
+                    readOnly: ComposerReadOnlyReason.forChannel(channel)
+                )
+            }
         }
     }
 
     // MARK: - Actions & Lifecycle
 
     private func loadInitial() async {
+        didLoad = false
+        highlightedPostId = nil
         lastMarkedReadPostId = nil
         visibleEnd = nil
         markingPostId = nil
         composerError = nil
 
+        if let arrivalLastReadOrd {
+            channelsStore.setArrivalLastReadOrd(arrivalLastReadOrd, for: channel.id)
+        }
+
         await refreshChannel()
+        guard !Task.isCancelled else { return }
+        lastObservedPostId = allPosts.last?.id
+        didLoad = true
+        guard let targetId = linkedPostId, posts.contains(where: { $0.id == targetId }) else {
+            markVisibleLatest()
+            return
+        }
+        highlightedPostId = targetId
+        try? await Task.sleep(for: .seconds(3.5))
+        guard !Task.isCancelled else { return }
+        highlightedPostId = nil
+        markVisibleLatest()
     }
 
     private func refreshChannel() async {
@@ -350,9 +561,9 @@ public struct ChannelFeedView: View {
     }
 
     private func markVisibleLatest() {
-        guard scenePhase == .active,
+        guard (linkedPostId == nil || didLoad), scenePhase == .active,
               let targetId = visibleEnd,
-              targetId == posts.last?.id,
+              targetId == allPosts.last?.id, targetId == posts.last?.id,
               targetId != lastMarkedReadPostId,
               markingPostId == nil else { return }
         markingPostId = targetId
@@ -370,7 +581,8 @@ public struct ChannelFeedView: View {
     private func sendMessage() {
         PostSubmission.send(
             $draft, using: channelsStore, channelId: channel.id, buddies: workspaceBuddies,
-            draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id), errorMessage: $composerError
+            draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
+            errorMessage: $composerError, delivery: .outbox(kind: $composerKind, answering: $answeringRequest)
         ) { created in
             lastMarkedReadPostId = created.id
             if await channelsStore.markChannelRead(channelId: channel.id, postId: created.id) {
@@ -380,6 +592,24 @@ public struct ChannelFeedView: View {
             if !MentionParser.mentionedIds(in: created.body).isEmpty {
                 onOpenThread(created)
             }
+        }
+    }
+
+    private func copyChannelPermalink() {
+        let link = ChannelFeedHelpers.channelPermalink(
+            workspaceId: workspaceId,
+            channelId: channel.id,
+            taskId: selectedTaskId,
+            baseURL: connection.activeProfile?.baseURL
+        )
+        ClipboardHelper.copy(link)
+        Haptics.notification(.success)
+        copiedPermalink = true
+        copyPermalinkResetTask?.cancel()
+        copyPermalinkResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedPermalink = false
         }
     }
 
@@ -398,6 +628,11 @@ public struct ChannelFeedView: View {
 
 @MainActor
 enum ChannelFeedHelpers {
+    static func readIncoming(_ post: Post?, connection: AppConnectionStore, voice: VoiceCoordinator) {
+        guard let post, !post.author.isOwner, !post.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        voice.enqueue(text: post.body, sourceId: post.id, authorName: authorName(for: post.author, connection: connection))
+    }
+
     static func activeBuddies(in workspaceId: String, connection: AppConnectionStore) -> [Buddy] {
         guard let roster = connection.workspace(for: workspaceId) else { return [] }
         return roster.buddies.filter { buddy in
@@ -472,6 +707,7 @@ enum ChannelFeedHelpers {
             isContinuation: isContinuation,
             threadStat: threadStat,
             isInThread: isInThread,
+            showsRequestBadge: post.request != .none,
             host: PostRowHost(workspaceId: workspaceId, connection: connection),
             resolveMediaURL: { connection.mediaURL(for: $0) },
             isSpeaking: isSpeaking,
@@ -564,6 +800,58 @@ enum ChannelFeedHelpers {
         case .unknown(let raw):
             return "#\(raw)"
         }
+    }
+
+    static func isGroupDM(_ channel: Channel) -> Bool {
+        if case .direct(let members) = channel.kind {
+            return members.count > 2
+        }
+        return false
+    }
+
+    static func channelPermalink(
+        workspaceId: String,
+        channelId: String,
+        taskId: String? = nil,
+        baseURL: URL?
+    ) -> String {
+        var items = [URLQueryItem(name: "channel", value: channelId)]
+        if let taskId, !taskId.isEmpty {
+            items.append(URLQueryItem(name: "task", value: taskId))
+        }
+        return buildPermalink(workspaceId: workspaceId, queryItems: items, baseURL: baseURL)
+    }
+
+    static func threadPermalink(
+        workspaceId: String,
+        channelId: String,
+        rootId: String,
+        postId: String? = nil,
+        baseURL: URL?
+    ) -> String {
+        var items = [
+            URLQueryItem(name: "channel", value: channelId),
+            URLQueryItem(name: "thread", value: rootId),
+        ]
+        if let postId, !postId.isEmpty, postId != rootId {
+            items.append(URLQueryItem(name: "post", value: postId))
+        }
+        return buildPermalink(workspaceId: workspaceId, queryItems: items, baseURL: baseURL)
+    }
+
+    private static func buildPermalink(
+        workspaceId: String,
+        queryItems: [URLQueryItem],
+        baseURL: URL?
+    ) -> String {
+        var components = URLComponents()
+        components.path = "/buddies/workspaces/\(workspaceId)/channels"
+        components.queryItems = queryItems
+        let relative = components.string ?? "/buddies/workspaces/\(workspaceId)/channels"
+        guard let baseURL, let absolute = URL(string: relative, relativeTo: baseURL)?.absoluteURL else {
+            return relative
+        }
+        return absolute.absoluteString
     }
 
     static func channelSubtitle(for channel: Channel) -> String? {
@@ -1119,5 +1407,362 @@ struct ChannelFeedEditPostSheet: View {
             }
             isSaving = false
         }
+    }
+}
+
+// MARK: - Wave-2 Parity Shared Views
+
+/// Red horizontal rule marking the boundary above the first unread post on arrival.
+struct ChannelNewMessagesDivider: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(theme.danger.opacity(0.65))
+                .frame(height: 1)
+
+            Text("New messages")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(theme.danger)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(theme.danger.opacity(0.12), in: Capsule())
+
+            Rectangle()
+                .fill(theme.danger.opacity(0.65))
+                .frame(height: 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .accessibilityLabel("New messages")
+    }
+}
+
+/// Optimistic owner post row displayed while sending or when a send fails (Retry / Dismiss).
+struct ChannelOutboxRowView: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let entry: OutboxEntry
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    private var displayBody: String {
+        let trimmed = entry.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if entry.attachments.count == 1 { return "Uploading 1 attachment…" }
+        if entry.attachments.count > 1 { return "Uploading \(entry.attachments.count) attachments…" }
+        return "Sending message…"
+    }
+
+    private var isFailed: Bool {
+        if case .failed = entry.status { return true }
+        return false
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            AvatarView(id: "owner", name: "You", size: 36, shape: .squircle)
+                .padding(.top, 2)
+                .opacity(isFailed ? 0.85 : 0.65)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("You")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(theme.textBright)
+
+                    if entry.kind == .request {
+                        Text("Request")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(theme.warning)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(theme.warning.opacity(0.14), in: Capsule())
+                    }
+
+                    switch entry.status {
+                    case .sending:
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Sending…")
+                                .font(.caption2)
+                                .foregroundStyle(theme.textMuted)
+                        }
+                    case .failed:
+                        Text("Failed to send")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(theme.danger)
+                    }
+                }
+
+                Text(displayBody)
+                    .font(BuddiesTheme.postBodyFont)
+                    .foregroundStyle(isFailed ? theme.textPrimary : theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if case .failed(let message) = entry.status {
+                    HStack(spacing: 10) {
+                        Text(message)
+                            .font(.caption2)
+                            .foregroundStyle(theme.danger)
+                            .lineLimit(2)
+
+                        Spacer(minLength: 4)
+
+                        Button("Retry") {
+                            Haptics.selection()
+                            onRetry()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.primary)
+                        .buttonStyle(.plain)
+
+                        Button("Dismiss") {
+                            Haptics.selection()
+                            onDismiss()
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(isFailed ? theme.danger.opacity(0.06) : Color.clear)
+    }
+}
+
+/// Read-only banner replacing the composer on legacy group DMs (`members.count > 2`).
+struct ChannelGroupDMNoticeView: View {
+    @Environment(\.buddiesTheme) private var theme
+    var paneTier: BuddiesPaneTier = .center
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.subheadline)
+                .foregroundStyle(theme.textSecondary)
+
+            Text("This group conversation is read-only. A direct message is one-to-one: continue in a public channel, or message each Buddy separately.")
+                .font(.caption)
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 820, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .background(theme.paneColor(for: paneTier))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(theme.borderSubtle)
+                .frame(height: 0.5)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Active task filter chip displayed beneath the channel header with a one-tap clear button.
+struct ChannelActiveTaskFilterChip: View {
+    @Environment(\.buddiesTheme) private var theme
+    let taskId: String
+    let onClear: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checklist")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.primary)
+
+            Text("Filtered to Task \(taskId.prefix(8))")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.textPrimary)
+
+            Spacer(minLength: 0)
+
+            Button {
+                Haptics.selection()
+                onClear()
+            } label: {
+                HStack(spacing: 3) {
+                    Text("Clear")
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                }
+                .foregroundStyle(theme.textSecondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Clear task filter")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: 820, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .background(theme.primarySoft)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(theme.borderSubtle)
+                .frame(height: 0.5)
+        }
+    }
+}
+
+/// Compact popover describing the channel's purpose / members.
+struct ChannelDescriptionPopover: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let title: String
+    let channel: Channel
+    let connection: AppConnectionStore
+
+    private var descriptionText: String {
+        switch channel.kind {
+        case .public(_, let purpose):
+            let trimmed = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "No description set for this channel." : trimmed
+        case .direct(let members):
+            let names = members.map { ChannelFeedHelpers.authorName(for: $0, connection: connection) }
+            if members.count > 2 {
+                return "Legacy group direct message (read-only) with \(names.joined(separator: ", "))."
+            }
+            return "One-to-one direct message with \(names.joined(separator: ", "))."
+        case .task(let taskId):
+            return "Task channel linked to task \(taskId)."
+        case .unknown(let raw):
+            return "Channel type: \(raw)"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(BuddiesTheme.headlineFont)
+                .foregroundStyle(theme.textBright)
+
+            Text(descriptionText)
+                .font(.subheadline)
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if channel.archivedAt != nil {
+                Label("Archived", systemImage: "archivebox")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.warning)
+            }
+        }
+        .padding(BuddiesTheme.Spacing.md)
+        .frame(minWidth: 240, maxWidth: 320, alignment: .leading)
+        .background(theme.paneRaised)
+    }
+}
+
+/// Inline action chip shown below an awaiting Buddy request post.
+struct ChannelInlineAnswerRequestBar: View {
+    @Environment(\.buddiesTheme) private var theme
+    let isSelected: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        HStack {
+            Button {
+                Haptics.selection()
+                onToggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "arrowshape.turn.up.left.circle")
+                        .font(.caption.weight(.semibold))
+                    Text(isSelected ? "Answering this request" : "Answer request")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(isSelected ? theme.primary : theme.warning)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    (isSelected ? theme.primary : theme.warning).opacity(0.14),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 64)
+        .padding(.trailing, 16)
+        .padding(.bottom, 6)
+    }
+}
+
+/// Composer accessory strip for "Ask for an answer" (`.request`) and active answer target.
+struct ChannelRequestControlsBar: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    @Binding var composerKind: PostKind
+    @Binding var answeringRequest: Post?
+    let connection: AppConnectionStore
+    var paneTier: BuddiesPaneTier = .center
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let request = answeringRequest {
+                let sender = ChannelFeedHelpers.authorName(for: request.author, connection: connection)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.caption2)
+                        .foregroundStyle(theme.warning)
+                    Text("Answering \(sender)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Button {
+                        Haptics.selection()
+                        answeringRequest = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel answering request")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(theme.warning.opacity(0.14), in: Capsule())
+            } else {
+                Button {
+                    Haptics.selection()
+                    composerKind = (composerKind == .request) ? .inform : .request
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: composerKind == .request ? "questionmark.circle.fill" : "questionmark.circle")
+                            .font(.caption.weight(.semibold))
+                        Text("Ask for an answer")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(composerKind == .request ? theme.warning : theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        composerKind == .request ? theme.warning.opacity(0.14) : theme.elevSurface1,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ask for an answer")
+                .accessibilityAddTraits(composerKind == .request ? .isSelected : [])
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .frame(maxWidth: 820, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .background(theme.paneColor(for: paneTier))
     }
 }

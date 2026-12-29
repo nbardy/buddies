@@ -275,6 +275,34 @@ public actor BuddiesHTTPClient {
         )
     }
 
+    /// Restores (unarchives) a channel via `POST /api/buddies/channels/{channelId}/archive`
+    /// with `archived: false` (the server has no separate `/restore` route).
+    public func restoreChannel(
+        channelId: String,
+        key: String = UUID().uuidString
+    ) async throws -> Channel {
+        try await archiveChannel(channelId: channelId, archived: false, key: key)
+    }
+
+    /// Fetches the owner's channel inbox (requests, waitingOn, channels with `unread` and
+    /// `lastReadOrd`, and `unreadThreads`) from `GET /api/buddies/workspaces/{workspaceId}/inbox`.
+    public func fetchChannelInbox(workspaceId: String) async throws -> Inbox {
+        try await get(
+            "/api/buddies/workspaces/\(encodePathSegment(workspaceId))/inbox",
+            useETag: true
+        )
+    }
+
+    /// Registers a workspace via `POST /api/buddies/workspaces`.
+    public func createWorkspace(name: String? = nil, rootPath: String) async throws -> Workspace {
+        let body = WorkspaceCreateBody(name: Self.normalizedNonEmpty(name), rootPath: rootPath)
+        return try await send(
+            method: "POST",
+            path: "/api/buddies/workspaces",
+            body: body
+        )
+    }
+
     public func renameChannel(
         channelId: String,
         name: String,
@@ -839,6 +867,11 @@ private struct ChannelBody: Encodable {
 private struct ArchiveBody: Encodable {
     let archived: Bool
     let key: String
+}
+
+private struct WorkspaceCreateBody: Encodable {
+    let name: String?
+    let rootPath: String
 }
 
 private struct RenameBody: Encodable {

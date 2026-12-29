@@ -50,33 +50,82 @@ private struct BuddiesDestinationPresenter: ViewModifier {
                 ConversationDetailView(conversationId: id, connection: connection, voice: voice)
                     .toolbar { SheetDoneButton() }
             }
+        case .directMessages(let buddyId):
+            NavigationStack {
+                DirectMessageChainView(buddyId: buddyId, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
         case .buddy(let id):
-            web(title: connection.buddy(for: id)?.name ?? "Buddy", url: connection.authenticatedWebURL(forPath: "/buddies/\(Self.segment(id))"))
+            NavigationStack {
+                BuddyDetailView(buddyId: id, initialTab: nil, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .buddyTab(let id, let tab):
+            NavigationStack {
+                BuddyDetailView(buddyId: id, initialTab: tab, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .buddyWorkers(let id):
+            NavigationStack {
+                BuddyWorkersView(buddyId: id, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .buddyDirectory:
+            NavigationStack {
+                BuddyDirectoryView(connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .workspaceActivity(let workspaceId):
+            NavigationStack {
+                WorkspaceActivityView(workspaceId: workspaceId, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .chats(let done):
+            NavigationStack {
+                ConversationsListView(showDone: done, connection: connection, voice: voice)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .expedition(let id):
+            NavigationStack {
+                ExpeditionDetailView(expeditionId: id, connection: connection)
+                    .toolbar { SheetDoneButton() }
+            }
+        case .thread(let channelId, let rootId, let linkedPostId):
+            NavigationStack {
+                ThreadView(
+                    channelId: channelId,
+                    rootPostId: rootId,
+                    workspaceId: resolvedWorkspaceId(forChannelId: channelId),
+                    connection: connection,
+                    voice: voice,
+                    linkedPostId: linkedPostId
+                )
+                .toolbar { SheetDoneButton() }
+            }
         case .task(let id):
             TaskDestinationSheet(taskId: id, connection: connection, voice: voice)
         case .file(let path):
-            web(title: (path as NSString).lastPathComponent, url: connection.mediaURL(for: path))
-        }
-    }
-
-    @ViewBuilder
-    private func web(title: String, url: URL?) -> some View {
-        if let url {
-            WebFallbackSheet(
-                title: title,
-                url: url,
+            InAppFileViewerSheet(
+                path: path,
+                url: connection.mediaURL(for: path),
                 authToken: connection.activeProfile?.token,
-                sessionCookie: connection.activeProfile?.cookieHeader
+                sessionCookie: connection.activeProfile?.cookieHeader,
+                connection: connection
             )
-        } else {
-            // No active server profile: say so instead of opening a blank sheet.
-            InlineErrorCard(message: "Not connected to a server, so \(title) can't be opened.")
-                .padding()
         }
     }
 
-    private static func segment(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/", "?", "&", "="])) ?? value
+    private func resolvedWorkspaceId(forChannelId channelId: String) -> String {
+        for ws in connection.workspaces {
+            if connection.channelsStore.channels(for: ws.id).contains(where: { $0.id == channelId }) {
+                return ws.id
+            }
+            if let thread = connection.channelsStore.followedThreads(for: ws.id).first(where: { $0.channel.id == channelId }),
+               !thread.channel.workspaceId.isEmpty {
+                return thread.channel.workspaceId
+            }
+        }
+        return connection.selectedWorkspaceId ?? connection.workspaces.first?.id ?? ""
     }
 }
 

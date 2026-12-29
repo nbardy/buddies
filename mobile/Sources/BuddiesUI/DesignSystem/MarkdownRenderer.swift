@@ -292,7 +292,8 @@ public enum MarkdownBlockParser {
         _ text: String,
         theme: ResolvedTheme? = nil,
         buddyNames: [String: String] = [:],
-        taskStatuses: [String: TaskStatus] = [:]
+        taskStatuses: [String: TaskStatus] = [:],
+        taskStatusLookup: ((String) -> TaskStatus?)? = nil
     ) -> AttributedString {
         guard !text.isEmpty else { return AttributedString() }
 
@@ -339,7 +340,8 @@ public enum MarkdownBlockParser {
                     var intent = run.inlinePresentationIntent ?? []
                     intent.insert(.stronglyEmphasized)
                     let taskId = appSchemeIdentifier(from: link, scheme: "task")
-                    edits.append(.task(run.range, intent, status: taskId.flatMap { taskStatuses[$0] }))
+                    let resolvedStatus = taskId.flatMap { taskStatusLookup?($0) ?? taskStatuses[$0] }
+                    edits.append(.task(run.range, intent, status: resolvedStatus))
                 } else if let localPath = MarkdownMediaClassifier.extractLocalFilePath(from: link) {
                     // Rewrite scheme-less local paths so SwiftUI's OpenURLAction always fires on tap.
                     edits.append(.link(run.range, replacementURL: MarkdownMediaClassifier.localFileLinkURL(for: localPath)))
@@ -1001,11 +1003,41 @@ public enum MarkdownBlockParser {
     }
 }
 
+// MARK: - Live Task Status Environment Lookup
+
+/// Optional environment provider so feed hosts can supply live `TaskStatus` values for
+/// `[Title](task:<id>)` chips without threading a store through every intermediate view.
+public struct TaskStatusLookup: Sendable {
+    private let lookup: @MainActor @Sendable (String) -> TaskStatus?
+
+    public init(_ lookup: @escaping @MainActor @Sendable (String) -> TaskStatus?) {
+        self.lookup = lookup
+    }
+
+    @MainActor
+    public func callAsFunction(_ taskId: String) -> TaskStatus? {
+        lookup(taskId)
+    }
+}
+
+private struct TaskStatusLookupKey: EnvironmentKey {
+    static let defaultValue: TaskStatusLookup? = nil
+}
+
+extension EnvironmentValues {
+    // Use EnvironmentKey instead of @Entry so Command Line Tools `swift test` builds without SwiftUIMacros.
+    public var taskStatusLookup: TaskStatusLookup? {
+        get { self[TaskStatusLookupKey.self] }
+        set { self[TaskStatusLookupKey.self] = newValue }
+    }
+}
+
 // MARK: - SwiftUI Renderer
 
 public struct MarkdownContentView: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.openDestination) private var openDestination
+    @Environment(\.taskStatusLookup) private var envTaskStatusLookup
 
     private let markdown: String
     private let collapsible: Bool
@@ -1013,19 +1045,22 @@ public struct MarkdownContentView: View {
     private let onOpenImage: ((URL, String) -> Void)?
     private let buddyNames: [String: String]
     private let taskStatuses: [String: TaskStatus]
+    private let taskStatusLookup: ((String) -> TaskStatus?)?
 
     @State private var isExpanded = false
 
     /// - Parameters:
     ///   - buddyNames: Optional `[buddyId: currentName]` map so `@mention` pills show current names.
     ///   - taskStatuses: Optional `[taskId: TaskStatus]` map for Task chip glyphs/tones; an absent id renders a neutral chip.
+    ///   - taskStatusLookup: Optional dynamic lookup closure for live Task chip statuses (overrides `taskStatuses` and environment lookup).
     public init(
         _ markdown: String,
         collapsible: Bool = false,
         resolveMediaURL: ((String) -> URL?)? = nil,
         onOpenImage: ((URL, String) -> Void)? = nil,
         buddyNames: [String: String] = [:],
-        taskStatuses: [String: TaskStatus] = [:]
+        taskStatuses: [String: TaskStatus] = [:],
+        taskStatusLookup: ((String) -> TaskStatus?)? = nil
     ) {
         self.markdown = markdown
         self.collapsible = collapsible
@@ -1033,6 +1068,11 @@ public struct MarkdownContentView: View {
         self.onOpenImage = onOpenImage
         self.buddyNames = buddyNames
         self.taskStatuses = taskStatuses
+        self.taskStatusLookup = taskStatusLookup
+    }
+
+    private func resolvedTaskStatus(for taskId: String) -> TaskStatus? {
+        taskStatusLookup?(taskId) ?? taskStatuses[taskId] ?? envTaskStatusLookup?(taskId)
     }
 
     private var canCollapse: Bool {
@@ -1180,7 +1220,7 @@ public struct MarkdownContentView: View {
                 alignments: alignments,
                 rows: rows,
                 buddyNames: buddyNames,
-                taskStatuses: taskStatuses
+                taskStatuses: resolvedTableTaskStatuses(headers: headers, rows: rows)
             )
 
         case .image(_, let alt, let source):
@@ -1190,7 +1230,7 @@ public struct MarkdownContentView: View {
             MarkdownTaskCardView(
                 taskId: taskId,
                 title: title,
-                status: taskStatuses[taskId]
+                status: resolvedTaskStatus(for: taskId)
             )
 
         case .divider:
@@ -1212,7 +1252,7 @@ public struct MarkdownContentView: View {
                     MarkdownTaskCardView(
                         taskId: task.id,
                         title: task.title,
-                        status: taskStatuses[task.id]
+                        status: resolvedTaskStatus(for: task.id)
                     )
                     .padding(.leading, leadingIndent)
                 } else if let checkbox = Self.parseTaskListItem(item.text) {
@@ -1328,8 +1368,30 @@ public struct MarkdownContentView: View {
             text,
             theme: theme,
             buddyNames: buddyNames,
-            taskStatuses: taskStatuses
+            taskStatuses: taskStatuses,
+            taskStatusLookup: { resolvedTaskStatus(for: $0) }
         )
+    }
+
+    private func resolvedTableTaskStatuses(headers: [String], rows: [[String]]) -> [String: TaskStatus] {
+        guard taskStatusLookup != nil || envTaskStatusLookup != nil else {
+            return taskStatuses
+        }
+        var merged = taskStatuses
+        for cell in headers + rows.flatMap({ $0 }) {
+            var searchStart = cell.startIndex
+            while let range = cell.range(of: "(task:", options: .caseInsensitive, range: searchStart..<cell.endIndex) {
+                let idStart = range.upperBound
+                guard let closeParen = cell[idStart...].firstIndex(of: ")") else { break }
+                let rawId = String(cell[idStart..<closeParen]).trimmingCharacters(in: .whitespaces)
+                let decoded = rawId.removingPercentEncoding ?? rawId
+                if !decoded.isEmpty, let status = resolvedTaskStatus(for: decoded) {
+                    merged[decoded] = status
+                }
+                searchStart = cell.index(after: closeParen)
+            }
+        }
+        return merged
     }
 
     private func bulletGlyph(for depth: Int) -> String {

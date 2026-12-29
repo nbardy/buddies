@@ -7,7 +7,15 @@ import SwiftUI
 public enum BuddiesDestination: Sendable, Hashable {
     case task(id: String)
     case buddy(id: String)
+    case buddyTab(id: String, tab: String)
+    case buddyWorkers(id: String)
+    case buddyDirectory
+    case workspaceActivity(workspaceId: String)
     case conversation(id: String)
+    case directMessages(buddyId: String)
+    case chats(done: Bool)
+    case expedition(id: String)
+    case thread(channelId: String, rootId: String, linkedPostId: String?)
     /// A server-side absolute path from a post's markdown (`/api/files?path=` serves it).
     case file(path: String)
 }

@@ -148,6 +148,19 @@ extension BuddiesHTTPClient {
             body: body
         )
     }
+
+    /// Opens or returns the owner's persistent chat thread for an expedition
+    /// (`POST /api/expeditions/{id}/chat`). Managed runs chat with their manager and ignore
+    /// `buddyId` (send `{}`); CLI-started runs without a manager require `buddyId`.
+    public func openExpeditionChat(id: String, buddyId: String? = nil) async throws -> ExpeditionChatRef {
+        let trimmed = buddyId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = OpenExpeditionChatBody(buddyId: (trimmed?.isEmpty == false) ? trimmed : nil)
+        return try await send(
+            method: "POST",
+            path: "/api/expeditions/\(encodePathSegment(id))/chat",
+            body: body
+        )
+    }
 }
 
 private struct ApproveExpeditionBody: Encodable {
@@ -165,4 +178,8 @@ private struct AnswerExpeditionBody: Encodable {
 
 private struct PauseResumeExpeditionBody: Encodable {
     let why: String?
+}
+
+private struct OpenExpeditionChatBody: Encodable {
+    let buddyId: String?
 }

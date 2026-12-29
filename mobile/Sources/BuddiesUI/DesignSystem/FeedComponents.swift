@@ -229,6 +229,7 @@ struct FeedScroll<Last: Equatable>: ViewModifier {
     let latest: Last?
     let isOwner: Bool
     var countArrivals = false
+    var linkedPostId: String? = nil
 
     @State private var following = true
     @State private var dragging = false
@@ -236,7 +237,7 @@ struct FeedScroll<Last: Equatable>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .defaultScrollAnchor(latest == nil ? nil : .bottom, for: .initialOffset)
+            .defaultScrollAnchor(latest == nil || linkedPostId != nil ? nil : .bottom, for: .initialOffset)
             .defaultScrollAnchor(following && !dragging && latest != nil ? .bottom : nil, for: .sizeChanges)
             .onScrollPhaseChange { old, phase, context in
                 switch phase {
@@ -253,8 +254,17 @@ struct FeedScroll<Last: Equatable>: ViewModifier {
                     break
                 }
             }
+            // The linked post and newest row can arrive in the same refresh.
+            // Only one scroll should win, or the feed reads past the link.
+            .onChange(of: linkedPostId) { _, target in
+                guard let target else { return }
+                following = false
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
             .onChange(of: latest) { previous, current in
-                guard current != nil else { return }
+                guard current != nil, previous != nil || linkedPostId == nil else { return }
                 if !dragging && (following || isOwner) {
                     jump(animated: previous != nil)
                 } else if countArrivals {
@@ -340,9 +350,11 @@ struct ComposerErrorBanner: View {
 /// Toolbar workspace switcher menu shared by Home and Channels.
 struct WorkspaceSwitcherMenu: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     let connection: AppConnectionStore
     var onSelect: ((String) -> Void)? = nil
+    var onNewWorkspace: (() -> Void)? = nil
 
     private var activeWorkspace: WorkspaceRoster? {
         connection.selectedWorkspace
@@ -370,6 +382,28 @@ struct WorkspaceSwitcherMenu: View {
                             }
                         }
                     }
+                }
+            }
+
+            if activeWorkspace != nil || onNewWorkspace != nil {
+                Divider()
+            }
+
+            if let workspaceId = activeWorkspace?.id {
+                Button {
+                    Haptics.selection()
+                    openDestination(.workspaceActivity(workspaceId: workspaceId))
+                } label: {
+                    Label("Workspace activity", systemImage: "waveform.path.ecg")
+                }
+            }
+
+            if let onNewWorkspace {
+                Button {
+                    Haptics.selection()
+                    onNewWorkspace()
+                } label: {
+                    Label("New workspace", systemImage: "plus")
                 }
             }
         } label: {
@@ -523,12 +557,17 @@ struct PressScaleButtonStyle: ButtonStyle {
 // MARK: - Shared Post Submission
 
 // Pattern: one-write-path (docs/patterns.md#one-write-path)
-/// Channel, thread, task and Home share a composer snapshot and one acknowledged send.
+/// All post composers take the same snapshot. The outbox owns retries for channels and threads.
 public struct PostSubmission {
     var text = ""
     var attachments: [MediaAttachmentUpload] = []
     var mentionPicks: [String: ConversationConfig] = [:]
     var isSending = false
+
+    enum Delivery {
+        case direct
+        case outbox(kind: Binding<PostKind>, answering: Binding<Post?>)
+    }
 
     @MainActor
     static func send(
@@ -540,6 +579,7 @@ public struct PostSubmission {
         draftKey: String? = nil,
         errorMessage: Binding<String?>,
         haptics: Bool = false,
+        delivery: Delivery = .direct,
         onSent: @escaping @MainActor (Post) async -> Void
     ) {
         let submitted = draft.wrappedValue
@@ -556,22 +596,48 @@ public struct PostSubmission {
         case let .ready(ready): prepared = ready
         }
 
-        draft.wrappedValue.isSending = true
         errorMessage.wrappedValue = nil
         if haptics { Haptics.impact(.light) }
-        Task {
-            defer { draft.wrappedValue.isSending = false }
-            do {
-                let post = try await store.sendPost(
-                    channelId: channelId, body: prepared.body, replyToId: replyToId,
-                    attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
-                )
-                draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
-                if haptics { Haptics.notification(.success) }
-                await onSent(post)
-            } catch {
-                errorMessage.wrappedValue = error.localizedDescription
-                if haptics { Haptics.notification(.error) }
+        switch delivery {
+        case let .outbox(kind, answering):
+            // Clear only the captured draft when it transfers to the outbox. A later
+            // network acknowledgement must leave the next message alone.
+            let postKind = kind.wrappedValue
+            let answerId = answering.wrappedValue?.id
+            draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
+            kind.wrappedValue = .inform
+            answering.wrappedValue = nil
+            Task {
+                let post: Post?
+                if let replyToId {
+                    post = await store.sendThreadReply(
+                        channelId: channelId, rootId: replyToId, body: prepared.body, kind: postKind,
+                        answers: answerId, attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                } else {
+                    post = await store.sendChannelMessage(
+                        channelId: channelId, body: prepared.body, kind: postKind,
+                        answers: answerId, attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                }
+                if let post { await onSent(post) }
+            }
+        case .direct:
+            draft.wrappedValue.isSending = true
+            Task {
+                defer { draft.wrappedValue.isSending = false }
+                do {
+                    let post = try await store.sendPost(
+                        channelId: channelId, body: prepared.body, replyToId: replyToId,
+                        attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                    draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
+                    if haptics { Haptics.notification(.success) }
+                    await onSent(post)
+                } catch {
+                    errorMessage.wrappedValue = error.localizedDescription
+                    if haptics { Haptics.notification(.error) }
+                }
             }
         }
     }

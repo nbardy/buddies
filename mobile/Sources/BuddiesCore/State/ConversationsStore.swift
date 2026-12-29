@@ -2,6 +2,329 @@ import BuddiesWire
 import Foundation
 import Observation
 
+/// Resolved header model/effort summary for a conversation.
+public struct HeaderModelLabel: Sendable, Equatable {
+    public let model: String
+    public let effort: String?
+    public let isAutoLatest: Bool
+    public let fullModelName: String
+    public let providerName: String
+
+    public init(
+        model: String,
+        effort: String?,
+        isAutoLatest: Bool,
+        fullModelName: String,
+        providerName: String
+    ) {
+        self.model = model
+        self.effort = effort
+        self.isAutoLatest = isAutoLatest
+        self.fullModelName = fullModelName
+        self.providerName = providerName
+    }
+
+    public var compactLabel: String {
+        if let effort, !effort.isEmpty {
+            return "\(model) · \(effort)"
+        }
+        return model
+    }
+
+    public var fullLabel: String {
+        if let effort, !effort.isEmpty {
+            return "\(providerName) · \(fullModelName) · \(effort)"
+        }
+        return "\(providerName) · \(fullModelName)"
+    }
+}
+
+/// Pure presentation snapshot of a turn's live/terminal diagnostics.
+/// Mirrors `client/src/utils/turn-diagnostics.ts`.
+public struct TurnDiagnosticsSnapshot: Sendable, Equatable {
+    public enum Tone: Sendable, Equatable {
+        case neutral
+        case active
+        case success
+        case warning
+        case danger
+    }
+
+    public let tone: Tone
+    public let label: String
+    public let durationText: String?
+    public let lastActivityText: String?
+    public let reasonText: String?
+    public let isSilenceNotice: Bool
+    public let isInterruptedByRestart: Bool
+    public let isOutOfTokens: Bool
+
+    public init(
+        tone: Tone,
+        label: String,
+        durationText: String?,
+        lastActivityText: String?,
+        reasonText: String?,
+        isSilenceNotice: Bool = false,
+        isInterruptedByRestart: Bool = false,
+        isOutOfTokens: Bool = false
+    ) {
+        self.tone = tone
+        self.label = label
+        self.durationText = durationText
+        self.lastActivityText = lastActivityText
+        self.reasonText = reasonText
+        self.isSilenceNotice = isSilenceNotice
+        self.isInterruptedByRestart = isInterruptedByRestart
+        self.isOutOfTokens = isOutOfTokens
+    }
+
+    public var title: String {
+        [label, durationText, lastActivityText, reasonText]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    public static func isNonterminal(_ state: TurnAttemptState) -> Bool {
+        switch state {
+        case .queued, .starting, .running, .stopping:
+            return true
+        case .succeeded, .failed, .cancelled, .interrupted:
+            return false
+        }
+    }
+
+    public static func terminalCauseLabel(_ cause: TurnTerminalCause) -> String {
+        switch cause {
+        case .providerComplete: return "Provider completed"
+        case .providerError: return "Provider error"
+        case .outOfTokens: return "Out of tokens"
+        case .userStop: return "Stopped by user"
+        case .processKilled: return "Provider process killed"
+        case .processExit: return "Provider process exited"
+        case .spawnFailed: return "Provider failed to start"
+        case .idleTimeout: return "Idle watchdog: no bridge activity"
+        case .bridgeTimeout: return "Turn event bridge stalled"
+        case .providerIdleTimeout: return "Provider made no observable progress"
+        case .maxRuntimeTimeout: return "Maximum turn runtime reached"
+        case .timeout: return "Timeout"
+        case .serverRestart: return "Server restarted"
+        case .unknown: return "Unknown terminal cause"
+        }
+    }
+
+    public static func build(
+        attempt: TurnAttemptSnapshot?,
+        isTurnActive: Bool,
+        now: Date = Date()
+    ) -> TurnDiagnosticsSnapshot? {
+        guard let attempt else { return nil }
+        if isTurnActive && !isNonterminal(attempt.state) {
+            return nil
+        }
+
+        let startedDate = BuddiesDateCoding.parseISO8601(attempt.startedAt ?? attempt.createdAt)
+        let terminalDate = attempt.terminalAt.flatMap { BuddiesDateCoding.parseISO8601($0) }
+        let lastActivityDate = attempt.lastActivity != nil
+            ? attempt.lastActivityAt.flatMap { BuddiesDateCoding.parseISO8601($0) }
+            : nil
+
+        let activeState = isNonterminal(attempt.state)
+        let durationEnd: Date? = terminalDate ?? (activeState ? now : nil)
+        let durationText: String?
+        if let startedDate, let durationEnd {
+            let elapsed = max(0, durationEnd.timeIntervalSince(startedDate))
+            durationText = formatCompactDuration(seconds: elapsed)
+        } else {
+            durationText = nil
+        }
+
+        let lastActivityText = formatActivity(attempt.lastActivity, at: lastActivityDate, now: now)
+        let reasonText = attempt.terminalCause.map { terminalCauseLabel($0) }
+        let isOutOfTokens = attempt.terminalCause == .outOfTokens
+        let isRestart = attempt.state == .interrupted && attempt.terminalCause == .serverRestart
+        let errorCauses: Set<TurnTerminalCause> = [
+            .providerError,
+            .outOfTokens,
+            .spawnFailed,
+            .processExit,
+            .idleTimeout,
+            .bridgeTimeout,
+            .providerIdleTimeout,
+            .maxRuntimeTimeout,
+            .timeout,
+        ]
+        let isError = attempt.state == .failed || attempt.terminalCause.map { errorCauses.contains($0) } == true
+
+        switch attempt.state {
+        case .queued:
+            return TurnDiagnosticsSnapshot(
+                tone: .neutral,
+                label: "Queued",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        case .starting:
+            return TurnDiagnosticsSnapshot(
+                tone: .active,
+                label: "Starting",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        case .running:
+            if let activity = attempt.lastActivity,
+               activity.source == .agentCliHeartbeat,
+               activity.heartbeat?.phase == "startup" {
+                return TurnDiagnosticsSnapshot(
+                    tone: .warning,
+                    label: "Waiting for output",
+                    durationText: durationText,
+                    lastActivityText: lastActivityText,
+                    reasonText: reasonText
+                )
+            }
+            if let activity = attempt.lastActivity,
+               activity.source == .agentCliHeartbeat,
+               activity.providerEventType == "silence",
+               let silentSeconds = activity.heartbeat?.rawStdoutSilentSeconds {
+                let minutes = max(1, Int(silentSeconds / 60))
+                return TurnDiagnosticsSnapshot(
+                    tone: .warning,
+                    label: "No output for \(minutes) min",
+                    durationText: durationText,
+                    lastActivityText: lastActivityText,
+                    reasonText: reasonText,
+                    isSilenceNotice: true
+                )
+            }
+            if let activity = attempt.lastActivity,
+               activity.source == .nativeSession
+                || activity.heartbeat?.nativeSessionAdvanced == true
+                || activity.providerEventSource == "codex.native_session" {
+                return TurnDiagnosticsSnapshot(
+                    tone: .active,
+                    label: "Working",
+                    durationText: durationText,
+                    lastActivityText: lastActivityText,
+                    reasonText: reasonText
+                )
+            }
+            return TurnDiagnosticsSnapshot(
+                tone: .active,
+                label: "Running",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        case .stopping:
+            return TurnDiagnosticsSnapshot(
+                tone: .warning,
+                label: "Stopping",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        case .succeeded:
+            return TurnDiagnosticsSnapshot(
+                tone: .success,
+                label: "Completed",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        case .failed, .cancelled, .interrupted:
+            if isRestart {
+                return TurnDiagnosticsSnapshot(
+                    tone: .warning,
+                    label: "Interrupted by restart",
+                    durationText: durationText,
+                    lastActivityText: lastActivityText,
+                    reasonText: reasonText,
+                    isInterruptedByRestart: true
+                )
+            }
+            if isError {
+                return TurnDiagnosticsSnapshot(
+                    tone: .danger,
+                    label: isOutOfTokens ? "Out of tokens" : "Failed",
+                    durationText: durationText,
+                    lastActivityText: lastActivityText,
+                    reasonText: reasonText,
+                    isOutOfTokens: isOutOfTokens
+                )
+            }
+            return TurnDiagnosticsSnapshot(
+                tone: .warning,
+                label: "Interrupted",
+                durationText: durationText,
+                lastActivityText: lastActivityText,
+                reasonText: reasonText
+            )
+        }
+    }
+
+    public static func formatCompactDuration(seconds raw: TimeInterval) -> String {
+        let total = max(0, Int(raw))
+        if total < 60 { return "\(total)s" }
+        let minutes = total / 60
+        if minutes < 60 { return "\(minutes)m \(total % 60)s" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h \(minutes % 60)m" }
+        let days = hours / 24
+        return "\(days)d \(hours % 24)h"
+    }
+
+    public static func formatRelativeAge(from date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 5 { return "just now" }
+        if seconds < 60 { return "\(seconds)s ago" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes)m ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h ago" }
+        return "\(hours / 24)d ago"
+    }
+
+    private static func formatActivity(
+        _ activity: TurnAttemptActivity?,
+        at date: Date?,
+        now: Date
+    ) -> String? {
+        guard let activity, let date else { return nil }
+        let age = formatRelativeAge(from: date, now: now)
+        if activity.source == .nativeSession
+            || activity.heartbeat?.nativeSessionAdvanced == true
+            || activity.providerEventSource == "codex.native_session" {
+            if let silent = activity.heartbeat?.rawStdoutSilentSeconds, silent >= 0 {
+                return "Native progress \(age) · UI silent \(formatCompactDuration(seconds: silent))"
+            }
+            return "Native progress \(age)"
+        }
+        switch activity.source {
+        case .runtime:
+            let event = activity.providerEventType.replacingOccurrences(of: "execution.", with: "")
+            return "Runtime \(event) \(age)"
+        case .providerEvent:
+            if activity.providerEventType == "text.delta" || activity.providerEventType == "tool.use" {
+                return "Provider output \(age)"
+            }
+            return "Provider event \(age)"
+        case .agentCliHeartbeat:
+            if let silent = activity.heartbeat?.rawStdoutSilentSeconds, silent >= 0 {
+                return "Bridge heartbeat \(age) · silent \(formatCompactDuration(seconds: silent))"
+            }
+            return "Bridge heartbeat \(age)"
+        case .nativeSession:
+            return "Native progress \(age)"
+        case .legacyUnknown:
+            return "Legacy activity \(age)"
+        }
+    }
+}
+
 /// Errors thrown by ``ConversationsStore`` command methods.
 public enum ConversationCommandError: Error, LocalizedError, Sendable, Equatable {
     case notConnected
@@ -31,7 +354,9 @@ public enum ConversationCommandError: Error, LocalizedError, Sendable, Equatable
 public final class ConversationsStore {
     private static let defaultRowsPageLimit = 50
     private static let defaultMessagesPageLimit = 80
+    private static let seenMessageIndexStorageKey = "buddies.conversations.seenMessageIndex"
 
+    @ObservationIgnored private let defaults: UserDefaults
     private var httpClient: BuddiesHTTPClient?
     private var wsClient: BuddiesWebSocketClient?
     private var messageTotals: [String: Int] = [:]
@@ -61,9 +386,402 @@ public final class ConversationsStore {
     public private(set) var streamingText: [String: String] = [:]
     public private(set) var uploading: Set<String> = []
     public private(set) var inFlightCommands: Set<String> = []
+    /// Persisted 0-based index of the last message seen on this device per conversation.
+    public private(set) var seenMessageIndexByConversation: [String: Int] = [:]
     public var lastError: String?
 
-    public init() {}
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.seenMessageIndexStorageKey),
+           let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
+            self.seenMessageIndexByConversation = decoded
+        }
+    }
+
+    public static func draftKey(for conversationId: String) -> String {
+        "conversation:\(conversationId)"
+    }
+
+    // MARK: - Unseen (`NEW`) Tracking
+
+    /// Matches web `hasUnseenAfter`: no stored index means never opened here, which is not unseen.
+    public static func hasUnseenAfter(lastSeen: Int?, totalMessages: Int) -> Bool {
+        guard totalMessages > 0, let lastSeen else { return false }
+        return lastSeen < totalMessages - 1
+    }
+
+    public func hasUnseen(conversationId: String) -> Bool {
+        let total = messageTotals[conversationId]
+            ?? rowById[conversationId]?.messageCount
+            ?? details[conversationId]?.row?.messageCount
+            ?? messagesByConversation[conversationId]?.count
+            ?? 0
+        return Self.hasUnseenAfter(
+            lastSeen: seenMessageIndexByConversation[conversationId],
+            totalMessages: total
+        )
+    }
+
+    public func markMessagesSeen(conversationId: String, count: Int? = nil) {
+        let total = count
+            ?? messageTotals[conversationId]
+            ?? rowById[conversationId]?.messageCount
+            ?? details[conversationId]?.row?.messageCount
+            ?? messagesByConversation[conversationId]?.count
+            ?? 0
+        guard total > 0 else { return }
+        let lastIndex = total - 1
+        if let existing = seenMessageIndexByConversation[conversationId], lastIndex <= existing {
+            return
+        }
+        seenMessageIndexByConversation[conversationId] = lastIndex
+        persistSeenIndexes()
+    }
+
+    // MARK: - Active Turn & Header Presentation Helpers
+
+    public func currentSendingMessage(for conversationId: String) -> QueuedMessage? {
+        details[conversationId]?.queue.first(where: { $0.status == .sending })
+    }
+
+    public func hasActiveTurn(conversationId: String) -> Bool {
+        let row = rowById[conversationId] ?? details[conversationId]?.row
+        let queue = details[conversationId]?.queue ?? []
+        return Self.hasActiveTurn(row: row, queue: queue)
+    }
+
+    /// True during any non-idle run state or pre-stream `sending` queue window.
+    public static func hasActiveTurn(row: ConversationRow?, queue: [QueuedMessage]) -> Bool {
+        if let run = row?.run, run == .running || run == .streaming || run == .queued {
+            return true
+        }
+        return queue.contains(where: { $0.status == .sending })
+    }
+
+    public static func familyName(of displayName: String) -> String {
+        displayName
+            .split(separator: " ")
+            .filter { !$0.contains(where: \.isNumber) }
+            .joined(separator: " ")
+    }
+
+    public func headerModelLabel(
+        for conversationId: String,
+        providers: [CatalogProvider],
+        trimVendorPrefix: Bool = true
+    ) -> HeaderModelLabel {
+        Self.headerModelLabel(
+            row: rowById[conversationId] ?? details[conversationId]?.row,
+            detail: details[conversationId],
+            providers: providers,
+            trimVendorPrefix: trimVendorPrefix
+        )
+    }
+
+    public static func headerModelLabel(
+        row: ConversationRow?,
+        detail: ConversationDetail?,
+        providers: [CatalogProvider],
+        trimVendorPrefix: Bool = true
+    ) -> HeaderModelLabel {
+        let config = detail?.config.config
+        let resolved = detail?.config.resolution.resolvedValue
+        let providerId = config?.provider ?? row?.provider ?? ""
+        let provider = providers.first(where: { $0.id == providerId })
+        let providerName = provider.map { $0.shortName.isEmpty ? $0.displayName : $0.shortName }
+            ?? (providerId.isEmpty ? "Model" : providerId)
+
+        let isBuddy: Bool
+        if case .buddy = row?.kind {
+            isBuddy = true
+        } else {
+            isBuddy = false
+        }
+
+        let resolvedModelId = detail?.latestTurn.observedModel
+            ?? resolved?.modelId
+            ?? {
+                if case let .explicit(id, _) = config?.model { return id }
+                return provider?.defaultModelId
+            }()
+
+        var isAutoLatest = false
+        let rawModelName: String
+        if isBuddy, case let .explicit(modelId, exact) = config?.model {
+            let named = provider?.models.first(where: { $0.id == modelId })
+            let name = named?.displayName ?? modelId
+            if exact == true {
+                rawModelName = "\(name) (pinned)"
+            } else if let supersededId = named?.supersededBy,
+                      let latest = provider?.models.first(where: { $0.id == supersededId }) {
+                let family = familyName(of: latest.displayName)
+                isAutoLatest = true
+                rawModelName = "\(latest.displayName) (auto-latest\(family.isEmpty ? "" : " \(family)"))"
+            } else {
+                rawModelName = name
+            }
+        } else if let modelId = resolvedModelId, !modelId.isEmpty {
+            let matched = provider?.models.first(where: { $0.id == modelId })
+            rawModelName = matched?.displayName ?? modelId
+        } else {
+            rawModelName = provider?.displayName ?? (providerId.isEmpty ? "Model" : providerId)
+        }
+
+        let trimmedModelName: String
+        if trimVendorPrefix,
+           let displayName = provider?.displayName,
+           !displayName.isEmpty,
+           rawModelName.hasPrefix("\(displayName) ") {
+            trimmedModelName = String(rawModelName.dropFirst(displayName.count + 1))
+        } else {
+            trimmedModelName = rawModelName
+        }
+
+        let rawEffort: String?
+        switch config?.reasoning {
+        case let .explicit(effort):
+            rawEffort = effort.isEmpty ? nil : effort
+        case .disabled:
+            rawEffort = "no reasoning"
+        case .default, .none:
+            rawEffort = resolved?.reasoningEffort.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let formattedEffort = rawEffort.map { value -> String in
+            guard let first = value.first else { return value }
+            return String(first).uppercased() + value.dropFirst()
+        }
+
+        return HeaderModelLabel(
+            model: trimmedModelName,
+            effort: formattedEffort,
+            isAutoLatest: isAutoLatest,
+            fullModelName: rawModelName,
+            providerName: providerName
+        )
+    }
+
+    // MARK: - Direct DM Chain & Transcript Helpers
+
+    public func fetchDirectChain(buddyId: String) async throws -> DirectChain {
+        guard let httpClient else { throw ConversationCommandError.notConnected }
+        return try await httpClient.fetchDirectChain(buddyId: buddyId)
+    }
+
+    public func newBuddyDirectChat(
+        buddyId: String,
+        config: ConversationConfig? = nil,
+        message: String? = nil
+    ) async throws -> NewDirectChatResponse {
+        guard let httpClient else { throw ConversationCommandError.notConnected }
+        return try await httpClient.newBuddyDirectChat(
+            buddyId: buddyId,
+            config: config,
+            message: message
+        )
+    }
+
+    /// Persists the Buddy's default model/provider/reasoning so future `@mention` seats match the DM.
+    @discardableResult
+    public func updateBuddyDefault(buddyId: String, config: ConversationConfig) async throws -> Buddy {
+        guard let httpClient else { throw ConversationCommandError.notConnected }
+        let encoded = await httpClient.encodePathSegment(buddyId)
+        let modelId: String?
+        let modelExact: Bool?
+        switch config.model {
+        case .default:
+            modelId = nil
+            modelExact = false
+        case let .explicit(id, exact):
+            modelId = id
+            modelExact = (exact == true)
+        }
+        let effort: String?
+        switch config.reasoning {
+        case .default, .disabled:
+            effort = nil
+        case let .explicit(value):
+            effort = value
+        }
+        let body = BuddyDefaultPatchBody(
+            provider: config.provider,
+            model: modelId,
+            reasoningEffort: effort,
+            modelExact: modelExact,
+            key: UUID().uuidString
+        )
+        return try await httpClient.send(
+            method: "PATCH",
+            path: "/api/buddies/\(encoded)",
+            body: body
+        )
+    }
+
+    public func fetchFullMessages(conversationId: String) async throws -> [ConversationMessage] {
+        guard let httpClient else {
+            return messagesByConversation[conversationId] ?? []
+        }
+        let pageSize = 200
+        var collected: [ConversationMessage] = []
+        var afterSeq = -1
+        var lastEpoch: Int?
+        var epochResets = 0
+        var pagesFetched = 0
+
+        while pagesFetched < 100 {
+            pagesFetched += 1
+            let page = try await httpClient.fetchMessages(
+                conversationId: conversationId,
+                afterSeq: afterSeq,
+                limit: pageSize
+            )
+            if let existingEpoch = lastEpoch, page.epoch != existingEpoch {
+                guard epochResets < 2 else { break }
+                epochResets += 1
+                collected.removeAll()
+                afterSeq = -1
+                lastEpoch = page.epoch
+                continue
+            }
+            lastEpoch = page.epoch
+            if page.messages.isEmpty { break }
+            collected.append(contentsOf: page.messages)
+            afterSeq = page.afterSeq + page.messages.count
+            if collected.count >= page.total || page.messages.count < pageSize { break }
+        }
+        return collected
+    }
+
+    public func copyFullTranscript(id: String) async -> String {
+        let messages = (try? await fetchFullMessages(conversationId: id)) ?? (messagesByConversation[id] ?? [])
+        return Self.formatTranscript(
+            row: rowById[id] ?? details[id]?.row,
+            detail: details[id],
+            messages: messages
+        )
+    }
+
+    /// Soft-forks a conversation into a new thread pre-seeded with the full transcript draft.
+    public func forkConversation(from sourceId: String) async throws -> String {
+        let row = rowById[sourceId] ?? details[sourceId]?.row
+        let detail = details[sourceId]
+        guard let row, let detail else {
+            throw ConversationCommandError.missingConversationState(conversationId: sourceId)
+        }
+        let messages = (try? await fetchFullMessages(conversationId: sourceId))
+            ?? (messagesByConversation[sourceId] ?? [])
+        let created = try await createConversation(
+            workingDirectory: row.cwd,
+            config: detail.config.config,
+            initialMessage: nil,
+            kind: .fork(from: sourceId)
+        )
+        guard let forkedId = created?.id else {
+            throw ConversationCommandError.rejected(code: "fork_failed", message: "Server did not return a forked conversation ID.")
+        }
+        let draft = Self.buildForkDraft(row: row, detail: detail, messages: messages)
+        ComposerDraftStore.shared.save(ComposerDraft(text: draft), for: Self.draftKey(for: forkedId))
+        return forkedId
+    }
+
+    public static func shortenHomePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if !home.isEmpty, path == home { return "~" }
+        if !home.isEmpty, path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        if let range = path.range(of: #"^/Users/[^/]+(?=/|$)"#, options: .regularExpression) {
+            return "~" + path[range.upperBound...]
+        }
+        return path
+    }
+
+    public static func messageTranscriptContent(_ message: ConversationMessage) -> String {
+        switch message.body {
+        case let .text(text):
+            return text
+        case let .parts(parts):
+            return parts.map { part -> String in
+                switch part {
+                case let .text(text):
+                    return text
+                case let .tool(name, input, displayText, _):
+                    let summary = (displayText?.isEmpty == false ? displayText! : name)
+                    guard let input, !input.isNull else { return summary }
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                    if let data = try? encoder.encode(input),
+                       let raw = String(data: data, encoding: .utf8) {
+                        return "\(summary)\n\n\(raw)"
+                    }
+                    return summary
+                case let .question(question):
+                    let encoder = JSONEncoder()
+                    let raw = (try? encoder.encode(question)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    return "[Question] \(raw)"
+                case let .buddyBuilderResult(event):
+                    let encoder = JSONEncoder()
+                    let raw = (try? encoder.encode(event)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    return "[Buddy Builder result] \(raw)"
+                case let .buddyWorkerThread(thread):
+                    return "[Buddy worker thread] \(thread.label)"
+                case let .expedition(id):
+                    return "[Expedition] \(id)"
+                case let .swarmLaunch(command):
+                    return "[tool call] \(command)"
+                case let .unknown(kind):
+                    return "Reload the app to see this (\(kind))."
+                }
+            }.joined(separator: "\n")
+        }
+    }
+
+    public static func formatTranscript(
+        row: ConversationRow?,
+        detail: ConversationDetail?,
+        messages: [ConversationMessage]
+    ) -> String {
+        let modelDisplay = detail?.config.resolution.resolvedValue?.modelId
+            ?? detail?.latestTurn.observedModel
+            ?? "default"
+        let headerLines = [
+            "Conversation: \(row?.id ?? detail?.id ?? "unknown")",
+            "Provider:     \(row?.provider ?? detail?.config.config.provider ?? "unknown")",
+            "Model:        \(modelDisplay)",
+            "Folder:       \(shortenHomePath(row?.cwd ?? ""))",
+            "---",
+        ]
+        let header = headerLines.joined(separator: "\n")
+        let body = messages.map { message -> String in
+            let speaker: String
+            switch message.role {
+            case .user: speaker = "User"
+            case .assistant: speaker = "Assistant"
+            case .system: speaker = "System"
+            }
+            return "\(speaker): \(messageTranscriptContent(message))"
+        }.joined(separator: "\n\n")
+        return body.isEmpty ? header : "\(header)\n\n\(body)"
+    }
+
+    public static func buildForkDraft(
+        row: ConversationRow?,
+        detail: ConversationDetail?,
+        messages: [ConversationMessage]
+    ) -> String {
+        [
+            formatTranscript(row: row, detail: detail, messages: messages),
+            "",
+            "Continue the original objective from this fork.",
+        ].joined(separator: "\n")
+    }
+
+    public static func lastUserMessageText(in messages: [ConversationMessage]) -> String? {
+        for message in messages.reversed() where message.role == .user {
+            let text = message.body.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+        }
+        return nil
+    }
 
     public func attach(httpClient: BuddiesHTTPClient?, wsClient: BuddiesWebSocketClient?) {
         if self.httpClient !== httpClient { invalidateHistoryReads() }
@@ -442,6 +1160,7 @@ public final class ConversationsStore {
     private func handleRemoved(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         var removedAny = false
+        var removedSeen = false
         for id in ids {
             if rowById.removeValue(forKey: id) != nil {
                 removedAny = true
@@ -453,9 +1172,15 @@ public final class ConversationsStore {
             messagesByConversation.removeValue(forKey: id)
             streamingText.removeValue(forKey: id)
             messageTotals.removeValue(forKey: id)
+            if seenMessageIndexByConversation.removeValue(forKey: id) != nil {
+                removedSeen = true
+            }
         }
         if removedAny {
             rebuildSortedRows()
+        }
+        if removedSeen {
+            persistSeenIndexes()
         }
     }
 
@@ -661,5 +1386,51 @@ public final class ConversationsStore {
 
     private static func isOlderCursor(_ a: RowCursor, than b: RowCursor) -> Bool {
         a.activityAt < b.activityAt || (a.activityAt == b.activityAt && a.id < b.id)
+    }
+
+    private func persistSeenIndexes() {
+        if let data = try? JSONEncoder().encode(seenMessageIndexByConversation) {
+            defaults.set(data, forKey: Self.seenMessageIndexStorageKey)
+        }
+    }
+}
+
+/// Encodes nullable fields explicitly as JSON `null` so `PATCH /api/buddies/{id}` clears them.
+private struct BuddyDefaultPatchBody: Encodable {
+    let provider: String?
+    let model: String?
+    let reasoningEffort: String?
+    let modelExact: Bool?
+    let key: String
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case model
+        case reasoningEffort
+        case modelExact
+        case key
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let provider {
+            try container.encode(provider, forKey: .provider)
+        } else {
+            try container.encodeNil(forKey: .provider)
+        }
+        if let model {
+            try container.encode(model, forKey: .model)
+        } else {
+            try container.encodeNil(forKey: .model)
+        }
+        if let reasoningEffort {
+            try container.encode(reasoningEffort, forKey: .reasoningEffort)
+        } else {
+            try container.encodeNil(forKey: .reasoningEffort)
+        }
+        if let modelExact {
+            try container.encode(modelExact, forKey: .modelExact)
+        }
+        try container.encode(key, forKey: .key)
     }
 }

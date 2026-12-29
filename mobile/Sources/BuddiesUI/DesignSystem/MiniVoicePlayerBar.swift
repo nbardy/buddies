@@ -13,7 +13,7 @@ public struct MiniVoicePlayerBar: View {
     }
 
     private var isVisible: Bool {
-        voice.isSpeaking || voice.currentItem != nil
+        voice.dictationState == .idle && (voice.isSpeaking || voice.currentItem != nil)
     }
 
     private var isLoadingModel: Bool {

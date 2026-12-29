@@ -4,9 +4,10 @@ import BuddiesWire
 import SwiftUI
 
 /// Desktop-unified Channels rail (`ChannelBrowser.css` / `channels@phone.png`):
-/// deep `--pane-base` canvas, clean full-bleed rows with rounded inset highlights,
-/// glowing Workspace emblem switcher, bold-bright unread vs muted-read channels,
-/// and glowing bioluminescent Buddy sigils with quick actions.
+/// deep `--pane-base` canvas, starred-first ordering for channels and Buddies,
+/// collapsible archived channels section with Archive/Restore actions,
+/// per-channel unread and pending request badges, required-purpose channel creation,
+/// and Buddy rail rows with Wake, Star, Workers, Start fresh DM, and New Buddy shortcuts.
 public struct ChannelListView: View {
     private enum CreateField: Hashable {
         case name
@@ -14,9 +15,11 @@ public struct ChannelListView: View {
     }
 
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
+    private let preferences: PreferencesStore = .shared
     private let onSelectChannel: (Channel) -> Void
     private let onSelectThreads: () -> Void
     private let onOpenBuddyDM: (Buddy) -> Void
@@ -28,6 +31,14 @@ public struct ChannelListView: View {
     @State private var createError: String?
     @State private var isCreatingChannel = false
     @State private var activeWebSheet: BuddyWebSheetItem?
+    @State private var showArchivedSection = false
+    @State private var archivedChannels: [Channel] = []
+    @State private var workspaceInbox: Inbox?
+    @State private var railError: String?
+    @State private var archivingChannelIds: Set<String> = []
+    @State private var wakingBuddyIds: Set<String> = []
+    @State private var wokenBuddyIds: Set<String> = []
+    @State private var wakeErrorByBuddyId: [String: String] = [:]
     @FocusState private var focusedCreateField: CreateField?
 
     public init(
@@ -54,17 +65,55 @@ public struct ChannelListView: View {
 
     private var publicChannels: [Channel] {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return ChannelFeedHelpers.publicChannels(in: workspaceId, connection: connection)
+        let raw = ChannelFeedHelpers.publicChannels(in: workspaceId, connection: connection)
+        return PreferencesStore.sortedChannels(raw, starred: preferences.starredChannelIDs)
     }
 
     private var activeBuddies: [Buddy] {
         guard let workspaceId = activeWorkspaceId else { return [] }
-        return ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
+        let raw = ChannelFeedHelpers.activeBuddies(in: workspaceId, connection: connection)
+        return PreferencesStore.sortedBuddies(raw, starred: preferences.starredBuddyIDs)
     }
 
     private var unreadThreadChannelIds: Set<String> {
         guard let workspaceId = activeWorkspaceId else { return [] }
         return ChannelFeedHelpers.unreadThreadChannelIds(in: workspaceId, connection: connection)
+    }
+
+    private var unreadCountByChannelId: [String: Int] {
+        guard let workspaceInbox else { return [:] }
+        var map: [String: Int] = [:]
+        map.reserveCapacity(workspaceInbox.channels.count)
+        for entry in workspaceInbox.channels {
+            map[entry.channel.id] = entry.unread
+        }
+        return map
+    }
+
+    private var requestCountByChannelId: [String: Int] {
+        guard let workspaceInbox else { return [:] }
+        var map: [String: Int] = [:]
+        for post in workspaceInbox.requests {
+            map[post.channelId, default: 0] += 1
+        }
+        return map
+    }
+
+    private var dmRequestCountByBuddyId: [String: Int] {
+        guard let workspaceInbox else { return [:] }
+        let requests = requestCountByChannelId
+        var map: [String: Int] = [:]
+        for entry in workspaceInbox.channels {
+            guard case let .direct(members) = entry.channel.kind,
+                  let count = requests[entry.channel.id],
+                  count > 0 else { continue }
+            for member in members {
+                if case let .buddy(buddyId) = member {
+                    map[buddyId, default: 0] += count
+                }
+            }
+        }
+        return map
     }
 
     private var totalUnreadThreads: Int {
@@ -109,6 +158,10 @@ public struct ChannelListView: View {
             }
         }
         .task(id: activeWorkspaceId) {
+            archivedChannels = []
+            workspaceInbox = nil
+            railError = nil
+            wakeErrorByBuddyId = [:]
             await loadWorkspaceData()
         }
         .sheet(isPresented: $showCreateChannelSheet) {
@@ -122,8 +175,9 @@ public struct ChannelListView: View {
     private var railScrollContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if let error = connection.channelsStore.lastError {
+                if let error = railError ?? connection.channelsStore.lastError {
                     InlineErrorCard(message: error) {
+                        railError = nil
                         connection.channelsStore.lastError = nil
                         Task { await refreshAll() }
                     }
@@ -138,7 +192,9 @@ public struct ChannelListView: View {
                     .padding(.bottom, 10)
 
                 // CHANNELS section
-                railSectionHeader("CHANNELS", showsAdd: true)
+                railSectionHeader("CHANNELS", showsAdd: true, addLabel: "New channel") {
+                    prepareAndOpenCreateSheet()
+                }
 
                 if isLoading && publicChannels.isEmpty {
                     VStack(spacing: 4) {
@@ -156,14 +212,23 @@ public struct ChannelListView: View {
                 } else {
                     VStack(spacing: 1) {
                         ForEach(publicChannels) { channel in
-                            channelRow(channel)
+                            channelRow(channel, isArchived: false)
                         }
                     }
                 }
 
+                // Collapsible ARCHIVED channels section
+                if !archivedChannels.isEmpty {
+                    archivedSection
+                        .padding(.top, 10)
+                }
+
                 // BUDDIES section
-                railSectionHeader("BUDDIES", showsAdd: false)
-                    .padding(.top, 18)
+                railSectionHeader("BUDDIES", showsAdd: true, addLabel: "New Buddy") {
+                    Haptics.impact(.light)
+                    openDestination(.buddyDirectory)
+                }
+                .padding(.top, 18)
 
                 if isLoading && activeBuddies.isEmpty {
                     VStack(spacing: 6) {
@@ -193,7 +258,12 @@ public struct ChannelListView: View {
         }
     }
 
-    private func railSectionHeader(_ title: String, showsAdd: Bool) -> some View {
+    private func railSectionHeader(
+        _ title: String,
+        showsAdd: Bool,
+        addLabel: String = "Add",
+        onAdd: @escaping () -> Void = {}
+    ) -> some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(BuddiesTheme.sectionLabelFont)
@@ -203,9 +273,7 @@ public struct ChannelListView: View {
             Spacer()
 
             if showsAdd {
-                Button {
-                    prepareAndOpenCreateSheet()
-                } label: {
+                Button(action: onAdd) {
                     Image(systemName: "plus")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textMuted)
@@ -214,12 +282,47 @@ public struct ChannelListView: View {
                 }
                 .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
                 .disabled(activeWorkspaceId == nil)
-                .accessibilityLabel("New channel")
+                .accessibilityLabel(addLabel)
             }
         }
         .frame(minHeight: showsAdd ? 44 : 32)
         .padding(.leading, 18)
         .padding(.trailing, showsAdd ? 4 : 18)
+    }
+
+    private var archivedSection: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Button {
+                Haptics.selection()
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showArchivedSection.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: showArchivedSection ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                        .frame(width: 14)
+
+                    Text("ARCHIVED (\(archivedChannels.count))")
+                        .font(BuddiesTheme.sectionLabelFont)
+                        .tracking(0.85)
+                        .foregroundStyle(theme.textMuted)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showArchivedSection {
+                ForEach(archivedChannels) { channel in
+                    channelRow(channel, isArchived: true)
+                }
+            }
+        }
     }
 
     private var threadsRow: some View {
@@ -254,96 +357,243 @@ public struct ChannelListView: View {
         .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
     }
 
-    private func channelRow(_ channel: Channel) -> some View {
+    private func channelRow(_ channel: Channel, isArchived: Bool) -> some View {
         let info = ChannelFeedHelpers.publicChannelInfo(channel)
-        let hasUnread = unreadThreadChannelIds.contains(channel.id)
+        let unreadCount = unreadCountByChannelId[channel.id] ?? 0
+        let hasUnread = unreadCount > 0 || unreadThreadChannelIds.contains(channel.id)
+        let requestCount = requestCountByChannelId[channel.id] ?? 0
+        let isStarred = preferences.isChannelStarred(channel.id)
+        let isArchiving = archivingChannelIds.contains(channel.id)
 
-        return Button {
-            Haptics.selection()
-            onSelectChannel(channel)
-        } label: {
-            HStack(spacing: 12) {
-                Text("#")
-                    .font(.system(size: 16, weight: hasUnread ? .semibold : .regular, design: .monospaced))
-                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted.opacity(0.8))
-                    .frame(width: 24)
+        return HStack(spacing: 6) {
+            Button {
+                Haptics.selection()
+                onSelectChannel(channel)
+            } label: {
+                HStack(spacing: 12) {
+                    Text("#")
+                        .font(.system(size: 16, weight: hasUnread && !isArchived ? .semibold : .regular, design: .monospaced))
+                        .foregroundStyle(
+                            isArchived
+                                ? theme.textMuted.opacity(0.5)
+                                : (hasUnread ? theme.textBright : theme.textMuted.opacity(0.8))
+                        )
+                        .frame(width: 24)
 
-                Text(info.name)
-                    .font(.system(size: 16, weight: hasUnread ? .bold : .regular))
-                    .foregroundStyle(hasUnread ? theme.textBright : theme.textMuted)
-                    .lineLimit(1)
+                    Text(info.name)
+                        .font(.system(size: 16, weight: hasUnread && !isArchived ? .bold : .regular))
+                        .foregroundStyle(
+                            isArchived
+                                ? theme.textMuted.opacity(0.7)
+                                : (hasUnread ? theme.textBright : theme.textMuted)
+                        )
+                        .lineLimit(1)
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                if hasUnread {
-                    Circle()
-                        .fill(theme.primary)
-                        .frame(width: 7, height: 7)
-                        .accessibilityLabel("Unread activity")
+                    if isArchiving {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        if requestCount > 0 {
+                            Text("\(requestCount)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(theme.danger)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .frame(minWidth: 20)
+                                .background(theme.dangerSoft, in: Capsule())
+                                .monospacedDigit()
+                                .accessibilityLabel("\(requestCount) pending requests")
+                        }
+
+                        if hasUnread && !isArchived {
+                            Circle()
+                                .fill(theme.primary)
+                                .frame(width: 7, height: 7)
+                                .accessibilityLabel("Unread activity")
+                        }
+                    }
+                }
+                .padding(.leading, 18)
+                .padding(.trailing, isArchived ? 18 : 2)
+                .padding(.vertical, 10)
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
+
+            if !isArchived {
+                Button {
+                    Haptics.selection()
+                    preferences.toggleStarredChannel(channel.id)
+                } label: {
+                    Image(systemName: isStarred ? "star.fill" : "star")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isStarred ? theme.warning : theme.textMuted.opacity(0.55))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6))
+                .padding(.trailing, 8)
+                .accessibilityLabel(isStarred ? "Unstar #\(info.name)" : "Star #\(info.name)")
+            }
+        }
+        .contextMenu {
+            if !isArchived {
+                Button {
+                    preferences.toggleStarredChannel(channel.id)
+                } label: {
+                    Label(isStarred ? "Unstar" : "Star", systemImage: isStarred ? "star.slash" : "star")
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .frame(minHeight: 40)
-            .contentShape(Rectangle())
+
+            if case .public = channel.kind {
+                Button(role: isArchived ? nil : .destructive) {
+                    setChannelArchived(channel, archived: !isArchived)
+                } label: {
+                    Label(
+                        isArchived ? "Restore channel" : "Archive channel",
+                        systemImage: isArchived ? "arrow.uturn.backward" : "archivebox"
+                    )
+                }
+            }
         }
-        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
     }
 
     private func buddyRow(_ buddy: Buddy) -> some View {
         let counts = taskCountByBuddyId[buddy.id]
+        let dmRequests = dmRequestCountByBuddyId[buddy.id] ?? 0
+        let isStarred = preferences.isBuddyStarred(buddy.id)
+        let isWaking = wakingBuddyIds.contains(buddy.id)
+        let justWoke = wokenBuddyIds.contains(buddy.id)
+        let wakeError = wakeErrorByBuddyId[buddy.id]
 
-        return Button {
-            Haptics.selection()
-            onOpenBuddyDM(buddy)
-        } label: {
-            HStack(spacing: 12) {
-                AvatarView(buddy: buddy, size: 28)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 2) {
+                Button {
+                    Haptics.selection()
+                    onOpenBuddyDM(buddy)
+                } label: {
+                    HStack(spacing: 12) {
+                        AvatarView(buddy: buddy, size: 28)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(buddy.name)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(buddy.name)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
 
-                    if !buddy.role.isEmpty {
-                        Text(buddy.role)
-                            .font(.caption)
-                            .foregroundStyle(theme.textMuted)
-                            .lineLimit(1)
+                            if !buddy.role.isEmpty {
+                                Text(buddy.role)
+                                    .font(.caption)
+                                    .foregroundStyle(theme.textMuted)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if dmRequests > 0 {
+                            Text("\(dmRequests)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(theme.danger)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .frame(minWidth: 20)
+                                .background(theme.dangerSoft, in: Capsule())
+                                .monospacedDigit()
+                                .accessibilityLabel("\(dmRequests) pending DM requests")
+                        } else if let counts, counts.blocked > 0 {
+                            Text("\(counts.blocked)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(theme.danger)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .frame(minWidth: 20)
+                                .background(theme.dangerSoft, in: Capsule())
+                                .monospacedDigit()
+                                .accessibilityLabel("\(counts.blocked) blocked tasks")
+                        } else if let counts, counts.open > 0 {
+                            Text("\(counts.open)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(theme.textMuted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .frame(minWidth: 20)
+                                .background(theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
+                                .monospacedDigit()
+                                .accessibilityLabel("\(counts.open) open tasks")
+                        }
                     }
+                    .padding(.leading, 18)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
 
-                Spacer(minLength: 4)
+                HStack(spacing: 0) {
+                    Button {
+                        wakeBuddy(buddy)
+                    } label: {
+                        Group {
+                            if isWaking {
+                                ProgressView().controlSize(.mini)
+                            } else if justWoke {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(theme.success)
+                            } else {
+                                Image(systemName: "bell")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                        }
+                        .frame(width: 28, height: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6))
+                    .disabled(isWaking)
+                    .accessibilityLabel("Wake \(buddy.name)")
 
-                if let counts, counts.blocked > 0 {
-                    Text("\(counts.blocked)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(theme.danger)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .frame(minWidth: 20)
-                        .background(theme.dangerSoft, in: Capsule())
-                        .monospacedDigit()
-                        .accessibilityLabel("\(counts.blocked) blocked tasks")
-                } else if let counts, counts.open > 0 {
-                    Text("\(counts.open)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(theme.textMuted)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .frame(minWidth: 20)
-                        .background(theme.rawTextBright.withAlpha(0.06).color, in: Capsule())
-                        .monospacedDigit()
-                        .accessibilityLabel("\(counts.open) open tasks")
+                    Button {
+                        Haptics.selection()
+                        preferences.toggleStarredBuddy(buddy.id)
+                    } label: {
+                        Image(systemName: isStarred ? "star.fill" : "star")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isStarred ? theme.warning : theme.textMuted.opacity(0.55))
+                            .frame(width: 28, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6))
+                    .accessibilityLabel(isStarred ? "Unstar \(buddy.name)" : "Star \(buddy.name)")
+
+                    Button {
+                        Haptics.selection()
+                        openDestination(.buddyWorkers(id: buddy.id))
+                    } label: {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textMuted)
+                            .frame(width: 28, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6))
+                    .accessibilityLabel("\(buddy.name) workers")
                 }
+                .padding(.trailing, 8)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 8)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+
+            if let wakeError {
+                Text(wakeError)
+                    .font(.caption2)
+                    .foregroundStyle(theme.danger)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 4)
+            }
         }
-        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 8, horizontalInset: 8))
         .contextMenu {
             Button {
                 Haptics.selection()
@@ -351,6 +601,41 @@ public struct ChannelListView: View {
             } label: {
                 Label("Open DM", systemImage: "bubble.left")
             }
+
+            Button {
+                Haptics.selection()
+                openDestination(.directMessages(buddyId: buddy.id))
+            } label: {
+                Label("Start fresh DM", systemImage: "square.and.pencil")
+            }
+
+            Button {
+                Haptics.selection()
+                openDestination(.buddy(id: buddy.id))
+            } label: {
+                Label("Profile", systemImage: "person.crop.circle")
+            }
+
+            Button {
+                Haptics.selection()
+                openDestination(.buddyWorkers(id: buddy.id))
+            } label: {
+                Label("Workers", systemImage: "cpu")
+            }
+
+            Button {
+                wakeBuddy(buddy)
+            } label: {
+                Label("Wake", systemImage: "bell")
+            }
+
+            Button {
+                preferences.toggleStarredBuddy(buddy.id)
+            } label: {
+                Label(isStarred ? "Unstar" : "Star", systemImage: isStarred ? "star.slash" : "star")
+            }
+
+            Divider()
 
             Button {
                 openWebSheet(for: buddy, tab: .memory)
@@ -366,7 +651,7 @@ public struct ChannelListView: View {
         }
     }
 
-    // MARK: - Create Channel Sheet
+    // MARK: - Create Channel Sheet (Purpose Required)
 
     private var createChannelSheet: some View {
         let nameShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -412,12 +697,12 @@ public struct ChannelListView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("PURPOSE (OPTIONAL)")
+                        Text("PURPOSE (REQUIRED)")
                             .font(BuddiesTheme.sectionLabelFont)
                             .tracking(0.8)
                             .foregroundStyle(theme.textMuted)
 
-                        TextField("What is this channel about?", text: $newChannelPurpose, axis: .vertical)
+                        TextField("What is this channel for?", text: $newChannelPurpose, axis: .vertical)
                             .font(.system(size: 15))
                             .foregroundStyle(theme.textPrimary)
                             .textFieldStyle(.plain)
@@ -494,13 +779,17 @@ public struct ChannelListView: View {
                     .fontWeight(.semibold)
             }
         }
-        .disabled(sanitizedNewChannelName.isEmpty || isCreatingChannel)
+        .disabled(sanitizedNewChannelName.isEmpty || sanitizedNewChannelPurpose.isEmpty || isCreatingChannel)
     }
 
     private var sanitizedNewChannelName: String {
         newChannelName
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+    }
+
+    private var sanitizedNewChannelPurpose: String {
+        newChannelPurpose.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Actions
@@ -524,8 +813,11 @@ public struct ChannelListView: View {
     private func submitCreateChannel() {
         guard let workspaceId = activeWorkspaceId else { return }
         let name = sanitizedNewChannelName
-        guard !name.isEmpty else { return }
-        let purpose = newChannelPurpose.trimmingCharacters(in: .whitespacesAndNewlines)
+        let purpose = sanitizedNewChannelPurpose
+        guard !name.isEmpty, !purpose.isEmpty else {
+            createError = "Channel name and purpose are required."
+            return
+        }
 
         isCreatingChannel = true
         createError = nil
@@ -546,13 +838,74 @@ public struct ChannelListView: View {
         }
     }
 
+    private func setChannelArchived(_ channel: Channel, archived: Bool) {
+        guard let client = connection.httpClient, let workspaceId = activeWorkspaceId else { return }
+        archivingChannelIds.insert(channel.id)
+        railError = nil
+        Task {
+            defer { archivingChannelIds.remove(channel.id) }
+            do {
+                _ = try await client.archiveChannel(channelId: channel.id, archived: archived)
+                Haptics.notification(.success)
+                await loadChannelsIncludingArchived(workspaceId: workspaceId)
+            } catch {
+                railError = error.localizedDescription
+                Haptics.notification(.error)
+            }
+        }
+    }
+
+    private func wakeBuddy(_ buddy: Buddy) {
+        guard let client = connection.httpClient, !wakingBuddyIds.contains(buddy.id) else { return }
+        wakingBuddyIds.insert(buddy.id)
+        wokenBuddyIds.remove(buddy.id)
+        wakeErrorByBuddyId.removeValue(forKey: buddy.id)
+        Haptics.impact(.light)
+
+        Task {
+            defer { wakingBuddyIds.remove(buddy.id) }
+            do {
+                _ = try await client.wakeBuddy(buddyId: buddy.id)
+                wokenBuddyIds.insert(buddy.id)
+                Haptics.notification(.success)
+                try? await Task.sleep(for: .seconds(3))
+                wokenBuddyIds.remove(buddy.id)
+            } catch {
+                wakeErrorByBuddyId[buddy.id] = error.localizedDescription
+                Haptics.notification(.error)
+            }
+        }
+    }
+
     private func loadWorkspaceData() async {
         guard let workspaceId = activeWorkspaceId else { return }
         isLoading = true
         defer { isLoading = false }
-        async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
+        async let channels: Void = loadChannelsIncludingArchived(workspaceId: workspaceId)
         async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
-        _ = await (channels, threads)
+        async let inbox: Void = loadInbox(workspaceId: workspaceId)
+        _ = await (channels, threads, inbox)
+    }
+
+    private func loadChannelsIncludingArchived(workspaceId: String) async {
+        await connection.channelsStore.loadChannels(workspaceId: workspaceId)
+        guard let client = connection.httpClient else { return }
+        if let all = try? await client.fetchChannels(workspaceId: workspaceId, includeArchived: true),
+           activeWorkspaceId == workspaceId {
+            archivedChannels = all.filter { channel in
+                guard channel.archivedAt != nil else { return false }
+                if case .public = channel.kind { return true }
+                return false
+            }
+        }
+    }
+
+    private func loadInbox(workspaceId: String) async {
+        guard let client = connection.httpClient else { return }
+        if let fetched = try? await WorkspaceWave2API.fetchInbox(client: client, workspaceId: workspaceId),
+           activeWorkspaceId == workspaceId {
+            workspaceInbox = fetched
+        }
     }
 
     private func refreshAll() async {
@@ -560,9 +913,10 @@ public struct ChannelListView: View {
         async let unread: Void = connection.refreshUnread()
         _ = await (overview, unread)
         if let workspaceId = activeWorkspaceId {
-            async let channels: Void = connection.channelsStore.loadChannels(workspaceId: workspaceId)
+            async let channels: Void = loadChannelsIncludingArchived(workspaceId: workspaceId)
             async let threads: Void = connection.channelsStore.loadFollowedThreads(.project(workspaceId))
-            _ = await (channels, threads)
+            async let inbox: Void = loadInbox(workspaceId: workspaceId)
+            _ = await (channels, threads, inbox)
         }
     }
 }

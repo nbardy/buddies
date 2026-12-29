@@ -23,6 +23,8 @@ public enum AppColorSchemePreference: String, CaseIterable, Sendable, Codable, I
 @MainActor
 @Observable
 public final class PreferencesStore {
+    public static let shared = PreferencesStore()
+
     public static let defaultKokoroVoiceId = "af_heart"
     public static let defaultKokoroSpeed: Float = 1.0
     public static let defaultAutoReadReplies = false
@@ -47,6 +49,9 @@ public final class PreferencesStore {
         static let hapticsEnabled = "buddies.preferences.hapticsEnabled"
         static let paletteKey = "buddies.preferences.paletteKey"
         static let cachedCustomPalettes = "buddies.preferences.cachedCustomPalettes"
+        static let starredChannelIDs = "buddies.preferences.starredChannelIDs"
+        static let starredBuddyIDs = "buddies.preferences.starredBuddyIDs"
+        static let pinnedTaskIDsByWorkspace = "buddies.preferences.pinnedTaskIDsByWorkspace"
     }
 
     /// Runs the one-time idempotent migration from legacy Build 3 Parakeet defaults
@@ -130,6 +135,29 @@ public final class PreferencesStore {
         }
     }
 
+    /// Starred public channel IDs (sorted to the top of workspace rails).
+    public var starredChannelIDs: Set<String> {
+        didSet {
+            defaults.set(starredChannelIDs.sorted(), forKey: Keys.starredChannelIDs)
+        }
+    }
+
+    /// Starred Buddy IDs (sorted to the top of workspace rails and Home team carousel).
+    public var starredBuddyIDs: Set<String> {
+        didSet {
+            defaults.set(starredBuddyIDs.sorted(), forKey: Keys.starredBuddyIDs)
+        }
+    }
+
+    /// Ordered pinned task IDs per workspace for Workspace Home.
+    public var pinnedTaskIDsByWorkspace: [String: [String]] {
+        didSet {
+            if let data = try? JSONEncoder().encode(pinnedTaskIDsByWorkspace) {
+                defaults.set(data, forKey: Keys.pinnedTaskIDsByWorkspace)
+            }
+        }
+    }
+
     /// Active resolved `Palette16` (checks custom palettes first, then built-ins, then Dracula).
     public var resolvedPalette: Palette16 {
         cachedCustomPalettes[paletteKey]
@@ -163,6 +191,116 @@ public final class PreferencesStore {
         } else {
             self.cachedCustomPalettes = [:]
         }
+        self.starredChannelIDs = Set(defaults.stringArray(forKey: Keys.starredChannelIDs) ?? [])
+        self.starredBuddyIDs = Set(defaults.stringArray(forKey: Keys.starredBuddyIDs) ?? [])
+        if let data = defaults.data(forKey: Keys.pinnedTaskIDsByWorkspace),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            self.pinnedTaskIDsByWorkspace = decoded
+        } else {
+            self.pinnedTaskIDsByWorkspace = [:]
+        }
+    }
+
+    // MARK: - Stars & Pinned Tasks
+
+    public func isChannelStarred(_ channelId: String) -> Bool {
+        starredChannelIDs.contains(channelId)
+    }
+
+    public func toggleStarredChannel(_ channelId: String) {
+        if starredChannelIDs.contains(channelId) {
+            starredChannelIDs.remove(channelId)
+        } else {
+            starredChannelIDs.insert(channelId)
+        }
+    }
+
+    public func isBuddyStarred(_ buddyId: String) -> Bool {
+        starredBuddyIDs.contains(buddyId)
+    }
+
+    public func toggleStarredBuddy(_ buddyId: String) {
+        if starredBuddyIDs.contains(buddyId) {
+            starredBuddyIDs.remove(buddyId)
+        } else {
+            starredBuddyIDs.insert(buddyId)
+        }
+    }
+
+    public func pinnedTaskIDs(in workspaceId: String) -> [String] {
+        pinnedTaskIDsByWorkspace[workspaceId] ?? []
+    }
+
+    public func isTaskPinned(_ taskId: String, in workspaceId: String) -> Bool {
+        pinnedTaskIDsByWorkspace[workspaceId]?.contains(taskId) == true
+    }
+
+    public func pinTask(_ taskId: String, in workspaceId: String) {
+        var ids = pinnedTaskIDsByWorkspace[workspaceId] ?? []
+        guard !ids.contains(taskId) else { return }
+        ids.append(taskId)
+        pinnedTaskIDsByWorkspace[workspaceId] = ids
+    }
+
+    public func unpinTask(_ taskId: String, in workspaceId: String) {
+        guard var ids = pinnedTaskIDsByWorkspace[workspaceId] else { return }
+        ids.removeAll { $0 == taskId }
+        if ids.isEmpty {
+            pinnedTaskIDsByWorkspace.removeValue(forKey: workspaceId)
+        } else {
+            pinnedTaskIDsByWorkspace[workspaceId] = ids
+        }
+    }
+
+    /// Moves a pinned task within its workspace's pin order by `offset` (negative moves earlier,
+    /// positive moves later), clamped to valid bounds.
+    public func movePinnedTask(_ taskId: String, in workspaceId: String, by offset: Int) {
+        guard offset != 0,
+              var ids = pinnedTaskIDsByWorkspace[workspaceId],
+              let fromIndex = ids.firstIndex(of: taskId) else {
+            return
+        }
+        let targetIndex = min(max(fromIndex + offset, 0), ids.count - 1)
+        guard targetIndex != fromIndex else { return }
+        let moved = ids.remove(at: fromIndex)
+        ids.insert(moved, at: targetIndex)
+        pinnedTaskIDsByWorkspace[workspaceId] = ids
+    }
+
+    // MARK: - Pure Sorting Helpers
+
+    /// Returns channels with starred items first, preserving relative order within each group.
+    public static func sortedChannels(_ channels: [Channel], starred: Set<String>) -> [Channel] {
+        guard !starred.isEmpty else { return channels }
+        var first: [Channel] = []
+        var rest: [Channel] = []
+        first.reserveCapacity(channels.count)
+        rest.reserveCapacity(channels.count)
+        for channel in channels {
+            if starred.contains(channel.id) {
+                first.append(channel)
+            } else {
+                rest.append(channel)
+            }
+        }
+        return first + rest
+    }
+
+    /// Returns Buddies with starred items first, preserving relative order within each group.
+    public static func sortedBuddies(_ buddies: [Buddy], starred: Set<String>) -> [Buddy] {
+        guard !starred.isEmpty else { return buddies }
+        var first: [Buddy] = []
+        var rest: [Buddy] = []
+        first.reserveCapacity(buddies.count)
+        rest.reserveCapacity(buddies.count)
+        for buddy in buddies {
+            if starred.contains(buddy.id) {
+                first.append(buddy)
+            } else {
+                rest.append(buddy)
+            }
+        }
+        return first + rest
     }
 
     public func resetToDefaults() {
