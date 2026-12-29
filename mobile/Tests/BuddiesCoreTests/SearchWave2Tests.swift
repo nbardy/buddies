@@ -125,6 +125,7 @@ struct SearchWave2Tests {
     }
 
     @Test("HTTP 400 validation errors are mapped to clean human copy")
+    @MainActor
     func badRequestErrorMapping() {
         let error = BuddiesHTTPError.badRequest("[invalid] invalid: search text: no Buddy named ghost")
         #expect(SearchStore.humanErrorMessage(for: error) == "no Buddy named ghost")

@@ -96,6 +96,7 @@ struct ConversationParityWave2Tests {
     // MARK: - Header Model / Effort / Auto-Latest Labels
 
     @Test("Header model label trims vendor prefix and shows auto-latest for Buddy models")
+    @MainActor
     func headerModelLabelFormatting() {
         let claude = CatalogProvider(
             id: "claude",
@@ -161,6 +162,7 @@ struct ConversationParityWave2Tests {
     // MARK: - Active-Turn Pre-Stream Detection
 
     @Test("Active turn detection treats pre-stream sending queue item as active")
+    @MainActor
     func activeTurnPreStreamDetection() {
         let idleRow = makeRow(run: .idle)
         let runningRow = makeRow(run: .running)
@@ -192,6 +194,7 @@ struct ConversationParityWave2Tests {
     // MARK: - Full Transcript & Fork Draft Formatting
 
     @Test("Full transcript and fork draft format header, roles, and structured parts")
+    @MainActor
     func transcriptAndForkDraftFormatting() {
         let row = makeRow(id: "conv_abc", provider: "codex", cwd: "/Users/alice/git/buddies")
         let detail = makeDetail(
