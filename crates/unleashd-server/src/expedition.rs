@@ -263,6 +263,40 @@ fn main_repo(repo: &str) -> Option<String> {
     Some(worktrees.parent()?.parent()?.to_string_lossy().into_owned())
 }
 
+fn path_contains(root: &str, candidate: Option<&str>) -> bool {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    let Some(candidate) = candidate.map(|c| c.trim_end_matches('/')).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    candidate == root || candidate.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Resolve which workspace owns an expedition row: a workspace-bound run names its `workspaceId`
+/// directly; a standalone CLI run (`workspaceId == "local"`) belongs to the workspace with the
+/// most specific matching folder (`root_path` or registered `folders`) containing `repo` or
+/// `mainRepo` (matching `resolveExpeditionWorkspace` in the client).
+pub(crate) fn resolved_workspace_id<'a>(row: &'a Value, workspaces: &'a [unleashd_buddies::types::Workspace]) -> Option<&'a str> {
+    if let Some(ws) = row["workspaceId"].as_str().filter(|w| !w.is_empty() && *w != "local") {
+        return Some(ws);
+    }
+    let repo = row["repo"].as_str();
+    let main_repo = row["mainRepo"].as_str();
+    let mut best: Option<(&str, usize)> = None;
+    for ws in workspaces {
+        let candidates = ws.folders.as_deref().into_iter().flatten().map(String::as_str).chain(std::iter::once(ws.root_path.as_str()));
+        for root in candidates {
+            let trimmed = root.trim_end_matches('/');
+            if (path_contains(trimmed, repo) || path_contains(trimmed, main_repo)) && best.is_none_or(|(_, len)| trimmed.len() > len) {
+                best = Some((ws.id.as_str(), trimmed.len()));
+            }
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 /// Every run and open proposal under `home`, unordered. Blocking: callers use `views`.
 fn scan(home: &Path) -> Vec<Value> {
     let dirs = |at: &Path| -> Vec<(String, PathBuf)> {
@@ -463,7 +497,7 @@ fn chat_brief(id: &str, goal: &str, dir: &Path, manages: bool) -> String {
     let act = if manages {
         "You manage it: pause, resume, continue, stop, abort {key}, or edit plan.expedition.ts and rewrite (each with {id, why})."
     } else {
-        "It was started from the CLI and has no manager Buddy, so the tool reads it but cannot act on it; the owner pauses and resumes it from the expedition's page."
+        "It was started from the CLI with no manager Buddy; the owner selected you for this chat, so you may act on it: pause, resume, continue, stop, abort {key}, or edit plan.expedition.ts and rewrite (each with {id, why})."
     };
     format!("Chat about expedition {id}: {goal}\nThe owner's messages arrive as replies in this thread; answer here. {read} {act}")
 }
@@ -471,8 +505,8 @@ fn chat_brief(id: &str, goal: &str, dir: &Path, manages: bool) -> String {
 /// The owner's chat about one expedition: one thread in the owner's DM with the Buddy that answers
 /// for it. The client asks for it on the owner's first message; it is the same thread ever after
 /// (restarts, a finished run, a proposal that became its run). The Buddy is the run's manager. A
-/// run started from the CLI has none, so the owner names one (`{buddyId}`), who may read the run.
-/// The root wakes nobody: the owner's first message, a reply in the DM, wakes the Buddy.
+/// run started from the CLI has none, so the owner names one (`{buddyId}`), who may read and act
+/// on the run. The root wakes nobody: the owner's first message, a reply in the DM, wakes the Buddy.
 async fn chat(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
     let id = valid_id(&id)?.to_string();
     let body: Value =
@@ -861,7 +895,31 @@ mod tests {
 
     use crate::buddies_mcp::{TurnGrantRole, tests::rpc};
     use crate::test_support::{call as request, state_with};
-    use unleashd_buddies::types::{BuddyCreate, ManagerRef, WorkspaceInput};
+    use unleashd_buddies::types::{BuddyCreate, ManagerRef, Workspace, WorkspaceInput};
+
+    /// Serializes tests that override process-wide `EXPEDITION_HOME`.
+    static ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+    #[test]
+    fn resolved_workspace_picks_most_specific_folder_and_worktree_main_repo() {
+        let ws = |id: &str, root: &str| Workspace {
+            id: id.into(),
+            name: id.into(),
+            root_path: root.into(),
+            folders: Some(vec![root.into()]),
+            repository_identity: None,
+            created_at: String::new(),
+        };
+        let workspaces = vec![ws("ws_parent", "/git"), ws("ws_repo", "/git/app"), ws("ws_other", "/git/other")];
+        assert_eq!(resolved_workspace_id(&json!({ "workspaceId": "ws_other", "repo": "/git/app" }), &workspaces), Some("ws_other"));
+        assert_eq!(resolved_workspace_id(&json!({ "workspaceId": "local", "repo": "/git/app" }), &workspaces), Some("ws_repo"));
+        assert_eq!(
+            resolved_workspace_id(&json!({ "workspaceId": "local", "repo": "/git/_wt/f", "mainRepo": "/git/app" }), &workspaces),
+            Some("ws_repo")
+        );
+        assert_eq!(resolved_workspace_id(&json!({ "workspaceId": "local", "repo": "/git/loft" }), &workspaces), Some("ws_parent"));
+        assert_eq!(resolved_workspace_id(&json!({ "workspaceId": "local", "repo": "/tmp/elsewhere" }), &workspaces), None);
+    }
 
     fn git(repo: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -895,10 +953,10 @@ mod tests {
     /// was declined. Guards the 2026-12-16 `propose` that was refused outright.
     #[tokio::test]
     async fn a_buddy_proposes_and_only_the_owner_starts_it() {
+        let _env = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (home, repo) = (dir.path().join("runs"), dir.path().join("repo"));
         std::fs::create_dir_all(&repo).unwrap();
-        // The only test that sets it: every other test here passes its home explicitly.
         unsafe { std::env::set_var("EXPEDITION_HOME", &home) };
         git(&repo, &["init", "-q", "-b", "main"]);
         let file = repo.join("plan.expedition.ts");
@@ -1107,5 +1165,221 @@ mod tests {
         let off = state_with(&off_dir, |_| {}).await;
         let (status, _) = post(&off, &uri, json!({ "hash": hash })).await;
         assert_eq!(status.as_u16(), 403);
+    }
+
+    fn seed_run(home: &Path, id: &str, workspace_id: &str, repo: &Path, leader: &str, status: &str, goal: &str) {
+        let dir = home.join(id);
+        std::fs::create_dir_all(dir.join("plans")).unwrap();
+        let src = plan(goal);
+        std::fs::write(dir.join("plan.expedition.ts"), &src).unwrap();
+        std::fs::write(dir.join("plans/v1.expedition.ts"), &src).unwrap();
+        let head = std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(repo).output().unwrap();
+        assert!(head.status.success());
+        let base = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        write(
+            &dir.join("state.json"),
+            json!({
+                "id": id,
+                "workspaceId": workspace_id,
+                "at": millis(SystemTime::now()),
+                "repo": repo,
+                "base": base,
+                "baseLine": "main",
+                "versions": [1],
+                "contract": {
+                    "goal": goal,
+                    "leader": leader,
+                    "repo": repo,
+                    "budget": { "usd": 2, "hours": 1 },
+                    "rules": [],
+                    "done": [],
+                    "pools": { "claude": 2, "codex": 4, "gemini": 2, "build": 1, "gpu": 1 },
+                    "call": { "usd": 1, "minutes": 20 },
+                    "contextFiles": [],
+                    "unkeyedContext": [],
+                    "cleanupWorktrees": false,
+                    "agents": false,
+                },
+                "status": status,
+                "spend": 0,
+                "steps": {},
+                "questions": {},
+                "answers": {},
+            }),
+        );
+    }
+
+    /// Owner-selected CLI expedition chat Buddy grant:
+    /// - CLI-started run (`managerId == ""`, `workspaceId == "local"`): refused for every Buddy
+    ///   before chat is opened; after the owner opens `/api/expeditions/:id/chat` with `buddyId = A`,
+    ///   Buddy A can pause/continue/rewrite/stop the run, while Buddy B in the same workspace is
+    ///   still refused.
+    /// - Buddy-managed run (`managerId == A`): Buddy B is strictly refused (even if a chat file
+    ///   pointed elsewhere), while manager Buddy A acts normally.
+    #[tokio::test]
+    async fn cli_expedition_chat_buddy_grant_and_isolation() {
+        let _env = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, repo, other_repo) = (dir.path().join("runs"), dir.path().join("repo"), dir.path().join("other"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+        unsafe { std::env::set_var("EXPEDITION_HOME", &home) };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+
+        let state = state_with(&dir, |c| c.execution_enabled = true).await;
+        let (root_a, root_b) = (repo.to_string_lossy().into_owned(), other_repo.to_string_lossy().into_owned());
+        let (ws_a, ws_b, buddy_a, buddy_b, buddy_c) = state
+            .buddies_write(move |s| {
+                let wa =
+                    s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "wa".into(), root_path: root_a })?;
+                let wb =
+                    s.create_workspace(&Actor::Owner, WorkspaceInput { repository_identity: None, name: "wb".into(), root_path: root_b })?;
+                let hire = |s: &mut unleashd_buddies::Store, ws: &str, slug: &str| {
+                    s.create_buddy(
+                        &Actor::Owner,
+                        BuddyCreate {
+                            workspace_id: ws.into(),
+                            slug: slug.into(),
+                            name: slug.into(),
+                            role: "r".into(),
+                            manager: ManagerRef::Nobody,
+                            provider: None,
+                            model: None,
+                            reasoning_effort: None,
+                            key: format!("hire-{slug}"),
+                        },
+                    )
+                };
+                let a = hire(s, &wa.id, "alpha")?;
+                let b = hire(s, &wa.id, "beta")?;
+                let c = hire(s, &wb.id, "gamma")?;
+                Ok((wa.id, wb.id, a.id, b.id, c.id))
+            })
+            .await
+            .unwrap();
+        let grant_for = |buddy_id: &str, workspace_id: &str, conv: &str| {
+            state.grants.issue(TurnGrantRole::Buddy {
+                buddy_id: buddy_id.into(),
+                workspace_id: workspace_id.into(),
+                conversation_id: conv.into(),
+                run_id: None,
+                subscribes_self: true,
+            })
+        };
+        let grant_a = grant_for(&buddy_a, &ws_a, "conv_a");
+        let grant_b = grant_for(&buddy_b, &ws_a, "conv_b");
+        let grant_c = grant_for(&buddy_c, &ws_b, "conv_c");
+
+        // 1. CLI-started run before chat is opened: readable in workspace, actions refused for all Buddies.
+        seed_run(&home, "cli-1", "local", &repo, "owner", "running", "cli goal");
+        let listed = tool(&state, &grant_a.token, json!({ "do": "list" })).await;
+        assert!(listed.as_array().unwrap().iter().any(|r| r["id"] == "cli-1"), "CLI run in workspace repo is listed: {listed}");
+        let status_view = tool(&state, &grant_a.token, json!({ "do": "status", "id": "cli-1" })).await;
+        assert_eq!(status_view["id"], "cli-1");
+        // Another workspace's Buddy cannot see or act on this CLI run.
+        let other_reply = rpc(
+            &state,
+            &grant_c.token,
+            "tools/call",
+            json!({ "name": "expedition", "arguments": { "action": { "do": "status", "id": "cli-1" } } }),
+        )
+        .await;
+        assert_eq!(other_reply["result"]["isError"], true, "other workspace must not see cli-1: {other_reply}");
+
+        for act in ["continue", "rewrite", "stop", "pause", "resume"] {
+            let reply = tool(&state, &grant_a.token, json!({ "do": act, "id": "cli-1", "why": "try" })).await;
+            assert_eq!(
+                reply["issues"][0].as_str(),
+                Some("Only the manager or owner-selected chat Buddy may act"),
+                "before chat, {act} must be refused: {reply}"
+            );
+        }
+        let abort_refused = tool(&state, &grant_a.token, json!({ "do": "abort", "id": "cli-1", "key": "hello", "why": "try" })).await;
+        assert_eq!(abort_refused["issues"][0].as_str(), Some("Only the manager or owner-selected chat Buddy may act"));
+
+        // 2. Owner opens chat with Buddy A: root brief advertises action authority; Buddy B stays refused;
+        //    Buddy A can pause, rewrite, continue, and stop.
+        let (code, thread) = post(&state, "/api/expeditions/cli-1/chat", json!({ "buddyId": buddy_a })).await;
+        assert_eq!((code.as_u16(), thread["buddyId"].as_str()), (200, Some(buddy_a.as_str())), "{thread}");
+        let root_post = state
+            .buddies_read({
+                let root_id = thread["rootId"].as_str().unwrap().to_string();
+                move |s| s.get_post(&Actor::Owner, &root_id)
+            })
+            .await
+            .unwrap();
+        assert!(!root_post.body.contains("cannot act on it"), "{}", root_post.body);
+        assert!(root_post.body.contains("you may act on it"), "{}", root_post.body);
+
+        for act in ["continue", "rewrite", "stop", "pause", "resume"] {
+            let reply = tool(&state, &grant_b.token, json!({ "do": act, "id": "cli-1", "why": "hijack" })).await;
+            assert_eq!(
+                reply["issues"][0].as_str(),
+                Some("Only the manager or owner-selected chat Buddy may act"),
+                "non-selected workspace Buddy must be refused {act}: {reply}"
+            );
+        }
+
+        // Buddy A pauses cli-1 against the real expedition CLI.
+        let paused = tool(&state, &grant_a.token, json!({ "do": "pause", "id": "cli-1", "why": "owner asked" })).await;
+        assert!(paused.get("issues").is_none(), "selected chat Buddy pause failed: {paused}");
+        assert_eq!(paused["status"], "paused");
+
+        // Buddy A edits plan.expedition.ts and rewrites cli-1.
+        std::fs::write(home.join("cli-1/plan.expedition.ts"), plan("cli goal v2")).unwrap();
+        let rewritten = tool(&state, &grant_a.token, json!({ "do": "rewrite", "id": "cli-1", "why": "updated plan" })).await;
+        assert!(rewritten.get("issues").is_none(), "selected chat Buddy rewrite failed: {rewritten}");
+        let mut view = tool(&state, &grant_a.token, json!({ "do": "status", "id": "cli-1" })).await;
+        for _ in 0..300 {
+            if matches!(view["status"].as_str(), Some("met" | "held" | "stopped")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            view = tool(&state, &grant_a.token, json!({ "do": "status", "id": "cli-1" })).await;
+        }
+        assert_eq!(view["status"], "met", "cli-1 after rewrite: {view}");
+        assert_eq!(view["versions"], json!([1, 2]));
+
+        // Buddy A continues a held CLI run.
+        seed_run(&home, "cli-2", "local", &repo, "owner", "held", "held cli goal");
+        let (code, _) = post(&state, "/api/expeditions/cli-2/chat", json!({ "buddyId": buddy_a })).await;
+        assert_eq!(code.as_u16(), 200);
+        let continued = tool(&state, &grant_a.token, json!({ "do": "continue", "id": "cli-2", "why": "keep going" })).await;
+        assert!(continued.get("issues").is_none(), "selected chat Buddy continue failed: {continued}");
+        let mut view2 = tool(&state, &grant_a.token, json!({ "do": "status", "id": "cli-2" })).await;
+        for _ in 0..300 {
+            if view2["status"] == "met" || view2["status"] == "stopped" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            view2 = tool(&state, &grant_a.token, json!({ "do": "status", "id": "cli-2" })).await;
+        }
+        assert_eq!(view2["status"], "met", "cli-2 after continue: {view2}");
+
+        // Buddy A stops an active CLI run (while Buddy B is still refused).
+        seed_run(&home, "cli-3", "local", &repo, "owner", "running", "stop cli goal");
+        let (code, _) = post(&state, "/api/expeditions/cli-3/chat", json!({ "buddyId": buddy_a })).await;
+        assert_eq!(code.as_u16(), 200);
+        let b_stop = tool(&state, &grant_b.token, json!({ "do": "stop", "id": "cli-3", "why": "nope" })).await;
+        assert_eq!(b_stop["issues"][0].as_str(), Some("Only the manager or owner-selected chat Buddy may act"));
+        let a_stop = tool(&state, &grant_a.token, json!({ "do": "stop", "id": "cli-3", "why": "done" })).await;
+        assert!(a_stop.get("issues").is_none(), "selected chat Buddy stop failed: {a_stop}");
+        assert_eq!(a_stop["status"], "stopped");
+
+        // 3. Buddy-managed run (`managerId = buddy_a`): Buddy B stays strictly refused even if a
+        //    chat file were to name Buddy B; manager Buddy A can stop it.
+        let leader_a = format!("buddy:{buddy_a}");
+        seed_run(&home, "managed-1", &ws_a, &repo, &leader_a, "running", "managed goal");
+        write(&chat_file(&home, "managed-1"), json!({ "channelId": "ch_x", "rootId": "post_x", "buddyId": buddy_b }));
+        for act in ["continue", "rewrite", "stop", "pause", "resume"] {
+            let reply = tool(&state, &grant_b.token, json!({ "do": act, "id": "managed-1", "why": "nope" })).await;
+            assert_eq!(reply["issues"][0].as_str(), Some("Only the manager may act"), "managed run must refuse non-manager {act}: {reply}");
+        }
+        let managed_stop = tool(&state, &grant_a.token, json!({ "do": "stop", "id": "managed-1", "why": "manager stop" })).await;
+        assert!(managed_stop.get("issues").is_none(), "manager stop failed: {managed_stop}");
+        assert_eq!(managed_stop["status"], "stopped");
     }
 }

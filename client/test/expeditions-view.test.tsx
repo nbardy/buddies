@@ -371,6 +371,8 @@ test('every expedition detail has a chat with the Buddy that answers for it', as
   const cli = render(makeRow({ id: 'exp_cli', repo: '/Users/me/git/chat' }));
   assert.match(cli, /aria-label="Chat with"/, 'a CLI run has no manager: the owner picks one');
   assert.match(cli, /started from the CLI/);
+  assert.match(cli, /can read and act on it/);
+  assert.doesNotMatch(cli, /not act on it/);
 
   const homeless = render(makeRow({ id: 'exp_nowhere', repo: '/tmp/elsewhere' }));
   assert.match(homeless, /No workspace holds \/tmp\/elsewhere/);

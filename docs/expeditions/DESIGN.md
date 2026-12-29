@@ -48,7 +48,8 @@ the main checkout of the git worktree it ran in (`mainRepo`, read from the workt
 
 Every expedition's detail (the workspace view, `/expeditions`, the chip's modal, both shells) has a chat
 with the Buddy that answers for it: its manager, or, for a run started from the CLI (no manager), a Buddy
-of the workspace the owner picks, who reads the run but cannot act on it. The owner's first message calls
+of the workspace the owner picks, who may read and act on the run (pause, resume, continue, rewrite, stop,
+abort; unapproved proposals stay owner-only and managed runs stay strictly manager-only). The owner's first message calls
 `POST /api/expeditions/:id/chat {buddyId?}`, which posts one root in the owner's DM with that Buddy (the
 brief: the run's id, folder and tool actions; an `expedition:<id>` chip; no mention, so it wakes nobody)
 and records the thread in `<home>/.chats/<id>.json`, beside the runs so it never races the host's

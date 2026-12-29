@@ -134,7 +134,7 @@ function ChatPane({
             ? `Ask ${name ?? 'the Buddy'} about this expedition: how it is going, what failed, what to change.`
             : `${directory.workspaceName} has no Buddy to chat with yet; hire one there.`}
           {choosing && partner
-            ? ' It was started from the CLI, so they can read it but not act on it.'
+            ? ' It was started from the CLI; the Buddy you pick can read and act on it (pause, resume, continue, rewrite, stop).'
             : ''}
         </p>
       )}

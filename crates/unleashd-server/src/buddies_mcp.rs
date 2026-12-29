@@ -616,7 +616,7 @@ static TOOLS: &[Tool] = &[
         SEAT,
         true,
         expedition_schema,
-        "Expeditions: propose {file,at?:'base'} checks a plan (absolute file, or repo-relative with at:'base' to take the committed one) and asks the owner; nothing runs until they approve. list, status {id} read. Manager Buddy may pause|resume|continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,cleanupWorktrees?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
+        "Expeditions: propose {file,at?:'base'} checks a plan (absolute file, or repo-relative with at:'base' to take the committed one) and asks the owner; nothing runs until they approve. list, status {id} read. Manager (or CLI chat) Buddy may pause|resume|continue|stop|rewrite|abort {id,key?,why}; edit plan.expedition.ts before rewrite.\nImport {workflow,agent,cmd,parallel,pipeline,file,ask,confirm} from 'expedition', zod for schemas. export default workflow({goal,leader?,repo?,base?,budget?,pools?,rules?,done?,contextFiles?,unkeyedContext?,cleanupWorktrees?,run:async()=>{...}}).\nagent(key,{by,brief,mode?:'read'|'write'|'code-only'|'verify',on?,reads?,locks?,contextFiles?,unkeyedContext?,returns?,web?,usd?,minutes?,retries?,judge?}); cmd(key,run,{on?,locks?,minutes?,retries?,returns?}); .try returns result union. Examples: docs/expeditions/examples/."
     ),
 ];
 
@@ -1712,22 +1712,40 @@ enum ExpeditionAction {
     },
 }
 
-async fn find_workspace_expedition(workspace_id: &str, id: &str) -> ApiResult<Value> {
+fn expedition_in_seat(row: &Value, seat: &Seat, workspaces: &[unleashd_buddies::types::Workspace]) -> bool {
+    if expedition::resolved_workspace_id(row, workspaces) == Some(seat.workspace_id.as_str()) {
+        return true;
+    }
+    // A CLI-started (`local`) run explicitly bound to this Buddy via owner chat stays visible even
+    // if its repo sits outside every registered workspace folder.
+    row["workspaceId"] == "local" && row["chat"]["buddyId"] == seat.buddy_id.as_str()
+}
+
+async fn find_workspace_expedition(state: &AppState, seat: &Seat, id: &str) -> ApiResult<Value> {
+    let workspaces = state.buddies_read(|s| s.list_workspaces()).await?;
     expedition::views()
         .await?
         .into_iter()
-        .find(|r| r["workspaceId"] == workspace_id && r["id"] == id)
+        .find(|r| r["id"] == id && expedition_in_seat(r, seat, &workspaces))
         .ok_or_else(|| ApiError::NotFound("No expedition in this workspace".into()))
 }
 
 async fn authorize_expedition(state: &AppState, seat: &Seat, id: &str) -> ApiResult<Option<String>> {
-    let view = find_workspace_expedition(&seat.workspace_id, id).await?;
+    let view = find_workspace_expedition(state, seat, id).await?;
     if !view["proposal"].is_null() {
         return Ok(Some("Not started: only the owner decides on a proposal. To change the plan, propose it again.".into()));
     }
-    // The CLI acts with the owner's authority, so the manager check is made here.
-    if view["managerId"] != seat.buddy_id.as_str() {
-        return Ok(Some("Only the manager may act".into()));
+    // The CLI acts with the owner's authority, so the authority check is made here.
+    // Managed runs belong strictly to their manager; CLI-started runs (no manager) grant action
+    // authority to the owner-selected chat Buddy (`view["chat"]["buddyId"]`).
+    let manager = view["managerId"].as_str().filter(|m| !m.is_empty());
+    let allowed = match manager {
+        Some(manager_id) => manager_id == seat.buddy_id.as_str(),
+        None => view["chat"]["buddyId"].as_str() == Some(seat.buddy_id.as_str()),
+    };
+    if !allowed {
+        let msg = if manager.is_some() { "Only the manager may act" } else { "Only the manager or owner-selected chat Buddy may act" };
+        return Ok(Some(msg.into()));
     }
     expedition::execution_allowed(state)?;
     Ok(None)
@@ -1749,10 +1767,11 @@ async fn expedition(state: &AppState, seat: &Seat, a: Act<ExpeditionAction>) -> 
             expedition::propose(state, who, file, at).await
         }
         ExpeditionAction::List => {
-            let here = expedition::views().await?.into_iter().filter(|r| r["workspaceId"] == seat.workspace_id.as_str()).collect();
+            let workspaces = state.buddies_read(|s| s.list_workspaces()).await?;
+            let here = expedition::views().await?.into_iter().filter(|r| expedition_in_seat(r, seat, &workspaces)).collect();
             Ok(Value::Array(here))
         }
-        ExpeditionAction::Status { id } => find_workspace_expedition(&seat.workspace_id, &id).await,
+        ExpeditionAction::Status { id } => find_workspace_expedition(state, seat, &id).await,
         ExpeditionAction::Abort { id, key, why } => match authorize_expedition(state, seat, &id).await? {
             Some(msg) => issues(msg),
             None => expedition::call(&["abort", &id, &key, "--why", &why]).await?.or_else(issues),
