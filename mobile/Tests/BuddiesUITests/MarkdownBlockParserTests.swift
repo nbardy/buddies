@@ -140,12 +140,197 @@ struct MarkdownBlockParserTests {
         let blocks = MarkdownBlockParser.parse(source)
         #expect(blocks.count == 7)
         #expect(blocks[0] == .quote(id: 0, text: "First quote line\nSecond quote line"))
-        #expect(blocks[1] == .bulletList(id: 1, items: ["Alpha", "Beta", "Gamma"]))
-        #expect(blocks[2] == .orderedList(id: 2, items: [(number: 1, text: "First"), (number: 2, text: "Second")]))
+        #expect(blocks[1] == .bulletList(id: 1, items: [
+            MarkdownListItem(depth: 0, number: nil, text: "Alpha"),
+            MarkdownListItem(depth: 0, number: nil, text: "Beta"),
+            MarkdownListItem(depth: 0, number: nil, text: "Gamma"),
+        ]))
+        #expect(blocks[2] == .orderedList(id: 2, items: [
+            MarkdownListItem(depth: 0, number: 1, text: "First"),
+            MarkdownListItem(depth: 0, number: 2, text: "Second"),
+        ]))
         #expect(blocks[3] == .image(id: 3, alt: "Diagram", source: "https://example.com/diagram.png"))
         #expect(blocks[4] == .divider(id: 4))
         #expect(blocks[5] == .divider(id: 5))
         #expect(blocks[6] == .divider(id: 6))
+    }
+
+    @Test("Parses GFM tables with alignments, escaped pipes, and code-span pipes")
+    func gfmTables() {
+        let source = #"""
+        | Name | Score | Notes |
+        |:-----|:-----:|------:|
+        | Alpha | 10 | ok |
+        | Beta | 20 | `a|b` and c\|d |
+        | Gamma | 30 |
+
+        Name | Value
+        --- | ---
+        x | 1
+
+        Not | a table
+        Still a paragraph
+        """#
+        let blocks = MarkdownBlockParser.parse(source)
+        #expect(blocks.count == 3)
+        #expect(blocks[0] == .table(
+            id: 0,
+            headers: ["Name", "Score", "Notes"],
+            alignments: [.leading, .center, .trailing],
+            rows: [
+                ["Alpha", "10", "ok"],
+                ["Beta", "20", "`a|b` and c|d"],
+                ["Gamma", "30", ""],
+            ]
+        ))
+        #expect(blocks[1] == .table(
+            id: 1,
+            headers: ["Name", "Value"],
+            alignments: [.leading, .leading],
+            rows: [["x", "1"]]
+        ))
+        #expect(blocks[2] == .paragraph(id: 2, text: "Not | a table\nStill a paragraph"))
+    }
+
+    @Test("Parses nested bullet, ordered, and mixed lists preserving depth")
+    func nestedLists() {
+        let source = """
+        - Top 1
+          - Child 1a
+            - Grandchild 1a-i
+          1. Ordered child
+          2. Ordered child 2
+        - Top 2
+        1. New ordered root
+            - Four-space bullet child
+        """
+        let blocks = MarkdownBlockParser.parse(source)
+        #expect(blocks == [
+            .bulletList(id: 0, items: [
+                MarkdownListItem(depth: 0, number: nil, text: "Top 1"),
+                MarkdownListItem(depth: 1, number: nil, text: "Child 1a"),
+                MarkdownListItem(depth: 2, number: nil, text: "Grandchild 1a-i"),
+                MarkdownListItem(depth: 1, number: 1, text: "Ordered child"),
+                MarkdownListItem(depth: 1, number: 2, text: "Ordered child 2"),
+                MarkdownListItem(depth: 0, number: nil, text: "Top 2"),
+            ]),
+            .orderedList(id: 1, items: [
+                MarkdownListItem(depth: 0, number: 1, text: "New ordered root"),
+                MarkdownListItem(depth: 1, number: nil, text: "Four-space bullet child"),
+            ]),
+        ])
+    }
+
+    @Test("Preserves soft line breaks and parses standalone task cards")
+    func softBreaksAndTaskCards() {
+        let source = """
+        First line
+        Second line
+
+        [Ship native parity](task:task_01a2)
+        """
+        let blocks = MarkdownBlockParser.parse(source)
+        #expect(blocks == [
+            .paragraph(id: 0, text: "First line\nSecond line"),
+            .taskCard(id: 1, taskId: "task_01a2", title: "Ship native parity"),
+        ])
+
+        let inline = MarkdownBlockParser.renderInline("Line one\nLine two\n**Bold\nline**")
+        #expect(String(inline.characters) == "Line one\nLine two\nBold\nline")
+
+        let strike = MarkdownBlockParser.renderInline("Keep ~~old~~ text")
+        let sawStrike = strike.runs.contains { run in
+            String(strike[run.range].characters) == "old"
+                && run.inlinePresentationIntent?.contains(.strikethrough) == true
+        }
+        #expect(sawStrike)
+    }
+
+    @Test("Splits inline media while converting non-media embeds to inline file links")
+    func inlineMediaSplitting() {
+        let segments = MarkdownBlockParser.splitInlineMedia(
+            "See ![Chart](/tmp/chart.png) and ![Clip](https://example.com/demo.mp4), plus ![Spec](/Users/me/spec.pdf) and `![Code](/tmp/a.png)`."
+        )
+        #expect(segments == [
+            .text("See "),
+            .media(alt: "Chart", source: "/tmp/chart.png"),
+            .text(" and "),
+            .media(alt: "Clip", source: "https://example.com/demo.mp4"),
+            .text(", plus [Spec](unleashd-file://open?path=/Users/me/spec.pdf) and `![Code](/tmp/a.png)`."),
+        ])
+    }
+
+    @Test("Classifies local file paths, images, videos, and external URLs")
+    func mediaAndFileClassification() {
+        #expect(MarkdownMediaClassifier.isLocalFilePath("/Users/me/report.pdf"))
+        #expect(!MarkdownMediaClassifier.isLocalFilePath("/"))
+        #expect(!MarkdownMediaClassifier.isLocalFilePath("/api/buddies"))
+        #expect(!MarkdownMediaClassifier.isLocalFilePath("/buddies/123"))
+        #expect(!MarkdownMediaClassifier.isLocalFilePath("/channels/general"))
+        #expect(MarkdownMediaClassifier.isLocalFilePath("/channels-notes.md"))
+
+        #expect(MarkdownMediaClassifier.isImageSource("/tmp/a.PNG?v=1"))
+        #expect(MarkdownMediaClassifier.isVideoSource("https://example.com/clip.webm#t=2"))
+        #expect(MarkdownMediaClassifier.isVideoSource("/tmp/demo.mov"))
+        #expect(!MarkdownMediaClassifier.isImageSource("/tmp/report.pdf"))
+        #expect(!MarkdownMediaClassifier.isVideoSource("/tmp/report.pdf"))
+
+        #expect(MarkdownMediaClassifier.extractLocalFilePath(from: "/api/files?path=%2Ftmp%2Fa.md") == "/tmp/a.md")
+        #expect(MarkdownMediaClassifier.extractLocalFilePath(from: "/api/serve/tmp/a%20b.png") == "/tmp/a b.png")
+
+        let resolver: (String) -> URL? = { path in
+            path.hasPrefix("/") ? URL(string: "https://host/api/serve\(path)?token=tok") : nil
+        }
+        #expect(
+            MarkdownMediaClassifier.resolveURL(for: "/tmp/a.png", using: resolver)
+                == URL(string: "https://host/api/serve/tmp/a.png?token=tok")
+        )
+        #expect(
+            MarkdownMediaClassifier.resolveURL(for: "https://cdn.example.com/a.mp4", using: resolver)
+                == URL(string: "https://cdn.example.com/a.mp4")
+        )
+        #expect(
+            MarkdownMediaClassifier.resolveURL(for: "/api/files?path=%2Ftmp%2Fa.png", using: resolver)
+                == URL(string: "https://host/api/serve/tmp/a.png?token=tok")
+        )
+        #expect(MarkdownMediaClassifier.resolveURL(for: "javascript:alert(1)", using: resolver) == nil)
+    }
+
+    @Test("renderInline resolves current buddy names, task chips, and local file links")
+    func renderInlineExtensions() {
+        let rendered = MarkdownBlockParser.renderInline(
+            "Ask [@Old](buddy:b_1), check [Ship](task:t_1) and [Missing](task:t_missing), read [Notes](/Users/me/notes.md).",
+            buddyNames: ["b_1": "New Name"],
+            taskStatuses: ["t_1": .inProgress]
+        )
+
+        var sawRenamedMention = false
+        var sawTaskChip = false
+        var sawMissingTask = false
+        var sawLocalFile = false
+
+        for run in rendered.runs {
+            let slice = String(rendered[run.range].characters)
+            if run.link == URL(string: "buddy:b_1"), slice == "@New Name" {
+                sawRenamedMention = true
+            } else if run.link == URL(string: "task:t_1"), slice.contains("Ship") {
+                sawTaskChip = true
+            } else if run.link == URL(string: "task:t_missing"), slice.contains("Missing") {
+                sawMissingTask = true
+            } else if let link = run.link,
+                      MarkdownMediaClassifier.extractLocalFilePath(from: link) == "/Users/me/notes.md",
+                      slice == "Notes" {
+                sawLocalFile = true
+            }
+        }
+
+        let full = String(rendered.characters)
+        #expect(full.contains("◐ Ship"))
+        #expect(full.contains("? Missing"))
+        #expect(sawRenamedMention)
+        #expect(sawTaskChip)
+        #expect(sawMissingTask)
+        #expect(sawLocalFile)
     }
 
     @Test("renderInline styles buddy mentions, links, and inline code")

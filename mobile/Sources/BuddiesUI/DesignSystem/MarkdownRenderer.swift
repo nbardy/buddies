@@ -1,3 +1,4 @@
+import BuddiesWire
 import Foundation
 import SwiftUI
 
@@ -24,14 +25,41 @@ public struct ClipboardHelper {
 
 // MARK: - Block AST
 
+public enum MarkdownTableAlignment: Sendable, Equatable {
+    case leading
+    case center
+    case trailing
+}
+
+public struct MarkdownListItem: Sendable, Equatable {
+    /// Logical nesting depth starting at `0`, regardless of 2-space, 4-space, or tab indent.
+    public let depth: Int
+    /// Non-nil for ordered items (`1.`, `2)`), nil for unordered bullets (`-`, `*`, `+`).
+    public let number: Int?
+    public let text: String
+
+    public init(depth: Int = 0, number: Int? = nil, text: String) {
+        self.depth = depth
+        self.number = number
+        self.text = text
+    }
+}
+
+public enum MarkdownInlineSegment: Sendable, Equatable {
+    case text(String)
+    case media(alt: String, source: String)
+}
+
 public enum MarkdownBlock: Sendable, Equatable, Identifiable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, text: String)
     case codeBlock(id: Int, language: String?, code: String)
     case quote(id: Int, text: String)
-    case bulletList(id: Int, items: [String])
-    case orderedList(id: Int, items: [(number: Int, text: String)])
+    case bulletList(id: Int, items: [MarkdownListItem])
+    case orderedList(id: Int, items: [MarkdownListItem])
+    case table(id: Int, headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
     case image(id: Int, alt: String, source: String)
+    case taskCard(id: Int, taskId: String, title: String)
     case divider(id: Int)
 
     public var id: Int {
@@ -42,33 +70,11 @@ public enum MarkdownBlock: Sendable, Equatable, Identifiable {
              .quote(let id, _),
              .bulletList(let id, _),
              .orderedList(let id, _),
+             .table(let id, _, _, _),
              .image(let id, _, _),
+             .taskCard(let id, _, _),
              .divider(let id):
             return id
-        }
-    }
-
-    public static func == (lhs: MarkdownBlock, rhs: MarkdownBlock) -> Bool {
-        switch (lhs, rhs) {
-        case (.heading(let lId, let lLevel, let lText), .heading(let rId, let rLevel, let rText)):
-            return lId == rId && lLevel == rLevel && lText == rText
-        case (.paragraph(let lId, let lText), .paragraph(let rId, let rText)):
-            return lId == rId && lText == rText
-        case (.codeBlock(let lId, let lLang, let lCode), .codeBlock(let rId, let rLang, let rCode)):
-            return lId == rId && lLang == rLang && lCode == rCode
-        case (.quote(let lId, let lText), .quote(let rId, let rText)):
-            return lId == rId && lText == rText
-        case (.bulletList(let lId, let lItems), .bulletList(let rId, let rItems)):
-            return lId == rId && lItems == rItems
-        case (.orderedList(let lId, let lItems), .orderedList(let rId, let rItems)):
-            guard lId == rId, lItems.count == rItems.count else { return false }
-            return zip(lItems, rItems).allSatisfy { $0.0.number == $0.1.number && $0.0.text == $0.1.text }
-        case (.image(let lId, let lAlt, let lSrc), .image(let rId, let rAlt, let rSrc)):
-            return lId == rId && lAlt == rAlt && lSrc == rSrc
-        case (.divider(let lId), .divider(let rId)):
-            return lId == rId
-        default:
-            return false
         }
     }
 }
@@ -90,14 +96,21 @@ public enum MarkdownBlockParser {
 
         var paragraphLines: [String] = []
         var quoteLines: [String] = []
-        var bulletItems: [String] = []
-        var orderedItems: [(number: Int, text: String)] = []
+        var bulletItems: [MarkdownListItem] = []
+        var orderedItems: [MarkdownListItem] = []
+        // Tracks leading column widths so 2-space, 4-space, and tab indents share one depth rule.
+        var listIndentStack: [Int] = []
 
         func flushParagraph() {
             guard !paragraphLines.isEmpty else { return }
             let joined = paragraphLines.joined(separator: "\n")
             paragraphLines.removeAll(keepingCapacity: true)
-            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = joined.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            // A paragraph containing only `[Title](task:<id>)` becomes a standalone card.
+            if let task = parseStandaloneTaskLink(trimmed) {
+                emit { .taskCard(id: $0, taskId: task.id, title: task.title) }
+            } else {
                 emit { .paragraph(id: $0, text: joined) }
             }
         }
@@ -113,6 +126,7 @@ public enum MarkdownBlockParser {
             guard !bulletItems.isEmpty else { return }
             let items = bulletItems
             bulletItems.removeAll(keepingCapacity: true)
+            listIndentStack.removeAll(keepingCapacity: true)
             emit { .bulletList(id: $0, items: items) }
         }
 
@@ -120,6 +134,7 @@ public enum MarkdownBlockParser {
             guard !orderedItems.isEmpty else { return }
             let items = orderedItems
             orderedItems.removeAll(keepingCapacity: true)
+            listIndentStack.removeAll(keepingCapacity: true)
             emit { .orderedList(id: $0, items: items) }
         }
 
@@ -128,6 +143,24 @@ public enum MarkdownBlockParser {
             flushQuote()
             flushBulletList()
             flushOrderedList()
+        }
+
+        func depth(for indent: Int) -> Int {
+            if let last = listIndentStack.last {
+                if indent > last {
+                    listIndentStack.append(indent)
+                } else {
+                    while let top = listIndentStack.last, top > indent, listIndentStack.count > 1 {
+                        listIndentStack.removeLast()
+                    }
+                    if let top = listIndentStack.last, indent < top {
+                        listIndentStack[listIndentStack.count - 1] = indent
+                    }
+                }
+            } else {
+                listIndentStack.append(indent)
+            }
+            return listIndentStack.count - 1
         }
 
         var index = 0
@@ -178,7 +211,22 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // 5. Standalone image
+            // 5. GFM pipe table (requires header + matching alignment separator row)
+            if index + 1 < lines.count, let parsedTable = parseTable(lines: lines, startingAt: index) {
+                flushAll()
+                emit {
+                    .table(
+                        id: $0,
+                        headers: parsedTable.headers,
+                        alignments: parsedTable.alignments,
+                        rows: parsedTable.rows
+                    )
+                }
+                index = parsedTable.nextIndex
+                continue
+            }
+
+            // 6. Standalone image / video / non-media embed
             if let image = parseStandaloneImage(trimmed) {
                 flushAll()
                 emit { .image(id: $0, alt: image.alt, source: image.source) }
@@ -186,7 +234,7 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // 6. Blockquote
+            // 7. Blockquote
             if let quoteContent = parseQuoteLine(trimmed) {
                 flushParagraph()
                 flushBulletList()
@@ -196,27 +244,39 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // 7. Unordered bullet list
+            // 8. Unordered bullet list (indented bullets stay attached to an active ordered list)
             if let item = parseBulletItem(line) {
                 flushParagraph()
                 flushQuote()
-                flushOrderedList()
-                bulletItems.append(item)
+                let isNestedInOrdered = !orderedItems.isEmpty
+                    && item.indent > (listIndentStack.first ?? 0)
+                if isNestedInOrdered {
+                    orderedItems.append(MarkdownListItem(depth: depth(for: item.indent), number: nil, text: item.text))
+                } else {
+                    flushOrderedList()
+                    bulletItems.append(MarkdownListItem(depth: depth(for: item.indent), number: nil, text: item.text))
+                }
                 index += 1
                 continue
             }
 
-            // 8. Ordered list
+            // 9. Ordered list (indented ordered items stay attached to an active bullet list)
             if let item = parseOrderedItem(line) {
                 flushParagraph()
                 flushQuote()
-                flushBulletList()
-                orderedItems.append(item)
+                let isNestedInBullet = !bulletItems.isEmpty
+                    && item.indent > (listIndentStack.first ?? 0)
+                if isNestedInBullet {
+                    bulletItems.append(MarkdownListItem(depth: depth(for: item.indent), number: item.number, text: item.text))
+                } else {
+                    flushBulletList()
+                    orderedItems.append(MarkdownListItem(depth: depth(for: item.indent), number: item.number, text: item.text))
+                }
                 index += 1
                 continue
             }
 
-            // 9. Paragraph line
+            // 10. Paragraph line
             flushQuote()
             flushBulletList()
             flushOrderedList()
@@ -228,11 +288,12 @@ public enum MarkdownBlockParser {
         return blocks
     }
 
-    public static func renderInline(_ text: String) -> AttributedString {
-        renderInline(text, theme: nil)
-    }
-
-    public static func renderInline(_ text: String, theme: ResolvedTheme?) -> AttributedString {
+    public static func renderInline(
+        _ text: String,
+        theme: ResolvedTheme? = nil,
+        buddyNames: [String: String] = [:],
+        taskStatuses: [String: TaskStatus] = [:]
+    ) -> AttributedString {
         guard !text.isEmpty else { return AttributedString() }
 
         let options = AttributedString.MarkdownParsingOptions(
@@ -247,47 +308,203 @@ public enum MarkdownBlockParser {
             attributed = AttributedString(text)
         }
 
-        var mentionUpdates: [(Range<AttributedString.Index>, InlinePresentationIntent)] = []
-        var codeRanges: [Range<AttributedString.Index>] = []
-        var linkRanges: [Range<AttributedString.Index>] = []
-
-        for run in attributed.runs {
-            if let link = run.link {
-                if link.scheme?.lowercased() == "buddy" {
-                    var intent = run.inlinePresentationIntent ?? []
-                    intent.insert(.stronglyEmphasized)
-                    mentionUpdates.append((run.range, intent))
-                } else {
-                    linkRanges.append(run.range)
-                }
-            } else if run.inlinePresentationIntent?.contains(.code) == true {
-                codeRanges.append(run.range)
-            }
-        }
-
         let codeBg = theme?.rawTextBright.withAlpha(0.11).color ?? Color.primary.opacity(0.08)
         let linkFg = theme?.user ?? Color.accentColor
         let mentionFg = theme?.textBright ?? Color.accentColor
         let mentionBg = theme?.userSoft ?? Color.accentColor.opacity(0.18)
+        let taskBg = theme?.elevSurface2 ?? Color.secondary.opacity(0.14)
+        let taskFg = theme?.textBright ?? Color.primary
 
-        for range in codeRanges {
-            attributed[range].backgroundColor = codeBg
-            if let theme {
-                attributed[range].foregroundColor = theme.textEmphasis
+        enum InlineEdit {
+            case code(Range<AttributedString.Index>)
+            case link(Range<AttributedString.Index>, replacementURL: URL?)
+            case mention(Range<AttributedString.Index>, InlinePresentationIntent, displayText: String?)
+            case task(Range<AttributedString.Index>, InlinePresentationIntent, status: TaskStatus?)
+        }
+
+        var edits: [InlineEdit] = []
+
+        for run in attributed.runs {
+            if let link = run.link {
+                let scheme = link.scheme?.lowercased()
+                if scheme == "buddy" {
+                    var intent = run.inlinePresentationIntent ?? []
+                    intent.insert(.stronglyEmphasized)
+                    let buddyId = appSchemeIdentifier(from: link, scheme: "buddy")
+                    let displayText = buddyId.flatMap { buddyNames[$0] }.map { name -> String in
+                        name.hasPrefix("@") ? name : "@\(name)"
+                    }
+                    edits.append(.mention(run.range, intent, displayText: displayText))
+                } else if scheme == "task" {
+                    var intent = run.inlinePresentationIntent ?? []
+                    intent.insert(.stronglyEmphasized)
+                    let taskId = appSchemeIdentifier(from: link, scheme: "task")
+                    edits.append(.task(run.range, intent, status: taskId.flatMap { taskStatuses[$0] }))
+                } else if let localPath = MarkdownMediaClassifier.extractLocalFilePath(from: link) {
+                    // Rewrite scheme-less local paths so SwiftUI's OpenURLAction always fires on tap.
+                    edits.append(.link(run.range, replacementURL: MarkdownMediaClassifier.localFileLinkURL(for: localPath)))
+                } else {
+                    edits.append(.link(run.range, replacementURL: nil))
+                }
+            } else if run.inlinePresentationIntent?.contains(.code) == true {
+                edits.append(.code(run.range))
             }
         }
 
-        for range in linkRanges {
-            attributed[range].foregroundColor = linkFg
-        }
+        // Apply mutations in reverse order so earlier Range<AttributedString.Index> values stay valid.
+        for edit in edits.reversed() {
+            switch edit {
+            case .code(let range):
+                attributed[range].backgroundColor = codeBg
+                if let theme {
+                    attributed[range].foregroundColor = theme.textEmphasis
+                }
 
-        for (range, intent) in mentionUpdates {
-            attributed[range].foregroundColor = mentionFg
-            attributed[range].backgroundColor = mentionBg
-            attributed[range].inlinePresentationIntent = intent
+            case .link(let range, let replacementURL):
+                attributed[range].foregroundColor = linkFg
+                if let replacementURL {
+                    attributed[range].link = replacementURL
+                }
+
+            case .mention(let range, let intent, let displayText):
+                if let displayText {
+                    var replacement = AttributedString(displayText)
+                    replacement.link = attributed[range].link
+                    replacement.foregroundColor = mentionFg
+                    replacement.backgroundColor = mentionBg
+                    replacement.inlinePresentationIntent = intent
+                    attributed.replaceSubrange(range, with: replacement)
+                } else {
+                    attributed[range].foregroundColor = mentionFg
+                    attributed[range].backgroundColor = mentionBg
+                    attributed[range].inlinePresentationIntent = intent
+                }
+
+            case .task(let range, let intent, let status):
+                let statusView = MarkdownTaskStatusView.forStatus(status)
+                let link = attributed[range].link
+                let labelText = String(attributed[range].characters)
+
+                var glyph = AttributedString("\(statusView.glyph) ")
+                glyph.foregroundColor = statusView.color(in: theme)
+                glyph.backgroundColor = taskBg
+                glyph.inlinePresentationIntent = intent
+                glyph.link = link
+
+                var title = AttributedString(labelText)
+                title.foregroundColor = status == nil ? (theme?.textMuted ?? Color.secondary) : taskFg
+                title.backgroundColor = taskBg
+                title.inlinePresentationIntent = intent
+                title.link = link
+
+                glyph.append(title)
+                attributed.replaceSubrange(range, with: glyph)
+            }
         }
 
         return attributed
+    }
+
+    /// Splits running prose around inline image/video `![alt](source)` tokens while leaving
+    /// code spans intact. Non-media `![alt](source)` tokens become inline clickable links.
+    public static func splitInlineMedia(_ text: String) -> [MarkdownInlineSegment] {
+        guard text.contains("![") else { return [.text(text)] }
+
+        var segments: [MarkdownInlineSegment] = []
+        var textBuffer = ""
+        var index = text.startIndex
+        var inCodeSpan = false
+        var codeTickCount = 0
+
+        func flushText() {
+            guard !textBuffer.isEmpty else { return }
+            segments.append(.text(textBuffer))
+            textBuffer.removeAll(keepingCapacity: true)
+        }
+
+        while index < text.endIndex {
+            let ch = text[index]
+
+            if ch == "`" {
+                var ticks = 0
+                var tickEnd = index
+                while tickEnd < text.endIndex, text[tickEnd] == "`" {
+                    ticks += 1
+                    tickEnd = text.index(after: tickEnd)
+                }
+                if !inCodeSpan {
+                    inCodeSpan = true
+                    codeTickCount = ticks
+                } else if ticks == codeTickCount {
+                    inCodeSpan = false
+                    codeTickCount = 0
+                }
+                textBuffer.append(contentsOf: text[index..<tickEnd])
+                index = tickEnd
+                continue
+            }
+
+            if !inCodeSpan, ch == "\\", text.index(after: index) < text.endIndex {
+                let next = text.index(after: index)
+                textBuffer.append(contentsOf: text[index...next])
+                index = text.index(after: next)
+                continue
+            }
+
+            if !inCodeSpan,
+               ch == "!",
+               let match = parseImageToken(in: text, from: index) {
+                if MarkdownMediaClassifier.isImageSource(match.source)
+                    || MarkdownMediaClassifier.isVideoSource(match.source) {
+                    flushText()
+                    segments.append(.media(alt: match.alt, source: match.source))
+                } else {
+                    // Non-image/video `![alt](path)` renders inline as a clickable file link.
+                    let label = MarkdownMediaClassifier.fileDisplayLabel(alt: match.alt, source: match.source)
+                        .replacingOccurrences(of: "[", with: "")
+                        .replacingOccurrences(of: "]", with: "")
+                    let destination: String
+                    if let localPath = MarkdownMediaClassifier.extractLocalFilePath(from: match.source),
+                       let internalURL = MarkdownMediaClassifier.localFileLinkURL(for: localPath) {
+                        destination = internalURL.absoluteString
+                    } else if match.source.contains(" ") || match.source.contains("(") || match.source.contains(")") {
+                        destination = "<\(match.source)>"
+                    } else {
+                        destination = match.source
+                    }
+                    textBuffer.append("[\(label)](\(destination))")
+                }
+                index = match.nextIndex
+                continue
+            }
+
+            textBuffer.append(ch)
+            index = text.index(after: index)
+        }
+
+        flushText()
+        return segments
+    }
+
+    /// Returns `(id, title)` if `trimmed` is solely a single `[Title](task:<id>)` markdown link.
+    public static func parseStandaloneTaskLink(_ trimmed: String) -> (id: String, title: String)? {
+        guard trimmed.hasPrefix("["), !trimmed.hasPrefix("![") else { return nil }
+        guard let closeBracket = findClosingBracket(in: trimmed, openIndex: trimmed.startIndex) else {
+            return nil
+        }
+        let openParen = trimmed.index(after: closeBracket)
+        guard openParen < trimmed.endIndex, trimmed[openParen] == "(" else { return nil }
+        guard let closeParen = trimmed[openParen...].firstIndex(of: ")") else { return nil }
+        let trailing = trimmed.index(after: closeParen)
+        guard trimmed[trailing...].allSatisfy(\.isWhitespace) else { return nil }
+
+        let title = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
+        let dest = String(trimmed[trimmed.index(after: openParen)..<closeParen])
+            .trimmingCharacters(in: .whitespaces)
+        guard dest.lowercased().hasPrefix("task:") else { return nil }
+        let id = String(dest.dropFirst("task:".count))
+        guard !id.isEmpty, !id.contains(where: \.isWhitespace) else { return nil }
+        return (id: id, title: title)
     }
 
     public static func shouldCollapse(
@@ -351,12 +568,42 @@ public enum MarkdownBlockParser {
         let language: String?
     }
 
+    private struct ParsedTable {
+        let headers: [String]
+        let alignments: [MarkdownTableAlignment]
+        let rows: [[String]]
+        let nextIndex: Int
+    }
+
+    private static func appSchemeIdentifier(from url: URL, scheme: String) -> String? {
+        let prefix = "\(scheme):"
+        let raw = url.absoluteString
+        guard raw.lowercased().hasPrefix(prefix) else { return nil }
+        let suffix = String(raw.dropFirst(prefix.count))
+        let decoded = suffix.removingPercentEncoding ?? suffix
+        return decoded.isEmpty ? nil : decoded
+    }
+
     private static func normalizeLines(_ source: String) -> [String] {
         source
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
+    }
+
+    private static func leadingIndentWidth(_ line: String) -> Int {
+        var width = 0
+        for ch in line {
+            if ch == " " {
+                width += 1
+            } else if ch == "\t" {
+                width += 2
+            } else {
+                break
+            }
+        }
+        return width
     }
 
     private static func parseFenceOpening(_ trimmed: String) -> FenceInfo? {
@@ -461,6 +708,136 @@ public enum MarkdownBlockParser {
         return (level, content)
     }
 
+    private static func parseTable(lines: [String], startingAt start: Int) -> ParsedTable? {
+        let headerTrimmed = lines[start].trimmingCharacters(in: .whitespaces)
+        let separatorTrimmed = lines[start + 1].trimmingCharacters(in: .whitespaces)
+        guard headerTrimmed.contains("|"), separatorTrimmed.contains("|") else { return nil }
+
+        let headers = splitTableRow(headerTrimmed)
+        let separatorCells = splitTableRow(separatorTrimmed)
+        guard !headers.isEmpty, headers.count == separatorCells.count else { return nil }
+
+        var alignments: [MarkdownTableAlignment] = []
+        alignments.reserveCapacity(separatorCells.count)
+        for cell in separatorCells {
+            guard let alignment = parseTableAlignment(cell) else { return nil }
+            alignments.append(alignment)
+        }
+
+        var rows: [[String]] = []
+        var cursor = start + 2
+        while cursor < lines.count {
+            let rowTrimmed = lines[cursor].trimmingCharacters(in: .whitespaces)
+            if rowTrimmed.isEmpty
+                || !rowTrimmed.contains("|")
+                || parseFenceOpening(rowTrimmed) != nil
+                || isDivider(rowTrimmed)
+                || parseHeading(rowTrimmed) != nil {
+                break
+            }
+            var cells = splitTableRow(rowTrimmed)
+            if cells.count < headers.count {
+                cells.append(contentsOf: Array(repeating: "", count: headers.count - cells.count))
+            } else if cells.count > headers.count {
+                cells = Array(cells.prefix(headers.count))
+            }
+            rows.append(cells)
+            cursor += 1
+        }
+
+        return ParsedTable(headers: headers, alignments: alignments, rows: rows, nextIndex: cursor)
+    }
+
+    /// Splits a GFM pipe table row while keeping escaped `\|` and pipes inside backtick spans intact.
+    private static func splitTableRow(_ trimmed: String) -> [String] {
+        var slice = trimmed
+        if slice.hasPrefix("|") {
+            slice.removeFirst()
+        }
+        if slice.hasSuffix("|"), !isEscaped(slice, at: slice.index(before: slice.endIndex)) {
+            slice.removeLast()
+        }
+
+        var cells: [String] = []
+        var current = ""
+        var index = slice.startIndex
+        var inCodeSpan = false
+        var codeTickCount = 0
+
+        while index < slice.endIndex {
+            let ch = slice[index]
+
+            if ch == "`" {
+                var ticks = 0
+                var tickEnd = index
+                while tickEnd < slice.endIndex, slice[tickEnd] == "`" {
+                    ticks += 1
+                    tickEnd = slice.index(after: tickEnd)
+                }
+                if !inCodeSpan {
+                    inCodeSpan = true
+                    codeTickCount = ticks
+                } else if ticks == codeTickCount {
+                    inCodeSpan = false
+                    codeTickCount = 0
+                }
+                current.append(contentsOf: slice[index..<tickEnd])
+                index = tickEnd
+                continue
+            }
+
+            if !inCodeSpan, ch == "\\", slice.index(after: index) < slice.endIndex {
+                let next = slice.index(after: index)
+                if slice[next] == "|" {
+                    current.append("|")
+                    index = slice.index(after: next)
+                    continue
+                }
+            }
+
+            if !inCodeSpan, ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current.removeAll(keepingCapacity: true)
+                index = slice.index(after: index)
+                continue
+            }
+
+            current.append(ch)
+            index = slice.index(after: index)
+        }
+
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
+    }
+
+    private static func isEscaped(_ string: String, at index: String.Index) -> Bool {
+        var backslashes = 0
+        var cursor = index
+        while cursor > string.startIndex {
+            let prev = string.index(before: cursor)
+            if string[prev] == "\\" {
+                backslashes += 1
+                cursor = prev
+            } else {
+                break
+            }
+        }
+        return backslashes % 2 == 1
+    }
+
+    private static func parseTableAlignment(_ cell: String) -> MarkdownTableAlignment? {
+        guard !cell.isEmpty else { return nil }
+        let leadingColon = cell.hasPrefix(":")
+        let trailingColon = cell.hasSuffix(":")
+        var middle = cell[...]
+        if leadingColon { middle = middle.dropFirst() }
+        if trailingColon, !middle.isEmpty { middle = middle.dropLast() }
+        guard !middle.isEmpty, middle.allSatisfy({ $0 == "-" }) else { return nil }
+        if leadingColon && trailingColon { return .center }
+        if trailingColon { return .trailing }
+        return .leading
+    }
+
     private static func parseQuoteLine(_ trimmed: String) -> String? {
         guard trimmed.first == ">" else { return nil }
         let after = trimmed.index(after: trimmed.startIndex)
@@ -471,7 +848,8 @@ public enum MarkdownBlockParser {
         return String(trimmed[after...])
     }
 
-    private static func parseBulletItem(_ line: String) -> String? {
+    private static func parseBulletItem(_ line: String) -> (indent: Int, text: String)? {
+        let indent = leadingIndentWidth(line)
         let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
         guard let first = trimmed.first, first == "-" || first == "*" || first == "+" else {
             return nil
@@ -480,10 +858,12 @@ public enum MarkdownBlockParser {
         guard afterMarker < trimmed.endIndex, trimmed[afterMarker] == " " || trimmed[afterMarker] == "\t" else {
             return nil
         }
-        return trimmed[trimmed.index(after: afterMarker)...].trimmingCharacters(in: .whitespaces)
+        let text = trimmed[trimmed.index(after: afterMarker)...].trimmingCharacters(in: .whitespaces)
+        return (indent, text)
     }
 
-    private static func parseOrderedItem(_ line: String) -> (number: Int, text: String)? {
+    private static func parseOrderedItem(_ line: String) -> (indent: Int, number: Int, text: String)? {
+        let indent = leadingIndentWidth(line)
         let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
         var digitEnd = trimmed.startIndex
         var digitCount = 0
@@ -505,19 +885,16 @@ public enum MarkdownBlockParser {
         guard let number = Int(trimmed[..<digitEnd]) else { return nil }
 
         let text = trimmed[trimmed.index(after: afterDelimiter)...].trimmingCharacters(in: .whitespaces)
-        return (number, text)
+        return (indent, number, text)
     }
 
-    private static func parseStandaloneImage(_ trimmed: String) -> (alt: String, source: String)? {
-        guard trimmed.hasPrefix("![") else { return nil }
-
-        var idx = trimmed.index(trimmed.startIndex, offsetBy: 2)
-        let altStart = idx
+    private static func findClosingBracket(in text: String, openIndex: String.Index) -> String.Index? {
+        var idx = text.index(after: openIndex)
         var bracketDepth = 1
         var isEscaped = false
 
-        while idx < trimmed.endIndex {
-            let ch = trimmed[idx]
+        while idx < text.endIndex {
+            let ch = text[idx]
             if isEscaped {
                 isEscaped = false
             } else if ch == "\\" {
@@ -527,35 +904,47 @@ public enum MarkdownBlockParser {
             } else if ch == "]" {
                 bracketDepth -= 1
                 if bracketDepth == 0 {
-                    break
+                    return idx
                 }
             }
-            idx = trimmed.index(after: idx)
+            idx = text.index(after: idx)
         }
+        return nil
+    }
 
-        guard bracketDepth == 0, idx < trimmed.endIndex else { return nil }
-        let alt = String(trimmed[altStart..<idx])
+    private static func parseImageToken(
+        in text: String,
+        from start: String.Index
+    ) -> (alt: String, source: String, nextIndex: String.Index)? {
+        guard start < text.endIndex, text[start] == "!" else { return nil }
+        let openBracket = text.index(after: start)
+        guard openBracket < text.endIndex, text[openBracket] == "[" else { return nil }
 
-        let openParen = trimmed.index(after: idx)
-        guard openParen < trimmed.endIndex, trimmed[openParen] == "(" else { return nil }
-
-        var srcIdx = trimmed.index(after: openParen)
-        while srcIdx < trimmed.endIndex, trimmed[srcIdx].isWhitespace {
-            srcIdx = trimmed.index(after: srcIdx)
+        guard let closeBracket = findClosingBracket(in: text, openIndex: openBracket) else {
+            return nil
         }
-        guard srcIdx < trimmed.endIndex else { return nil }
+        let alt = String(text[text.index(after: openBracket)..<closeBracket])
+
+        let openParen = text.index(after: closeBracket)
+        guard openParen < text.endIndex, text[openParen] == "(" else { return nil }
+
+        var srcIdx = text.index(after: openParen)
+        while srcIdx < text.endIndex, text[srcIdx].isWhitespace {
+            srcIdx = text.index(after: srcIdx)
+        }
+        guard srcIdx < text.endIndex else { return nil }
 
         let source: String
-        if trimmed[srcIdx] == "<" {
-            let start = trimmed.index(after: srcIdx)
-            guard let closeAngle = trimmed[start...].firstIndex(of: ">") else { return nil }
-            source = String(trimmed[start..<closeAngle])
-            srcIdx = trimmed.index(after: closeAngle)
+        if text[srcIdx] == "<" {
+            let angleStart = text.index(after: srcIdx)
+            guard let closeAngle = text[angleStart...].firstIndex(of: ">") else { return nil }
+            source = String(text[angleStart..<closeAngle])
+            srcIdx = text.index(after: closeAngle)
         } else {
-            let start = srcIdx
+            let srcStart = srcIdx
             var parenDepth = 0
-            while srcIdx < trimmed.endIndex {
-                let ch = trimmed[srcIdx]
+            while srcIdx < text.endIndex {
+                let ch = text[srcIdx]
                 if ch == "(" {
                     parenDepth += 1
                 } else if ch == ")" {
@@ -566,44 +955,49 @@ public enum MarkdownBlockParser {
                 } else if ch.isWhitespace, parenDepth == 0 {
                     break
                 }
-                srcIdx = trimmed.index(after: srcIdx)
+                srcIdx = text.index(after: srcIdx)
             }
             guard parenDepth == 0 else { return nil }
-            source = String(trimmed[start..<srcIdx])
+            source = String(text[srcStart..<srcIdx])
         }
 
         guard !source.isEmpty else { return nil }
 
         // Advance past optional quoted title to matching closing parenthesis.
-        while srcIdx < trimmed.endIndex, trimmed[srcIdx].isWhitespace {
-            srcIdx = trimmed.index(after: srcIdx)
+        while srcIdx < text.endIndex, text[srcIdx].isWhitespace {
+            srcIdx = text.index(after: srcIdx)
         }
-        if srcIdx < trimmed.endIndex, trimmed[srcIdx] == "\"" || trimmed[srcIdx] == "'" {
-            let quote = trimmed[srcIdx]
-            srcIdx = trimmed.index(after: srcIdx)
+        if srcIdx < text.endIndex, text[srcIdx] == "\"" || text[srcIdx] == "'" {
+            let quote = text[srcIdx]
+            srcIdx = text.index(after: srcIdx)
             var escaped = false
-            while srcIdx < trimmed.endIndex {
-                let ch = trimmed[srcIdx]
+            while srcIdx < text.endIndex {
+                let ch = text[srcIdx]
                 if escaped {
                     escaped = false
                 } else if ch == "\\" {
                     escaped = true
                 } else if ch == quote {
-                    srcIdx = trimmed.index(after: srcIdx)
+                    srcIdx = text.index(after: srcIdx)
                     break
                 }
-                srcIdx = trimmed.index(after: srcIdx)
+                srcIdx = text.index(after: srcIdx)
             }
-            while srcIdx < trimmed.endIndex, trimmed[srcIdx].isWhitespace {
-                srcIdx = trimmed.index(after: srcIdx)
+            while srcIdx < text.endIndex, text[srcIdx].isWhitespace {
+                srcIdx = text.index(after: srcIdx)
             }
         }
 
-        guard srcIdx < trimmed.endIndex, trimmed[srcIdx] == ")" else { return nil }
-        let trailing = trimmed.index(after: srcIdx)
-        guard trimmed[trailing...].allSatisfy(\.isWhitespace) else { return nil }
+        guard srcIdx < text.endIndex, text[srcIdx] == ")" else { return nil }
+        return (alt, source, text.index(after: srcIdx))
+    }
 
-        return (alt, source)
+    private static func parseStandaloneImage(_ trimmed: String) -> (alt: String, source: String)? {
+        guard let match = parseImageToken(in: trimmed, from: trimmed.startIndex) else {
+            return nil
+        }
+        guard trimmed[match.nextIndex...].allSatisfy(\.isWhitespace) else { return nil }
+        return (match.alt, match.source)
     }
 }
 
@@ -611,24 +1005,34 @@ public enum MarkdownBlockParser {
 
 public struct MarkdownContentView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.openDestination) private var openDestination
 
     private let markdown: String
     private let collapsible: Bool
     private let resolveMediaURL: ((String) -> URL?)?
     private let onOpenImage: ((URL, String) -> Void)?
+    private let buddyNames: [String: String]
+    private let taskStatuses: [String: TaskStatus]
 
     @State private var isExpanded = false
 
+    /// - Parameters:
+    ///   - buddyNames: Optional `[buddyId: currentName]` map so `@mention` pills show current names.
+    ///   - taskStatuses: Optional `[taskId: TaskStatus]` map for Task chip glyphs/tones; absent ids render as `?`.
     public init(
         _ markdown: String,
         collapsible: Bool = false,
         resolveMediaURL: ((String) -> URL?)? = nil,
-        onOpenImage: ((URL, String) -> Void)? = nil
+        onOpenImage: ((URL, String) -> Void)? = nil,
+        buddyNames: [String: String] = [:],
+        taskStatuses: [String: TaskStatus] = [:]
     ) {
         self.markdown = markdown
         self.collapsible = collapsible
         self.resolveMediaURL = resolveMediaURL
         self.onOpenImage = onOpenImage
+        self.buddyNames = buddyNames
+        self.taskStatuses = taskStatuses
     }
 
     private var canCollapse: Bool {
@@ -681,13 +1085,45 @@ public struct MarkdownContentView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            handleOpenURL(url)
+        })
+    }
+
+    private func handleOpenURL(_ url: URL) -> OpenURLAction.Result {
+        if let scheme = url.scheme?.lowercased() {
+            if scheme == "buddy" {
+                let raw = url.absoluteString
+                let id = String(raw.dropFirst("buddy:".count))
+                let decoded = id.removingPercentEncoding ?? id
+                if !decoded.isEmpty {
+                    openDestination(.buddy(id: decoded))
+                    return .handled
+                }
+            } else if scheme == "task" {
+                let raw = url.absoluteString
+                let id = String(raw.dropFirst("task:".count))
+                let decoded = id.removingPercentEncoding ?? id
+                if !decoded.isEmpty {
+                    openDestination(.task(id: decoded))
+                    return .handled
+                }
+            }
+        }
+
+        if let localPath = MarkdownMediaClassifier.extractLocalFilePath(from: url) {
+            openDestination(.file(path: localPath))
+            return .handled
+        }
+
+        return .systemAction
     }
 
     @ViewBuilder
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
-            Text(MarkdownBlockParser.renderInline(text, theme: theme))
+            Text(inlineText(text))
                 .font(headingFont(for: level))
                 .foregroundStyle(level >= 5 ? theme.textSecondary : theme.textBright)
                 .fixedSize(horizontal: false, vertical: true)
@@ -695,104 +1131,66 @@ public struct MarkdownContentView: View {
                 .padding(.top, level <= 2 ? 4 : 2)
 
         case .paragraph(_, let text):
-            Text(MarkdownBlockParser.renderInline(text, theme: theme))
-                .font(BuddiesTheme.postBodyFont)
-                .foregroundStyle(theme.textPrimary)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            richTextView(
+                text,
+                font: BuddiesTheme.postBodyFont,
+                color: theme.textPrimary,
+                lineSpacing: 3
+            )
 
         case .codeBlock(_, let language, let code):
             MarkdownCodeBlockView(language: language, code: code)
 
         case .quote(_, let text):
-            Text(MarkdownBlockParser.renderInline(text, theme: theme))
-                .font(BuddiesTheme.postBodyFont)
-                .foregroundStyle(theme.textSecondary)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 13)
-                .padding(.trailing, 10)
-                .padding(.vertical, 7)
-                .background(
-                    theme.rawTextBright.withAlpha(0.03).color,
-                    in: UnevenRoundedRectangle(
-                        topLeadingRadius: 2,
-                        bottomLeadingRadius: 2,
-                        bottomTrailingRadius: BuddiesTheme.Radius.xs,
-                        topTrailingRadius: BuddiesTheme.Radius.xs,
-                        style: .continuous
-                    )
+            richTextView(
+                text,
+                font: BuddiesTheme.postBodyFont,
+                color: theme.textSecondary,
+                lineSpacing: 3
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 13)
+            .padding(.trailing, 10)
+            .padding(.vertical, 7)
+            .background(
+                theme.rawTextBright.withAlpha(0.03).color,
+                in: UnevenRoundedRectangle(
+                    topLeadingRadius: 2,
+                    bottomLeadingRadius: 2,
+                    bottomTrailingRadius: BuddiesTheme.Radius.xs,
+                    topTrailingRadius: BuddiesTheme.Radius.xs,
+                    style: .continuous
                 )
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(theme.borderEmphasis)
-                        .frame(width: 3)
-                }
+            )
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(theme.borderEmphasis)
+                    .frame(width: 3)
+            }
 
         case .bulletList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    if let task = Self.parseTaskListItem(item) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: task.isChecked ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(task.isChecked ? theme.success : theme.textMuted)
-                                .frame(width: 16, alignment: .center)
-                                .padding(.top, 2.5)
-                                .accessibilityLabel(task.isChecked ? "Completed" : "Incomplete")
-
-                            Text(MarkdownBlockParser.renderInline(task.text, theme: theme))
-                                .font(BuddiesTheme.postBodyFont)
-                                .foregroundStyle(task.isChecked ? theme.textSecondary : theme.textPrimary)
-                                .lineSpacing(2.5)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("•")
-                                .foregroundStyle(theme.textMuted)
-                                .frame(width: 12, alignment: .center)
-
-                            Text(MarkdownBlockParser.renderInline(item, theme: theme))
-                                .font(BuddiesTheme.postBodyFont)
-                                .foregroundStyle(theme.textPrimary)
-                                .lineSpacing(2.5)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-            }
+            listView(items)
 
         case .orderedList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(item.number).")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(theme.textMuted)
-                            .frame(minWidth: 20, alignment: .trailing)
+            listView(items)
 
-                        Text(MarkdownBlockParser.renderInline(item.text, theme: theme))
-                            .font(BuddiesTheme.postBodyFont)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineSpacing(2.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
+        case .table(_, let headers, let alignments, let rows):
+            MarkdownTableView(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                buddyNames: buddyNames,
+                taskStatuses: taskStatuses
+            )
 
         case .image(_, let alt, let source):
-            MarkdownImageView(
-                alt: alt,
-                source: source,
-                resolveMediaURL: resolveMediaURL,
-                onOpenImage: onOpenImage
+            mediaView(alt: alt, source: source)
+
+        case .taskCard(_, let taskId, let title):
+            MarkdownTaskCardView(
+                taskId: taskId,
+                title: title,
+                status: taskStatuses[taskId]
             )
 
         case .divider:
@@ -800,6 +1198,145 @@ public struct MarkdownContentView: View {
                 .fill(theme.borderSubtle)
                 .frame(height: 1)
                 .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func listView(_ items: [MarkdownListItem]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                let leadingIndent = CGFloat(min(item.depth, 6) * 18)
+                if let task = MarkdownBlockParser.parseStandaloneTaskLink(
+                    item.text.trimmingCharacters(in: .whitespaces)
+                ) {
+                    MarkdownTaskCardView(
+                        taskId: task.id,
+                        title: task.title,
+                        status: taskStatuses[task.id]
+                    )
+                    .padding(.leading, leadingIndent)
+                } else if let checkbox = Self.parseTaskListItem(item.text) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: checkbox.isChecked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(checkbox.isChecked ? theme.success : theme.textMuted)
+                            .frame(width: 16, alignment: .center)
+                            .padding(.top, 2.5)
+                            .accessibilityLabel(checkbox.isChecked ? "Completed" : "Incomplete")
+
+                        richTextView(
+                            checkbox.text,
+                            font: BuddiesTheme.postBodyFont,
+                            color: checkbox.isChecked ? theme.textSecondary : theme.textPrimary,
+                            lineSpacing: 2.5
+                        )
+                    }
+                    .padding(.leading, leadingIndent)
+                } else if let number = item.number {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(number).")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(theme.textMuted)
+                            .frame(minWidth: 20, alignment: .trailing)
+
+                        richTextView(
+                            item.text,
+                            font: BuddiesTheme.postBodyFont,
+                            color: theme.textPrimary,
+                            lineSpacing: 2.5
+                        )
+                    }
+                    .padding(.leading, leadingIndent)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(bulletGlyph(for: item.depth))
+                            .foregroundStyle(theme.textMuted)
+                            .frame(width: 12, alignment: .center)
+
+                        richTextView(
+                            item.text,
+                            font: BuddiesTheme.postBodyFont,
+                            color: theme.textPrimary,
+                            lineSpacing: 2.5
+                        )
+                    }
+                    .padding(.leading, leadingIndent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func richTextView(
+        _ text: String,
+        font: Font,
+        color: Color,
+        lineSpacing: CGFloat
+    ) -> some View {
+        let segments = MarkdownBlockParser.splitInlineMedia(text)
+        if segments.count == 1, case .text(let only) = segments[0] {
+            Text(inlineText(only))
+                .font(font)
+                .foregroundStyle(color)
+                .lineSpacing(lineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .text(let slice):
+                        let trimmed = slice.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            Text(inlineText(slice.trimmingCharacters(in: CharacterSet(charactersIn: "\n"))))
+                                .font(font)
+                                .foregroundStyle(color)
+                                .lineSpacing(lineSpacing)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    case .media(let alt, let source):
+                        mediaView(alt: alt, source: source)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mediaView(alt: String, source: String) -> some View {
+        if MarkdownMediaClassifier.isVideoSource(source) {
+            MarkdownVideoView(
+                alt: alt,
+                source: source,
+                resolveMediaURL: resolveMediaURL
+            )
+        } else if MarkdownMediaClassifier.isImageSource(source) {
+            MarkdownImageView(
+                alt: alt,
+                source: source,
+                resolveMediaURL: resolveMediaURL,
+                onOpenImage: onOpenImage
+            )
+        } else {
+            MarkdownFileLinkView(alt: alt, source: source)
+        }
+    }
+
+    private func inlineText(_ text: String) -> AttributedString {
+        MarkdownBlockParser.renderInline(
+            text,
+            theme: theme,
+            buddyNames: buddyNames,
+            taskStatuses: taskStatuses
+        )
+    }
+
+    private func bulletGlyph(for depth: Int) -> String {
+        switch depth % 3 {
+        case 0: return "•"
+        case 1: return "◦"
+        default: return "▪"
         }
     }
 
@@ -981,145 +1518,5 @@ private struct MarkdownCodeBlockView: View {
                 copied = false
             }
         }
-    }
-}
-
-// MARK: - Inline Image View
-
-private struct MarkdownImageView: View {
-    @Environment(\.buddiesTheme) private var theme
-
-    let alt: String
-    let source: String
-    let resolveMediaURL: ((String) -> URL?)?
-    let onOpenImage: ((URL, String) -> Void)?
-
-    private var resolvedURL: URL? {
-        if let resolveMediaURL {
-            return resolveMediaURL(source)
-        }
-        guard let url = URL(string: source),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let url = resolvedURL {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        imageView(image, url: url)
-                    case .failure:
-                        placeholderCard(subtitle: "Unable to load image")
-                    case .empty:
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(theme.elevSurface1)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 140)
-                            .overlay {
-                                ProgressView()
-                                    .tint(theme.textMuted)
-                            }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(theme.borderSubtle, lineWidth: 1)
-                                    .allowsHitTesting(false)
-                            )
-                    @unknown default:
-                        placeholderCard(subtitle: "Unable to load image")
-                    }
-                }
-            } else {
-                placeholderCard(subtitle: "Image unavailable")
-            }
-
-            if !alt.isEmpty {
-                Text(alt)
-                    .font(.caption)
-                    .foregroundStyle(theme.textMuted)
-                    .lineLimit(2)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func imageView(_ image: Image, url: URL) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let styled = image
-            .resizable()
-            .aspectRatio(contentMode: .fit)
-            .frame(maxHeight: 360)
-            .background(theme.elevSurface1, in: shape)
-            .clipShape(shape)
-            .overlay(
-                shape
-                    .strokeBorder(theme.borderSubtle, lineWidth: 1)
-                    .allowsHitTesting(false)
-            )
-            .shadow(
-                color: Color.black.opacity(theme.keyShadowOpacity * 0.6),
-                radius: 3,
-                x: 0,
-                y: 1.5
-            )
-            .shadow(
-                color: Color.black.opacity(theme.ambientShadowOpacity * 0.55),
-                radius: 8,
-                x: 0,
-                y: 3
-            )
-
-        if let onOpenImage {
-            Button {
-                onOpenImage(url, alt)
-            } label: {
-                styled
-            }
-            .buttonStyle(.plain)
-            .contentShape(shape)
-            .accessibilityLabel(alt.isEmpty ? "Open image" : "Open image: \(alt)")
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            styled
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func placeholderCard(subtitle: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "photo")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(theme.textMuted)
-                .frame(width: 34, height: 34)
-                .background(theme.elevSurface2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(theme.borderSubtle, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                )
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(alt.isEmpty ? fallbackTitle : alt)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(theme.textMuted)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .buddiesElevation(.level1, cornerRadius: 10)
-    }
-
-    private var fallbackTitle: String {
-        let lastComponent = (source as NSString).lastPathComponent
-        return lastComponent.isEmpty ? "Image" : lastComponent
     }
 }
