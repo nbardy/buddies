@@ -204,7 +204,7 @@ public actor BuddiesHTTPClient {
         try await get("/api/buddies/overview", useETag: true)
     }
 
-    public func fetchUnread() async throws -> OwnerUnread {
+    public func fetchUnread() async throws -> [OwnerUnread] {
         try await get("/api/buddies/unread", useETag: true)
     }
 

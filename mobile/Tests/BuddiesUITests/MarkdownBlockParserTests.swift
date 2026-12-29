@@ -1,10 +1,31 @@
-import BuddiesUI
+@testable import BuddiesUI
+import BuddiesWire
 import Foundation
 import SwiftUI
 import Testing
 
 @Suite("MarkdownBlockParser")
 struct MarkdownBlockParserTests {
+    @Test("Thread previews preserve labels and count only unread replies")
+    @MainActor
+    func threadPreviewAndUnreadCounts() {
+        let markdown = "[@Chief Scientist](buddy:buddy_abc) **Resume** step 16,000\nhttps://www.figma.com/community/icons?x=1"
+        #expect(ChannelFeedHelpers.plainSnippet(from: markdown) == "@Chief Scientist Resume step 16,000 figma.com/community/icons")
+        #expect(ChannelFeedHelpers.plainSnippet(from: "![](/files/example.png)") == "Image")
+        #expect(ChannelFeedHelpers.plainSnippet(from: "![Specimen](/files/example.png)") == "Specimen")
+        let channel = Channel(id: "ch", workspaceId: "ws", kind: .public(name: "general", purpose: ""),
+                              createdBy: .owner, createdAt: "2026-12-29T00:00:00Z")
+        let post = Post(id: "p", channelId: "ch", author: .owner, body: "Test",
+                        createdAt: "2026-12-29T00:00:00Z", ord: "0001")
+        var row = FollowedThread(channel: channel, root: post, replies: 31, participants: [.owner],
+                                 tail: .unread(hidden: 30, posts: [post]))
+        #expect(FollowedThreadRow.status(row) == "1 unread")
+        row.tail = .unread(hidden: 11, posts: Array(repeating: post, count: 20))
+        #expect(FollowedThreadRow.status(row) == "20+ unread")
+        row.tail = .caughtUp(hidden: 29, posts: [post, post])
+        #expect(FollowedThreadRow.status(row) == "31 replies")
+    }
+
     @Test("Returns empty array for empty input")
     func emptyInput() {
         #expect(MarkdownBlockParser.parse("").isEmpty)

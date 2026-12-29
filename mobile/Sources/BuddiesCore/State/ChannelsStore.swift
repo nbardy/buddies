@@ -59,7 +59,9 @@ public final class ChannelsStore {
     private var threadNextCursorByPost: [String: Cursor] = [:]
     private var paginatedThreads: Set<String> = []
 
-    private var followedThreadsByWorkspace: [String: [FollowedThread]] = [:]
+    public private(set) var followedPages: [String: FollowedThreads] = [:]
+    public private(set) var followedErrors: [String: String] = [:]
+    @ObservationIgnored private var followedRequests: [String: UUID] = [:]
     private var responsesByChannel: [String: [ChannelResponse]] = [:]
 
     private var loadingChannels: Set<String> = []
@@ -103,7 +105,7 @@ public final class ChannelsStore {
     }
 
     public func followedThreads(for workspaceId: String) -> [FollowedThread] {
-        followedThreadsByWorkspace[workspaceId] ?? []
+        followedPages[workspaceId]?.threads ?? []
     }
 
     /// Returns active responding Buddy entries projected to ``Responding``.
@@ -311,21 +313,42 @@ public final class ChannelsStore {
         }
     }
 
-    public func loadFollowedThreads(workspaceId: String) async {
-        guard let httpClient else { return }
-        let generation = storeGeneration
+    // Pattern: one-store-one-index (docs/patterns.md#one-store-one-index)
+    // Both scopes read the same pages. UUIDv7 ord, not the root's date, orders recent activity.
+    public func followedThreads(in workspaceIds: [String]) -> [FollowedThread] {
+        workspaceIds.flatMap { followedThreads(for: $0) }.sorted { lhs, rhs in
+            if lhs.isUnread != rhs.isUnread { return lhs.isUnread }
+            let a = lhs.latestReply?.ord ?? lhs.root.ord
+            let b = rhs.latestReply?.ord ?? rhs.root.ord
+            return a == b ? lhs.root.id > rhs.root.id : a > b
+        }
+    }
+
+    public func loadFollowedThreads(workspaceIds: [String], loadMore: Bool = false) async {
+        // Keep at most four requests in flight even for a large roster. Publish each page as it arrives.
+        await withTaskGroup(of: Void.self) { group in
+            for (index, id) in workspaceIds.enumerated() {
+                if index >= 4 { await group.next() }
+                guard !Task.isCancelled else { break }
+                group.addTask { await self.loadFollowedThreads(workspaceId: id, loadMore: loadMore) }
+            }
+        }
+    }
+
+    public func loadFollowedThreads(workspaceId: String, loadMore: Bool = false) async {
+        guard let httpClient, !Task.isCancelled else { return }
+        let request = UUID()
+        followedRequests[workspaceId] = request
+        let loaded = followedThreads(for: workspaceId).count
+        let limit = min(200, max(Self.defaultFollowedThreadsLimit, loadMore ? loaded * 2 : loaded))
         do {
-            let result = try await httpClient.fetchFollowedThreads(
-                workspaceId: workspaceId,
-                limit: Self.defaultFollowedThreadsLimit
-            )
-            guard generation == storeGeneration else { return }
-            followedThreadsByWorkspace[workspaceId] = result.threads
-        } catch is CancellationError {
-            return
+            let page = try await httpClient.fetchFollowedThreads(workspaceId: workspaceId, limit: limit)
+            guard followedRequests[workspaceId] == request, !Task.isCancelled else { return }
+            followedPages[workspaceId] = page
+            followedErrors[workspaceId] = nil
         } catch {
-            guard generation == storeGeneration else { return }
-            lastError = error.localizedDescription
+            guard followedRequests[workspaceId] == request, !Task.isCancelled else { return }
+            followedErrors[workspaceId] = error.localizedDescription
         }
     }
 
@@ -557,14 +580,26 @@ public final class ChannelsStore {
         }
     }
 
-    public func markThreadRead(rootId: String, postId: String) async {
-        guard let httpClient else { return }
+    public func markThreadRead(rootId: String, postId: String) async -> Bool {
+        guard let httpClient else { return false }
+        let generation = storeGeneration
         do {
-            try await httpClient.markThreadRead(rootId: rootId, postId: postId)
-        } catch is CancellationError {
-            return
+            let result = try await httpClient.markThreadRead(rootId: rootId, postId: postId)
+            guard generation == storeGeneration, result.ok else { return false }
+            // Never clear a newer reply that arrived while the read mark was in flight.
+            for (id, page) in followedPages {
+                guard let index = page.threads.firstIndex(where: { $0.root.id == rootId }) else { continue }
+                let row = page.threads[index]
+                if case .unread(_, let posts) = row.tail, posts.last?.id == postId {
+                    let visible = Array(posts.suffix(2))
+                    followedPages[id]?.threads[index].tail = .caughtUp(hidden: row.replies - visible.count, posts: visible)
+                }
+                break
+            }
+            return true
         } catch {
-            lastError = error.localizedDescription
+            if generation == storeGeneration, !Task.isCancelled { lastError = error.localizedDescription }
+            return false
         }
     }
 
@@ -602,7 +637,9 @@ public final class ChannelsStore {
         threadRepliesByPost.removeAll()
         threadNextCursorByPost.removeAll()
         paginatedThreads.removeAll()
-        followedThreadsByWorkspace.removeAll()
+        followedPages.removeAll()
+        followedErrors.removeAll()
+        followedRequests.removeAll()
         responsesByChannel.removeAll()
         loadingChannels.removeAll()
         loadingThreads.removeAll()
@@ -643,6 +680,17 @@ public final class ChannelsStore {
         guard generation == storeGeneration else { return }
         channelDebounceTasks.removeValue(forKey: channelId)
         guard let pending = pendingChannelInvalidations.removeValue(forKey: channelId) else { return }
+
+        // Read marks deliberately emit channel_changed with no root IDs. Refresh the affected
+        // inbox even then, without reloading unrelated projects or any detail for a read mark.
+        // Guard: followedThreadsAcrossProjects.
+        if let id = followedPages.first(where: { id, page in
+            page.threads.contains { $0.channel.id == channelId } ||
+                channelsByWorkspace[id]?.contains { $0.id == channelId } == true
+        })?.key {
+            await loadFollowedThreads(workspaceId: id)
+            guard generation == storeGeneration else { return }
+        }
 
         let channelIsLoaded = postsByChannel[channelId] != nil || responsesByChannel[channelId] != nil
         if channelIsLoaded {
@@ -686,13 +734,9 @@ public final class ChannelsStore {
         buddiesChangedDebounceTask = nil
 
         let loadedChannelIds = Array(postsByChannel.keys)
-        let loadedWorkspaceIds = Array(followedThreadsByWorkspace.keys)
 
         for channelId in loadedChannelIds {
             await loadResponding(channelId: channelId)
-        }
-        for workspaceId in loadedWorkspaceIds {
-            await loadFollowedThreads(workspaceId: workspaceId)
         }
     }
 

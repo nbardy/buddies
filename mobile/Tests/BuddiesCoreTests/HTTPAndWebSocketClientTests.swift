@@ -87,7 +87,7 @@ struct HTTPAndWebSocketClientTests {
             initialState: (0, [], [])
         )
 
-        let payload = Data(#"{"workspaceId":"ws_1","requests":3,"unreadChannels":1,"unreadThreads":2}"#.utf8)
+        let payload = Data(#"[{"workspaceId":"ws_1","requests":3,"unreadChannels":1,"unreadThreads":2},{"workspaceId":"ws_2","requests":0,"unreadChannels":0,"unreadThreads":4}]"#.utf8)
         let session = CoreMockURLProtocol.makeSession(host: host) { request in
             let currentCall = state.withLock { s -> Int in
                 s.callCount += 1
@@ -122,7 +122,10 @@ struct HTTPAndWebSocketClientTests {
         let first = try await client.fetchUnread()
         let second = try await client.fetchUnread()
 
-        #expect(first == OwnerUnread(workspaceId: "ws_1", requests: 3, unreadChannels: 1, unreadThreads: 2))
+        #expect(first == [
+            OwnerUnread(workspaceId: "ws_1", requests: 3, unreadChannels: 1, unreadThreads: 2),
+            OwnerUnread(workspaceId: "ws_2", requests: 0, unreadChannels: 0, unreadThreads: 4),
+        ])
         #expect(second == first)
 
         let snapshot = state.withLock { $0 }

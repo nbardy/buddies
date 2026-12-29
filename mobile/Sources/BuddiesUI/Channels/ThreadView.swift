@@ -8,6 +8,7 @@ import SwiftUI
 /// responding strip, Kokoro queue playback, and a pinned `.thread` composer bar.
 public struct ThreadView: View {
     @Environment(\.buddiesTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     public let channelId: String
     public let rootPostId: String
@@ -36,6 +37,8 @@ public struct ThreadView: View {
     @State private var hasPerformedInitialScroll = false
     @State private var lastObservedReplyId: String?
     @State private var lastMarkedReadPostId: String?
+    @State private var visibleEnd: String?
+    @State private var markingPostId: String?
 
     public init(
         channelId: String,
@@ -81,10 +84,12 @@ public struct ThreadView: View {
     }
 
     private var channelBadgeTitle: String? {
-        guard let channel = channelsStore.channels(for: workspaceId).first(where: { $0.id == channelId }) else {
-            return nil
-        }
-        return ChannelFeedHelpers.channelDisplayTitle(for: channel, connection: connection)
+        let channel = channelsStore.channels(for: workspaceId).first { $0.id == channelId }
+            ?? channelsStore.followedThreads(for: workspaceId).first { $0.root.id == rootPostId }?.channel
+        guard let channel else { return nil }
+        let name = ChannelFeedHelpers.channelDisplayTitle(for: channel, connection: connection)
+        guard let project = connection.workspace(for: workspaceId) else { return name }
+        return "\(project.name) · \(name)"
     }
 
     private var threadPostIds: Set<String> {
@@ -163,9 +168,22 @@ public struct ThreadView: View {
                         .padding(.vertical, BuddiesTheme.Spacing.xl * 2)
                     }
 
-                    Color.clear
-                        .frame(height: 12)
-                        .id(Self.bottomAnchorID)
+                    // Tie visibility to a specific reply. An offscreen arrival must not inherit
+                    // the previous end's visibility or advance the cursor while reading history.
+                    if let last = replies.last {
+                        Color.clear
+                            .frame(height: 12)
+                            .onScrollVisibilityChange(threshold: 0.1) { visible in
+                                if visible {
+                                    visibleEnd = last.id
+                                    markVisibleReply()
+                                } else if visibleEnd == last.id {
+                                    visibleEnd = nil
+                                }
+                            }
+                            .id("end-\(last.id)")
+                    }
+                    Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                 }
                 .frame(maxWidth: 820, alignment: .leading)
                 .frame(maxWidth: .infinity)
@@ -229,6 +247,10 @@ public struct ThreadView: View {
             .refreshable {
                 await refreshThread()
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { markVisibleReply() }
+            }
+            .onDisappear { visibleEnd = nil }
             .sheet(item: $editingPost) { post in
                 ChannelFeedEditPostSheet(post: post) { updatedBody in
                     try await channelsStore.editPost(
@@ -305,33 +327,14 @@ public struct ThreadView: View {
     }
 
     private var replyCountDivider: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            HStack(spacing: 5) {
-                if replyCount > 0 {
-                    Text("\(replyCount)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(theme.user)
-                        .monospacedDigit()
-                    Text(replyCount == 1 ? "reply" : "replies")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.textSecondary)
-                } else {
-                    Text(replyCountLabel)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 4)
-            .buddiesElevation(.level1, cornerRadius: BuddiesTheme.Radius.pill)
-
-            Rectangle()
-                .fill(theme.borderSubtle)
-                .frame(height: 1)
+        HStack(spacing: 8) {
+            Text(replyCountLabel)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
+            Rectangle().fill(theme.borderDefault).frame(height: 1)
         }
-        .padding(.horizontal, BuddiesTheme.Spacing.lg)
-        .padding(.top, 10)
-        .padding(.bottom, BuddiesTheme.Spacing.sm)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private func loadOlderRepliesButton(proxy: ScrollViewProxy) -> some View {
@@ -358,12 +361,7 @@ public struct ThreadView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(theme.primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(theme.primarySoft, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1)
-                }
+                .frame(minHeight: 44)
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -434,14 +432,14 @@ public struct ThreadView: View {
             proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
         hasPerformedInitialScroll = true
-        await markLatestReadIfNeeded()
+        markVisibleReply()
     }
 
     private func refreshThread() async {
         async let threadTask: Void = channelsStore.loadThread(rootPostId: rootPostId, refresh: true)
         async let respondingTask: Void = channelsStore.loadResponding(channelId: channelId)
         _ = await (threadTask, respondingTask)
-        await markLatestReadIfNeeded()
+        markVisibleReply()
     }
 
     private func handleLatestReplyChange(oldId: String?, newId: String?, proxy: ScrollViewProxy) {
@@ -451,7 +449,6 @@ public struct ThreadView: View {
             hasPerformedInitialScroll = true
             lastObservedReplyId = newId
             proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-            Task { await markLatestReadIfNeeded() }
             return
         }
 
@@ -465,14 +462,21 @@ public struct ThreadView: View {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
             }
         }
-        Task { await markLatestReadIfNeeded() }
     }
 
-    private func markLatestReadIfNeeded() async {
-        let targetId = replies.last?.id ?? rootPost?.id
-        guard let targetId, targetId != lastMarkedReadPostId else { return }
-        lastMarkedReadPostId = targetId
-        await channelsStore.markThreadRead(rootId: rootPostId, postId: targetId)
+    private func markVisibleReply() {
+        guard scenePhase == .active, let targetId = visibleEnd, targetId == replies.last?.id,
+              targetId != lastMarkedReadPostId, markingPostId == nil else { return }
+        markingPostId = targetId
+        Task {
+            let saved = await channelsStore.markThreadRead(rootId: rootPostId, postId: targetId)
+            markingPostId = nil
+            if saved {
+                lastMarkedReadPostId = targetId
+                await connection.refreshUnread()
+            }
+            if visibleEnd != targetId { markVisibleReply() }
+        }
     }
 
     private func sendReply() {
@@ -499,7 +503,8 @@ public struct ThreadView: View {
                 draftText = ""
                 attachments = []
                 lastMarkedReadPostId = created.id
-                await channelsStore.markThreadRead(rootId: rootPostId, postId: created.id)
+                // Posting already advances the author's cursor on the server.
+                await connection.refreshUnread()
             } catch {
                 composerError = error.localizedDescription
             }

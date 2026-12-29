@@ -244,6 +244,69 @@ struct StoresStateTests {
         #expect(postsFetchCount.withLock { $0 } >= 2)
     }
 
+    @Test("All projects sorts by unread and latest reply, isolates failures and refreshes only the marked project")
+    @MainActor
+    func followedThreadsAcrossProjects() async throws {
+        let host = "threads-\(UUID().uuidString.lowercased()).buddies.local"
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let calls = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let url = try #require(request.url)
+            let path = url.path
+            let call = calls.withLock { paths in
+                paths.append(path)
+                return paths.count { $0 == path }
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if path == "/api/buddies/read" {
+                let body = try JSONDecoder().decode([String: String].self, from: CoreMockURLProtocol.readBodyData(from: request))
+                #expect(body["rootId"] == "a")
+                #expect(body["postId"] == "old")
+                return (response, Data(#"{"ok":true}"#.utf8))
+            }
+            let ws = url.deletingLastPathComponent().lastPathComponent
+            if ws == "broken" || (ws == "b" && call > 1) { throw URLError(.timedOut) }
+            let channel = Channel(id: "channel_\(ws)", workspaceId: ws, kind: .public(name: "general", purpose: ""),
+                                  createdBy: .owner, createdAt: "2026-12-28T10:00:00Z")
+            func row(_ id: String, _ ord: String, unread: Bool) -> FollowedThread {
+                let root = Self.makePost(id: id, channelId: channel.id, ord: "0000", body: id)
+                let post = Self.makePost(id: "\(id)1", channelId: channel.id, ord: ord, body: "Reply", rootId: id)
+                return FollowedThread(channel: channel, root: root, replies: 31, participants: [.owner],
+                                      tail: unread ? .unread(hidden: 30, posts: [post]) : .caughtUp(hidden: 30, posts: [post]))
+            }
+            let rows = ws == "a" ? [row("a", "0003", unread: call == 1)] :
+                [row("b", "0004", unread: true), row("c", "0009", unread: false)]
+            return (response, try JSONEncoder().encode(FollowedThreads(threads: rows, more: false)))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        let store = ChannelsStore()
+        store.attach(httpClient: BuddiesHTTPClient(baseURL: baseURL, session: session))
+        let ids = ["a", "b", "broken"]
+        await store.loadFollowedThreads(workspaceIds: ids)
+        #expect(store.followedThreads(in: ids).map(\.root.id) == ["b", "a", "c"])
+        #expect(store.followedThreads(in: ["a"]).map(\.channel.workspaceId) == ["a"])
+        #expect(store.followedErrors["broken"] != nil)
+        #expect(await store.markThreadRead(rootId: "a", postId: "old"))
+        #expect(store.followedThreads(for: "a").first?.isUnread == true)
+        await store.handleBuddyFrame(.channelChanged(channelId: "channel_a", threads: .ids([])))
+        for _ in 0..<80 {
+            if store.followedThreads(for: "a").first?.isUnread == false { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(store.followedThreads(in: ids).map(\.root.id) == ["b", "c", "a"])
+        #expect(calls.withLock { $0.filter { $0.contains("/b/") }.count } == 1)
+        await store.loadFollowedThreads(workspaceId: "b")
+        #expect(store.followedErrors["b"] != nil)
+        #expect(store.followedThreads(for: "b").count == 2)
+        store.clearAll()
+        #expect(store.followedThreads(in: ids).isEmpty)
+        #expect(store.followedErrors.isEmpty)
+    }
+
     // MARK: - PreferencesStore
 
     @Test("PreferencesStore persists to isolated UserDefaults and resets to defaults")

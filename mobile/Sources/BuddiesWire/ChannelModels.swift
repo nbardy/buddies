@@ -478,6 +478,18 @@ public struct FollowedThread: Codable, Sendable, Equatable, Hashable {
     public var participants: [Actor]
     public var tail: ThreadTail
 
+    public var latestReply: Post? {
+        switch tail {
+        case .unread(_, let posts), .caughtUp(_, let posts): posts.last
+        case .unknown: nil
+        }
+    }
+
+    public var isUnread: Bool {
+        if case .unread = tail { return true }
+        return false
+    }
+
     public init(
         channel: Channel,
         root: Post,

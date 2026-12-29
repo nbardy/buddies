@@ -3,10 +3,7 @@ import BuddiesVoice
 import BuddiesWire
 import SwiftUI
 
-/// Desktop-unified Workspace Home (`ChannelLanding.css` / `landing@phone.png` / `channels@desktop.png`):
-/// drifting aurora hero, bold balanced headline, elevated Material 3 quick-start composer,
-/// translucent glass cards for Waiting on you / followed threads, glowing Buddy sigils,
-/// channels, and recent conversations inside a centered editorial column.
+/// Project home with a quick-start composer, followed threads, Buddies and channels.
 public struct WorkspaceHomeView: View {
     private enum BuddyWebTab: String, Identifiable {
         case overview
@@ -50,7 +47,6 @@ public struct WorkspaceHomeView: View {
     private let connection: AppConnectionStore
     private let voice: VoiceCoordinator
     private let onOpenChannel: (Channel) -> Void
-    private let onOpenThread: (_ channelId: String, _ rootPostId: String) -> Void
     private let onOpenConversation: (String) -> Void
     private let onOpenSettings: () -> Void
 
@@ -68,14 +64,12 @@ public struct WorkspaceHomeView: View {
         connection: AppConnectionStore,
         voice: VoiceCoordinator,
         onOpenChannel: @escaping (Channel) -> Void,
-        onOpenThread: @escaping (_ channelId: String, _ rootPostId: String) -> Void,
         onOpenConversation: @escaping (String) -> Void,
         onOpenSettings: @escaping () -> Void
     ) {
         self.connection = connection
         self.voice = voice
         self.onOpenChannel = onOpenChannel
-        self.onOpenThread = onOpenThread
         self.onOpenConversation = onOpenConversation
         self.onOpenSettings = onOpenSettings
     }
@@ -169,40 +163,9 @@ public struct WorkspaceHomeView: View {
         return map
     }
 
-    private var recentConversations: [ConversationRow] {
-        Array(connection.conversationsStore.rows.prefix(5))
-    }
-
     private var activeMention: (query: String, range: Range<String.Index>)? {
         guard !activeBuddies.isEmpty else { return nil }
         return MentionParser.activeMentionQuery(in: heroDraftText)
-    }
-
-    private var unreadThreadsCount: Int {
-        if let unread = connection.unread,
-           let workspaceId = activeWorkspaceId,
-           unread.workspaceId == workspaceId {
-            return unread.unreadThreads
-        }
-        return followedThreads.reduce(0) { count, thread in
-            if case .unread = thread.tail {
-                return count + 1
-            }
-            return count
-        }
-    }
-
-    private var pendingRequestsCount: Int {
-        guard let unread = connection.unread,
-              let workspaceId = activeWorkspaceId,
-              unread.workspaceId == workspaceId else {
-            return 0
-        }
-        return unread.requests
-    }
-
-    private var waitingCount: Int {
-        max(pendingRequestsCount, unreadThreadsCount)
     }
 
     public var body: some View {
@@ -230,10 +193,9 @@ public struct WorkspaceHomeView: View {
                             missingWorkspaceContent
                         } else {
                             heroSection
-                            waitingSection
+                            threadsSection
                             buddiesCarouselSection
                             channelsSection
-                            recentConversationsSection
                         }
                     }
                     .frame(maxWidth: Self.contentMaxWidth, alignment: .leading)
@@ -668,154 +630,31 @@ public struct WorkspaceHomeView: View {
         .accessibilityLabel("Quick actions")
     }
 
-    // MARK: - Waiting On You / Followed Threads (Matches desktop .landing-requests)
-
-    private var waitingSection: some View {
-        let cardShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 12) {
-            landingSectionHeader(
-                title: "Waiting on you",
-                count: waitingCount > 0 ? waitingCount : nil,
-                trailingTitle: followedThreads.count > 4 ? "Show all (\(followedThreads.count))" : nil
-            ) {
-                if let first = followedThreads.first {
-                    Haptics.selection()
-                    onOpenThread(first.channel.id, first.root.id)
+    @ViewBuilder
+    private var threadsSection: some View {
+        if let workspaceId = activeWorkspaceId {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Threads").font(.headline).foregroundStyle(theme.textBright)
+                    Spacer()
+                    NavigationLink("Show all", value: AppRoute.threadsInbox(workspaceId: workspaceId))
+                        .font(.subheadline)
+                        .frame(minHeight: 44)
                 }
-            }
-
-            if isInitialLoading && followedThreads.isEmpty {
-                VStack(spacing: 0) {
+                if isInitialLoading && followedThreads.isEmpty {
                     SkeletonRowView(showsAvatar: false, lineCount: 2)
-                        .padding(.horizontal, 16)
-                    Rectangle().fill(theme.landingLine).frame(height: 1)
-                    SkeletonRowView(showsAvatar: false, lineCount: 2)
-                        .padding(.horizontal, 16)
+                } else if connection.channelsStore.followedErrors[workspaceId] != nil {
+                    Text("Couldn’t refresh threads. Open Show all to retry.")
+                        .font(.subheadline).foregroundStyle(theme.textSecondary)
+                } else if followedThreads.isEmpty {
+                    Text("Threads you start or reply to will appear here.")
+                        .font(.subheadline).foregroundStyle(theme.textSecondary)
                 }
-                .clipShape(cardShape)
-                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
-            } else if followedThreads.isEmpty {
-                quietEmptyCard("You’re caught up — followed threads and Buddy requests show up here.")
-            } else {
-                VStack(spacing: 0) {
-                    let preview = Array(followedThreads.prefix(4))
-                    ForEach(Array(preview.enumerated()), id: \.element.root.id) { index, thread in
-                        if index > 0 {
-                            Rectangle()
-                                .fill(theme.landingLine)
-                                .frame(height: 1)
-                        }
-                        waitingRow(thread)
-                    }
+                ForEach(followedThreads.prefix(4), id: \.root.id) { thread in
+                    FollowedThreadRow(thread: thread, connection: connection, projectName: nil)
                 }
-                .clipShape(cardShape)
-                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
             }
         }
-    }
-
-    private func waitingRow(_ thread: FollowedThread) -> some View {
-        let unreadInfo = Self.unreadState(for: thread.tail)
-        let channelLabel = Self.channelDisplayName(thread.channel)
-        let authorName = ChannelFeedHelpers.authorName(for: thread.root.author, connection: connection)
-        let snippet = ChannelFeedHelpers.plainSnippet(from: thread.root.body, maxLength: 140)
-
-        return Button {
-            Haptics.selection()
-            onOpenThread(thread.channel.id, thread.root.id)
-        } label: {
-            Group {
-                if isCompactLayout {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 7) {
-                            unreadAccentDot(isUnread: unreadInfo.isUnread)
-
-                            Text(authorName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
-                                .lineLimit(1)
-
-                            Text(channelLabel)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.textMuted)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 4)
-
-                            if unreadInfo.newCount > 0 {
-                                newCountPill(unreadInfo.newCount)
-                            }
-
-                            RelativeTimestampText(isoString: thread.root.createdAt)
-                        }
-
-                        Text(snippet.isEmpty ? "Thread" : snippet)
-                            .font(.system(size: 14, weight: .regular))
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                            .multilineTextAlignment(.leading)
-                    }
-                } else {
-                    HStack(alignment: .center, spacing: 14) {
-                        HStack(spacing: 8) {
-                            unreadAccentDot(isUnread: unreadInfo.isUnread)
-
-                            Text(authorName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(unreadInfo.isUnread ? theme.primary : theme.textEmphasis)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        .frame(width: 168, alignment: .leading)
-
-                        Text(snippet.isEmpty ? "Thread" : snippet)
-                            .font(.system(size: 14, weight: .regular))
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        HStack(spacing: 8) {
-                            if unreadInfo.newCount > 0 {
-                                newCountPill(unreadInfo.newCount)
-                            }
-                            Text(channelLabel)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.textMuted)
-                                .lineLimit(1)
-                            RelativeTimestampText(isoString: thread.root.createdAt)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(LandingRowButtonStyle())
-    }
-
-    private func unreadAccentDot(isUnread: Bool) -> some View {
-        Circle()
-            .fill(isUnread ? theme.primary : theme.textMuted.opacity(0.42))
-            .frame(width: 7, height: 7)
-            .shadow(
-                color: isUnread ? theme.primary.opacity(theme.isLight ? 0.35 : 0.62) : .clear,
-                radius: 4
-            )
-    }
-
-    private func newCountPill(_ count: Int) -> some View {
-        Text("\(count) new")
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(theme.textOnAccent)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(theme.primary, in: Capsule())
-            .monospacedDigit()
     }
 
     // MARK: - Buddies Team Cards (Sleek glass tiles with glowing sigils)
@@ -1062,102 +901,6 @@ public struct WorkspaceHomeView: View {
         .buttonStyle(LandingRowButtonStyle())
     }
 
-    // MARK: - Recent Conversations Section
-
-    private var recentConversationsSection: some View {
-        let cardShape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.lg, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 12) {
-            landingSectionHeader(title: "Recent Chats")
-
-            if recentConversations.isEmpty {
-                quietEmptyCard("No recent conversations yet.")
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(recentConversations.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 {
-                            Rectangle()
-                                .fill(theme.landingLine)
-                                .frame(height: 1)
-                        }
-                        conversationRow(row)
-                    }
-                }
-                .clipShape(cardShape)
-                .buddiesGlassCard(cornerRadius: BuddiesTheme.Radius.lg)
-            }
-        }
-    }
-
-    private func conversationRow(_ row: ConversationRow) -> some View {
-        let title = Self.conversationTitle(for: row, connection: connection)
-        let providerTint = theme.providerColor(for: row.provider)
-        let isLive = row.run == .running || row.run == .streaming
-
-        return Button {
-            Haptics.selection()
-            onOpenConversation(row.id)
-        } label: {
-            HStack(spacing: 12) {
-                AvatarView(
-                    id: row.id,
-                    name: title,
-                    size: 32,
-                    status: isLive ? AvatarStatus.from(row.run) : nil,
-                    isActive: isLive
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(theme.textBright)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 6) {
-                        Text(row.provider.uppercased())
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(providerTint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                providerTint.opacity(0.15),
-                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(providerTint.opacity(0.26), lineWidth: 0.75)
-                            }
-
-                        if isLive {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(row.run == .streaming ? theme.success : theme.primary)
-                                    .frame(width: 5, height: 5)
-                                Text(row.run == .streaming ? "Streaming" : "Running")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(row.run == .streaming ? theme.success : theme.primary)
-                            }
-                        } else {
-                            Text("\(row.messageCount) msgs")
-                                .font(.caption2)
-                                .foregroundStyle(theme.textMuted)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-
-                Spacer(minLength: 6)
-
-                RelativeTimestampText(epochMillis: row.activityAt)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(LandingRowButtonStyle())
-    }
-
     // MARK: - Missing Workspace
 
     private var missingWorkspaceContent: some View {
@@ -1337,28 +1080,6 @@ public struct WorkspaceHomeView: View {
             return (name, purpose)
         }
         return (channel.id, "")
-    }
-
-    private static func channelDisplayName(_ channel: Channel) -> String {
-        switch channel.kind {
-        case let .public(name, _):
-            return "#\(name)"
-        case .direct:
-            return "Direct Message"
-        case let .task(taskId):
-            return "Task \(taskId.prefix(6))"
-        case let .unknown(raw):
-            return "#\(raw)"
-        }
-    }
-
-    private static func unreadState(for tail: ThreadTail) -> (isUnread: Bool, newCount: Int) {
-        switch tail {
-        case let .unread(hidden, posts):
-            return (true, hidden + posts.count)
-        case .caughtUp, .unknown:
-            return (false, 0)
-        }
     }
 
     private static func conversationTitle(for row: ConversationRow, connection: AppConnectionStore) -> String {

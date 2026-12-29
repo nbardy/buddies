@@ -637,11 +637,20 @@ enum ChannelFeedHelpers {
     }
 
     static func plainSnippet(from markdown: String, maxLength: Int = 140) -> String {
-        let collapsed = markdown
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
+        // Parse before clipping: a single [@Name](buddy:UUID) used to fill both subject lines.
+        // Guard: threadPreviewAndUnreadCounts.
+        let cleaned = markdown
+            .replacingOccurrences(of: #"(?m)^\s*#{1,6}\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"!\[([^\]]*)\]\([^\n]*?\)"#, with: " $1 ", options: .regularExpression)
+        let plain = String(MarkdownBlockParser.renderInline(cleaned).characters)
+        let collapsed = plain.split(whereSeparator: \.isWhitespace).map { word -> String in
+            guard word.hasPrefix("https://") || word.hasPrefix("http://"),
+                  let url = URL(string: String(word)), let host = url.host else { return String(word) }
+            let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            let path = url.path
+            return domain + (path.count > 40 ? "/…" + String(path.suffix(24)) : path)
+        }.joined(separator: " ")
+        if collapsed.isEmpty { return markdown.contains("![") ? "Image" : "Attachment" }
         guard collapsed.count > maxLength else { return collapsed }
         let idx = collapsed.index(collapsed.startIndex, offsetBy: maxLength)
         return "\(collapsed[..<idx].trimmingCharacters(in: .whitespaces))…"

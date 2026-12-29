@@ -7,7 +7,7 @@ import SwiftUI
 public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
     case home
     case channels
-    case chats
+    case threads
     case search
 
     public var id: String { rawValue }
@@ -16,7 +16,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
         switch self {
         case .home: "Home"
         case .channels: "Channels"
-        case .chats: "Chats"
+        case .threads: "Threads"
         case .search: "Search"
         }
     }
@@ -25,7 +25,7 @@ public enum AppTab: String, CaseIterable, Hashable, Sendable, Identifiable {
         switch self {
         case .home: "house"
         case .channels: "number"
-        case .chats: "bubble.left.and.bubble.right"
+        case .threads: "bubble.left.and.bubble.right"
         case .search: "magnifyingglass"
         }
     }
@@ -150,7 +150,7 @@ public struct RootTabView: View {
     @State private var selectedTab: AppTab = .home
     @State private var homePath = NavigationPath()
     @State private var channelsPath = NavigationPath()
-    @State private var chatsPath = NavigationPath()
+    @State private var threadsPath = NavigationPath()
     @State private var searchPath = NavigationPath()
     @State private var showSettings = false
 
@@ -162,6 +162,16 @@ public struct RootTabView: View {
         self.connection = connection
         self.preferences = preferences
         self.voice = voice
+        #if DEBUG
+        // Exercise the production shell, badges and navigation in the simulator gallery.
+        if let screen = DebugGalleryLaunchConfig.parse()?.screen {
+            switch screen {
+            case .threads: _selectedTab = State(initialValue: .threads)
+            case .channels: _selectedTab = State(initialValue: .channels)
+            default: break
+            }
+        }
+        #endif
     }
 
     private var activePaletteKey: String {
@@ -281,16 +291,20 @@ public struct RootTabView: View {
 
             channelsTab(theme: theme)
                 .tag(AppTab.channels)
-                .badge(totalUnreadCount)
+                .badge(connection.unreadChannelCount)
                 .tabItem {
                     Label(AppTab.channels.title, systemImage: AppTab.channels.systemImage)
                 }
 
-            chatsTab(theme: theme)
-                .tag(AppTab.chats)
-                .tabItem {
-                    Label(AppTab.chats.title, systemImage: AppTab.chats.systemImage)
-                }
+            tabNavigationStack(path: $threadsPath, tab: .threads, theme: theme) {
+                ThreadsInboxView(connection: connection)
+                    .toolbar { settingsToolbarItem }
+            }
+            .tag(AppTab.threads)
+            .badge(connection.unreadThreadCount)
+            .tabItem {
+                Label(AppTab.threads.title, systemImage: AppTab.threads.systemImage)
+            }
 
             searchTab(theme: theme)
                 .tag(AppTab.search)
@@ -316,16 +330,6 @@ public struct RootTabView: View {
                     let wsId = resolvedWorkspaceId(for: channel)
                     push(.channel(channel, workspaceId: wsId), on: .home)
                 },
-                onOpenThread: { channelId, rootPostId in
-                    push(
-                        .thread(
-                            channelId: channelId,
-                            rootPostId: rootPostId,
-                            workspaceId: activeWorkspaceId
-                        ),
-                        on: .home
-                    )
-                },
                 onOpenConversation: { conversationId in
                     push(.conversation(id: conversationId), on: .home)
                 },
@@ -350,21 +354,6 @@ public struct RootTabView: View {
                 },
                 onOpenBuddyDM: { buddy in
                     openBuddyDirect(buddy, on: .channels)
-                }
-            )
-            .toolbar {
-                settingsToolbarItem
-            }
-        }
-    }
-
-    private func chatsTab(theme: ResolvedTheme) -> some View {
-        tabNavigationStack(path: $chatsPath, tab: .chats, theme: theme) {
-            ConversationListView(
-                connection: connection,
-                voice: voice,
-                onSelectConversation: { conversationId in
-                    push(.conversation(id: conversationId), on: .chats)
                 }
             )
             .toolbar {
@@ -453,21 +442,7 @@ public struct RootTabView: View {
                 voice: voice
             )
         case .threadsInbox(let workspaceId):
-            ThreadsInboxView(
-                workspaceId: workspaceId,
-                connection: connection,
-                voice: voice,
-                onOpenThread: { channelId, rootPostId in
-                    push(
-                        .thread(
-                            channelId: channelId,
-                            rootPostId: rootPostId,
-                            workspaceId: workspaceId
-                        ),
-                        on: tab
-                    )
-                }
-            )
+            ThreadsInboxView(connection: connection, workspaceId: workspaceId)
         case .conversation(let conversationId):
             ConversationDetailView(
                 conversationId: conversationId,
@@ -509,11 +484,6 @@ public struct RootTabView: View {
         channel.workspaceId.isEmpty ? activeWorkspaceId : channel.workspaceId
     }
 
-    private var totalUnreadCount: Int {
-        guard let unread = connection.unread else { return 0 }
-        return max(0, unread.requests + unread.unreadChannels + unread.unreadThreads)
-    }
-
     private func effectiveColorScheme(for theme: ResolvedTheme) -> ColorScheme? {
         switch preferences.colorScheme {
         case .system: theme.colorScheme
@@ -528,8 +498,8 @@ public struct RootTabView: View {
             homePath.append(route)
         case .channels:
             channelsPath.append(route)
-        case .chats:
-            chatsPath.append(route)
+        case .threads:
+            threadsPath.append(route)
         case .search:
             searchPath.append(route)
         }
@@ -561,10 +531,10 @@ public struct RootTabView: View {
 
         case .conversation(let conversationId):
             guard connection.isAuthenticated else { return }
-            selectedTab = .chats
+            selectedTab = .channels
             var nextPath = NavigationPath()
             nextPath.append(AppRoute.conversation(id: conversationId))
-            chatsPath = nextPath
+            channelsPath = nextPath
 
         case .channel(let workspaceId, let channelId, let threadId):
             guard connection.isAuthenticated else { return }
@@ -617,7 +587,9 @@ public struct RootTabView: View {
             Task {
                 await connection.reconnectNow()
             }
-        case .connected, .connecting, .authFailed, .protocolOutdated:
+        case .connected:
+            Task { await connection.refreshUnread() }
+        case .connecting, .authFailed, .protocolOutdated:
             break
         }
     }

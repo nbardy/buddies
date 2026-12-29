@@ -80,7 +80,7 @@ private struct DebugGalleryRootView: View {
         let theme = resolvedTheme
         Group {
             if config.screen == .onboarding || isHydrated {
-                galleryContent(theme: theme)
+                galleryContent
             } else {
                 theme.paneCenter.ignoresSafeArea()
             }
@@ -104,21 +104,20 @@ private struct DebugGalleryRootView: View {
     }
 
     @ViewBuilder
-    private func galleryContent(theme: ResolvedTheme) -> some View {
+    private var galleryContent: some View {
         switch config.screen {
         case .onboarding:
             NavigationStack {
                 PairingOnboardingView(connection: connection)
             }
 
-        case .home:
-            galleryTabShell(selectedTab: .home, theme: theme)
+        case .home, .channels, .threads:
+            RootTabView(connection: connection, preferences: preferences, voice: voice)
 
-        case .channels:
-            galleryTabShell(selectedTab: .channels, theme: theme)
-
-        case .chats:
-            galleryTabShell(selectedTab: .chats, theme: theme)
+        case .projectThreads:
+            NavigationStack {
+                ThreadsInboxView(connection: connection, workspaceId: PreviewFixtures.workspaceId)
+            }
 
         case .channel:
             NavigationStack {
@@ -172,85 +171,6 @@ private struct DebugGalleryRootView: View {
                 }
             }
         }
-    }
-
-    private func galleryTabShell(selectedTab: AppTab, theme: ResolvedTheme) -> some View {
-        TabView(selection: .constant(selectedTab)) {
-            NavigationStack {
-                WorkspaceHomeView(
-                    connection: connection,
-                    voice: voice,
-                    onOpenChannel: { _ in },
-                    onOpenThread: { _, _ in },
-                    onOpenConversation: { _ in },
-                    onOpenSettings: {}
-                )
-            }
-            .tag(AppTab.home)
-            .tabItem { Label(AppTab.home.title, systemImage: AppTab.home.systemImage) }
-
-            NavigationStack {
-                ChannelListView(
-                    connection: connection,
-                    voice: voice,
-                    onSelectChannel: { _ in },
-                    onSelectThreads: {},
-                    onOpenBuddyDM: { _ in }
-                )
-                .toolbar { settingsGearButton }
-            }
-            .tag(AppTab.channels)
-            .badge(7)
-            .tabItem { Label(AppTab.channels.title, systemImage: AppTab.channels.systemImage) }
-
-            NavigationStack {
-                ConversationListView(
-                    connection: connection,
-                    voice: voice,
-                    onSelectConversation: { _ in }
-                )
-                .toolbar { settingsGearButton }
-            }
-            .tag(AppTab.chats)
-            .tabItem { Label(AppTab.chats.title, systemImage: AppTab.chats.systemImage) }
-
-            NavigationStack {
-                SearchScreenView(
-                    connection: connection,
-                    voice: voice,
-                    onOpenChannel: { _ in },
-                    onOpenThread: { _, _ in },
-                    onOpenConversation: { _ in }
-                )
-                .toolbar { settingsGearButton }
-            }
-            .tag(AppTab.search)
-            .tabItem { Label(AppTab.search.title, systemImage: AppTab.search.systemImage) }
-        }
-        #if os(iOS)
-        .toolbarBackground(theme.paneBase, for: .tabBar)
-        .toolbarBackground(.visible, for: .tabBar)
-        .toolbarColorScheme(theme.colorScheme, for: .tabBar)
-        #endif
-    }
-
-    @ToolbarContentBuilder
-    private var settingsGearButton: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {} label: {
-                Image(systemName: "gearshape")
-            }
-            .accessibilityLabel("Settings")
-        }
-        #else
-        ToolbarItem(placement: .automatic) {
-            Button {} label: {
-                Image(systemName: "gearshape")
-            }
-            .accessibilityLabel("Settings")
-        }
-        #endif
     }
 }
 #endif

@@ -10,7 +10,7 @@ public struct SearchScreenView: View {
     public enum Scope: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
         case channelsAndPosts = "Channels & Posts"
-        case chats = "Chats"
+        case messages = "Messages"
 
         public var id: String { rawValue }
     }
@@ -59,11 +59,11 @@ public struct SearchScreenView: View {
     }
 
     private var visibleChannels: [Channel] {
-        selectedScope == .chats ? [] : matchingChannels
+        selectedScope == .messages ? [] : matchingChannels
     }
 
     private var visiblePosts: [Post] {
-        selectedScope == .chats ? [] : matchingPosts
+        selectedScope == .messages ? [] : matchingPosts
     }
 
     private var visibleConversations: [GlobalSearchHit] {
@@ -80,7 +80,7 @@ public struct SearchScreenView: View {
             return false
         case .channelsAndPosts:
             return !matchingConversations.isEmpty
-        case .chats:
+        case .messages:
             return !matchingChannels.isEmpty || !matchingPosts.isEmpty
         }
     }
@@ -97,7 +97,7 @@ public struct SearchScreenView: View {
         #endif
         .searchable(
             text: $searchText,
-            prompt: "Search channels, posts, and chats"
+            prompt: "Search channels, posts, and messages"
         )
         .onChange(of: searchText) { _, newValue in
             searchStore.search(query: newValue, workspaceId: connection.selectedWorkspace?.id)
@@ -239,7 +239,7 @@ public struct SearchScreenView: View {
                     }
 
                     if !visibleConversations.isEmpty {
-                        sectionHeader(title: "Chats", count: visibleConversations.count, icon: "bubble.left.and.bubble.right")
+                        sectionHeader(title: "Messages", count: visibleConversations.count, icon: "bubble.left.and.bubble.right")
                         VStack(spacing: BuddiesTheme.Spacing.sm) {
                             ForEach(visibleConversations) { hit in
                                 Button {
