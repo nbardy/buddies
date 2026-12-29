@@ -216,15 +216,15 @@ export function summarizeExpeditions(rows: readonly ExpeditionRow[]) {
   return { total: rows.length, active, running, needsAttention };
 }
 
-/** One owner POST on a run; a non-2xx answer throws the server's `{error}` text. */
-async function post(id: string, action: string, body: unknown): Promise<void> {
+/** One owner POST on a run, answering its JSON; a non-2xx answer throws the server's `{error}` text. */
+async function post<T = void>(id: string, action: string, body: unknown): Promise<T> {
   const response = await fetch(`${expeditionUrl(id)}/${action}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (response.ok) return;
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
+  if (response.ok) return payload as T;
   throw new Error(payload.error ?? `Request failed (${response.status})`);
 }
 
@@ -241,3 +241,9 @@ export const pauseExpedition = (id: string, why?: string) => post(id, 'pause', w
 
 export const resumeExpedition = (id: string, why?: string) =>
   post(id, 'resume', why ? { why } : {});
+
+export type ExpeditionChatThread = NonNullable<ExpeditionRow['chat']>;
+
+/** The expedition's chat thread, made on the owner's first message; `buddyId` only for a run with no manager. */
+export const openExpeditionChat = (id: string, buddyId: string | null) =>
+  post<ExpeditionChatThread>(id, 'chat', buddyId ? { buddyId } : {});

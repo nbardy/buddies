@@ -113,11 +113,13 @@ function LiveSelectedDetail({
   fallback,
   workspaces,
   showWorkspaceLink,
+  frame,
   onMutated,
 }: {
   fallback: ExpeditionRow;
   workspaces: readonly WorkspaceRef[];
   showWorkspaceLink: boolean;
+  frame: 'desktop' | 'mobile';
   onMutated: () => Promise<void>;
 }) {
   const settled = isSettled(fallback);
@@ -140,6 +142,7 @@ function LiveSelectedDetail({
         workspaces={workspaces}
         showWorkspaceLink={showWorkspaceLink}
         showProposalGoal={false}
+        submit={frame === 'desktop' ? 'enter' : 'button'}
       />
     </div>
   );
@@ -325,6 +328,7 @@ export function ExpeditionsBoard({
                 fallback={selectedRow}
                 workspaces={workspaces}
                 showWorkspaceLink={scope.kind === 'all'}
+                frame={frame}
                 onMutated={expeditions.refetch}
               />
             </section>

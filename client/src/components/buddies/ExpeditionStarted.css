@@ -187,3 +187,16 @@
 .expedition-facts dt {
   color: var(--text-muted);
 }
+
+/* The owner's chat about the expedition (ExpeditionChat.tsx): bounded, so the steps stay in reach. */
+.expedition-chat-header {
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4) 0;
+}
+/* Grows so the dialog primitive's `header > :last-child` push never moves a lone title right. */
+.expedition-chat-header > strong {
+  flex: 1;
+}
+.expedition-chat-scroll {
+  max-height: 50vh;
+}

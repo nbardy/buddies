@@ -33,6 +33,7 @@ const { ChannelBrowser } = await import('../src/components/buddies/ChannelBrowse
 const { workspaceDirectory } = await import('../src/components/buddies/channel-data');
 const { AllExpeditionsPage } = await import('../src/components/buddies/ExpeditionsView');
 const { WorkspaceHome } = await import('../src/components/buddies/WorkspaceHome');
+const { ExpeditionDetail } = await import('../src/components/buddies/ExpeditionStarted');
 const { ChannelsMobile } = await import('../src/mobile/channels/ChannelsMobile');
 const { isImmersiveChannelRoute } = await import('../src/mobile/channels/channel-route');
 const { ShellMobile } = await import('../src/mobile/components/ShellMobile');
@@ -244,6 +245,7 @@ test('workspace Expeditions view and global All Expeditions view render real tel
     assert.match(desktopWorkspace, /missing dataset checkpoint/);
     assert.match(desktopWorkspace, /href="\/chat\/conv-step-1"/);
     assert.match(desktopWorkspace, />Pause</);
+    assert.match(desktopWorkspace, /aria-label="Chat about this expedition"/);
 
     // 2. Global "All expeditions running" page defaults to Running (both live runs across workspaces, excludes completed run).
     const globalRunning = renderToStaticMarkup(
@@ -308,4 +310,68 @@ test('workspace Expeditions view and global All Expeditions view render real tel
   } finally {
     jotaiStore.set(rowsAtom, new Map());
   }
+});
+
+// Fix-guard: the owner's chat about an expedition was lost twice when its surface was rebuilt
+// (15d4041; the modal and pages after it shipped without one). Every detail renders it.
+test('every expedition detail has a chat with the Buddy that answers for it', async () => {
+  const lead = buddyFixture({ id: 'lead', name: 'Lead', role: 'Lead', workspaceId: 'ws-chat' });
+  const scout = buddyFixture({ id: 'scout', name: 'Scout', role: 'Scout', workspaceId: 'ws-chat' });
+  const overview = [
+    rosterFixture([lead, scout], { id: 'ws-chat', name: 'chat', rootPath: '/Users/me/git/chat' }),
+  ];
+  await loadResource({ key: '/api/buddies/overview', load: async () => overview });
+  await loadResource({ key: '/api/buddies/workspaces/ws-chat/tasks', load: async () => [] });
+  // No workspace list passed, as the chip's modal does: the chat resolves a CLI run's itself.
+  const render = (row: ExpeditionRow) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <Provider store={jotaiStore}>
+          <ExpeditionDetail row={row} refetch={async () => {}} />
+        </Provider>
+      </MemoryRouter>
+    );
+  const managed = makeRow({ id: 'exp_managed', workspaceId: 'ws-chat', managerId: 'lead' });
+
+  const fresh = render(managed);
+  assert.match(fresh, /aria-label="Chat about this expedition"/);
+  assert.match(fresh, /Chat with Lead/);
+  assert.match(
+    fresh,
+    /<textarea[^>]*placeholder="Message Lead"/,
+    'the composer sends the first message'
+  );
+  assert.doesNotMatch(fresh, /aria-label="Chat with"/, 'a managed run has no picker');
+
+  const opened = render({
+    ...managed,
+    chat: { channelId: 'dm_lead', rootId: 'post_root', buddyId: 'lead' },
+  });
+  assert.match(opened, /href="[^"]*channel=dm_lead&amp;thread=post_root"/, 'Open in Channels');
+
+  const proposal = render({
+    ...managed,
+    id: 'exp_proposed',
+    status: 'proposed',
+    proposal: {
+      hash: 'h',
+      preview: {
+        goal: 'g',
+        leader: 'buddy:lead',
+        repo: '/Users/me/git/chat',
+        budget: { usd: 1, hours: 1 },
+        costUsd: 1,
+        firstWave: [],
+        defaults: [],
+      },
+    },
+  });
+  assert.match(proposal, /Chat with Lead/, 'ask about a plan before approving it');
+
+  const cli = render(makeRow({ id: 'exp_cli', repo: '/Users/me/git/chat' }));
+  assert.match(cli, /aria-label="Chat with"/, 'a CLI run has no manager: the owner picks one');
+  assert.match(cli, /started from the CLI/);
+
+  const homeless = render(makeRow({ id: 'exp_nowhere', repo: '/tmp/elsewhere' }));
+  assert.match(homeless, /No workspace holds \/tmp\/elsewhere/);
 });

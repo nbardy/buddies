@@ -7,7 +7,9 @@ import { usePolledFetch } from '../../hooks/usePolledFetch';
 import '../../ui/chat-activity.css';
 import { shortenHomePath } from '../../utils/directories';
 import { formatTimeAgo } from '../../utils/time';
+import type { ComposerSubmit } from './ChannelComposer';
 import { channelsHref } from './channels-view';
+import { ExpeditionChat } from './ExpeditionChat';
 import {
   EXPEDITION_STATE,
   EXPEDITION_STATE_SHORT,
@@ -326,12 +328,15 @@ export function ExpeditionDetail({
   workspaces = [],
   showWorkspaceLink = false,
   showProposalGoal = true,
+  submit = 'enter',
 }: {
   row: ExpeditionRow;
   refetch: () => Promise<void>;
   workspaces?: readonly WorkspaceRef[];
   showWorkspaceLink?: boolean;
   showProposalGoal?: boolean;
+  /** How the chat's composer sends: Enter on desktop, its button on a phone. */
+  submit?: ComposerSubmit;
 }) {
   const ids = useAtomValue(listField('idSet'));
   const [stepFilter, setStepFilter] = useState<StepFilter>('all');
@@ -344,6 +349,7 @@ export function ExpeditionDetail({
     [row.steps, stepFilter]
   );
   const project = expeditionProjectLabel(row, workspaces);
+  const chat = <ExpeditionChat row={row} submit={submit} refetch={refetch} />;
   const canPause = state === 'running' || state === 'waiting';
   const canResume = state === 'paused' || state === 'held';
   const runControl = async (act: () => Promise<void>) => {
@@ -361,7 +367,10 @@ export function ExpeditionDetail({
 
   if (row.proposal) {
     return (
-      <Proposal row={row} proposal={row.proposal} refetch={refetch} showGoal={showProposalGoal} />
+      <>
+        <Proposal row={row} proposal={row.proposal} refetch={refetch} showGoal={showProposalGoal} />
+        {chat}
+      </>
     );
   }
 
@@ -440,6 +449,7 @@ export function ExpeditionDetail({
       {row.questions.map((q) => (
         <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
       ))}
+      {chat}
       <section className="ui-card expedition-steps" aria-label="Steps">
         {counts.total > 0 && stepTabs.length > 1 && (
           <div className="expedition-step-filters ui-row" role="tablist" aria-label="Filter steps">

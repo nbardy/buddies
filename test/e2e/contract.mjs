@@ -119,6 +119,21 @@ const ROUTES = [
     p: '/api/expeditions/:expeditionId/decline',
     use: 'components/buddies/expedition-data.ts',
   },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/pause',
+    use: 'components/buddies/expedition-data.ts',
+  },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/resume',
+    use: 'components/buddies/expedition-data.ts',
+  },
+  {
+    m: 'POST',
+    p: '/api/expeditions/:expeditionId/chat',
+    use: 'components/buddies/expedition-data.ts',
+  },
   // conversations
   {
     m: 'GET',

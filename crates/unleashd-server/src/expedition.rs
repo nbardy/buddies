@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use unleashd_buddies::types::{Actor, ChannelRef, PostInput, PostKind, RunInput};
+use unleashd_buddies::CoreError;
+use unleashd_buddies::types::{Actor, BuddyStatus, ChannelRef, PostInput, PostKind, RunInput};
 
 // A call that answers at once (list/status/abort/stop) gets this long; continue/rewrite host the
 // run until it settles, so they are answered after a short grace and left running.
@@ -40,6 +41,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/expeditions/{id}/resume", post(resume))
         .route("/api/expeditions/{id}/approve", post(approve))
         .route("/api/expeditions/{id}/decline", post(decline))
+        .route("/api/expeditions/{id}/chat", post(chat))
 }
 
 pub(crate) fn unavailable(message: impl Into<String>) -> ApiError {
@@ -225,7 +227,6 @@ fn run_row(state: &Value) -> Option<Value> {
         "steps": steps,
         "questions": questions,
         "versions": state["versions"],
-        "discussion": state["discussion"],
     })))
 }
 
@@ -297,6 +298,13 @@ fn scan(home: &Path) -> Vec<Value> {
         let worktree_of = row["repo"].as_str().and_then(main_repo);
         if let Some(main) = worktree_of {
             row["mainRepo"] = json!(main);
+        }
+        let chat = row["id"].as_str().and_then(|id| cached(&chat_file(home, id), chat_of, &mut touched));
+        if let Some(mut chat) = chat {
+            if let Some(fields) = chat.as_object_mut() {
+                fields.remove("updatedAt");
+            }
+            row["chat"] = chat;
         }
     }
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|path, _| touched.contains(path));
@@ -416,6 +424,121 @@ async fn resume(State(s): State<AppState>, Route(id): Route<String>, body: Bytes
     execution_allowed(&s)?;
     let ws = view["workspaceId"].as_str();
     Ok(Json(host(&s, &id, ws, &["resume", &id, "--why", why]).await?))
+}
+
+// ---- the owner's chat about one expedition -----------------------------------------------------
+//
+// Fix-guard: this chat was built and lost twice. 4db6ddf restored it on 2026-11-18; 15d4041
+// deleted it with the v1 expedition UI on 2026-12-10, and the Rust server never got its route.
+// The owner had to ask for it a third time (2026-12-29). Guards:
+// `a_buddy_proposes_and_only_the_owner_starts_it` (one thread, kept from proposal to run, wakes
+// nobody) and the chat-pane tests in client/test/expeditions-view.test.tsx.
+
+/// Which thread is an expedition's chat: `<home>/.chats/<id>.json`, written only here. It sits
+/// beside the runs rather than in a run folder, so it never races the host's `state.json`, and
+/// a proposal keeps its chat when it becomes its run (one id).
+const CHATS: &str = ".chats";
+
+fn chat_file(home: &Path, id: &str) -> PathBuf {
+    home.join(CHATS).join(format!("{id}.json"))
+}
+
+fn chat_of(chat: &Value) -> Option<Value> {
+    Some(json!({
+        "channelId": chat["channelId"].as_str()?,
+        "rootId": chat["rootId"].as_str()?,
+        "buddyId": chat["buddyId"].as_str()?,
+    }))
+}
+
+/// One chat is opened at a time: a double send finds the thread the first one made.
+static CHATTING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// What the Buddy reads first: the thread's root. The owner's messages are its replies.
+fn chat_brief(id: &str, goal: &str, dir: &Path, manages: bool) -> String {
+    let dir = dir.display();
+    let read = format!(
+        "Read it with the expedition tool {{do:\"status\",id:\"{id}\"}} and its folder {dir} (state.json, log.jsonl, plan.expedition.ts)."
+    );
+    let act = if manages {
+        "You manage it: pause, resume, continue, stop, abort {key}, or edit plan.expedition.ts and rewrite (each with {id, why})."
+    } else {
+        "It was started from the CLI and has no manager Buddy, so the tool reads it but cannot act on it; the owner pauses and resumes it from the expedition's page."
+    };
+    format!("Chat about expedition {id}: {goal}\nThe owner's messages arrive as replies in this thread; answer here. {read} {act}")
+}
+
+/// The owner's chat about one expedition: one thread in the owner's DM with the Buddy that answers
+/// for it. The client asks for it on the owner's first message; it is the same thread ever after
+/// (restarts, a finished run, a proposal that became its run). The Buddy is the run's manager. A
+/// run started from the CLI has none, so the owner names one (`{buddyId}`), who may read the run.
+/// The root wakes nobody: the owner's first message, a reply in the DM, wakes the Buddy.
+async fn chat(State(s): State<AppState>, Route(id): Route<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let id = valid_id(&id)?.to_string();
+    let body: Value =
+        if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))? };
+    let named = body["buddyId"].as_str().filter(|b| !b.is_empty()).map(String::from);
+    let _chatting = CHATTING.lock().await;
+    let view = row(&s, &id).await?;
+    let manager = view["managerId"].as_str().filter(|m| !m.is_empty()).map(String::from);
+    if let (Some(manager), Some(named)) = (manager.as_deref(), named.as_deref())
+        && named != manager
+    {
+        return Err(ApiError::bad_request(format!("{id}'s chat is with its manager {manager}")));
+    }
+    if view["chat"].is_object() {
+        return Ok(Json(view["chat"].clone()));
+    }
+    let buddy_id = match (manager.as_deref(), named) {
+        (Some(manager), _) => manager.to_string(),
+        (None, Some(named)) => named,
+        (None, None) => return Err(ApiError::bad_request("this run has no manager Buddy: name the Buddy to chat with (buddyId)")),
+    };
+    let home = home()?;
+    let dir = if home.join(&id).join("state.json").exists() { home.join(&id) } else { proposal_dir(&id)? };
+    let brief = chat_brief(&id, view["goal"].as_str().unwrap_or_default(), &dir, manager.is_some());
+    let workspace = view["workspaceId"].as_str().filter(|w| !w.is_empty() && *w != "local").map(String::from);
+    let (buddy, key) = (buddy_id.clone(), format!("expedition-chat:{id}:{buddy_id}"));
+    let evidence = vec![format!("expedition:{id}")];
+    let (sent, channel) = s
+        .buddies_write(move |st| {
+            let found = st.get_buddy(&buddy)?;
+            if found.status == BuddyStatus::Archived {
+                return Err(CoreError::Invalid(format!("{} is archived", found.name)));
+            }
+            if workspace.as_ref().is_some_and(|w| *w != found.workspace_id) {
+                return Err(CoreError::Invalid(format!("{} is not in this expedition's workspace", found.name)));
+            }
+            let target = ChannelRef::Direct { members: vec![Actor::Owner, Actor::Buddy { id: buddy }] };
+            let channel = st.open_channel(&Actor::Owner, target.clone())?;
+            let input = PostInput {
+                kind: PostKind::Inform,
+                body: brief,
+                purpose: Some("expedition_chat".into()),
+                evidence,
+                reply_to_id: None,
+                task_id: None,
+                from_conversation_id: None,
+                // No mention, no wake: an owner inform in a DM wakes only through its mentions.
+                mentions: Vec::new(),
+                run_config: None,
+                broadcast: false,
+                key,
+            };
+            Ok((st.write_post(&Actor::Owner, target, input)?, channel))
+        })
+        .await?;
+    let thread = json!({ "channelId": channel.id, "rootId": sent.post.id, "buddyId": buddy_id });
+    let file = chat_file(&home, &id);
+    std::fs::create_dir_all(home.join(CHATS))?;
+    let next = file.with_extension("json.tmp");
+    std::fs::write(&next, thread.to_string())?;
+    std::fs::rename(&next, &file)?;
+    if sent.created {
+        s.notify_buddies_changed();
+        s.events.emit_buddy(crate::events::BuddyEvent::Posted { post: sent.post, channel });
+    }
+    Ok(Json(thread))
 }
 
 // ---- proposals ---------------------------------------------------------------------------------
@@ -880,6 +1003,44 @@ mod tests {
         assert!(refused["issues"][0].as_str().unwrap().contains("must export default workflow"), "{refused}");
         assert_eq!(rows(&state).await.unwrap().len(), 1);
 
+        // The owner's chat: one thread in the owner's DM with the manager, made once, waking nobody.
+        let manager = card.author.buddy_id().unwrap().to_string();
+        let runs_of = |state: AppState, buddy_id: String| async move {
+            state.buddies_read(move |s| s.list_runs(unleashd_buddies::types::RunQuery::Buddy { buddy_id }, 50)).await.unwrap().len()
+        };
+        let before = runs_of(state.clone(), manager.clone()).await;
+        let chat_uri = format!("/api/expeditions/{id}/chat");
+        let (status, thread) = post(&state, &chat_uri, json!({})).await;
+        assert_eq!(status.as_u16(), 200, "{thread}");
+        assert_eq!(thread["buddyId"], manager.as_str(), "a proposal's chat is with the Buddy that proposed it");
+        let (status, again) = post(&state, &chat_uri, json!({})).await;
+        assert_eq!((status.as_u16(), &again), (200, &thread), "the same thread every time");
+        let (status, body) = post(&state, &chat_uri, json!({ "buddyId": "buddy_someone_else" })).await;
+        assert_eq!(status.as_u16(), 400, "a managed run's chat is with its manager: {body}");
+        assert_eq!(rows(&state).await.unwrap()[0]["chat"], thread, "every surface reads it off the row");
+        let root = state
+            .buddies_read({
+                let root_id = thread["rootId"].as_str().unwrap().to_string();
+                move |s| s.get_post(&Actor::Owner, &root_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(root.evidence, [format!("expedition:{id}")], "the DM root carries the expedition chip");
+        assert!(root.body.contains(&format!("{{do:\"status\",id:\"{id}\"}}")), "{}", root.body);
+        assert_eq!(runs_of(state.clone(), manager.clone()).await, before, "opening the chat starts no turn");
+        // A run started from the CLI has no manager: the owner names the Buddy to chat with.
+        let cli_run = json!({
+            "id": "cli-run", "workspaceId": "local", "at": 5, "repo": repo, "versions": [1], "status": "running", "spend": 0,
+            "contract": { "goal": "by hand", "leader": "owner", "budget": { "usd": 1, "hours": 1 } }, "steps": {}, "questions": {},
+        });
+        write(&home.join("cli-run/state.json"), cli_run);
+        let (status, body) = post(&state, "/api/expeditions/cli-run/chat", json!({})).await;
+        assert_eq!(status.as_u16(), 400, "{body}");
+        let (status, cli_thread) = post(&state, "/api/expeditions/cli-run/chat", json!({ "buddyId": manager })).await;
+        assert_eq!((status.as_u16(), cli_thread["buddyId"].as_str()), (200, Some(manager.as_str())), "{cli_thread}");
+        assert_ne!(cli_thread["rootId"], thread["rootId"], "one thread per expedition");
+        std::fs::remove_dir_all(home.join("cli-run")).unwrap();
+
         // Approve: the hash the card showed, once.
         let uri = format!("/api/expeditions/{id}/approve");
         let (status, body) = post(&state, &uri, json!({ "hash": "not-the-plan" })).await;
@@ -911,6 +1072,7 @@ mod tests {
         assert_eq!(first.1["id"], second.1["id"]);
         assert_eq!(first.1["proposal"], Value::Null, "the run replaced the proposal");
         assert_eq!(first.1["workspaceId"], workspace_id.as_str(), "the run is the workspace's");
+        assert_eq!(first.1["chat"], thread, "the proposal's chat is its run's chat");
         let all = rows(&state).await.unwrap();
         assert_eq!(all.iter().filter(|r| r["id"] == id.as_str()).count(), 1, "one run for two clicks");
         let (status, _) = post(&state, &format!("/api/expeditions/{id}/decline"), json!({})).await;

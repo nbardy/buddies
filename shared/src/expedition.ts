@@ -41,7 +41,6 @@ export type ExpeditionQuestion = {
   question: string;
   kind: 'text' | 'confirm' | 'manager';
 };
-export type ExpeditionDiscussion = { channelId: string; rootId: string };
 export type ExpeditionView = {
   id: string;
   workspaceId: string;
@@ -56,7 +55,6 @@ export type ExpeditionView = {
   steps: ExpeditionStep[];
   questions: ExpeditionQuestion[];
   versions: number[];
-  discussion?: ExpeditionDiscussion;
   reason?: string;
 };
 
@@ -113,6 +111,11 @@ export const ExpeditionRow = z.object({
   updatedAt: z.number().optional(),
   workspaceName: z.string().optional(),
   managerName: z.string().optional(),
+  /**
+   * The owner's chat about this expedition: a thread in the owner's DM with `buddyId` (its
+   * manager, or the Buddy the owner named for a run with none). Absent until the first message.
+   */
+  chat: z.object({ channelId: z.string(), rootId: z.string(), buddyId: z.string() }).optional(),
 });
 export type ExpeditionRow = z.infer<typeof ExpeditionRow>;
 

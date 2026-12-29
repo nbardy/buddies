@@ -65,7 +65,8 @@ crates/unleashd-server/            → THE server: native Rust binary (axum), th
   src/catalog.rs                   → provider catalog (models from the generated catalog)
   src/expedition.rs                → reads run folders without a process (list/status), the bridge to
                                      bin/expedition.mjs for acting, Buddy `propose` + owner REST
-                                     /api/expeditions (list, one, answer, approve, decline)
+                                     /api/expeditions (list, one, answer, pause, resume, approve,
+                                     decline, chat: the owner's thread with the run's Buddy)
   src/buddies_*.rs                 → Buddy server over the crate: routes, mcp (one HTTP
                                      endpoint), runner, channels, mentions, policy
 server/src/expedition/             → the remaining TypeScript server code: the expedition host

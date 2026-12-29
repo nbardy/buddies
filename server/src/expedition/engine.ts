@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
-  ExpeditionDiscussion,
   ExpeditionProposal,
   ExpeditionQuestion,
   ExpeditionResult,
@@ -59,12 +58,6 @@ export type Ports = CallDeps & {
   locks?: Locks;
   cleanupWorktrees?: boolean;
   wake?(id: string, buddyId: string, question: string, folder: string, key: string): Promise<void>;
-  openDiscussion?(
-    id: string,
-    workspaceId: string,
-    buddyId: string,
-    folder: string
-  ): Promise<ExpeditionDiscussion>;
   loadPlan?(file: string): Promise<WorkflowConfig>;
   now?: () => number;
   backoffMs?: (attempt: number) => number;
@@ -91,7 +84,6 @@ export type PersistedState = {
   steps: Record<string, StepRec>;
   questions: Record<string, ExpeditionQuestion>;
   answers: Record<string, unknown>;
-  discussion?: ExpeditionDiscussion;
   threads?: Record<string, { sessionId: string; provider: string; stepHash: string }>;
 };
 type Active = {
@@ -133,7 +125,6 @@ export function viewOfState(s: PersistedState, reserved = 0): ExpeditionView {
     })),
     questions: s.status === 'stopped' ? [] : Object.values(s.questions),
     versions: s.versions,
-    discussion: s.discussion,
   };
 }
 
@@ -767,20 +758,6 @@ export function createExpeditions(d: Ports) {
     },
     graph: (id: string) => graphOfState(get(id).state),
     rows: () => [...runs.values()].map((r) => viewOfState(r.state, r.reserved())),
-    async discussion(id: string) {
-      allowed();
-      const r = get(id);
-      if (r.state.discussion) return r.state.discussion;
-      if (!d.openDiscussion) throw new Error('Expedition discussions are unavailable');
-      r.state.discussion = await d.openDiscussion(
-        id,
-        r.state.workspaceId,
-        r.state.contract.leader.slice(6),
-        r.folder
-      );
-      save(r, { t: 'discussion', thread: r.state.discussion });
-      return r.state.discussion;
-    },
     async boot(onlyId?: string) {
       if (!fs.existsSync(d.root)) return;
       for (const id of onlyId ? [onlyId] : fs.readdirSync(d.root)) {
