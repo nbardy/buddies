@@ -182,6 +182,16 @@ client/src/views/expedition/       → the owner's expedition view (/expeditions
   the event-loop stall monitor stays wired. Find implementations with
   `rg -n "Pattern: <name>"`.
 
+## Native mobile builds
+
+Run `mobile/scripts/build-ios.sh` directly. Use `--filter SuiteName` in a feature worktree,
+`--test` for the full suite, and `--sim` for an unsigned simulator build. The script queues
+across linked worktrees and takes its own agent-build slot. Raw SwiftPM and xcodebuild
+commands bypass the queue. Wrapping the script in agent-build can deadlock the host.
+Check `--status` before submitting work. The integrator runs `--rc` on the clean integrated
+commit for Release tests and the unsigned device build. Signing and delivery stay separate.
+See [the native build guide](docs/mobile-native.md#build--test-script).
+
 ## Read before touching
 
 For any Buddy model, tool or execution change, start with

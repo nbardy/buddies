@@ -54,22 +54,7 @@ mkdir -p "$(dirname "$SCREENSHOT_OUT")" "$DERIVED_DATA"
 
 # Build BEFORE booting the simulator so Xcode compilation doesn't contend with ~4 GiB of simulator RAM.
 echo "[sim-run] Building Buddies for iOS Simulator..."
-BUILD_CMD=(
-  xcodebuild
-  -project "$MOBILE_DIR/Buddies.xcodeproj"
-  -scheme Buddies
-  -configuration Debug
-  -sdk iphonesimulator
-  -destination "platform=iOS Simulator,id=$UDID"
-  -derivedDataPath "$DERIVED_DATA"
-  CODE_SIGNING_ALLOWED=NO
-  build
-)
-if [[ -x "$HOME/.local/bin/agent-build" ]]; then
-  "$HOME/.local/bin/agent-build" --cpu-cores 3 --max-wait 30 --reason "Buddies iOS Simulator build" -- "${BUILD_CMD[@]}"
-else
-  "${BUILD_CMD[@]}"
-fi
+BUDDIES_SIMULATOR_UDID="$UDID" bash "$MOBILE_DIR/scripts/build-ios.sh" --sim
 
 APP_PATH="$DERIVED_DATA/Build/Products/Debug-iphonesimulator/Buddies.app"
 if [[ ! -d "$APP_PATH" ]]; then
