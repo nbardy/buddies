@@ -17,11 +17,11 @@ import { z } from 'zod';
 export default workflow({
   goal: 'Split core crate across lanes, verify, and integrate',
   budget: { hours: 6 }, // time-only by default; usd is optional
-  pools: { codex: 6, claude: 2, build: 1 },
+  pools: { codex: 6, claude: 2, gemini: 2, build: 1 },
   contextFiles: ['AGENTS.md'],
   async run() {
     const plan = await agent('survey', {
-      by: 'claude:claude-opus-5-5:high',
+      by: 'gemini:gemini-4-neon:high', // any step can pick any harness (claude, codex, gemini)
       reads: ['crates/core/'],
       brief: 'Identify independent seams to split along.',
       returns: z.object({ seams: z.array(z.string()) }),

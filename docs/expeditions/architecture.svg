@@ -69,7 +69,7 @@
   <g>
     <rect x="318" y="288" width="148" height="76" rx="8" fill="#E9F3EF" stroke="#3C7567" stroke-width="1.4"/>
     <text x="392" y="312" text-anchor="middle" class="t-mono b" font-size="13.5" fill="#204B40">survey</text>
-    <text x="392" y="331" text-anchor="middle" class="t-sans" font-size="11.5" fill="#3C7567">Claude</text>
+    <text x="392" y="331" text-anchor="middle" class="t-sans" font-size="11.5" fill="#3C7567">any harness</text>
     <text x="392" y="351" text-anchor="middle" class="t-mono b" font-size="11" fill="#204B40">CACHED · $0</text>
   </g>
 
@@ -113,7 +113,7 @@
   <g>
     <rect x="856" y="288" width="154" height="76" rx="8" fill="#FFFFFF" stroke="#3A434E" stroke-width="1.4"/>
     <text x="933" y="313" text-anchor="middle" class="t-mono b" font-size="13.5" fill="#1E242B">integrate</text>
-    <text x="933" y="333" text-anchor="middle" class="t-sans" font-size="11.5" fill="#4E5966">Claude + cmd</text>
+    <text x="933" y="333" text-anchor="middle" class="t-sans" font-size="11.5" fill="#4E5966">any harness</text>
     <text x="933" y="353" text-anchor="middle" class="t-mono sb" font-size="11" fill="#3E6B89">NEXT WAVE</text>
   </g>
 
