@@ -18,8 +18,8 @@ import { z } from 'zod';
 const BPATH = (name: string) => `docs/expeditions/examples/briefs/05-sim-capabilities/${name}`;
 const B = (name: string) => file(BPATH(name));
 
-const gemini = 'gemini:gemini-3.1-pro-preview';
-const deep = 'codex:gpt-6.1-sol:high'; // per-call usd/minutes come from `call` below
+const gemini = 'gemini:gemini-4-neon:high';
+const deep = 'codex:gpt-6.3-astra:high'; // per-call minutes come from `call` below
 const MATRIX = 'tools/capability_matrix_v1';
 const ENGINE = 'prototypes/eulerian_mac_mg_v0/cuda_body_forces_v1/';
 const tests = { check: `python3 -m unittest discover -s ${ENGINE} -p 'test_*.py'` };
@@ -75,7 +75,7 @@ async function closeRow(c: Cell, trail: Trail) {
     const local = await cmd.try(
       `replay/${id}`,
       `python3 ${MATRIX}/replay.py --row ${c.row} --require-fixed`,
-      { on: fix, minutes: 20, locks: ['gpu'] }
+      { on: fix, minutes: 20, locks: ['local-gpu'] }
     );
     trail.push([`replay/${id}`, local]);
     if (local.t !== 'passed') continue; // no paid run before every saved failure replays clean
@@ -94,9 +94,9 @@ export default workflow({
   goal: 'One Engine E source passes R6 forces, R7 moving bodies and R9 wind together (goal.md)',
   leader: 'buddy:wave-simulation-lead',
   repo: '~/git/wave_sim',
-  budget: { usd: 220, hours: 72 },
-  call: { usd: 15, minutes: 150 },
-  pools: { claude: 1, codex: 3, gemini: 1, gpu: 1, modal: 3, strikes: 3, build: 3 },
+  budget: { hours: 72 },
+  call: { minutes: 150 },
+  pools: { claude: 1, codex: 3, gemini: 1, 'local-gpu': 1, modal: 3, strikes: 3, build: 3 },
   contextFiles: [BPATH('goal.md')],
   done: [
     {
@@ -142,16 +142,21 @@ export default workflow({
       }),
     });
     const [first, ...rest] = grid.out;
-    if (!first) throw new Error('No baseline cells.');
+    if (!first) return { status: 'stopped', reason: 'No baseline cells.' };
     const pilot = await measure(first); // one paid cell proves the scorer before the wide baseline
-    if (pilot.r.t !== 'passed') throw new Error(`Baseline pilot ${verdict(pilot.r)}`);
+    if (pilot.r.t !== 'passed')
+      return { status: 'stopped', reason: `Baseline pilot ${verdict(pilot.r)}` };
     const before = [pilot, ...(await parallel(...rest.map((c) => () => measure(c))))];
     if (
       !(await confirm(
         'Do the baselines reproduce E: foil 15.75% low, draft 16.5%, setup 31% low? (No: a moved number needs investigation.)'
       ))
     )
-      throw new Error('Baselines moved from 2026-10-12; investigate before any repair.');
+      return {
+        status: 'stopped',
+        reason: 'Baselines moved from 2026-10-12; investigate before any repair.',
+        before,
+      };
     const open = before.filter(({ c, r }) => c.engine === 'E' && !(r.t === 'passed' && r.out.pass));
     const rows = open.map(({ c, r }) => ({ c, trail: [[`measure/${c.id}`, r]] as Trail }));
     const fixes = (
@@ -197,7 +202,6 @@ export default workflow({
       by: 'buddy:wave-simulation-lead',
       mode: 'code-only',
       on: combined,
-      usd: 8,
       minutes: 60,
       reads: ['goals/', 'KEY_LEARNINGS.md', ...refs(trail), ...fixes],
       contextFiles: [BPATH('record.md')],

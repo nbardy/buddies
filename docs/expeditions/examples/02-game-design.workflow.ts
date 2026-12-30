@@ -24,10 +24,10 @@ const Exp = z.object({ id: z.string(), family: z.string(), idea: z.string() });
 type Exp = z.infer<typeof Exp>;
 const Score = z.object({ inTarget: z.number() });
 
-const judge = 'gemini:gemini-3.1-pro-preview';
-const lead = { by: 'buddy:game-design', usd: 8, minutes: 45 };
-const coder = { by: 'claude:claude-sonnet-5-5:high', usd: 5, minutes: 60 };
-const hunter = { by: 'codex:gpt-6.1-sol:high', usd: 6, minutes: 45 };
+const judge = 'gemini:gemini-4-neon:high';
+const lead = { by: 'buddy:game-design', minutes: 45 };
+const coder = { by: 'claude:claude-sonnet-5-5:high', minutes: 60 };
+const hunter = { by: 'codex:gpt-6.3-astra:high', minutes: 45 };
 const SUITE = { check: 'keel/scripts/dev.sh test game_bships --test it' };
 const exploitEvidence = { review: B('rubric-exploit-evidence.md'), by: judge };
 const theoryReads = ['notes/design/', RUNS, 'keel/GAMES.md'];
@@ -52,7 +52,7 @@ If no lever earns its place, say so. A round that ships nothing but leaves an ho
 corrected theory and better lessons in the meta prompt is a result I accept.`,
   leader: 'buddy:game-design',
   repo: '~/git/room-runners-arena-lib',
-  budget: { usd: 120, hours: 12 },
+  budget: { hours: 12 },
   pools: { claude: 4, codex: 1, gemini: 2, compile: 1, cpu: 2, 'fresh-seeds': 1 },
   rules: [
     'Commit on the work branch; never merge main or push. Integrate supplied commits only inside your private checkout.',
@@ -125,21 +125,29 @@ corrected theory and better lessons in the meta prompt is a result I accept.`,
     if (sampled.t !== 'passed') {
       base = await unblock('unblock/stick', base, [...reads]);
       const repaired = await spread('spread/repaired', base);
-      if (repaired.t !== 'passed') throw new Error('The seeds still play one early game.');
+      evidence('spread/repaired', repaired);
+      if (repaired.t !== 'passed')
+        return { status: 'stopped', reason: 'The seeds still play one early game.', notes };
     }
     let hunted = await hunt('hunt/base', base);
-    if (hunted.t !== 'passed') throw new Error('The baseline exploit hunt did not pass review.');
-    reads.push(hunted);
+    evidence('hunt/base', hunted);
+    if (hunted.t !== 'passed')
+      return { status: 'stopped', reason: 'The baseline exploit hunt did not pass review.', notes };
     if (hunted.out.blocking > 0) {
       base = await unblock('unblock/exploits', base, [hunted]);
       hunted = await hunt('hunt/repaired', base);
+      evidence('hunt/repaired', hunted);
       if (hunted.t !== 'passed' || hunted.out.blocking > 0)
-        throw new Error('A blocking exploit still confounds the baseline.');
+        return {
+          status: 'stopped',
+          reason: 'A blocking exploit still confounds the baseline.',
+          notes,
+        };
     }
     if (
       !(await confirm('Is the baseline a fair measuring stick, with no confound or map bias left?'))
     )
-      throw new Error('The owner judged the baseline unfit to measure against.');
+      return { status: 'stopped', reason: 'Baseline marked unfit to measure against.', notes };
 
     const exps = await agent('theorize', {
       ...lead,
@@ -172,7 +180,7 @@ corrected theory and better lessons in the meta prompt is a result I accept.`,
     const [first, ...rest] = exps.out;
     const pilot = first && (await change(first));
     if (first && pilot?.t !== 'passed')
-      throw new Error(`The pilot lever ${first.id} did not build.`);
+      return { status: 'stopped', reason: `The pilot lever ${first.id} did not build.`, notes };
     const trials =
       first && pilot
         ? await parallel(trial(first, pilot), ...rest.map(async (i) => trial(i, await change(i))))

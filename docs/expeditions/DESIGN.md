@@ -1,39 +1,139 @@
 # Expeditions
 
-Multi-harness, multi-mode Claude-Workflow-style TypeScript orchestration with live graph tracking, surgical step abort, retries, crash recovery, and mid-flight plan rewrite.
+> **Self-modifying agent swarms.**
+>
+> Claude-Workflow-style TypeScript orchestration across every harness (`claude`, `codex`, `gemini`) — where you, a Buddy, or a reflection script can **modify the workflow DAG while it is running** without losing settled or matching in-flight work.
 
-## Architecture (6 files, in-process plans, zero IPC sandbox)
+![Expeditions architecture: self-modifying agent swarms](architecture.svg)
 
-Plans run **in-process** inside the runner (`await import(planFile)` via `AsyncLocalStorage` and a `node:module` import hook for `'expedition'` and `'zod'`). Agents (`claude`, `codex`, `gemini`) and host commands (`cmd`) still execute in isolated OS processes and ephemeral `cambium` git worktrees.
+## Core Setup
+
+An Expedition is a plain TypeScript file (`*.workflow.ts`) that runs **in-process** inside the runner (`await import(planFile)` via `AsyncLocalStorage` and a `node:module` hook for `'expedition'` and `'zod'`). Because control flow is ordinary `async`/`await` JavaScript/TypeScript, you write branches, loops, fan-outs, and barrierless pipelines directly — while every agent turn and host command executes in an isolated OS process and ephemeral `cambium` git worktree.
+
+### 1. One-Import Authoring API (`author.ts`)
+
+```ts
+import { agent, cmd, file, parallel, pipeline, workflow } from 'expedition';
+import { z } from 'zod';
+
+export default workflow({
+  goal: 'Split core crate across lanes, verify, and integrate',
+  budget: { hours: 6 }, // time-only by default; usd is optional
+  pools: { codex: 6, claude: 2, build: 1 },
+  contextFiles: ['AGENTS.md'],
+  async run() {
+    const plan = await agent('survey', {
+      by: 'claude:claude-opus-5-5:high',
+      reads: ['crates/core/'],
+      brief: 'Identify independent seams to split along.',
+      returns: z.object({ seams: z.array(z.string()) }),
+    });
+
+    // Barrierless pipeline: each lane verifies as soon as its own code lands.
+    const landed = await pipeline(
+      ['alpha', 'beta', 'gamma'],
+      (lane) =>
+        agent(`code/${lane}`, {
+          by: 'codex:gpt-6.3-astra:high',
+          mode: 'code-only',
+          brief: file(`briefs/${lane}.md`), // hashed into stepKey; edits take effect on rewrite
+          reads: [plan],
+          retries: 2,
+        }),
+      (code, lane) =>
+        agent(`verify/${lane}`, {
+          by: 'codex:gpt-6.3-astra:high',
+          mode: 'verify',
+          on: code,
+          brief: 'Build, run lane tests, fix failures, and commit.',
+          judge: { check: 'cargo test -p core --quiet' },
+        })
+    );
+
+    const merged = await agent('integrate', {
+      by: 'claude:claude-opus-5-5:high',
+      mode: 'verify',
+      reads: landed.filter((h) => h !== undefined),
+      brief: 'Merge every READS commit onto your branch and make the suite green.',
+    });
+    await cmd('test', 'cargo test --workspace --quiet', { on: merged, locks: ['build'] });
+    return merged;
+  },
+});
+```
+
+Core primitives:
+- **`agent(key, spec)` / `agent.try(...)`**: Runs a concrete multi-harness seat (`claude:*`, `codex:*`, `gemini:*`) with Zod-validated `returns`, explicit capability `mode` (`read` | `write` | `code-only` | `verify`), optional `thread` session continuity (reusing one worktree + harness session across turns), opt-in subagent `agents`, and an optional detached `judge` (`{ check }` shell command or opposite-model `{ review, by }` reading the exact commit + diff).
+- **`cmd(key, text, opts)` / `cmd.try(...)`**: Runs a shell-free, scrubbed-env host command against a detached checkout of `on` (or base).
+- **`parallel(...)` & `pipeline(items, ...stages)`**: Native concurrent fan-out and barrierless per-item pipelines where an aborted or failed branch drops out without blocking siblings.
+- **`ask(q)` / `confirm(q)`**: Persists typed owner questions (`text` | `confirm`) and pauses only the awaiting branch until answered.
+- **`file(path)`**: References an external brief or review rubric file whose SHA-256 is folded into the step's content hash.
+
+### 2. Live Mid-Flight DAG Rewriting (`engine.ts`, `ctl.sock`)
+
+Every step is content-addressed by `stepHash(call, briefSha, contextSha, judgeSha, inputs)` and its settled receipt is written to `cache/<hash>.json`. Each run exposes a single-writer Unix domain socket (`ctl.sock`, `<1 ms` RPC; hashed under `/tmp` when `EXPEDITION_HOME` exceeds macOS's 104-byte `sun_path` cap).
+
+While the swarm is running, a Buddy, the owner, or an external reflection loop reads `state.json` (`expedition status <id> --json`), edits `plan.expedition.ts` (or a referenced `file()` brief), and sends `expedition rewrite <id> plan.v2.ts`. The engine archives `plans/v(N+1).expedition.ts`, increments `version`, re-evaluates `run()`, and reconciles against the live graph:
+
+1. **Settled & unchanged (`cache/<hash>.json` hit)** → replayed instantaneously at **$0**; no agent re-runs.
+2. **In-flight & unchanged (`r.active.get(hash)`)** → **joined in place** (`live.version = evalVersion`); the running agent continues uninterrupted.
+3. **Dropped (`a.version < ver`)** → **surgically aborted** via `AbortController` + `cancelTurn`.
+4. **New or modified** (added lane, changed model, edited brief/context file) → **dispatched immediately** against the latest upstream refs.
+
+Reflection lives **outside** the engine (or inline inside `run()`): any model, Buddy, or script can poll `expedition status <id> --json` and issue `expedition abort`, `expedition rewrite`, `expedition pause`, or `expedition answer`.
+
+### 3. Multi-Harness Isolation, Recovery & Shared Board (`call.ts`, `exec.ts`, `cli.ts`)
+
+- **Unified multi-harness runtime (`@nbardy/agent-cli`)**: Dispatches `claude`, `codex`, and `gemini` through `executeCommand` / `attachExecution` with a per-turn `journalDir` (`turns/<hash>/journal`). `SIGINT`, crashes, or restarts detach cleanly; `expedition run --id <id>` adopts live OS processes and replays cached steps.
+- **Ephemeral `cambium` worktrees & salvage recovery**: Every write turn receives its own linked git worktree, private `$TMPDIR`, and scoped worktree git metadata. On timeout or error, uncommitted work is committed to `refs/expedition-salvage/<tk>` and surfaced as `salvageCommit` so a follow-up step can resume via `baseCommit`.
+- **Pools, `flock`, and `agent-build`**: Concurrency is enforced per provider (`pools: { claude, codex, gemini, ... }`) and per named lock via cross-process `perl` `flock` files (`EXPEDITION_HOME/.locks`). Only explicit local Mac locks (`'build'`, `'local-build'`, `'local-gpu'`) wrap host commands in `agent-build`; `'gpu'`, `'cloud-gpu'`, and `'rtx'` stay pure `flock` locks so remote/cloud GPU steps never block on local Mac slots.
+- **Shared MCP Board (`expedition-<id>`)**: When hosted under `unleashd-server` with loopback MCP bound, each worker turn leases an ephemeral `buddy-<uuid>` grant on an isolated `expedition-<id>` channel so concurrent agents can post hypotheses/results and read sibling updates. Non-terminal `pause` preserves the channel, DAG cache, and pending questions until `resume`.
+
+## Module Map (6 TypeScript Files + Rust Projection)
 
 | File | Responsibility |
 |---|---|
-| `server/src/expedition/author.ts` | Flat authoring API: `workflow`, `agent`, `cmd`, `parallel`, barrierless `pipeline`, `ask`, `confirm`, `file`, `StepError`, `mode: 'read' \| 'code-only' \| 'verify'` |
-| `server/src/expedition/engine.ts` | Single-run in-process runner (`cache/<hash>.json`, atomic `state.json`, `events.jsonl`): budget admission, retries, surgical `abort`, live `rewrite` (reuses cache, joins matching in-flight work, cancels dropped steps), crash recovery |
-| `server/src/expedition/call.ts` | Turn execution: `cambium` write checkouts, base-pinned static `reads`, materialized `Held` commit checkouts + diffs (`READS:`), detached exact-commit `judge` (`check` / opposite-model `review`), canonical `priceUsd`, `capabilitiesOf`, `prompt`, `readAnswer`, `releaseRun` |
-| `server/src/expedition/exec.ts` | Proven final-JSON extraction, shell-free scrubbed-env commands + `agent-build` wrapping, scrubbed git + `resolveBase`, abortable `memoryLocks` and `perl` `flockLocks` |
-| `server/src/expedition/cli.ts` + `bin/expedition.mjs` | Standalone runner over `@nbardy/agent-cli` (`executeCommand` / `attachExecution` with journaled detach & adoption) and 6-command CLI (`run`, `status`, `abort`, `rewrite`, `answer`, `stop`) |
-| `server/src/expedition/propose.ts` | `expedition check`: snapshot a plan, load it, resolve its start, dry-run `run()` to list its first wave (what a proposal shows the owner) |
+| `server/src/expedition/author.ts` | Flat authoring API: `workflow`, `agent`, `cmd`, `parallel`, barrierless `pipeline`, `ask`, `confirm`, `file`, `StepError`, `mode: 'read' \| 'write' \| 'code-only' \| 'verify'` |
+| `server/src/expedition/engine.ts` | Single-run in-process runner (`cache/<hash>.json`, atomic `state.json`, `events.jsonl`): budget/deadline admission, retries, surgical `abort`, `pause`/`resume`, live `rewrite` (reuses cache, joins matching in-flight work, cancels dropped steps), crash recovery |
+| `server/src/expedition/call.ts` | Turn execution: `cambium` write checkouts, thread-pinned lanes, `salvageCommit` recovery, base-pinned static `reads`, materialized `Held` commit checkouts + diffs (`READS:`), detached exact-commit `judge` (`check` / opposite-model `review`), canonical `priceUsd`, `capabilitiesOf`, `withBoardPrompt` / `withBoardCapabilities`, `releaseRun` |
+| `server/src/expedition/exec.ts` | Proven final-JSON extraction, shell-free scrubbed-env commands + local `agent-build` wrapping (`build`/`local-build`/`local-gpu`; `'gpu'`/`'cloud-gpu'`/`'rtx'` stay pure flock locks), scrubbed git + `resolveBase`, abortable `memoryLocks` and `perl` `flockLocks` |
+| `server/src/expedition/cli.ts` + `bin/expedition.mjs` | Standalone runner over `@nbardy/agent-cli` (`executeCommand` / `attachExecution` with journaled detach & adoption), board lease client, and CLI (`run`, `check`, `status`, `pause`, `resume`, `abort`, `rewrite`, `answer`, `stop`) |
+| `server/src/expedition/propose.ts` + `dry-run.mjs` | `expedition check`: snapshot a plan, load it inside a `node --permission` + socket-blocked child, resolve its start, dry-run `run()` to list its first wave |
+| `crates/unleashd-server/src/expedition.rs` | Zero-process Rust reader over run folders (`GET /api/expeditions`, `GET /api/expeditions/:id`), owner REST actions (`approve`, `decline`, `answer`, `pause`, `resume`, `chat`), and Buddy MCP bridge |
 
-## Standalone CLI
+## Run Folder Layout & Standalone CLI
 
-Run home defaults to `$EXPEDITION_HOME ?? ~/.expedition/runs/<id>/` (one flat folder per run, single-writer Unix socket `ctl.sock` for lock + sub-millisecond RPC):
+Run home defaults to `$EXPEDITION_HOME ?? ~/.expedition/runs/<id>/`:
+
+```text
+~/.expedition/runs/<id>/
+  ctl.sock                 # single-writer lock + <1 ms Unix RPC (falls back to /tmp/exp-<h>.sock if path >= 100B)
+  state.json               # atomic-rename live snapshot (steps, spend, questions, threads, versions)
+  events.jsonl             # append-only lifecycle audit log
+  plan.expedition.ts       # current editable plan source
+  plans/v1..vN.expedition.ts # immutable version archive for every rewrite
+  cache/<hash>.json        # content-addressed settled receipts
+  turns/<hash>/journal/    # @nbardy/agent-cli PID + event journal for detach & adoption
+  base/ & work/            # detached base tree + ephemeral cambium worktrees
+```
+
+Commands:
 
 ```bash
 expedition run plan.workflow.ts [--id X] [--detach] [--json]
-expedition run --id X --proposal <dir>         # start an approved proposal: its snapshot, its base, its workspace
-expedition check plan.ts --repo R --out <dir> [--at base]   # validate + snapshot + first wave; starts nothing
-expedition run --id X                          # resume / re-attach to journaled turns
-expedition status [id] [--json]                # file-only (no lock, no process scan)
-expedition abort <id> <stepKey> [--why text]   # kill one branch without holding siblings
-expedition rewrite <id> plan.v2.ts [--why text]
+expedition run --id X --proposal <dir>            # start an approved proposal: its snapshot, base, workspace
+expedition check plan.ts --repo R --out <dir> [--at base]  # validate + snapshot + first wave; starts nothing
+expedition run --id X                             # resume / re-attach to journaled turns
+expedition status [id] [--json]                   # file-only (no lock, no process scan)
+expedition pause <id> [--why text] [--cleanup-worktrees]
+expedition resume <id> [--detach] [--why text]
+expedition abort <id> <stepKey> [--why text]      # kill one branch without holding siblings
+expedition rewrite <id> plan.v2.ts [--why text]   # live DAG rewrite (cache reuse + in-flight join + drop abort)
 expedition answer <id> <questionKey> <value>
 expedition stop <id> [--keep-worktrees]
 ```
 
-Reflection lives **outside** the engine (or inline inside `run()`): any model, Buddy, or script can poll `expedition status <id> --json` and issue `expedition abort` or `expedition rewrite`.
-
-## Owner view
+## Owner View & Persistent Buddy Chat
 
 The server reads run folders itself (`crates/unleashd-server/src/expedition.rs`): `GET /api/expeditions`
 (list) and `GET /api/expeditions/:id` parse `state.json` in Rust, cached by size and mtime, so a poll costs
@@ -42,24 +142,25 @@ twice per open panel every 10 s). The Rust projection is the twin of `viewOfStat
 stays the CLI's own `status`; the e2e contract seeds run folders and checks the server's rows against the
 client's schema. Actions still go through the CLI: `POST /api/expeditions/:id/answer {key, value}` runs
 `expedition answer`, and the question's kind decides the type (a text answer that spells `true` stays text).
-The client shows a run at `/expeditions/:id` and lists unfinished runs in the workspace Activity panel. A
-standalone run has workspace `local`; the panel places it in the workspace whose folder holds its repo, or
-the main checkout of the git worktree it ran in (`mainRepo`, read from the worktree's `.git` file).
+The client (web and native iOS/macOS) shows a run at `/expeditions/:id` and lists unfinished runs in the
+workspace Activity panel. A standalone run has workspace `local`; the panel places it in the workspace whose
+folder holds its repo, or the main checkout of the git worktree it ran in (`mainRepo`, read from the
+worktree's `.git` file).
 
-Every expedition's detail (the workspace view, `/expeditions`, the chip's modal, both shells) has a chat
-with the Buddy that answers for it: its manager, or, for a run started from the CLI (no manager), a Buddy
-of the workspace the owner picks, who may read and act on the run (pause, resume, continue, rewrite, stop,
-abort; unapproved proposals stay owner-only and managed runs stay strictly manager-only). The owner's first message calls
-`POST /api/expeditions/:id/chat {buddyId?}`, which posts one root in the owner's DM with that Buddy (the
-brief: the run's id, folder and tool actions; an `expedition:<id>` chip; no mention, so it wakes nobody)
-and records the thread in `<home>/.chats/<id>.json`, beside the runs so it never races the host's
-`state.json`. The row carries it as `chat`, the owner's message is a reply that wakes the Buddy, and the
-same thread serves every later visit, a restart, a finished run and a proposal that became its run.
+Every expedition's detail (the workspace view, `/expeditions`, the chip's modal, both shells, and native mobile)
+has a chat with the Buddy that answers for it: its manager, or, for a run started from the CLI (no manager),
+a Buddy of the workspace the owner picks, who may read and act on the run (pause, resume, continue, rewrite,
+stop, abort; unapproved proposals stay owner-only and managed runs stay strictly manager-only). The owner's
+first message calls `POST /api/expeditions/:id/chat {buddyId?}`, which posts one root in the owner's DM with
+that Buddy (the brief: the run's id, folder and tool actions; an `expedition:<id>` chip; no mention, so it
+wakes nobody) and records the thread in `<home>/.chats/<id>.json`, beside the runs so it never races the
+host's `state.json`. The row carries it as `chat`, the owner's message is a reply that wakes the Buddy, and
+the same thread serves every later visit, a restart, a finished run and a proposal that became its run.
 
 A step's `conversationId` is the harness session id of its turn (the `session.started` event), which is the
 id the owner's list gives that transcript, so the modal links it once the list holds it.
 
-## Proposals: a Buddy proposes, only the owner starts
+## Proposals: A Buddy Proposes, Only the Owner Starts
 
 The Buddy tool's `propose {file, at?: 'base'}` runs `expedition check` (loads the plan, resolves its start,
 dry-runs `run()` with a dispatcher that records the calls it makes before it first waits: the first wave),
@@ -87,8 +188,17 @@ file runs the snapshot. The tool's `continue`, `rewrite`, `stop` and `abort` ref
 
 Deciding wakes nobody: the Buddy sees the result through `status`.
 
+## Authoring Rules (Zero-Hold Discipline)
+
+- **Time-only budget by default:** `budget.usd` is optional; default to `budget: { hours: 24 }` (or e.g. `budget: { hours: 8 }`). Spend is still tracked via canonical provider pricing; set `usd` only when enforcing a hard dollar cap.
+- **Current models only:** Use `gemini:gemini-4-neon:high`, `gemini:gemini-helium:high`, and `codex:gpt-6.3-astra:high` / `ultra` (or current Claude seats) — never `gpt-6.1-sol`.
+- **Non-local locks & deterministic cloud GPU steps:** Use `cmd.try` for cloud GPU launch/teardown with non-local lock names (`'cloud-gpu'`, `'rtx'`, or `'gpu'`) instead of LLM launch votes or operational `throw new Error(...)` holds on transient infra. Reserve `'build'`, `'local-build'`, and `'local-gpu'` for local Mac commands that must enter `agent-build`.
+
 ## Verification
 
 - `pnpm test:server expedition-call expedition`
+- `pnpm test:client` (`client/test/expeditions-view.test.tsx`)
+- `cargo test --manifest-path crates/Cargo.toml -p unleashd-server expedition`
+- `mobile/scripts/build-ios.sh --filter ExpeditionsStoreTests`
 - `pnpm probe:expeditions --harness all` (real CLI conformance probes)
-- Examples: [examples/standalone/01-split-first.workflow.ts](examples/standalone/01-split-first.workflow.ts), [examples/standalone/02-research-review.workflow.ts](examples/standalone/02-research-review.workflow.ts)
+- Examples: [examples/standalone/01-split-first.workflow.ts](examples/standalone/01-split-first.workflow.ts), [examples/standalone/02-research-review.workflow.ts](examples/standalone/02-research-review.workflow.ts), and [examples/README.md](examples/README.md)

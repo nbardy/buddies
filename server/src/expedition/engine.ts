@@ -98,10 +98,10 @@ type Active = {
   promise: Promise<ExpeditionResult>;
 };
 
-export const capOf = (c: Call, contract: Contract) =>
-  c.usd +
+export const capOf = (c: Call, contract: Contract): number =>
+  (c.usd ?? 0) +
   (c.t === 'agent' && c.judge && 'review' in c.judge
-    ? (contract.doneReview ?? defaultCap(contract)).usd
+    ? ((contract.doneReview ?? defaultCap(contract)).usd ?? 0)
     : 0);
 export const readState = (folder: string) =>
   readJson<PersistedState>(path.join(folder, 'state.json'));
@@ -281,7 +281,10 @@ export function createExpeditions(d: Ports) {
 
     const contract = r.state.contract,
       cap = capOf(call, contract);
-    if (r.state.spend + r.reserved() + cap > contract.budget.usd + 1e-9) {
+    if (
+      contract.budget.usd !== undefined &&
+      r.state.spend + r.reserved() + cap > contract.budget.usd + 1e-9
+    ) {
       const receipt: Receipt = { cost: 0, result: { t: 'refused', reason: 'budget' } };
       writeCache(r, h, receipt);
       r.state.steps[h] = {
@@ -468,7 +471,8 @@ export function createExpeditions(d: Ports) {
           receipt.result.t === 'errored' &&
           receipt.retry &&
           active.attempt - startAttempt < maxRetries &&
-          r.state.spend + r.reserved() <= contract.budget.usd + 1e-9
+          (contract.budget.usd === undefined ||
+            r.state.spend + r.reserved() <= contract.budget.usd + 1e-9)
         ) {
           const delay = backoff(active.attempt);
           active.attempt++;
@@ -564,7 +568,7 @@ export function createExpeditions(d: Ports) {
                   web: false,
                   agents: false,
                   checkout: false,
-                  usd: cap.usd,
+                  ...(cap.usd !== undefined ? { usd: cap.usd } : {}),
                   minutes: cap.minutes,
                   needs: [],
                   inputs: { on: result, reads: [result] },

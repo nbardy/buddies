@@ -314,7 +314,6 @@ private struct ExpeditionListRow: View {
         let statusColor = ExpeditionStyle.textColor(for: state, theme: theme)
         let progress = ExpeditionStyle.progressSummary(for: row.steps)
         let activityDate = row.updatedDate ?? (row.at > 0 ? row.atDate : nil)
-        let costLabel = "\(ExpeditionsStore.formatUSD(row.spend))/\(ExpeditionsStore.formatUSD(row.budget.usd))"
 
         NavigationLink(value: AppRoute.expedition(id: row.id)) {
             VStack(alignment: .leading, spacing: 4) {
@@ -368,8 +367,10 @@ private struct ExpeditionListRow: View {
                         if let progress {
                             Text(progress)
                         }
-                        if row.budget.usd > 0 {
-                            Text(costLabel)
+                        if let budgetUsd = row.budget.usd, budgetUsd > 0 {
+                            Text("\(ExpeditionsStore.formatUSD(row.spend))/\(ExpeditionsStore.formatUSD(budgetUsd))")
+                        } else if row.spend > 0 {
+                            Text(ExpeditionsStore.formatUSD(row.spend))
                         }
                         if let activityDate {
                             RelativeTimestampText(date: activityDate, style: .compact)

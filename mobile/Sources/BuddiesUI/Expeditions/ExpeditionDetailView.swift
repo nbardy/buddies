@@ -325,28 +325,36 @@ public struct ExpeditionDetailView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let budget = displayBudget {
-                let ratio = budget.usd > 0 ? min(1.0, max(0.0, displaySpend / budget.usd)) : 0
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("\(ExpeditionsStore.formatUSD(displaySpend)) spent of \(ExpeditionsStore.formatUSD(budget.usd))")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(theme.textSecondary)
+                        if let budgetUsd = budget.usd {
+                            Text("\(ExpeditionsStore.formatUSD(displaySpend)) spent of \(ExpeditionsStore.formatUSD(budgetUsd))")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(theme.textSecondary)
+                        } else {
+                            Text("\(ExpeditionsStore.formatUSD(displaySpend)) spent")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(theme.textSecondary)
+                        }
                         Spacer(minLength: 0)
                         Text(String(format: "%.0fh cap", budget.hours))
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(theme.textMuted)
                     }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle()
-                                .fill(theme.borderSubtle)
-                                .frame(height: 2)
-                            Rectangle()
-                                .fill(ratio >= 0.9 ? theme.danger : railColor)
-                                .frame(width: geo.size.width * ratio, height: 2)
+                    if let budgetUsd = budget.usd, budgetUsd > 0 {
+                        let ratio = min(1.0, max(0.0, displaySpend / budgetUsd))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle()
+                                    .fill(theme.borderSubtle)
+                                    .frame(height: 2)
+                                Rectangle()
+                                    .fill(ratio >= 0.9 ? theme.danger : railColor)
+                                    .frame(width: geo.size.width * ratio, height: 2)
+                            }
                         }
+                        .frame(height: 2)
                     }
-                    .frame(height: 2)
                 }
                 .padding(.top, 2)
             }
@@ -505,12 +513,15 @@ public struct ExpeditionDetailView: View {
             if let start = preview.start {
                 previewRow(label: "Start", value: "\(start.line) (\(String(start.commit.prefix(7))))")
             }
-            previewRow(label: "Estimated cost", value: ExpeditionsStore.formatUSD(preview.costUsd))
+            if let costUsd = preview.costUsd {
+                previewRow(label: "Estimated cost", value: ExpeditionsStore.formatUSD(costUsd))
+            }
             if !preview.firstWave.isEmpty {
                 ForEach(preview.firstWave) { item in
+                    let value = item.usd.map { "\(item.who) · \(ExpeditionsStore.formatUSD($0))" } ?? item.who
                     previewRow(
                         label: item.key,
-                        value: "\(item.who) · \(ExpeditionsStore.formatUSD(item.usd))"
+                        value: value
                     )
                 }
             }

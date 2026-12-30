@@ -224,8 +224,9 @@ function Proposal({
       <dl className="expedition-facts">
         <dt className="ui-section__title">Budget</dt>
         <dd>
-          ${preview.budget.usd.toFixed(2)} over {preview.budget.hours} h, up to $
-          {preview.costUsd.toFixed(2)} a step
+          {preview.budget.usd !== undefined ? `$${preview.budget.usd.toFixed(2)}` : 'Uncapped'} over{' '}
+          {preview.budget.hours} h
+          {preview.costUsd !== undefined ? `, up to $${preview.costUsd.toFixed(2)} a step` : ''}
         </dd>
         <dt className="ui-section__title">Models</dt>
         <dd>{models.join(', ') || 'chosen as the plan runs'}</dd>
@@ -251,7 +252,9 @@ function Proposal({
                 <span className="expedition-step-key ui-truncate">{step.key}</span>
                 <span className="expedition-step-who ui-muted ui-truncate">{step.who}</span>
                 <span className="expedition-step-state">first</span>
-                <span className="expedition-step-cost ui-muted">≤ ${step.usd.toFixed(2)}</span>
+                <span className="expedition-step-cost ui-muted">
+                  {step.usd !== undefined ? `≤ $${step.usd.toFixed(2)}` : '—'}
+                </span>
               </div>
             </div>
           ))
@@ -475,7 +478,8 @@ export function ExpeditionDetail({
             <dd>
               {formatUsd(row.spend)}{' '}
               <span className="ui-muted">
-                of {formatUsd(row.budget.usd)} · {row.budget.hours}h
+                {row.budget.usd !== undefined ? `of ${formatUsd(row.budget.usd)} · ` : '· '}
+                {row.budget.hours}h
               </span>
             </dd>
           </div>

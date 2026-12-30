@@ -173,6 +173,69 @@ struct ExpeditionsStoreTests {
         #expect(runView.discussion == ExpeditionDiscussion(channelId: "ch_1", rootId: "post_1"))
     }
 
+    @Test("ExpeditionRow and ExpeditionView decode uncapped payloads without usd or costUsd")
+    func decodeUncappedPayloads() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let uncappedRunJSON = """
+        {
+          "id": "r_uncapped",
+          "workspaceId": "ws_alpha",
+          "managerId": "b1",
+          "at": 1798455900000,
+          "goal": "Time-only run",
+          "budget": { "hours": 12.0 },
+          "status": "running",
+          "spend": 4.25,
+          "reserved": 0,
+          "steps": [],
+          "questions": [],
+          "versions": [1]
+        }
+        """
+        let uncappedProposalJSON = """
+        {
+          "id": "exp_uncapped",
+          "workspaceId": "ws_alpha",
+          "managerId": "b1",
+          "at": 1798455950000,
+          "status": "proposed",
+          "goal": "Time-only proposal",
+          "budget": { "hours": 8.0 },
+          "spend": 0,
+          "reserved": 0,
+          "steps": [],
+          "questions": [],
+          "proposal": {
+            "hash": "sha256_uncapped",
+            "preview": {
+              "goal": "Time-only proposal",
+              "leader": "buddy:b1",
+              "repo": "/repos/alpha",
+              "budget": { "hours": 8.0 },
+              "firstWave": [
+                { "key": "design", "who": "codex:gpt-6.3-astra" }
+              ],
+              "defaults": []
+            }
+          }
+        }
+        """
+
+        let runRow = try decoder.decode(ExpeditionRow.self, from: Data(uncappedRunJSON.utf8))
+        #expect(runRow.budget.usd == nil)
+        #expect(runRow.budget.hours == 12.0)
+        #expect(try decoder.decode(ExpeditionRow.self, from: encoder.encode(runRow)) == runRow)
+
+        let proposalView = try decoder.decode(ExpeditionView.self, from: Data(uncappedProposalJSON.utf8))
+        #expect(proposalView.budget.usd == nil)
+        #expect(proposalView.proposal?.preview.budget.usd == nil)
+        #expect(proposalView.proposal?.preview.costUsd == nil)
+        #expect(proposalView.proposal?.preview.firstWave.first?.usd == nil)
+        #expect(try decoder.decode(ExpeditionView.self, from: encoder.encode(proposalView)) == proposalView)
+    }
+
     // MARK: - Store Filtering & Attribution
 
     @Test("ExpeditionsStore sorts by urgency, counts active/attention, and resolves local worktrees")

@@ -63,6 +63,32 @@ test('1-hour cache pricing retains exact canonical rate', () => {
   assert.ok(price.t === 'priced' && Math.abs(price.usd - 0.0319513) < 1e-9);
 });
 
+test('current codex and gemini models are priced while spark stays unpriced', () => {
+  const tokens = {
+    input: 1_000_000,
+    output: 1_000_000,
+    cacheRead: 1_000_000,
+    cacheWrite: 0,
+    cacheWrite1H: 0,
+    reportedCostUsd: 0,
+  };
+  for (const [provider, model, expected] of [
+    ['codex', 'gpt-6.3-astra', 8 + 40 + 0.4],
+    ['codex', 'gpt-6.2-astra', 8 + 40 + 0.4],
+    ['codex', 'gpt-6.2-sol', 2 + 10 + 0.1],
+    ['gemini', 'gemini-4-carbon', 4 + 20 + 0.2],
+    ['gemini', 'gemini-4-neon', 3 + 15 + 0.15],
+    ['gemini', 'gemini-helium', 1.5 + 7.5 + 0.075],
+    ['gemini', 'gemini-4-hydrogen', 1.5 + 7.5 + 0.075],
+  ] as const) {
+    const p = priceUsd(provider, model, tokens);
+    assert.ok(p.t === 'priced', `expected ${provider}:${model} to be priced`);
+    assert.ok(Math.abs(p.usd - expected) < 1e-9, `${provider}:${model} got ${p.usd}`);
+  }
+  const spark = priceUsd('codex', 'gpt-5.3-codex-spark', tokens);
+  assert.equal(spark.t, 'unpriced');
+});
+
 test('argv rejects shell syntax and command scrubs environment', async () => {
   assert.throws(() => argv('echo hi | cat'), /shell syntax/);
   assert.throws(() => argv('echo "$SECRET"'), /expansion/);
@@ -79,6 +105,57 @@ test('argv rejects shell syntax and command scrubs environment', async () => {
     assert.equal(r.stdout.trim(), 'clean');
   } finally {
     delete process.env.EXPEDITION_TEST_SECRET;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('command wraps only local build/local-gpu locks in agent-build, leaving gpu/cloud-gpu/rtx unwrapped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-ab-locks-'));
+  const binDir = path.join(dir, 'bin');
+  const prevPath = process.env.PATH;
+  fs.mkdirSync(binDir);
+  const stub = path.join(binDir, 'agent-build');
+  fs.writeFileSync(
+    stub,
+    `#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`,
+    { mode: 0o755 }
+  );
+  process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ''}`;
+  try {
+    const run = (locks: string[]) =>
+      command('node -e "console.log(42)"', dir, 3, new AbortController().signal, locks);
+
+    for (const nonLocal of [[], ['gpu'], ['cloud-gpu'], ['rtx']]) {
+      const r = await run(nonLocal);
+      assert.equal(r.code, 0, JSON.stringify(nonLocal));
+      assert.equal(r.wrapped, false, `expected ${JSON.stringify(nonLocal)} not to wrap`);
+      assert.equal(r.stdout.trim(), '42');
+    }
+
+    for (const buildLock of [['build'], ['local-build']]) {
+      const r = await run(buildLock);
+      assert.equal(r.code, 0);
+      assert.equal(r.wrapped, true, `expected ${JSON.stringify(buildLock)} to wrap`);
+      const passed = JSON.parse(r.stdout.trim()) as string[];
+      assert.ok(!passed.includes('--gpu'), JSON.stringify(passed));
+      assert.ok(!passed.includes('--heavy'), JSON.stringify(passed));
+      assert.deepEqual(passed.slice(0, 2), ['--max-minutes', '3']);
+    }
+
+    const gpuOnly = await run(['local-gpu']);
+    assert.equal(gpuOnly.code, 0);
+    assert.equal(gpuOnly.wrapped, true);
+    const gpuArgs = JSON.parse(gpuOnly.stdout.trim()) as string[];
+    assert.equal(gpuArgs[0], '--gpu');
+    assert.ok(!gpuArgs.includes('--heavy'), JSON.stringify(gpuArgs));
+
+    const both = await run(['build', 'local-gpu']);
+    assert.equal(both.code, 0);
+    assert.equal(both.wrapped, true);
+    const bothArgs = JSON.parse(both.stdout.trim()) as string[];
+    assert.deepEqual(bothArgs.slice(0, 4), ['--gpu', '--heavy', '--max-minutes', '3']);
+  } finally {
+    process.env.PATH = prevPath;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

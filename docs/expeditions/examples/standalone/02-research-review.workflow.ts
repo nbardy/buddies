@@ -5,7 +5,7 @@ import { agent, confirm, parallel, workflow } from 'expedition';
 import { z } from 'zod';
 
 const claude = 'claude:claude-opus-5-5:high';
-const codex = 'codex:gpt-6.2-sol:high';
+const codex = 'codex:gpt-6.3-astra:high';
 const findings = z.object({
   findings: z.array(z.object({ claim: z.string(), source: z.string() })),
 });
@@ -16,7 +16,7 @@ const question =
 
 export default workflow({
   goal: 'Choose the Linux sandbox for the expedition plan child',
-  budget: { usd: 12, hours: 3 },
+  budget: { hours: 3 },
   rules: ['Every claim cites a primary source: a man page, kernel doc, Node doc or source line.'],
   async run() {
     const research = (by: string, who: string) =>
@@ -38,7 +38,7 @@ export default workflow({
       brief: 'Write the recommendation from the surviving claims only; record open dissent.',
     });
     if (!(await confirm(`Adopt this recommendation? ${memo.out.recommendation}`)))
-      throw new Error('The owner rejected the recommendation');
+      return { ...memo.out, adopted: false };
     return memo;
   },
 });

@@ -141,10 +141,10 @@ public struct MobilePairing: Codable, Sendable, Equatable, Hashable {
 // MARK: - Expeditions (`GET /api/expeditions`, `GET /api/expeditions/:id`)
 
 public struct ExpeditionBudget: Codable, Sendable, Equatable, Hashable {
-    public var usd: Double
+    public var usd: Double?
     public var hours: Double
 
-    public init(usd: Double, hours: Double) {
+    public init(usd: Double? = nil, hours: Double) {
         self.usd = usd
         self.hours = hours
     }
@@ -163,11 +163,11 @@ public struct ExpeditionStart: Codable, Sendable, Equatable, Hashable {
 public struct ExpeditionWaveItem: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var key: String
     public var who: String
-    public var usd: Double
+    public var usd: Double?
 
     public var id: String { key }
 
-    public init(key: String, who: String, usd: Double) {
+    public init(key: String, who: String, usd: Double? = nil) {
         self.key = key
         self.who = who
         self.usd = usd
@@ -180,7 +180,7 @@ public struct ExpeditionPreview: Codable, Sendable, Equatable {
     public var repo: String
     public var start: ExpeditionStart?
     public var budget: ExpeditionBudget
-    public var costUsd: Double
+    public var costUsd: Double?
     public var firstWave: [ExpeditionWaveItem]
     public var defaults: [String]
 
@@ -190,7 +190,7 @@ public struct ExpeditionPreview: Codable, Sendable, Equatable {
         repo: String,
         start: ExpeditionStart? = nil,
         budget: ExpeditionBudget,
-        costUsd: Double,
+        costUsd: Double? = nil,
         firstWave: [ExpeditionWaveItem],
         defaults: [String]
     ) {

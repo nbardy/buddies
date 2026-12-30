@@ -19,9 +19,9 @@ import { z } from 'zod';
 const BPATH = (name: string) => `docs/expeditions/examples/briefs/06-deslop/${name}`;
 const B = (name: string) => file(BPATH(name));
 
-const gemini = 'gemini:gemini-3.1-pro-preview';
+const gemini = 'gemini:gemini-4-neon:high';
 const lead = 'buddy:product-dev';
-const typer = 'codex:gpt-6.1-sol:high';
+const typer = 'codex:gpt-6.3-astra:high';
 const NOTES = 'agent_notes/2026-11-10_deslop';
 const CODE = 'server/src/ server/test/ client/src/ client/test/ shared/src/ crates/'.split(' ');
 const AREAS =
@@ -47,8 +47,8 @@ const measure = (id: string, on?: Held) =>
 const cut = (s: Slice, on: Held, plan: Held) =>
   agent.try(`${s.kind === 'seam' ? 'unify' : 'slice'}/${s.id}`, {
     ...(s.kind === 'seam'
-      ? { by: typer, usd: 10, minutes: 90 }
-      : { by: 'claude:claude-sonnet-5-5:high', usd: 4, minutes: 45 }),
+      ? { by: typer, minutes: 90 }
+      : { by: 'claude:claude-sonnet-5-5:high', minutes: 45 }),
     mode: 'verify',
     locks: ['checks'],
     on,
@@ -67,7 +67,7 @@ export default workflow({
   goal: 'One owner per fact and every superseded path deleted, toward 80,000 source lines (goal.md)',
   leader: lead,
   repo: '~/git/buddies',
-  budget: { usd: 150, hours: 16 },
+  budget: { hours: 16 },
   pools: { claude: 4, codex: 1, gemini: 1, checks: 2 },
   contextFiles: [BPATH('goal.md')],
   done: [
@@ -102,7 +102,6 @@ export default workflow({
       await pipeline(AREAS, (area) =>
         agent(`inventory/${area.replaceAll('/', '-')}`, {
           by: 'claude:claude-sonnet-5-5:low',
-          usd: 1,
           minutes: 15,
           reads: [...CODE, 'docs/patterns.md'],
           contextFiles: [BPATH('inventory.md')],
@@ -113,7 +112,6 @@ export default workflow({
     const plan = await agent('target', {
       by: lead,
       mode: 'code-only',
-      usd: 10,
       minutes: 60,
       reads: [...CODE, 'docs/', 'agent_notes/', before, ...scans],
       brief: B('target.md'),
@@ -121,24 +119,33 @@ export default workflow({
       judge: { check: `node tools/deslop/target-lint.mjs ${NOTES}/TARGET.json` },
     });
     if (!(await confirm('Are the budgets achievable and each retirement worth its wave?')))
-      throw new Error('The owner rejected the target; revise TARGET.md before cutting.');
+      return { status: 'stopped', reason: 'Target rejected; revise TARGET.md before cutting.' };
     let current: Held = plan;
     const trail: Held[] = [plan, ...scans];
     const notes: string[] = [];
     let cutCount = 0;
     for (const wave of [...new Set(plan.out.slices.map((s) => s.wave))].sort((a, b) => a - b)) {
       const todo = plan.out.slices.filter((s) => s.wave === wave);
+      let waveBlocked = false;
       for (const seam of todo.filter((s) => s.kind === 'seam')) {
         const built = await cut(seam, current, plan); // seams are serial, each on the one before
-        if (built.t !== 'passed') throw new Error(`Seam ${seam.id} ${built.t}`);
+        notes.push(verdict(`seam/${seam.id}`, built));
+        if (built.t !== 'passed') {
+          waveBlocked = true;
+          break;
+        }
         current = built;
         trail.push(built);
         cutCount += 1;
       }
+      if (waveBlocked) continue;
       const [first, ...rest] = todo.filter((s) => s.kind === 'slice');
       if (!first) continue;
       const pilot = await cut(first, current, plan); // a pilot fails fast before the wide wave
-      if (pilot.t !== 'passed') throw new Error(`Pilot slice ${first.id} ${pilot.t}`);
+      if (pilot.t !== 'passed') {
+        notes.push(verdict(`slice/${first.id}`, pilot));
+        continue;
+      }
       const built = [pilot, ...(await parallel(...rest.map((s) => () => cut(s, current, plan))))];
       for (const [i, r] of built.entries())
         notes.push(verdict(`slice/${[first, ...rest][i]?.id}`, r));
@@ -148,7 +155,6 @@ export default workflow({
         by: typer,
         mode: 'verify',
         locks: ['checks'],
-        usd: 10,
         minutes: 90,
         on: current,
         reads: [plan, ...accepted],
@@ -160,14 +166,13 @@ export default workflow({
         `- owner on wave ${wave}: ${await ask(`Wave ${wave}: which cuts failed, and did each new interface retire its predecessor?`)}`
       );
     }
-    if (!cutCount) throw new Error('No slice passed and integrated.');
     const after = await measure('after', current);
-    if (after.out.sourceLines >= before.out.sourceLines)
-      throw new Error('Source lines did not go down.');
+    notes.push(
+      `- integrated cuts: ${cutCount}, sourceLines: ${before.out.sourceLines} -> ${after.out.sourceLines}`
+    );
     return agent('closeout', {
       by: lead,
       mode: 'code-only',
-      usd: 10,
       minutes: 60,
       on: current,
       reads: [...CODE, 'docs/', 'agent_notes/', before, after, ...trail],

@@ -98,7 +98,7 @@ export async function checkPlan(
       repo: contract.repo,
       start: resolved,
       budget: contract.budget,
-      costUsd: contract.call.usd,
+      ...(contract.call.usd !== undefined ? { costUsd: contract.call.usd } : {}),
       firstWave: wave,
       defaults: [
         `pools = ${JSON.stringify(contract.pools)}`,

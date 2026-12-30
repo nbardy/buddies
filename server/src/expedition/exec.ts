@@ -192,14 +192,15 @@ export async function command(
       process.env[k] ? [[k, process.env[k]]] : []
     )
   );
-  const hasBuild = locks.includes('build'),
-    hasGpu = locks.includes('gpu');
-  const abDir = hasBuild || hasGpu ? findBin('agent-build') : undefined;
+  // Only explicit local Mac resource locks wrap in agent-build; 'gpu', 'cloud-gpu', and 'rtx' stay pure flock locks.
+  const hasBuild = locks.includes('build') || locks.includes('local-build'),
+    hasLocalGpu = locks.includes('local-gpu');
+  const abDir = hasBuild || hasLocalGpu ? findBin('agent-build') : undefined;
   const ab = abDir ? path.join(abDir, 'agent-build') : undefined;
   const spawnArgs = ab
     ? [
-        ...(hasGpu ? ['--gpu'] : []),
-        ...(hasGpu && hasBuild ? ['--heavy'] : []),
+        ...(hasLocalGpu ? ['--gpu'] : []),
+        ...(hasLocalGpu && hasBuild ? ['--heavy'] : []),
         '--max-minutes',
         String(Math.max(1, Math.ceil(minutes))),
         'env',

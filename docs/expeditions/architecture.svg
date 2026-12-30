@@ -1,0 +1,319 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 812" width="1440" height="812" role="img" aria-labelledby="title desc">
+  <title id="title">Expeditions — Self-Modifying Agent Swarms</title>
+  <desc id="desc">Architecture of the Buddies Expeditions system: multi-harness TypeScript workflow DAGs with sandboxed proposals, content-addressed caching, live mid-flight DAG rewriting over ctl.sock, and isolated cambium worktree execution across Claude Code, Codex, and Gemini.</desc>
+
+  <defs>
+    <style>
+      .t-sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .t-mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; }
+      .b { font-weight: 700; }
+      .sb { font-weight: 600; }
+      .m { font-weight: 500; }
+    </style>
+
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3A434E"/>
+    </marker>
+    <marker id="arr-cerulean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3E6B89"/>
+    </marker>
+    <marker id="arr-ochre" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#A97527"/>
+    </marker>
+    <marker id="arr-sage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3C7567"/>
+    </marker>
+    <marker id="arr-plum" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#715587"/>
+    </marker>
+    <marker id="arr-terracotta" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#AE5540"/>
+    </marker>
+  </defs>
+
+  <!-- Warm Archival Paper Canvas -->
+  <rect x="0" y="0" width="1440" height="812" fill="#FCFBFA"/>
+
+  <!-- ==================== HEADER ==================== -->
+  <text x="48" y="47" class="t-sans b" font-size="21" fill="#1E242B">Expeditions — Self-Modifying Agent Swarms</text>
+  <text x="48" y="70" class="t-sans" font-size="12.5" fill="#4E5966">Multi-harness TypeScript workflow DAGs with content-addressed replay and live mid-flight graph rewriting</text>
+
+  <!-- Top-right capability pills -->
+  <g>
+    <rect x="972" y="32" width="136" height="26" rx="13" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1"/>
+    <text x="1040" y="49" text-anchor="middle" class="t-sans sb" font-size="10.5" fill="#23475F">In-Process TS Plan</text>
+
+    <rect x="1118" y="32" width="146" height="26" rx="13" fill="#E9F3EF" stroke="#3C7567" stroke-width="1"/>
+    <text x="1191" y="49" text-anchor="middle" class="t-sans sb" font-size="10.5" fill="#204B40">Claude · Codex · Gemini</text>
+
+    <rect x="1274" y="32" width="118" height="26" rx="13" fill="#FAF0DC" stroke="#A97527" stroke-width="1"/>
+    <text x="1333" y="49" text-anchor="middle" class="t-sans sb" font-size="10.5" fill="#694610">Live DAG Rewrite</text>
+  </g>
+
+  <line x1="48" y1="84" x2="1392" y2="84" stroke="#E5E1D8" stroke-width="1"/>
+
+  <!-- ==================== TOP RAIL: SELF-MODIFICATION & OWNER VIEW ==================== -->
+  <!-- Self-Modification Loop Card -->
+  <g>
+    <rect x="404" y="100" width="512" height="68" rx="8" fill="#FAF0DC" stroke="#A97527" stroke-width="1.3"/>
+    <text x="422" y="121" class="t-sans b" font-size="13" fill="#694610">Live Self-Modification Loop</text>
+    <text x="898" y="121" text-anchor="end" class="t-sans m" font-size="10.5" fill="#8C621B">Buddy · Owner · Reflection Script</text>
+    <text x="422" y="140" class="t-mono" font-size="10.5" fill="#52370C">1. Read state.json via expedition status &lt;id&gt; --json (lock-free)</text>
+    <text x="422" y="157" class="t-mono" font-size="10.5" fill="#52370C">2. Edit plan.expedition.ts → rewrite · abort &lt;step&gt; · pause · answer</text>
+  </g>
+
+  <!-- Zero-Process Owner View Card -->
+  <g>
+    <rect x="964" y="100" width="428" height="68" rx="8" fill="#F1ECF5" stroke="#715587" stroke-width="1.2"/>
+    <text x="982" y="121" class="t-sans b" font-size="13" fill="#473159">Zero-Process Owner View</text>
+    <text x="1374" y="121" text-anchor="end" class="t-mono" font-size="10.5" fill="#715587">unleashd-server</text>
+    <text x="982" y="140" class="t-sans" font-size="11" fill="#3B284B">Rust parses state.json directly (mtime + size cache, zero Node spawns)</text>
+    <text x="982" y="157" class="t-sans" font-size="11" fill="#3B284B">Web · Native iOS/macOS · Persistent Buddy Chat (.chats/&lt;id&gt;.json)</text>
+  </g>
+
+  <!-- ==================== ZONE 1: AUTHOR & APPROVE ==================== -->
+  <rect x="48" y="206" width="304" height="482" rx="10" fill="#F3F1EC" stroke="#D4CFC5" stroke-width="1"/>
+  <text x="64" y="228" class="t-sans b" font-size="11" letter-spacing="0.7" fill="#4E5966">1 · AUTHOR &amp; APPROVE</text>
+
+  <!-- Card 1A: TypeScript Plan -->
+  <g>
+    <rect x="64" y="242" width="272" height="148" rx="7" fill="#FFFFFF" stroke="#3A434E" stroke-width="1.2"/>
+    <text x="78" y="264" class="t-sans b" font-size="12.5" fill="#1E242B">TypeScript Plan (*.workflow.ts)</text>
+    <rect x="76" y="274" width="248" height="70" rx="5" fill="#F7F6F2" stroke="#E2DFD7" stroke-width="1"/>
+    <text x="84" y="291" class="t-mono" font-size="10" fill="#23475F">import { workflow, agent, cmd,</text>
+    <text x="84" y="306" class="t-mono" font-size="10" fill="#23475F">  parallel, pipeline, ask } from</text>
+    <text x="84" y="321" class="t-mono" font-size="10" fill="#23475F">  'expedition'; // plain async TS</text>
+    <text x="84" y="336" class="t-mono" font-size="10" fill="#204B40">budget: { hours: 8 } // usd optional</text>
+    <text x="78" y="362" class="t-sans" font-size="10.5" fill="#4E5966">Zod returns · file() briefs · thread reuse</text>
+    <text x="78" y="379" class="t-mono" font-size="10" fill="#3E6B89">CLI: expedition run plan.workflow.ts</text>
+  </g>
+
+  <!-- Wire 1A -> 1B -->
+  <path d="M 200 390 L 200 420" fill="none" stroke="#AE5540" stroke-width="1.4" marker-end="url(#arr-terracotta)"/>
+  <text x="208" y="410" class="t-sans m" font-size="10" fill="#6E2E20">Buddy propose</text>
+
+  <!-- Card 1B: Sandboxed Check -->
+  <g>
+    <rect x="64" y="424" width="272" height="110" rx="7" fill="#F8EAE5" stroke="#AE5540" stroke-width="1.2"/>
+    <text x="78" y="446" class="t-sans b" font-size="12.5" fill="#6E2E20">Sandboxed Check (dry-run.mjs)</text>
+    <text x="78" y="466" class="t-mono" font-size="10" fill="#5A261B">node --permission (read-only child)</text>
+    <text x="78" y="484" class="t-mono" font-size="10" fill="#5A261B">net/dgram sockets refused · 20s kill</text>
+    <text x="78" y="502" class="t-sans" font-size="10.5" fill="#5A261B">Snapshots plan &amp; extracts first wave</text>
+    <text x="78" y="520" class="t-sans sb" font-size="10.5" fill="#6E2E20">Zero side effects before approval</text>
+  </g>
+
+  <!-- Wire 1B -> 1C -->
+  <path d="M 200 534 L 200 564" fill="none" stroke="#715587" stroke-width="1.4" marker-end="url(#arr-plum)"/>
+  <text x="208" y="554" class="t-sans m" font-size="10" fill="#473159">snapshot + hash</text>
+
+  <!-- Card 1C: Owner Approval Gate -->
+  <g>
+    <rect x="64" y="568" width="272" height="104" rx="7" fill="#F1ECF5" stroke="#715587" stroke-width="1.2"/>
+    <text x="78" y="590" class="t-sans b" font-size="12.5" fill="#473159">Owner Approval Gate</text>
+    <text x="78" y="610" class="t-sans" font-size="10.5" fill="#3B284B">Posts expedition:&lt;id&gt; card in channel/DM</text>
+    <text x="78" y="629" class="t-mono" font-size="10" fill="#3B284B">POST /api/expeditions/:id/approve</text>
+    <text x="78" y="648" class="t-sans" font-size="10.5" fill="#6E2E20">Re-hashes file at launch (409 if edited)</text>
+  </g>
+
+  <!-- ==================== ZONE 2: IN-PROCESS DAG ENGINE ==================== -->
+  <rect x="404" y="206" width="512" height="482" rx="10" fill="#F4F8FB" stroke="#B8CDDD" stroke-width="1.2"/>
+  <text x="420" y="228" class="t-sans b" font-size="11" letter-spacing="0.7" fill="#23475F">2 · LIVE DAG ENGINE</text>
+
+  <!-- Card 2A-Left: Control Socket -->
+  <g>
+    <rect x="420" y="242" width="232" height="64" rx="7" fill="#FFFFFF" stroke="#A97527" stroke-width="1.3"/>
+    <text x="434" y="263" class="t-sans b" font-size="12" fill="#694610">Control Socket (ctl.sock)</text>
+    <text x="434" y="281" class="t-mono" font-size="10" fill="#4E5966">single-writer lock · &lt;1 ms RPC</text>
+    <text x="434" y="296" class="t-mono" font-size="10" fill="#8C621B">rewrite · abort · pause · answer</text>
+  </g>
+
+  <!-- Card 2A-Right: Live State -->
+  <g>
+    <rect x="668" y="242" width="232" height="64" rx="7" fill="#FFFFFF" stroke="#3E6B89" stroke-width="1.2"/>
+    <text x="682" y="263" class="t-sans b" font-size="12" fill="#23475F">Live State &amp; Event Log</text>
+    <text x="682" y="281" class="t-mono" font-size="10" fill="#23475F">state.json (atomic rename)</text>
+    <text x="682" y="296" class="t-mono" font-size="10" fill="#4E5966">events.jsonl · step beats</text>
+  </g>
+
+  <!-- Internal vertical connectors 2A <-> 2B -->
+  <path d="M 536 306 L 536 322" fill="none" stroke="#A97527" stroke-width="1.4" marker-end="url(#arr-ochre)"/>
+  <path d="M 784 324 L 784 308" fill="none" stroke="#3E6B89" stroke-width="1.4" marker-end="url(#arr-cerulean)"/>
+
+  <!-- Card 2B: Versioned Evaluator & Live DAG Reconciliation -->
+  <g>
+    <rect x="420" y="324" width="480" height="222" rx="8" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1.4"/>
+    <text x="436" y="346" class="t-sans b" font-size="13" fill="#23475F">Versioned DAG Evaluator (v1 → v2 → vN)</text>
+    <text x="884" y="346" text-anchor="end" class="t-mono" font-size="10" fill="#3E6B89">AsyncLocalStorage</text>
+    <text x="436" y="365" class="t-sans" font-size="10.5" fill="#23475F">stepHash(spec, briefSha, contextSha, inputs) reconciles live graph on rewrite:</text>
+
+    <!-- Mini DAG: Root Node A (Cached) -->
+    <rect x="436" y="424" width="142" height="62" rx="6" fill="#E9F3EF" stroke="#3C7567" stroke-width="1.2"/>
+    <text x="448" y="443" class="t-mono b" font-size="11" fill="#204B40">survey</text>
+    <text x="448" y="460" class="t-mono b" font-size="10" fill="#204B40">CACHED → REUSE</text>
+    <text x="448" y="476" class="t-sans" font-size="10" fill="#3C7567">instant replay ($0)</text>
+
+    <!-- Fork wires from Node A to B, C, D (orthogonal Manhattan with 6px radii) -->
+    <path d="M 578 455 L 604 455 Q 610 455 610 449 L 610 407 Q 610 401 616 401 L 632 401" fill="none" stroke="#3E6B89" stroke-width="1.4" marker-end="url(#arr-cerulean)"/>
+    <path d="M 578 455 L 632 455" fill="none" stroke="#AE5540" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-terracotta)"/>
+    <path d="M 578 455 L 604 455 Q 610 455 610 461 L 610 503 Q 610 509 616 509 L 632 509" fill="none" stroke="#A97527" stroke-width="1.4" marker-end="url(#arr-ochre)"/>
+
+    <!-- Node B (In-Flight Joined) -->
+    <rect x="634" y="380" width="250" height="42" rx="6" fill="#FFFFFF" stroke="#3E6B89" stroke-width="1.2"/>
+    <text x="646" y="398" class="t-mono b" font-size="10.5" fill="#1E242B">code/lane-1</text>
+    <text x="646" y="413" class="t-sans" font-size="10" fill="#4E5966">hash matches active turn</text>
+    <rect x="802" y="390" width="72" height="22" rx="4" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1"/>
+    <text x="838" y="405" text-anchor="middle" class="t-mono b" font-size="10" fill="#23475F">JOINED</text>
+
+    <!-- Node C (Dropped -> Surgical Abort) -->
+    <rect x="634" y="434" width="250" height="42" rx="6" fill="#F8EAE5" stroke="#AE5540" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="646" y="452" class="t-mono b" font-size="10.5" fill="#6E2E20">code/lane-2</text>
+    <text x="646" y="467" class="t-sans" font-size="10" fill="#6E2E20">dropped in v2 → cancel</text>
+    <rect x="802" y="444" width="72" height="22" rx="4" fill="#FFFFFF" stroke="#AE5540" stroke-width="1"/>
+    <text x="838" y="459" text-anchor="middle" class="t-mono b" font-size="10" fill="#AE5540">ABORTED</text>
+
+    <!-- Node D (New / Edited -> Dispatched) -->
+    <rect x="634" y="488" width="250" height="42" rx="6" fill="#FAF0DC" stroke="#A97527" stroke-width="1.2"/>
+    <text x="646" y="506" class="t-mono b" font-size="10.5" fill="#694610">code/lane-3</text>
+    <text x="646" y="521" class="t-sans" font-size="10" fill="#694610">added or brief edited</text>
+    <rect x="802" y="498" width="72" height="22" rx="4" fill="#FFFFFF" stroke="#A97527" stroke-width="1"/>
+    <text x="838" y="513" text-anchor="middle" class="t-mono b" font-size="10" fill="#A97527">START</text>
+  </g>
+
+  <!-- Internal vertical connectors 2B <-> 2C -->
+  <path d="M 560 546 L 560 562" fill="none" stroke="#3A434E" stroke-width="1.2" marker-end="url(#arr-slate)"/>
+  <path d="M 760 564 L 760 548" fill="none" stroke="#3A434E" stroke-width="1.2" marker-end="url(#arr-slate)"/>
+
+  <!-- Card 2C: Durable Disk Artifacts -->
+  <g>
+    <rect x="420" y="564" width="480" height="108" rx="7" fill="#FFFFFF" stroke="#3A434E" stroke-width="1.2"/>
+    <text x="436" y="586" class="t-sans b" font-size="12" fill="#1E242B">Flat Run Folder (~/.expedition/runs/&lt;id&gt;/)</text>
+
+    <rect x="436" y="598" width="144" height="60" rx="5" fill="#E9F3EF" stroke="#3C7567" stroke-width="1"/>
+    <text x="446" y="616" class="t-mono b" font-size="10" fill="#204B40">cache/&lt;h&gt;.json</text>
+    <text x="446" y="633" class="t-sans" font-size="10" fill="#204B40">Settled receipts</text>
+    <text x="446" y="648" class="t-sans" font-size="10" fill="#3C7567">Zero re-spend</text>
+
+    <rect x="588" y="598" width="144" height="60" rx="5" fill="#FAF0DC" stroke="#A97527" stroke-width="1"/>
+    <text x="598" y="616" class="t-mono b" font-size="10" fill="#694610">plans/v1..vN.ts</text>
+    <text x="598" y="633" class="t-sans" font-size="10" fill="#694610">Immutable history</text>
+    <text x="598" y="648" class="t-sans" font-size="10" fill="#8C621B">Full audit trail</text>
+
+    <rect x="740" y="598" width="144" height="60" rx="5" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1"/>
+    <text x="750" y="616" class="t-mono b" font-size="10" fill="#23475F">turns/&lt;h&gt;/journal</text>
+    <text x="750" y="633" class="t-sans" font-size="10" fill="#23475F">PID + event stream</text>
+    <text x="750" y="648" class="t-sans" font-size="10" fill="#3E6B89">Adopt after crash</text>
+  </g>
+
+  <!-- ==================== ZONE 3: MULTI-HARNESS EXECUTION ==================== -->
+  <rect x="964" y="206" width="428" height="482" rx="10" fill="#F3F1EC" stroke="#D4CFC5" stroke-width="1"/>
+  <text x="980" y="228" class="t-sans b" font-size="11" letter-spacing="0.7" fill="#4E5966">3 · MULTI-HARNESS EXECUTION &amp; ISOLATION</text>
+
+  <!-- Card 3A: Unified Turn Runner -->
+  <g>
+    <rect x="980" y="242" width="396" height="58" rx="7" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1.2"/>
+    <text x="996" y="263" class="t-sans b" font-size="12.5" fill="#23475F">Unified Turn Runner (@nbardy/agent-cli)</text>
+    <text x="996" y="283" class="t-mono" font-size="10" fill="#23475F">executeCommand / attachExecution · detach &amp; crash adoption</text>
+  </g>
+
+  <!-- Internal vertical connector 3A -> 3B -->
+  <path d="M 1178 300 L 1178 314" fill="none" stroke="#3E6B89" stroke-width="1.3" marker-end="url(#arr-cerulean)"/>
+
+  <!-- 4 Harness Tiles -->
+  <g>
+    <rect x="980" y="316" width="92" height="84" rx="6" fill="#E9F3EF" stroke="#3C7567" stroke-width="1.2"/>
+    <text x="1026" y="339" text-anchor="middle" class="t-sans b" font-size="12" fill="#204B40">Claude</text>
+    <text x="1026" y="359" text-anchor="middle" class="t-mono" font-size="10" fill="#204B40">claude:*</text>
+    <text x="1026" y="379" text-anchor="middle" class="t-sans" font-size="10" fill="#3C7567">CLI sandbox</text>
+
+    <rect x="1081" y="316" width="92" height="84" rx="6" fill="#EAF1F6" stroke="#3E6B89" stroke-width="1.2"/>
+    <text x="1127" y="339" text-anchor="middle" class="t-sans b" font-size="12" fill="#23475F">Codex</text>
+    <text x="1127" y="359" text-anchor="middle" class="t-mono" font-size="10" fill="#23475F">codex:*</text>
+    <text x="1127" y="379" text-anchor="middle" class="t-sans" font-size="10" fill="#3E6B89">CLI sandbox</text>
+
+    <rect x="1182" y="316" width="92" height="84" rx="6" fill="#F1ECF5" stroke="#715587" stroke-width="1.2"/>
+    <text x="1228" y="339" text-anchor="middle" class="t-sans b" font-size="12" fill="#473159">Gemini</text>
+    <text x="1228" y="359" text-anchor="middle" class="t-mono" font-size="10" fill="#473159">gemini:*</text>
+    <text x="1228" y="379" text-anchor="middle" class="t-sans" font-size="10" fill="#715587">CLI sandbox</text>
+
+    <rect x="1283" y="316" width="93" height="84" rx="6" fill="#FFFFFF" stroke="#3A434E" stroke-width="1.2"/>
+    <text x="1329.5" y="339" text-anchor="middle" class="t-sans b" font-size="12" fill="#1E242B">Host cmd</text>
+    <text x="1329.5" y="359" text-anchor="middle" class="t-mono" font-size="10" fill="#3A434E">shell-free</text>
+    <text x="1329.5" y="379" text-anchor="middle" class="t-sans" font-size="10" fill="#4E5966">scrubbed env</text>
+  </g>
+
+  <!-- Pools & Locks Bar -->
+  <g>
+    <rect x="980" y="414" width="396" height="46" rx="6" fill="#FFFFFF" stroke="#3A434E" stroke-width="1.1"/>
+    <text x="994" y="433" class="t-sans sb" font-size="10.5" fill="#1E242B">Pools &amp; Locks: per-provider slots · perl flock (cloud-gpu, rtx)</text>
+    <text x="994" y="450" class="t-mono" font-size="10" fill="#4E5966">agent-build wraps ONLY build / local-build / local-gpu</text>
+  </g>
+
+  <!-- Ephemeral Worktrees & Judge Card -->
+  <g>
+    <rect x="980" y="474" width="396" height="98" rx="7" fill="#E9F3EF" stroke="#3C7567" stroke-width="1.2"/>
+    <text x="996" y="496" class="t-sans b" font-size="12" fill="#204B40">Ephemeral cambium Worktrees &amp; Detached Judge</text>
+    <text x="996" y="516" class="t-mono" font-size="10" fill="#204B40">modes: read · write · code-only · verify · thread reuse</text>
+    <text x="996" y="535" class="t-mono" font-size="10" fill="#204B40">timeout/error → refs/expedition-salvage/&lt;tk&gt;</text>
+    <text x="996" y="554" class="t-sans" font-size="10.5" fill="#204B40">Judge: shell { check } or opposite-model { review, by }</text>
+  </g>
+
+  <!-- Shared MCP Board Card -->
+  <g>
+    <rect x="980" y="586" width="396" height="86" rx="7" fill="#F1ECF5" stroke="#715587" stroke-width="1.2"/>
+    <text x="996" y="608" class="t-sans b" font-size="12" fill="#473159">Shared MCP Board (expedition-&lt;id&gt;)</text>
+    <text x="996" y="628" class="t-sans" font-size="10.5" fill="#3B284B">Per-turn ephemeral buddy-&lt;uuid&gt; MCP lease on loopback</text>
+    <text x="996" y="648" class="t-sans" font-size="10.5" fill="#3B284B">Concurrent workers post status &amp; read sibling updates</text>
+  </g>
+
+  <!-- ==================== INTER-ZONE WIRES (ZERO CROSSINGS) ==================== -->
+  <!-- 1. CLI direct: Plan 1A -> Engine Evaluator -->
+  <path d="M 336 356 L 418 356" fill="none" stroke="#3E6B89" stroke-width="1.6" marker-end="url(#arr-cerulean)"/>
+  <text x="377" y="348" text-anchor="middle" class="t-sans sb" font-size="10" fill="#23475F">CLI run</text>
+
+  <!-- 2. Approved proposal: Gate 1C -> Engine Evaluator -->
+  <path d="M 336 620 L 372 620 Q 378 620 378 614 L 378 468 Q 378 462 384 462 L 418 462" fill="none" stroke="#715587" stroke-width="1.6" marker-end="url(#arr-plum)"/>
+  <text x="378" y="636" text-anchor="middle" class="t-sans sb" font-size="10" fill="#473159">approved</text>
+
+  <!-- 3. Self-Modification Loop -> ctl.sock (solid ochre control command) -->
+  <path d="M 608 168 L 608 240" fill="none" stroke="#A97527" stroke-width="1.8" marker-end="url(#arr-ochre)"/>
+  <text x="598" y="196" text-anchor="end" class="t-mono b" font-size="10" fill="#694610">rewrite / abort</text>
+
+  <!-- 4. Live State -> Self-Modification Loop (dashed observation) -->
+  <path d="M 784 242 L 784 170" fill="none" stroke="#3E6B89" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr-cerulean)"/>
+  <text x="774" y="196" text-anchor="end" class="t-mono" font-size="10" fill="#23475F">status</text>
+
+  <!-- 5. Live State -> Owner View (orthogonal dashed branch along y=188) -->
+  <path d="M 784 188 L 1172 188 Q 1178 188 1178 182 L 1178 170" fill="none" stroke="#715587" stroke-width="1.4" stroke-dasharray="5 3" marker-end="url(#arr-plum)"/>
+  <text x="1038" y="182" text-anchor="middle" class="t-mono" font-size="10" fill="#473159">stat + read state.json</text>
+
+  <!-- 6. Evaluator -> Unified Turn Runner (Dispatch) -->
+  <path d="M 900 386 L 934 386 Q 940 386 940 380 L 940 277 Q 940 271 946 271 L 978 271" fill="none" stroke="#3E6B89" stroke-width="1.6" marker-end="url(#arr-cerulean)"/>
+  <text x="940" y="324" text-anchor="middle" class="t-sans sb" font-size="10" fill="#23475F" transform="rotate(-90 932 328)">dispatch</text>
+
+  <!-- 7. Isolation / Worktrees -> Evaluator (Receipts & Commits) -->
+  <path d="M 980 512 L 902 512" fill="none" stroke="#3C7567" stroke-width="1.6" marker-end="url(#arr-sage)"/>
+  <text x="941" y="503" text-anchor="middle" class="t-sans sb" font-size="10" fill="#204B40">receipts</text>
+
+  <!-- ==================== BOTTOM LEGEND BAR ==================== -->
+  <rect x="48" y="714" width="1344" height="58" rx="8" fill="#F3F1EC" stroke="#D4CFC5" stroke-width="1"/>
+
+  <g transform="translate(70, 733)">
+    <rect x="0" y="0" width="16" height="16" rx="3" fill="#E9F3EF" stroke="#3C7567" stroke-width="1.2"/>
+    <text x="24" y="12" class="t-sans m" font-size="11" fill="#1E242B">Cached step (reused at $0)</text>
+
+    <rect x="208" y="0" width="16" height="16" rx="3" fill="#FFFFFF" stroke="#3E6B89" stroke-width="1.2"/>
+    <text x="232" y="12" class="t-sans m" font-size="11" fill="#1E242B">Matching in-flight step (joined)</text>
+
+    <rect x="444" y="0" width="16" height="16" rx="3" fill="#F8EAE5" stroke="#AE5540" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="468" y="12" class="t-sans m" font-size="11" fill="#1E242B">Dropped step (surgical abort)</text>
+
+    <rect x="668" y="0" width="16" height="16" rx="3" fill="#FAF0DC" stroke="#A97527" stroke-width="1.2"/>
+    <text x="692" y="12" class="t-sans m" font-size="11" fill="#1E242B">New / edited step (dispatched)</text>
+
+    <line x1="904" y1="8" x2="938" y2="8" stroke="#3E6B89" stroke-width="1.6" marker-end="url(#arr-cerulean)"/>
+    <text x="948" y="12" class="t-sans m" font-size="11" fill="#1E242B">Execution / control</text>
+
+    <line x1="1096" y1="8" x2="1130" y2="8" stroke="#715587" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-plum)"/>
+    <text x="1140" y="12" class="t-sans m" font-size="11" fill="#1E242B">Lock-free state poll</text>
+  </g>
+</svg>

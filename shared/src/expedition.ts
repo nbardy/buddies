@@ -5,9 +5,9 @@ export const ExpeditionPreview = z.object({
   leader: z.string(),
   repo: z.string(),
   start: z.object({ commit: z.string(), line: z.string() }).optional(),
-  budget: z.object({ usd: z.number(), hours: z.number() }),
-  costUsd: z.number(),
-  firstWave: z.array(z.object({ key: z.string(), who: z.string(), usd: z.number() })),
+  budget: z.object({ usd: z.number().optional(), hours: z.number() }),
+  costUsd: z.number().optional(),
+  firstWave: z.array(z.object({ key: z.string(), who: z.string(), usd: z.number().optional() })),
   defaults: z.array(z.string()),
 });
 export const ExpeditionProposal = z.object({
@@ -49,7 +49,7 @@ export type ExpeditionView = {
   managerId: string;
   status: 'running' | 'paused' | 'held' | 'met' | 'stopped';
   goal: string;
-  budget: { usd: number; hours: number };
+  budget: { usd?: number; hours: number };
   spend: number;
   reserved: number;
   steps: ExpeditionStep[];
@@ -84,7 +84,7 @@ export const ExpeditionRow = z.object({
    */
   status: z.string(),
   goal: z.string(),
-  budget: z.object({ usd: z.number(), hours: z.number() }),
+  budget: z.object({ usd: z.number().optional(), hours: z.number() }),
   spend: z.number(),
   reserved: z.number(),
   reason: z.string().optional(),

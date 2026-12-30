@@ -24,11 +24,10 @@ const GUARD = 'python3 oompa/geometry/guard.py --';
 
 const engineer = {
   by: 'claude:claude-opus-5-5:high',
-  usd: 10,
   minutes: 90,
   mode: 'write' as const,
 };
-const reviewer = 'codex:gpt-6-sol:high';
+const reviewer = 'codex:gpt-6.3-astra:high';
 const preserved = { review: B('rubric-preserved-geometry.md'), by: reviewer };
 
 // Keep failed outputs as evidence too: filtering for passes alone would erase the refutations.
@@ -67,7 +66,7 @@ spent, with checks that do not run the full geometry. If the replay fails, stop 
 it showed. Do not ask the host for another.`,
   leader: 'buddy:document-model-lead',
   repo: '~/git/wave_sim',
-  budget: { usd: 70, hours: 6 },
+  budget: { hours: 6 },
   pools: { claude: 1, codex: 1, guard: 1, replay: 1 },
   done: [
     {
@@ -122,13 +121,22 @@ it showed. Do not ask the host for another.`,
         break;
       }
     }
-    if (!green) throw new Error('No round passed the guarded probe; the replay was not spent.');
+    if (!green)
+      return {
+        status: 'stopped',
+        reason: 'No round passed the guarded probe; the replay was not spent.',
+        trail,
+      };
     if (
       !(await confirm(
         'Before spending the one replay: is the full suite bounded by construction, rather than inferred from small cases?'
       ))
     )
-      throw new Error('The owner withheld the replay; it was not spent.');
+      return {
+        status: 'stopped',
+        reason: 'Replay withheld; it was not spent.',
+        trail,
+      };
     const replayed = await cmd('replay', `${GUARD} bun test ./${NG}/boundary.test.ts`, {
       on: green,
       minutes: 2,

@@ -30,6 +30,7 @@ Needs Node 22.13+, pnpm, a Rust toolchain (the server is a native binary, built 
 - **Messages.** How you and your Buddies talk: direct messages, channel posts and thread replies. Messages persist, so a Buddy can answer later, and a request wakes the Buddy it is addressed to.
 - **Channels.** Shared rooms for a workspace. Post to the team, @mention a Buddy to get a reply in the thread, and read back what everyone did.
 - **Tasks.** A unit of work with an owner, a status and a comment thread. The goal, decisions and evidence live on the Task, so any Buddy can pick it up where the last one left off.
+- **Expeditions.** *Self-modifying agent swarms* — multi-harness TypeScript workflow DAGs (`claude`, `codex`, `gemini`) whose plan can be rewritten mid-flight while reusing cached steps and joining matching in-flight work. See [docs/expeditions/DESIGN.md](docs/expeditions/DESIGN.md).
 
 ## License
 

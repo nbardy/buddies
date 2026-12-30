@@ -4,15 +4,15 @@
 import { agent, cmd, file, parallel, pipeline, workflow } from 'expedition';
 import { z } from 'zod';
 
-const coder = 'codex:gpt-6.2-sol:low';
+const coder = 'codex:gpt-6.3-astra:high';
 const lead = 'claude:claude-opus-5-5:high';
 const lanes = ['builtins', 'motion_mood', 'context', 'splitter'];
 
 export default workflow({
   goal: 'Loft v1.5: split-first lean core',
   base: 'origin/main',
-  budget: { usd: 40, hours: 6 },
-  pools: { codex: 6, claude: 2, build: 1, gpu: 1 },
+  budget: { hours: 6 },
+  pools: { codex: 6, claude: 2, build: 1, 'local-gpu': 1 },
   contextFiles: ['AGENTS.md', 'docs/spec/core.md'],
   unkeyedContext: ['notes/style.md'],
   async run() {
@@ -46,7 +46,7 @@ export default workflow({
     const merged = await agent('integrate', {
       by: lead,
       mode: 'verify',
-      locks: ['build', 'gpu'],
+      locks: ['build', 'local-gpu'],
       reads: good,
       brief: 'Merge every READS commit onto your branch, resolve conflicts, make the suite green.',
     });

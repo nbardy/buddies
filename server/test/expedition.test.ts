@@ -453,7 +453,7 @@ test('stateful concurrency fuzzer: 200 seeds × 40 random actions preserve budge
         const v = host.view('f');
         // Invariant 1: budget never exceeded
         assert.ok(
-          v.spend + v.reserved <= v.budget.usd + 1e-9,
+          v.budget.usd !== undefined && v.spend + v.reserved <= v.budget.usd + 1e-9,
           `seed=${seed} budget exceeded: ${v.spend}+${v.reserved} > ${v.budget.usd}`
         );
         // Invariant 2: persisted state.json matches live status & spend
@@ -1419,6 +1419,110 @@ test('createStandaloneDeps forwards resumeSessionId to agent-cli execution', asy
     assert.ok(idx >= 0 && args[idx + 1] === 'sess-prev', `expected --resume sess-prev in ${args}`);
   } finally {
     process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('time-only expeditions omit usd cap, track spend without refusing, and still enforce hours', async () => {
+  const { dir, repo, root } = tempGitRepo();
+  try {
+    const omitted = normalizeContract({ goal: 'g', run: async () => ({}) }, repo);
+    assert.deepEqual(omitted.budget, { hours: 24 });
+    assert.equal('usd' in omitted.budget, false);
+    assert.deepEqual(omitted.call, { minutes: 20 });
+    assert.throws(
+      () =>
+        normalizeContract({ goal: 'g', budget: { usd: 0, hours: 1 }, run: async () => ({}) }, repo),
+      /Budget usd/
+    );
+    assert.throws(
+      () =>
+        normalizeContract(
+          { goal: 'g', budget: { usd: Number.NaN, hours: 1 }, run: async () => ({}) },
+          repo
+        ),
+      /Budget usd/
+    );
+
+    // checkPlan omits costUsd and step usd when budget.usd is absent
+    const plan = path.join(repo, 'uncapped.expedition.ts');
+    const source = `import { workflow, agent } from 'expedition';
+export default workflow({
+  goal: 'time-only plan',
+  budget: { hours: 4 },
+  run: async () => {
+    await agent('step1', { by: 'codex:gpt-6.3-astra:low', brief: 'go' });
+  },
+});
+`;
+    fs.writeFileSync(plan, source);
+    const checked = await checkPlan(plan, repo, false, path.join(dir, 'proposal'));
+    assert.deepEqual(checked.preview.budget, { hours: 4 });
+    assert.equal(checked.preview.costUsd, undefined);
+    assert.deepEqual(checked.preview.firstWave, [{ key: 'step1', who: 'codex:gpt-6.3-astra:low' }]);
+
+    // Engine never refuses for budget while still recording real spend
+    let clock = 1_000_000;
+    const host = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      now: () => clock,
+      loadPlan: async () => ({
+        goal: 'uncapped run',
+        budget: { hours: 1 },
+        run: async () => {
+          await agent('expensive', { by: 'codex:gpt-6.3-astra:low', brief: 'run' });
+        },
+      }),
+      resolve: async () => ({ provider: 'codex', model: 'gpt-6.3-astra', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async () => ({
+        t: 'complete',
+        text: JSON.stringify({ summary: 'ok', files: [] }),
+        conversationId: 'c-big',
+        usage: {
+          t: 'reported',
+          tokens: {
+            input: 1_000_000,
+            output: 1_000_000,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cacheWrite1H: 0,
+          },
+        },
+      }),
+    });
+    await host.launch({ id: 'u1', file: plan, hash: hash(source), repo });
+    await waitFor(() => host.view('u1').status === 'met');
+    const v = host.view('u1');
+    assert.equal(v.budget.usd, undefined);
+    assert.ok(Math.abs(v.spend - 48) < 1e-9, `expected $48 tracked spend, got ${v.spend}`);
+    assert.equal(v.steps[0]?.state, 'passed');
+
+    // Time deadline is still enforced on uncapped expeditions
+    const timed = createExpeditions({
+      root,
+      gate: { t: 'enabled' },
+      now: () => clock,
+      loadPlan: async () => ({
+        goal: 'expired run',
+        budget: { hours: 1 },
+        run: async () => {
+          clock += 2 * 3_600_000;
+          await agent('late', { by: 'codex:gpt-6.3-astra:low', brief: 'late' });
+        },
+      }),
+      resolve: async () => ({ provider: 'codex', model: 'gpt-6.3-astra', effort: 'low' }),
+      cancelTurn: async () => {},
+      runTurn: async () => {
+        throw new Error('should not run after deadline');
+      },
+    });
+    await timed.launch({ id: 'u2', file: plan, hash: hash(source), repo });
+    await waitFor(() => timed.view('u2').status === 'held');
+    assert.equal(timed.view('u2').steps[0]?.state, 'refused');
+    assert.equal(timed.view('u2').steps[0]?.why, 'deadline');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

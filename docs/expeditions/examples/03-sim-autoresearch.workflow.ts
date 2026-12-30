@@ -18,12 +18,11 @@ const AUDIT = abba(`${MODAL} --blocks 6 --complete-cost --require-speedup 1.15 -
 const QUIET = abba('--aa --all --device modal-l4 --max-spread 0.03 --max-usd 2.00');
 const MAX_SPREAD = 0.03;
 const LORE = ['KEY_LEARNINGS.md', 'SHADER_AND_PERFORMANCE_TRICKS.md', 'auto_research/'];
-const judge = 'gemini:gemini-3.1-pro-preview';
-const lead = { by: 'buddy:wave-simulation-lead', usd: 6, minutes: 45 };
+const judge = 'gemini:gemini-4-neon:high';
+const lead = { by: 'buddy:wave-simulation-lead', minutes: 45 };
 // verify without the build lock: the tests need no GPU and implementers build side by side.
 const coder = {
-  by: 'codex:gpt-6.1-sol:high',
-  usd: 5,
+  by: 'codex:gpt-6.3-astra:high',
   minutes: 60,
   mode: 'verify',
   locks: [],
@@ -61,8 +60,8 @@ export default workflow({
   contextFiles: [BPATH('goal.md')],
   leader: 'buddy:wave-simulation-lead',
   repo: '~/git/wave_sim',
-  budget: { usd: 140, hours: 36 },
-  pools: { claude: 3, codex: 3, gemini: 1, gpu: 1, modal: 4, audit: 1 },
+  budget: { hours: 36 },
+  pools: { claude: 3, codex: 3, gemini: 1, 'local-gpu': 1, modal: 4, audit: 1 },
   done: [
     {
       check: "bash -c 'bun test prototypes/surf_engine_v1/src tools/sim_runner_v1/runner.test.ts'",
@@ -87,7 +86,7 @@ export default workflow({
     const listed = { minutes: 1, returns: z.array(Case) };
     const cases = await cmd('cases', `python3 ${BENCH}/cases.py --json`, listed);
     const [first, ...others] = cases.out;
-    if (!first) throw new Error('The frozen case set is empty.');
+    if (!first) return { status: 'stopped', reason: 'The frozen case set is empty.' };
     const aa = { minutes: 20, locks: ['modal'], returns: z.object({ spread: z.number() }) };
     const pair = (c: z.infer<typeof Case>) =>
       abba(`--aa --case ${c.id} --device modal-l4 --max-usd 0.50`);
@@ -113,7 +112,7 @@ export default workflow({
     if (
       !(await confirm('Is every frozen case trustworthy? Removing a noisy case needs the owner.'))
     )
-      throw new Error('The owner did not accept the frozen case set.');
+      return { status: 'stopped', reason: 'Frozen case set not accepted.', trail };
 
     // One idea, barrierless: a pass moves it to the next stage; anything else ends it as evidence.
     const trial = async (idea: z.infer<typeof Idea>, ideas: Held) => {
@@ -137,7 +136,7 @@ export default workflow({
       );
       if (built.t !== 'passed') return { history, broken: broken(built) };
       const local = log(
-        await cmd.try(`screen/${idea.id}`, SCREEN, { on: built, minutes: 20, locks: ['gpu'] })
+        await cmd.try(`screen/${idea.id}`, SCREEN, { on: built, minutes: 20, locks: ['local-gpu'] })
       );
       if (local.t !== 'passed') return { history, broken: broken(local) };
       const gate = log(

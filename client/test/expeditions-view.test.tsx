@@ -376,4 +376,36 @@ test('every expedition detail has a chat with the Buddy that answers for it', as
 
   const homeless = render(makeRow({ id: 'exp_nowhere', repo: '/tmp/elsewhere' }));
   assert.match(homeless, /No workspace holds \/tmp\/elsewhere/);
+
+  const uncapped = render(
+    makeRow({
+      id: 'exp_uncapped',
+      workspaceId: 'ws-chat',
+      managerId: 'lead',
+      budget: { hours: 12 },
+      spend: 42.5,
+    })
+  );
+  assert.match(uncapped, /\$42\.50.*· 12h/);
+  assert.doesNotMatch(uncapped, /of \$|NaN|undefined/);
+
+  const uncappedProposal = render({
+    ...managed,
+    id: 'exp_uncapped_prop',
+    status: 'proposed',
+    budget: { hours: 12 },
+    proposal: {
+      hash: 'h',
+      preview: {
+        goal: 'g',
+        leader: 'buddy:lead',
+        repo: '/Users/me/git/chat',
+        budget: { hours: 12 },
+        firstWave: [{ key: 's1', who: 'codex:gpt-6.3-astra' }],
+        defaults: [],
+      },
+    },
+  });
+  assert.match(uncappedProposal, /Uncapped over 12 h/);
+  assert.doesNotMatch(uncappedProposal, /up to \$|≤ \$|NaN|undefined/);
 });

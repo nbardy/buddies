@@ -41,7 +41,7 @@ public struct ExpeditionEvidenceCard: View {
     }
 
     private var budgetUsd: Double? {
-        detail?.budget.usd ?? row?.budget.usd
+        detail.flatMap(\.budget.usd) ?? row.flatMap(\.budget.usd)
     }
 
     private var spendLabel: String? {

@@ -23,10 +23,13 @@ import type { Provider as ProviderName } from '@unleashd/shared';
 // Guard: server/test/expedition-small.test.ts (the run's probeClaude row prices to the CLI's
 // own figure).
 // Codex rates: OpenAI's published API pricing, https://developers.openai.com/api/docs/pricing
-// (fetched 2026-11-11), Standard tier, short context (<=272K input tokens), per 1M tokens. Longer
-// prompts bill at a higher tier and are under-counted here. OpenAI has no cache-write charge. A
-// Codex model absent from the table (gpt-5.3-codex-spark: not on that page) stays `unpriced`, and
-// its call `unreported` (the kernel then charges the whole reservation).
+// (fetched 2026-11-11; gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol added 2026-12-30), Standard tier,
+// short context (<=272K input tokens), per 1M tokens. Longer prompts bill at a higher tier and are
+// under-counted here. OpenAI cache-write charges are not modeled in `openai()` here. A Codex model
+// absent from the table (gpt-5.3-codex-spark: not on that page) stays `unpriced`, and its call
+// `unreported` (the kernel then charges the whole reservation).
+// Gemini rates: Google AI Studio published API pricing (ai.google.dev, fetched 2026-12-30), per
+// 1M tokens; cache read at 0.05x input; cache-write charges are not modeled in `gemini()` here.
 
 /** Per 1M tokens. A cache write is priced by the tier it was written at. */
 export interface Rates {
@@ -72,7 +75,17 @@ const openai = (input: number, cacheRead: number, output: number): Rates => ({
   cacheWrite5m: 0,
   cacheWrite1h: 0,
 });
+const gemini = (input: number, output: number, cacheRead = input * 0.05): Rates => ({
+  input,
+  output,
+  cacheRead,
+  cacheWrite5m: 0,
+  cacheWrite1h: 0,
+});
 const CODEX_RATES: Readonly<Record<string, Rates>> = {
+  'gpt-6.3-astra': openai(8, 0.4, 40),
+  'gpt-6.2-astra': openai(8, 0.4, 40),
+  'gpt-6.2-sol': openai(2, 0.1, 10),
   'gpt-6.1-sol': openai(2, 0.1, 10),
   'gpt-6-sol': openai(2, 0.2, 10),
   'gpt-6-luna': openai(0.1, 0.01, 0.5),
@@ -103,6 +116,12 @@ const MODEL_RATES: Readonly<Partial<Record<ProviderName, Readonly<Record<string,
     'claude-haiku-4-5': claude(1, 5),
   },
   codex: CODEX_RATES,
+  gemini: {
+    'gemini-4-carbon': gemini(4, 20, 0.2),
+    'gemini-4-neon': gemini(3, 15, 0.15),
+    'gemini-helium': gemini(1.5, 7.5, 0.075),
+    'gemini-4-hydrogen': gemini(1.5, 7.5, 0.075),
+  },
 };
 
 export type Priced =

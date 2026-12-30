@@ -8,7 +8,7 @@ import { z } from 'zod';
 const BPATH = (name: string) => `docs/expeditions/examples/briefs/07-crud-saas/${name}`;
 const B = (name: string) => file(BPATH(name));
 
-const judge = 'gemini:gemini-3.1-pro-preview';
+const judge = 'gemini:gemini-4-neon:high';
 const lead = 'buddy:product-dev';
 const builder = 'claude:claude-sonnet-5-5:medium';
 const Entity = z.object({ id: z.string(), name: z.string() });
@@ -19,7 +19,7 @@ export default workflow({
   goal: 'A plain repair-workshop web app: customers, vehicles, jobs, invoices, one way (goal.md)',
   leader: lead,
   repo: '~/git/shop-desk',
-  budget: { usd: 40, hours: 6 },
+  budget: { hours: 6 },
   pools: { claude: 4, gemini: 1, build: 4 },
   contextFiles: [BPATH('goal.md')],
   done: [
@@ -41,7 +41,6 @@ export default workflow({
     const base = await agent('foundation', {
       by: lead,
       mode: 'verify',
-      usd: 6,
       minutes: 60,
       brief: B('foundation.md'),
       returns: z.object({ entities: z.array(Entity) }),
@@ -53,14 +52,13 @@ export default workflow({
         mode: 'verify',
         on,
         reads,
-        usd: 3,
         minutes: 40,
         contextFiles: [BPATH('slice.md')],
         brief: `Build the ${e.name} feature, id \`${e.id}\`.`,
         judge: { check: `bash -c 'pnpm typecheck && pnpm accept ${e.id}'` },
       });
     const [first, ...rest] = base.out.entities;
-    if (!first) throw new Error('Foundation returned no entities.');
+    if (!first) return { status: 'stopped', reason: 'Foundation returned no entities.' };
     // The exemplar is built alone; the rest copy it, all starting on its commit.
     const exemplar = await slice(first, base, [base]);
     const slices = await parallel(...rest.map((e) => () => slice(e, exemplar, [base, exemplar])));
@@ -69,7 +67,6 @@ export default workflow({
       mode: 'verify',
       on: exemplar,
       reads: [base, exemplar, ...slices],
-      usd: 6,
       minutes: 60,
       brief: B('integrate.md'),
       judge: accept,
@@ -79,7 +76,6 @@ export default workflow({
       mode: 'write',
       on: whole,
       reads: [whole],
-      usd: 3,
       minutes: 40,
       brief: B('walkthrough.md'),
       judge: { review: B('rubric-walkthrough-real.md'), by: judge },

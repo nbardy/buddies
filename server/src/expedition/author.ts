@@ -25,13 +25,13 @@ export type WorkflowConfig = {
   goal: string;
   repo?: string;
   base?: string;
-  budget?: { usd: number; hours: number };
+  budget?: { usd?: number; hours: number };
   pools?: Record<string, number>;
   rules?: string[];
   done?: DoneCriterion[];
   leader?: `buddy:${string}` | 'owner';
   call?: { usd?: number; minutes?: number };
-  doneReview?: { usd: number; minutes: number };
+  doneReview?: { usd?: number; minutes: number };
   contextFiles?: string[];
   unkeyedContext?: string[];
   cleanupWorktrees?: boolean;
@@ -56,13 +56,13 @@ export type Contract = Required<
   >
 > & {
   base?: string;
-  call: { usd: number; minutes: number };
-  doneReview?: { usd: number; minutes: number };
+  call: { usd?: number; minutes: number };
+  doneReview?: { usd?: number; minutes: number };
 };
 
 export type Call = {
   key: string;
-  usd: number;
+  usd?: number;
   minutes: number;
   needs: string[];
   inputs: { reads?: readonly Readable[]; on?: Held<unknown> | { ref: ExpeditionRef } };
@@ -107,6 +107,7 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
   thread?: string;
   agents?: boolean;
   reads?: readonly Readable[];
+  /** Concurrency flock locks. Only `'build'`, `'local-build'`, and `'local-gpu'` wrap host commands in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks. */
   locks?: readonly string[];
   contextFiles?: readonly string[];
   unkeyedContext?: readonly string[];
@@ -119,6 +120,7 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
 };
 export type CmdOpts<O extends z.ZodTypeAny = typeof defaultReport> = {
   on?: Held<unknown>;
+  /** Concurrency flock locks. Only `'build'`, `'local-build'`, and `'local-gpu'` wrap in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks (safe for remote/cloud GPUs). */
   locks?: readonly string[];
   minutes?: number;
   retries?: number;
@@ -189,7 +191,7 @@ const tryAgent = <O extends z.ZodTypeAny = typeof defaultReport>(key: string, s:
       checkout: m.checkout,
       ...(s.thread ? { thread: s.thread } : {}),
       ...(s.baseCommit ? { baseCommit: s.baseCommit } : {}),
-      usd: s.usd ?? c.call.usd,
+      ...(s.usd !== undefined || c.call.usd !== undefined ? { usd: s.usd ?? c.call.usd } : {}),
       minutes: s.minutes ?? c.call.minutes,
       needs: [...(s.locks ?? m.locks)],
       inputs: { ...(s.on ? { on: s.on } : {}), ...(heldReads.length ? { reads: heldReads } : {}) },
@@ -324,16 +326,16 @@ export function workflow(config: WorkflowConfig): WorkflowPlan {
 }
 
 export function normalizeContract(c: WorkflowConfig, defaultRepo: string): Contract {
-  const budget = c.budget ?? { usd: 50, hours: 24 };
-  if (
-    !(
-      budget.usd > 0 &&
-      Number.isFinite(budget.usd) &&
-      budget.hours > 0 &&
-      Number.isFinite(budget.hours)
-    )
-  )
-    throw new Error('Budget usd and hours must be positive finite numbers');
+  const rawBudget = c.budget ?? { hours: 24 };
+  if (!(rawBudget.hours > 0 && Number.isFinite(rawBudget.hours)))
+    throw new Error('Budget hours must be a positive finite number');
+  if (rawBudget.usd !== undefined && !(rawBudget.usd > 0 && Number.isFinite(rawBudget.usd)))
+    throw new Error('Budget usd must be a positive finite number');
+  const budget: { usd?: number; hours: number } =
+    rawBudget.usd !== undefined
+      ? { usd: rawBudget.usd, hours: rawBudget.hours }
+      : { hours: rawBudget.hours };
+  const callUsd = c.call?.usd ?? (budget.usd !== undefined ? 1 : undefined);
   return {
     goal: c.goal,
     leader: c.leader ?? 'owner',
@@ -343,7 +345,7 @@ export function normalizeContract(c: WorkflowConfig, defaultRepo: string): Contr
     rules: c.rules ?? [],
     done: c.done ?? [],
     pools: c.pools ?? { claude: 2, codex: 4, gemini: 2, build: 1, gpu: 1 },
-    call: { usd: c.call?.usd ?? 1, minutes: c.call?.minutes ?? 20 },
+    call: { ...(callUsd !== undefined ? { usd: callUsd } : {}), minutes: c.call?.minutes ?? 20 },
     ...(c.doneReview ? { doneReview: c.doneReview } : {}),
     contextFiles: c.contextFiles ?? [],
     unkeyedContext: c.unkeyedContext ?? [],

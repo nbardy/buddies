@@ -18,11 +18,11 @@ const FROZEN = `bash -c '! rg -q TBD_AT_LAUNCH ${HARDWARE} ${REFERENCE} && test 
 const RECEIPT = `python3 -c 'import json,subprocess; r=json.loads(subprocess.check_output(["python3","tools/astra/receipt.py","--best","--json"])); assert r["speedup"] >= 10'`;
 const BLIND = [`${HANDOFF}/MINIMAL_PROBLEM.md`, HARDWARE];
 const TRACKS = ['N00-A', 'N00-B', 'S00-A', 'S00-B'] as const;
-const gemini = 'gemini:gemini-3.1-pro-preview';
-const inventor = { by: 'codex:gpt-6-astra:high', usd: 30, minutes: 240 };
-const outsider = { by: gemini, usd: 8, minutes: 60 };
-const builder = { by: 'claude:claude-opus-5-5:high', usd: 25, minutes: 180 };
-const keeper = { by: 'buddy:simulation-research', usd: 6, minutes: 45 };
+const gemini = 'gemini:gemini-4-neon:high';
+const inventor = { by: 'codex:gpt-6.3-astra:high', minutes: 240 };
+const outsider = { by: gemini, minutes: 60 };
+const builder = { by: 'claude:claude-opus-5-5:high', minutes: 180 };
+const keeper = { by: 'buddy:simulation-research', minutes: 45 };
 const mathRedTeam = { review: B('rubric-math-red-team.md'), by: 'claude:claude-opus-5-5:high' };
 const matchedError = { review: B('rubric-matched-error.md'), by: gemini };
 const Pick = z.object({
@@ -70,8 +70,8 @@ Whatever happens, the refuted representations go into the graveyard with their m
 next campaign does not pay for them again.`,
   leader: 'buddy:simulation-research',
   repo: '~/git/wave_sim',
-  budget: { usd: 400, hours: 36 },
-  pools: { codex: 4, claude: 2, gemini: 2, gpu: 1, falsifiers: 1 },
+  budget: { hours: 36 },
+  pools: { codex: 4, claude: 2, gemini: 2, 'local-gpu': 1, falsifiers: 1 },
   done: [
     { check: `python3 tools/astra/audit_run.py ${RUN_DIR}` },
     { check: RECEIPT },
@@ -108,7 +108,8 @@ next campaign does not pay for them again.`,
       TRACKS.map((id) => agent.try(`discover/${id}`, id.startsWith('N') ? neutral : subvolume))
     );
     const sound = runs.filter((r) => r.t === 'passed');
-    if (!sound.length) throw new Error('No blind discovery survived the math red team.');
+    if (!sound.length)
+      return { status: 'no-go', reason: 'No blind discovery survived the math red team.', runs };
     const picks = await agent('census', {
       ...outsider,
       reads: sound,
@@ -120,7 +121,7 @@ next campaign does not pay for them again.`,
         'Are the picks distinct mechanisms with killing observations, before a falsifier is spent?'
       ))
     )
-      throw new Error('The owner stopped the campaign before any falsifier was spent.');
+      return { status: 'stopped', reason: 'Stopped before any falsifier was spent.', picks };
 
     const trail: Readable[] = runs.flatMap(evidence);
     const log = <T>(r: Result<T>) => {
@@ -131,7 +132,7 @@ next campaign does not pay for them again.`,
     // Serial, and at most two: only two falsifier runs exist.
     for (const c of picks.out.slice(0, 2)) {
       const origin = runs[TRACKS.indexOf(c.source)];
-      if (origin?.t !== 'passed') throw new Error(`Discovery ${c.source} did not pass.`);
+      if (origin?.t !== 'passed') continue;
       const about = `Candidate \`${c.id}\` from run ${c.source}.\nPremise: ${c.premise}`;
       // The keeper alone sees project history; its family name goes to the host, never the builder.
       const family = z.object({ family: z.string() });
@@ -164,7 +165,7 @@ next campaign does not pay for them again.`,
         await cmd.try(`falsify/${c.id}`, falsify, {
           on: built,
           minutes: 180,
-          locks: ['gpu', 'falsifiers'],
+          locks: ['local-gpu', 'falsifiers'],
           returns: z.object({ speedup: z.number() }),
         })
       );

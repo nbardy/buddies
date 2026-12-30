@@ -40,7 +40,7 @@ try {
     wave.push({
       key: call.key,
       who: call.t === 'agent' ? call.by : call.t === 'command' ? 'command' : 'owner',
-      usd: call.usd,
+      ...(call.usd !== undefined ? { usd: call.usd } : {}),
     });
     return new Promise(() => {});
   };

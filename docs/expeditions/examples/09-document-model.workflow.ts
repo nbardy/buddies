@@ -37,17 +37,16 @@ const Verdict = z.object({
   spikes: z.array(z.object({ id: z.string(), claim: z.string(), measure: z.string() })),
 });
 
-const referee = 'gemini:gemini-3.1-pro-preview';
-const lead = { by: 'buddy:document-model-lead', usd: 8, minutes: 60, mode: 'code-only' as const };
+const referee = 'gemini:gemini-4-neon:high';
+const lead = { by: 'buddy:document-model-lead', minutes: 60, mode: 'code-only' as const };
 const designer = {
   by: 'claude:claude-sonnet-5-5:high',
-  usd: 12,
   minutes: 90,
   mode: 'code-only' as const,
 };
-const critic = { by: 'codex:gpt-6.1-sol:high', usd: 6, minutes: 45 };
-const reflect = { by: 'gemini:gemini-3.1-pro-preview', usd: 4, minutes: 30 };
-const builder = { by: 'codex:gpt-6.1-sol:medium', usd: 3, minutes: 30, mode: 'verify' as const };
+const critic = { by: 'codex:gpt-6.3-astra:high', minutes: 45 };
+const reflect = { by: 'gemini:gemini-helium:high', minutes: 30 };
+const builder = { by: 'codex:gpt-6.3-astra:high', minutes: 30, mode: 'verify' as const };
 const covers = { review: B('rubric-covers-ledger.md'), by: referee };
 const replaces = { review: B('rubric-replaces-running.md'), by: referee };
 
@@ -84,7 +83,7 @@ and the design cannot be reconciled, or I do not ratify it, tell me exactly what
 disagreement is. That is a useful result. A polished design nobody adopted is not.`,
   leader: 'buddy:document-model-lead',
   repo: '~/git/wave_sim',
-  budget: { usd: 120, hours: 72 },
+  budget: { hours: 72 },
   pools: { claude: 1, codex: 2, gemini: 1, cpu: 2 },
   done: [
     covers,
@@ -136,8 +135,10 @@ disagreement is. That is a useful result. A polished design nobody adopted is no
         clean = true;
         break;
       }
-      if (hit.t !== 'passed')
-        throw new Error(`Attack round ${round} did not produce a judged answer.`);
+      if (hit.t !== 'passed') {
+        open = evidence(hit);
+        break;
+      }
       const verdict = await agent(`adjudicate/${round}`, {
         ...reflect,
         reads: [...PRIOR, model, hit, rows],
@@ -188,7 +189,11 @@ disagreement is. That is a useful result. A polished design nobody adopted is no
       `Do you ratify this model as the replacement for what runs? Last round ended ${clean ? 'with no referee-supported blocking defect' : 'on a revision not attacked again'}. Conditions: ${note}`
     );
     if (!ratified)
-      throw new Error(`The owner did not ratify. Open disagreement and conditions: ${note}`);
+      return {
+        status: 'unratified',
+        reason: `Open disagreement and conditions: ${note}`,
+        open,
+      };
     return agent('retire', {
       ...designer,
       on: current,

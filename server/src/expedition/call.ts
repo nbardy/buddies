@@ -88,10 +88,14 @@ export const verdict = {
 };
 export const turnKey = (sid: string, attempt: number) =>
   attempt === 1 ? sid : hash([sid, attempt]);
-export const defaultCap = (c: Contract) => ({
-  usd: Math.min(c.budget.usd, Math.min(1, Math.max(0.25, c.budget.usd * 0.1))),
-  minutes: Math.min(c.budget.hours * 60, Math.min(20, Math.max(5, c.budget.hours * 6))),
-});
+export const defaultCap = (c: Contract): { usd?: number; minutes: number } => {
+  const minutes = Math.min(c.budget.hours * 60, Math.min(20, Math.max(5, c.budget.hours * 6)));
+  if (c.budget.usd === undefined) return { minutes };
+  return {
+    usd: Math.min(c.budget.usd, Math.min(1, Math.max(0.25, c.budget.usd * 0.1))),
+    minutes,
+  };
+};
 
 export function readAnswer(body: string, schema: object): unknown {
   const v = answerValue(body);
@@ -434,7 +438,7 @@ export async function execute(
     schema: object,
     caps: TurnCapabilities,
     cwd: string,
-    usd: number,
+    usd: number | undefined,
     inputs: unknown,
     minutes = c.minutes,
     resumeSessionId?: string
@@ -462,7 +466,7 @@ export async function execute(
             reportedCostUsd: 0,
           })
         : { t: 'unpriced' as const };
-    const cost = priced.t === 'priced' ? priced.usd : usd;
+    const cost = priced.t === 'priced' ? priced.usd : (usd ?? 0);
     if (o.t !== 'complete') {
       const retry = o.t === 'failed' ? RETRY.get(o.cause) : undefined;
       return {

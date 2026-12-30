@@ -20,18 +20,18 @@ const Org = z.object({
 });
 
 // Codex judges the Claude steps; Claude judges the Codex critic.
-const judge = 'codex:gpt-6.1-sol:low';
+const judge = 'codex:gpt-6.3-astra:high';
 const criticJudge = 'claude:claude-sonnet-5-5:low';
-const lead = { by: 'buddy:market-research', usd: 8, minutes: 45 };
-const scout = { by: 'claude:claude-sonnet-5-5:medium', usd: 1.5, minutes: 15 };
-const critic = { by: 'codex:gpt-6.1-sol:high', usd: 4, minutes: 30 };
+const lead = { by: 'buddy:market-research', minutes: 45 };
+const scout = { by: 'claude:claude-sonnet-5-5:medium', minutes: 15 };
+const critic = { by: 'codex:gpt-6.3-astra:high', minutes: 30 };
 const traceable = { review: B('rubric-traceable.md'), by: judge };
 
 export default workflow({
   goal: 'Follow the raw evidence → difficult questions → adversarial revision → buyer conversations method.\n\nProduce one falsifiable engineering RL/data sales hypothesis and one separately judged\ndesign-partner hypothesis. The blocker today is that we lack evidence connecting actual buyer\nworkflows and buying triggers to an offer we can deliver.\n\nI want traceable conclusions, the actual coverage (or candid gaps), the adversarial reasoning kept\non the record, and a buyer test I can run myself.',
   leader: 'buddy:market-research',
   repo: '~/git/wave_sim',
-  budget: { usd: 60, hours: 8 },
+  budget: { hours: 8 },
   pools: { claude: 6, codex: 1 },
   rules: [
     'No paid scraping or enrichment, no GPU, no outreach, no publication. Nick does all external sending.',
@@ -65,7 +65,7 @@ export default workflow({
     );
     const sources = found.filter((h) => h !== undefined);
     if (!(await confirm('Is the coverage enough to argue from, with no kind of source missing?')))
-      throw new Error('The owner judged the coverage too thin to argue from.');
+      return { status: 'stopped', reason: 'Coverage too thin to argue from.', sources };
 
     let current = await agent('thesis', {
       ...lead,

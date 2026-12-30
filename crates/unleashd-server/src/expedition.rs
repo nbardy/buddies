@@ -678,9 +678,12 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
         }
     }
     let budget = &preview["budget"];
+    let budget_summary = match budget["usd"].as_f64() {
+        Some(usd) => format!("${usd} over {} h", budget["hours"]),
+        None => format!("time cap {} h (uncapped LLM)", budget["hours"]),
+    };
     let note = format!(
-        "Proposed expedition: {goal}\nBudget ${} over {} h. Nothing runs until you approve it from this card.",
-        budget["usd"], budget["hours"]
+        "Proposed expedition: {goal}\nBudget {budget_summary}. Nothing runs until you approve it from this card."
     );
     let evidence = vec![format!("expedition:{id}")];
     let (actor, run_id) = (who.actor.clone(), who.run_id.clone());
@@ -720,7 +723,7 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
     if sent.created {
         state.events.emit_buddy(crate::events::BuddyEvent::Posted { post: sent.post, channel });
     }
-    Ok(json!({
+    Ok(without_nulls(json!({
         "id": id,
         "goal": goal,
         "budget": budget,
@@ -731,7 +734,7 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
         "next": "Waiting for the owner to approve the card; nothing runs until then.",
         // The receipt the transcript turns into the owner's chip (content.rs `receipt_parts`).
         "buddyExpedition": { "id": id },
-    }))
+    })))
 }
 
 /// Start the run the owner approved. The body names the plan's hash the card showed; a proposal
