@@ -194,6 +194,13 @@ Deciding wakes nobody: the Buddy sees the result through `status`.
 - **Current models only:** Use `gemini:gemini-4-neon:high`, `gemini:gemini-helium:high`, and `codex:gpt-6.3-astra:high` / `ultra` (or current Claude seats) — never `gpt-6.1-sol`.
 - **Non-local locks & deterministic cloud GPU steps:** Use `cmd.try` for cloud GPU launch/teardown with non-local lock names (`'cloud-gpu'`, `'rtx'`, or `'gpu'`) instead of LLM launch votes or operational `throw new Error(...)` holds on transient infra. Reserve `'build'`, `'local-build'`, and `'local-gpu'` for local Mac commands that must enter `agent-build`.
 
+## Prior Art & Lineage
+
+Expeditions synthesizes lessons from two prior open-source projects by [@nbardy](https://github.com/nbardy):
+
+- **[AI-OS](https://github.com/nbardy/AI-OS)** — lean, code-first agentic macros (judge-in-the-loop, TDD workflows, test-time search, and human approval gates) instead of monolithic frameworks.
+- **[oompa](https://github.com/nbardy/oompa)** (*Oompa Loompas*) — multi-harness parallel worker swarms in ephemeral `cambium` git worktrees with separate reviewer models, salvage refs, and append-only event logs; its swarm runner directly evolved into Buddies Expeditions (see also [research/prior-art.md](research/prior-art.md)).
+
 ## Verification
 
 - `pnpm test:server expedition-call expedition`
