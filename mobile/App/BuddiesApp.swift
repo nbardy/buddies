@@ -122,6 +122,16 @@ private struct DebugGalleryRootView: View {
                             confirmedTranscript: "Unify the voice composer with a full-bleed shader waveform",
                             volatileTranscript: "and send straight from dictation"
                         )
+                    } else if config.screen == .threads,
+                              ProcessInfo.processInfo.arguments.contains("--debug-dictate")
+                    {
+                        voice.debugPreviewDictation(
+                            .listening,
+                            audioLevel: 0.66,
+                            waveformStyle: debugWaveformStyleOverride(),
+                            confirmedTranscript: "Flush bottom half of the thread card",
+                            volatileTranscript: "with zero double-nested box"
+                        )
                     }
                 }
 

@@ -793,15 +793,15 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
                 commitPulse = 0
             }
 
-            // Speech-driven MOTION + COLOR FLOW: virtually still during silence, rolling smoothly
-            // through wave fronts and rainbow hues whenever speech energy, onset flux, or commits arrive.
+            // Living oceanic motion + color flow: glides gently during silence so the glass
+            // always feels alive, then accelerates ~8x smoothly whenever speech arrives.
             let kinetic = max(fastDrive, max(fastFlux * 0.85, commitPulse * 0.55))
             let phaseSpeed: Float = params.isListening
-                ? (0.06 + 2.35 * kinetic)
-                : 0.28
+                ? (0.36 + 2.45 * kinetic)
+                : 0.30
             let colorSpeed: Float = params.isListening
-                ? (0.008 + 0.26 * kinetic + 0.14 * fastFlux + 0.12 * commitPulse)
-                : 0.02
+                ? (0.035 + 0.26 * kinetic + 0.14 * fastFlux + 0.12 * commitPulse)
+                : 0.025
             phaseTime = (phaseTime + dt * phaseSpeed).truncatingRemainder(dividingBy: 3600)
             colorPhase = (colorPhase + dt * colorSpeed).truncatingRemainder(dividingBy: 1000)
         } else {

@@ -84,10 +84,16 @@ public struct NativeComposerBar: View {
     /// Suppresses the docked bar background, top hairline, and outer horizontal margin so the
     /// unified composer can sit inline inside a card (e.g. Threads inbox reply card, Buddy DM card).
     public let isEmbedded: Bool
+    /// Renders edge-to-edge as the flush bottom half of an enclosing card (zero double-nested border
+    /// or inner drop shadow; clipped cleanly by the parent card's rounded corners).
+    public let isFlushInCard: Bool
     /// Controls whether the photo/file attachment picker is shown (default `true`).
     public let allowsAttachments: Bool
     /// Focuses the text editor when the composer mounts (e.g. tapping Reply on a thread card).
     public let autoFocus: Bool
+    /// Optional inline dismiss handler (renders a compact leading `×` button in the action row
+    /// instead of a separate `Close reply` strip underneath the composer).
+    public let onDismiss: (() -> Void)?
 
     @State private var loadingAttachments = false
 
@@ -120,8 +126,10 @@ public struct NativeComposerBar: View {
         selectedTargetChannelId: String? = nil,
         onSelectTargetChannel: ((String) -> Void)? = nil,
         isEmbedded: Bool = false,
+        isFlushInCard: Bool = false,
         allowsAttachments: Bool = true,
         autoFocus: Bool = false,
+        onDismiss: (() -> Void)? = nil,
         onEditingChange: ((Bool) -> Void)? = nil
     ) {
         self._text = text
@@ -144,8 +152,10 @@ public struct NativeComposerBar: View {
         self.selectedTargetChannelId = selectedTargetChannelId
         self.onSelectTargetChannel = onSelectTargetChannel
         self.isEmbedded = isEmbedded
+        self.isFlushInCard = isFlushInCard
         self.allowsAttachments = allowsAttachments
         self.autoFocus = autoFocus
+        self.onDismiss = onDismiss
         self.onEditingChange = onEditingChange
     }
 
@@ -195,7 +205,7 @@ public struct NativeComposerBar: View {
     }
 
     private var usesEmbeddedChrome: Bool {
-        isEmbeddedHero || isEmbedded
+        isEmbeddedHero || isEmbedded || isFlushInCard
     }
 
     private var hasDraftContent: Bool {
@@ -251,7 +261,7 @@ public struct NativeComposerBar: View {
     }
 
     private var containerBackground: Color {
-        if isEmbedded { return .clear }
+        if isEmbedded || isFlushInCard { return .clear }
         return switch mode {
         case .thread: theme.paneRaised
         case .channel, .conversation: theme.paneCenter
@@ -309,10 +319,12 @@ public struct NativeComposerBar: View {
                 .padding(.top, 8)
             }
 
-            // 2. Staged attachments strip
-            if !attachments.isEmpty && !compactEditing {
-                attachmentStrip
+            // 2. Staged attachments strip when dictating (when typing, thumbnails live inside
+            //    composerCard aligned cleanly with the text inset — no floating orphan box).
+            if voice.dictationState != .idle && !attachments.isEmpty && !compactEditing {
+                attachmentStrip(horizontalPadding: usesEmbeddedChrome ? 14 : 16)
                     .padding(.top, 8)
+                    .padding(.bottom, 4)
             }
 
             // Foreign mention error (blocks Send) or ambiguous name warning (informational)
@@ -469,9 +481,9 @@ public struct NativeComposerBar: View {
         .transition(.opacity)
     }
 
-    private var attachmentStrip: some View {
+    private func attachmentStrip(horizontalPadding: CGFloat = 14) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 8) {
+            LazyHStack(alignment: .center, spacing: 10) {
                 ForEach(attachments) { attachment in
                     AttachmentChip(attachment: attachment) {
                         Haptics.impact(.light)
@@ -479,16 +491,18 @@ public struct NativeComposerBar: View {
                     }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
         }
-        .frame(height: 60)
+        .frame(height: 68)
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
     private var composerCard: some View {
         let isDictating = voice.dictationState != .idle
         let isElevated = isFocused || isDictating
-        let cardCornerRadius: CGFloat = isEmbeddedHero ? BuddiesTheme.Radius.lg : 12
+        let cardCornerRadius: CGFloat = isFlushInCard ? 0 : (isEmbeddedHero ? BuddiesTheme.Radius.lg : 12)
 
         return Group {
             if isDictating {
@@ -497,6 +511,7 @@ public struct NativeComposerBar: View {
                     existingText: text,
                     minHeight: isEmbeddedHero ? 160 : 148,
                     cornerRadius: cardCornerRadius,
+                    isFlushInCard: isFlushInCard,
                     canSendImmediately: hasTargetChannel && !isSending && !loadingAttachments && foreignMentions.isEmpty,
                     isSending: isSending,
                     queuesMessage: isConversationRunning,
@@ -508,7 +523,12 @@ public struct NativeComposerBar: View {
                     }
                 )
             } else {
-                VStack(spacing: 0) {
+                let editorContent = VStack(spacing: 0) {
+                    if !attachments.isEmpty && !compactEditing {
+                        attachmentStrip(horizontalPadding: 14)
+                            .padding(.top, 6)
+                    }
+
                     ExpandingTextView(
                         text: $text,
                         placeholder: placeholderText,
@@ -519,9 +539,27 @@ public struct NativeComposerBar: View {
                         onPasteAttachments: { attachments.append(contentsOf: $0) }
                     )
                     .padding(.horizontal, 14)
-                    .padding(.top, isEmbeddedHero ? 10 : 6)
+                    .padding(.top, (!attachments.isEmpty && !compactEditing) ? 2 : (isEmbeddedHero ? 10 : 8))
 
                     HStack(spacing: 4) {
+                        if let onDismiss {
+                            Button {
+                                Haptics.impact(.light)
+                                onDismiss()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(theme.textMuted)
+                                    .frame(width: 28, height: 28)
+                                    .background(theme.rawTextBright.withAlpha(0.06).color, in: Circle())
+                                    .frame(width: 36, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressScaleButtonStyle())
+                            .disabled(isSending)
+                            .accessibilityLabel("Close reply")
+                        }
+
                         if allowsAttachments {
                             AttachmentPicker(
                                 attachments: $attachments, loading: $loadingAttachments,
@@ -577,16 +615,23 @@ public struct NativeComposerBar: View {
                         micButton
                         trailingActionButtons
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, isEmbeddedHero ? 8 : 4)
+                    .padding(.horizontal, isFlushInCard ? 10 : 8)
+                    .padding(.bottom, isEmbeddedHero ? 8 : (isFlushInCard ? 6 : 4))
                 }
-                .buddiesElevation(
-                    isElevated ? .level3 : .level2,
-                    cornerRadius: cardCornerRadius,
-                    showBorder: true,
-                    borderColor: composerBorderColor,
-                    specularTop: true
-                )
+
+                if isFlushInCard {
+                    editorContent
+                        .background(theme.elevSurface2.opacity(theme.isLight ? 0.55 : 0.42))
+                } else {
+                    editorContent
+                        .buddiesElevation(
+                            isElevated ? .level3 : .level2,
+                            cornerRadius: cardCornerRadius,
+                            showBorder: true,
+                            borderColor: composerBorderColor,
+                            specularTop: true
+                        )
+                }
             }
         }
     }
@@ -833,16 +878,16 @@ private struct AttachmentChip: View {
     let onRemove: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        Group {
             if attachment.isImage, let thumbnail = Self.decodedImage(from: attachment.data) {
                 thumbnail
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 52, height: 52)
+                    .frame(width: 54, height: 54)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(theme.borderDefault, lineWidth: 1)
+                            .strokeBorder(theme.borderDefault, lineWidth: 0.75)
                     )
             } else {
                 HStack(spacing: 6) {
@@ -856,24 +901,29 @@ private struct AttachmentChip: View {
                         .frame(maxWidth: 120, alignment: .leading)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 12)
-                .buddiesElevation(.level2, cornerRadius: 10)
+                .frame(height: 54)
+                .background(theme.elevSurface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.borderDefault, lineWidth: 0.75)
+                )
             }
-
+        }
+        .overlay(alignment: .topTrailing) {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(.system(size: 17))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.black.opacity(0.72))
-                    .frame(width: 28, height: 28)
+                    .foregroundStyle(.white, Color.black.opacity(0.78))
+                    .frame(width: 26, height: 26)
                     .contentShape(Circle())
             }
             .buttonStyle(PressScaleButtonStyle())
-            .offset(x: 4, y: -4)
+            .offset(x: 6, y: -6)
             .accessibilityLabel("Remove \(attachment.filename)")
         }
-        .padding(.top, 4)
-        .padding(.trailing, 4)
+        .padding(.top, 5)
+        .padding(.trailing, 5)
     }
 
     private static func decodedImage(from data: Data) -> Image? {

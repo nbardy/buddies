@@ -67,6 +67,7 @@ public struct VoiceDictationSurface: View {
     public let existingText: String
     public let minHeight: CGFloat
     public let cornerRadius: CGFloat
+    public let isFlushInCard: Bool
     public let canSendImmediately: Bool
     public let isSending: Bool
     public let queuesMessage: Bool
@@ -83,6 +84,7 @@ public struct VoiceDictationSurface: View {
         existingText: String = "",
         minHeight: CGFloat = 148,
         cornerRadius: CGFloat = 12,
+        isFlushInCard: Bool = false,
         canSendImmediately: Bool = true,
         isSending: Bool = false,
         queuesMessage: Bool = false,
@@ -93,6 +95,7 @@ public struct VoiceDictationSurface: View {
         self.existingText = existingText
         self.minHeight = minHeight
         self.cornerRadius = cornerRadius
+        self.isFlushInCard = isFlushInCard
         self.canSendImmediately = canSendImmediately
         self.isSending = isSending
         self.queuesMessage = queuesMessage
@@ -101,7 +104,8 @@ public struct VoiceDictationSurface: View {
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let effectiveRadius: CGFloat = isFlushInCard ? 0 : cornerRadius
+        let shape = RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
 
         VStack(spacing: 0) {
             transcriptLayer
@@ -126,7 +130,7 @@ public struct VoiceDictationSurface: View {
         .background {
             ZStack {
                 VoiceGlassSurfaceSubstrate(
-                    cornerRadius: cornerRadius,
+                    cornerRadius: effectiveRadius,
                     isListening: voice.dictationState == .listening
                 )
                 LiveVoiceWaveformBackdrop(voice: voice, glassBacked: false)
@@ -135,23 +139,25 @@ public struct VoiceDictationSurface: View {
             .clipShape(shape)
         }
         .overlay {
-            VoiceGlassBezelOverlay(
-                cornerRadius: cornerRadius,
-                accentRim: voice.dictationState == .listening
-            )
-            .allowsHitTesting(false)
+            if !isFlushInCard {
+                VoiceGlassBezelOverlay(
+                    cornerRadius: effectiveRadius,
+                    accentRim: voice.dictationState == .listening
+                )
+                .allowsHitTesting(false)
+            }
         }
         .shadow(
-            color: Color.black.opacity(theme.isLight ? 0.08 : 0.28),
-            radius: 14,
+            color: isFlushInCard ? .clear : Color.black.opacity(theme.isLight ? 0.08 : 0.28),
+            radius: isFlushInCard ? 0 : 14,
             x: 0,
-            y: 6
+            y: isFlushInCard ? 0 : 6
         )
         .shadow(
-            color: Color.black.opacity(theme.isLight ? 0.04 : 0.16),
-            radius: 3,
+            color: isFlushInCard ? .clear : Color.black.opacity(theme.isLight ? 0.04 : 0.16),
+            radius: isFlushInCard ? 0 : 3,
             x: 0,
-            y: 1
+            y: isFlushInCard ? 0 : 1
         )
         .onChange(of: voice.dictationState, initial: true) { _, newState in
             switch newState {

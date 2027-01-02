@@ -167,6 +167,9 @@ public struct ThreadsInboxView: View {
                                 }
                             }
                         )
+                        #if os(iOS)
+                        .navigationLinkIndicatorVisibility(.hidden)
+                        #endif
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
                         .plainThreadListRow()
@@ -770,6 +773,9 @@ private struct FollowedThreadCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            #if os(iOS)
+            .navigationLinkIndicatorVisibility(.hidden)
+            #endif
             .accessibilityHint("Opens full thread")
 
             Rectangle().fill(theme.borderSubtle).frame(height: 0.5)
@@ -956,6 +962,14 @@ private struct FollowedThreadCard: View {
             if !composing {
                 composerError = nil
             }
+            #if DEBUG
+            if composing,
+               ProcessInfo.processInfo.arguments.contains("--debug-attach"),
+               draft.attachments.isEmpty
+            {
+                draft.attachments = Self.debugPreviewAttachments()
+            }
+            #endif
         }
     }
 
@@ -1011,15 +1025,18 @@ private struct FollowedThreadCard: View {
             channelId: thread.channel.id,
             rootId: thread.root.id
         )
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 0) {
             if let composerError {
                 Text(composerError)
                     .font(.caption)
                     .foregroundStyle(theme.dangerBright)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
             }
 
-            // Unified NativeComposerBar: shares voice-to-text dictation, Liquid Glass shader,
-            // attachments, @mention autocomplete, reply-model chips, and draft persistence with ThreadView.
+            // Flush edge-to-edge lower half of the thread card (zero double-nested box or
+            // trailing Close-reply gutter), sharing voice-to-text, Liquid Glass Oceanic Caustics,
+            // attachments, @mention autocomplete, reply-model chips, and drafts with ThreadView.
             NativeComposerBar(
                 text: $draft.text,
                 mode: .thread,
@@ -1035,28 +1052,17 @@ private struct FollowedThreadCard: View {
                 loadSeats: { Task { await store.loadSeats(rootId: thread.root.id) } },
                 draftKey: draftKey,
                 readOnly: ComposerReadOnlyReason.forChannel(thread.channel),
-                isEmbedded: true,
-                autoFocus: true
-            )
-
-            HStack {
-                Button("Close reply") {
+                isFlushInCard: true,
+                autoFocus: true,
+                onDismiss: {
                     if voice.dictationState != .idle {
                         Task { await voice.cancelDictation() }
                     }
                     composerError = nil
                     onToggleComposer()
                 }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.textSecondary)
-                .buttonStyle(.plain)
-                .disabled(draft.isSending)
-                Spacer(minLength: 0)
-            }
+            )
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(theme.elevSurface1.opacity(theme.isLight ? 0.5 : 0.35))
     }
 
     private func sendQuickReply() {
@@ -1077,6 +1083,30 @@ private struct FollowedThreadCard: View {
             onReplySent(created)
         }
     }
+
+    #if DEBUG
+    private static func debugPreviewAttachments() -> [MediaAttachmentUpload] {
+        #if os(iOS)
+        let colors: [UIColor] = [
+            UIColor(red: 0.45, green: 0.36, blue: 0.72, alpha: 1),
+            UIColor(red: 0.22, green: 0.62, blue: 0.68, alpha: 1),
+        ]
+        return colors.enumerated().compactMap { idx, color in
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 144))
+            let data = renderer.pngData { ctx in
+                color.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 96, height: 144))
+                UIColor.white.withAlphaComponent(0.28).setFill()
+                ctx.fill(CGRect(x: 12, y: 20, width: 72, height: 14))
+                ctx.fill(CGRect(x: 12, y: 44, width: 54, height: 10))
+            }
+            return MediaAttachmentUpload(filename: "Screenshot-\(idx + 1).png", mimeType: "image/png", data: data)
+        }
+        #else
+        return []
+        #endif
+    }
+    #endif
 }
 
 // MARK: - Compact Post Row inside Thread Card (with clipped preview expansion)
