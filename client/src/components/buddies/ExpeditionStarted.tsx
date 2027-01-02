@@ -1,6 +1,6 @@
-import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
+import { type ExpeditionRow, type ExpeditionState, expeditionState } from '@unleashd/shared';
 import { useAtomValue } from 'jotai';
-import { type FormEvent, useId, useMemo, useState } from 'react';
+import { type CSSProperties, type FormEvent, useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { listField } from '../../atoms/conversations';
 import { usePolledFetch } from '../../hooks/usePolledFetch';
@@ -38,6 +38,39 @@ type Question = ExpeditionRow['questions'][number];
 type Step = ExpeditionRow['steps'][number];
 type StepFilter = 'all' | 'active' | 'failed' | 'passed';
 
+/**
+ * One glyph per state, so a run reads at a glance: play, pause, check, stop, and a flag when it
+ * needs the owner (an approval or an answer). Owner, 2027-01-02: cards did not say whether a run
+ * was running, waiting for approval or done.
+ */
+function ExpeditionGlyph({ state }: { state: ExpeditionState }) {
+  const shape = (() => {
+    switch (state) {
+      case 'running':
+        return <path d="M3.5 2v8l7-4z" fill="currentColor" />;
+      case 'proposed':
+      case 'waiting':
+        return <path d="M3 11V1.5h6.5L8 4l1.5 2.5H3" fill="currentColor" stroke="currentColor" />;
+      case 'paused':
+      case 'held':
+        return <path d="M3 2h2v8H3zM7 2h2v8H7z" fill="currentColor" />;
+      case 'done':
+        return <path d="M2 6.5 4.5 9 10 3" fill="none" stroke="currentColor" strokeWidth="1.8" />;
+      case 'stopped':
+        return <rect x="2.5" y="2.5" width="7" height="7" rx="1" fill="currentColor" />;
+      case 'declined':
+        return <path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.8" />;
+      case 'unknown':
+        return <circle cx="6" cy="6" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.5" />;
+    }
+  })();
+  return (
+    <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+      {shape}
+    </svg>
+  );
+}
+
 export function ExpeditionStateBadge({
   row,
 }: {
@@ -47,8 +80,51 @@ export function ExpeditionStateBadge({
   const tone = expeditionTone(state);
   return (
     <span className={`expedition-pill expedition-tone--${tone} ui-inline-row`}>
-      <span className="expedition-pill-dot" aria-hidden="true" />
+      <ExpeditionGlyph state={state} />
       {EXPEDITION_STATE_SHORT[state]}
+    </span>
+  );
+}
+
+/**
+ * The run's status line on every card (the board, the Home strip, the chip in a channel): glyph,
+ * state word, a thin bar and "3 of 8" steps settled. The total is the steps the plan has begun, so
+ * it can grow as the run goes; the tooltip carries the remaining count.
+ */
+export function ExpeditionProgress({ row }: { row: ExpeditionRow }) {
+  const state = expeditionState(row);
+  const counts = expeditionStepCounts(row);
+  const words =
+    counts.total > 0
+      ? `${counts.settled} of ${counts.total} steps done, ${counts.total - counts.settled} remaining`
+      : undefined;
+  return (
+    <span
+      className={`expedition-progress expedition-tone--${expeditionTone(state)} ui-inline-row`}
+      title={words}
+    >
+      <ExpeditionGlyph state={state} />
+      <strong>{EXPEDITION_STATE_SHORT[state]}</strong>
+      {counts.total > 0 && (
+        <>
+          <span
+            className="expedition-progress-bar"
+            role="progressbar"
+            aria-label="Steps done"
+            aria-valuemin={0}
+            aria-valuemax={counts.total}
+            aria-valuenow={counts.settled}
+            aria-valuetext={words}
+            style={{ '--done': `${(counts.settled / counts.total) * 100}%` } as CSSProperties}
+          />
+          <span className="ui-muted">
+            {counts.settled} of {counts.total}
+          </span>
+          {counts.failed > 0 && (
+            <span className="expedition-tone--failed">{counts.failed} failed</span>
+          )}
+        </>
+      )}
     </span>
   );
 }
@@ -294,12 +370,6 @@ function Proposal({
     </section>
   );
 }
-
-/** "step 3/7": steps that have settled over the steps the run has begun. */
-export const expeditionProgressText = (row: ExpeditionRow) => {
-  const counts = expeditionStepCounts(row);
-  return `step ${counts.settled}/${counts.total}`;
-};
 
 function orderStepsForReview(steps: readonly Step[], filter: StepFilter): Step[] {
   const filtered = steps.filter((step) => {
@@ -556,8 +626,6 @@ export function ExpeditionStarted({ id }: { id: string }) {
     : run.kind === 'failed'
       ? 'Expedition unavailable'
       : 'Expedition';
-  const state = row ? EXPEDITION_STATE[expeditionState(row)] : '';
-  const summary = row ? (row.proposal ? state : `${expeditionProgressText(row)} · ${state}`) : '';
   return (
     <>
       <button
@@ -568,7 +636,11 @@ export function ExpeditionStarted({ id }: { id: string }) {
         onClick={() => setOpen(true)}
       >
         <span className="ui-truncate">{label}</span>
-        {summary && <span className="worker-launch-summary">{summary}</span>}
+        {row && (
+          <span className="worker-launch-summary">
+            <ExpeditionProgress row={row} />
+          </span>
+        )}
         <span aria-hidden="true">›</span>
       </button>
       {open && (

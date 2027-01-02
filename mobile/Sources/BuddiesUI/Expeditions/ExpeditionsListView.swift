@@ -95,14 +95,62 @@ enum ExpeditionStyle {
         }
     }
 
-    static func progressSummary(for steps: [ExpeditionStep]) -> String? {
-        guard !steps.isEmpty else { return nil }
-        let progress = ExpeditionsStore.stepProgress(for: steps)
-        var text = "\(progress.completed)/\(progress.total) steps"
-        if progress.failed > 0 {
-            text += " · \(progress.failed) failed"
+    /// One glyph per state: play, pause, check, stop, and a flag when the run needs the owner.
+    static func glyph(for state: ExpeditionState) -> String {
+        switch state {
+        case .running: "play.fill"
+        case .waiting, .proposed: "flag.fill"
+        case .paused, .held: "pause.fill"
+        case .done: "checkmark"
+        case .stopped: "stop.fill"
+        case .declined: "xmark"
+        case .unknown: "questionmark"
         }
-        return text
+    }
+}
+
+/// The run's status line on every expedition card (list row, in-thread evidence card): glyph,
+/// state word, a thin bar and "3 of 8" steps settled; the web's `ExpeditionProgress`. Owner,
+/// 2027-01-02: cards did not say whether a run was running, waiting for approval or done.
+struct ExpeditionProgressLine: View {
+    @Environment(\.buddiesTheme) private var theme
+
+    let state: ExpeditionState
+    let steps: [ExpeditionStep]
+
+    var body: some View {
+        let color = ExpeditionStyle.textColor(for: state, theme: theme)
+        let progress = ExpeditionsStore.stepProgress(for: steps)
+        HStack(spacing: 6) {
+            Image(systemName: ExpeditionStyle.glyph(for: state))
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(color)
+            Text(ExpeditionStyle.label(for: state))
+                .fontWeight(.semibold)
+                .foregroundStyle(color)
+            if progress.total > 0 {
+                ProgressView(value: Double(progress.completed), total: Double(progress.total))
+                    .progressViewStyle(.linear)
+                    .tint(color)
+                    .frame(width: 40)
+                Text("\(progress.completed) of \(progress.total)")
+                    .monospacedDigit()
+                    .foregroundStyle(theme.textSecondary)
+                if progress.failed > 0 {
+                    Text("\(progress.failed) failed")
+                        .foregroundStyle(theme.danger)
+                }
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText(progress))
+    }
+
+    private func accessibilityText(_ progress: (completed: Int, running: Int, failed: Int, total: Int)) -> String {
+        let label = ExpeditionStyle.label(for: state)
+        guard progress.total > 0 else { return label }
+        return "\(label), \(progress.completed) of \(progress.total) steps done, \(progress.total - progress.completed) remaining"
     }
 }
 
@@ -311,28 +359,15 @@ private struct ExpeditionListRow: View {
         let needsAttention = ExpeditionsStore.needsAttention(row)
         let isSettled = ExpeditionsStore.isSettled(row)
         let railColor = ExpeditionStyle.railColor(for: state, theme: theme)
-        let statusColor = ExpeditionStyle.textColor(for: state, theme: theme)
-        let progress = ExpeditionStyle.progressSummary(for: row.steps)
         let activityDate = row.updatedDate ?? (row.at > 0 ? row.atDate : nil)
 
         NavigationLink(value: AppRoute.expedition(id: row.id)) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(row.goal)
-                        .font(.callout.weight(needsAttention ? .bold : (isSettled ? .regular : .semibold)))
-                        .foregroundStyle(isSettled ? theme.textSecondary : theme.textBright)
-                        .lineLimit(largeText ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Spacer(minLength: 4)
-
-                    if needsAttention {
-                        Circle()
-                            .fill(theme.queue)
-                            .frame(width: 7, height: 7)
-                            .accessibilityLabel("Needs your attention")
-                    }
-                }
+                Text(row.goal)
+                    .font(.callout.weight(needsAttention ? .bold : (isSettled ? .regular : .semibold)))
+                    .foregroundStyle(isSettled ? theme.textSecondary : theme.textBright)
+                    .lineLimit(largeText ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 let metaLayout = largeText
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
@@ -340,9 +375,9 @@ private struct ExpeditionListRow: View {
 
                 metaLayout {
                     HStack(spacing: 5) {
-                        Text(ExpeditionStyle.label(for: state))
-                            .fontWeight(needsAttention || state == .running ? .semibold : .medium)
-                            .foregroundStyle(statusColor)
+                        // The status line keeps its width; the project label truncates first.
+                        ExpeditionProgressLine(state: state, steps: row.steps)
+                            .layoutPriority(1)
 
                         if let projectLabel {
                             Text("·")
@@ -363,9 +398,6 @@ private struct ExpeditionListRow: View {
                                 .font(.caption2)
                                 .foregroundStyle(theme.primaryBright)
                                 .accessibilityLabel("Has chat thread")
-                        }
-                        if let progress {
-                            Text(progress)
                         }
                         if let budgetUsd = row.budget.usd, budgetUsd > 0 {
                             Text("\(ExpeditionsStore.formatUSD(row.spend))/\(ExpeditionsStore.formatUSD(budgetUsd))")

@@ -777,6 +777,8 @@ export function buildScreens(found, focus) {
     { name: 'landing', missing: null, views: onBoth(`${channels}?view=home`) },
     { name: 'expeditions-workspace', missing: null, views: onBoth(`${channels}?view=expeditions`) },
     { name: 'expeditions-all', missing: null, views: onBoth('/expeditions') },
+    // Settled runs too: the done/stopped/declined cards the Running filter hides.
+    { name: 'expeditions-history', missing: null, views: onBoth('/expeditions?filter=all') },
     {
       name: 'expedition',
       missing: found.expeditionLive ? null : 'no unfinished expedition',

@@ -101,8 +101,6 @@
 /* Every expedition dot and its tone: one colour per tone for dots, pills and state words
    (expeditionTone for runs, stepTone for steps). Lives here because the chip's modal renders
    the detail without ExpeditionsView.css. */
-.expeditions-dot,
-.expedition-pill-dot,
 .expedition-step-dot {
   flex: none;
   width: 8px;
@@ -110,11 +108,17 @@
   border-radius: 50%;
   background: currentColor;
 }
-.expeditions-dot {
-  margin-top: 6px; /* centred on the first line of the card's goal */
+/* The run's status line (ExpeditionProgress): glyph, state word, thin bar, "3 of 8". */
+.expedition-progress {
+  gap: var(--sp-3);
+  white-space: nowrap;
 }
-.expeditions-dot.expedition-tone--running {
-  box-shadow: 0 0 6px var(--success-glow);
+.expedition-progress-bar {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(currentColor, currentColor) left / var(--done, 0%) 100% no-repeat,
+    color-mix(in srgb, currentColor 22%, transparent);
 }
 .expedition-tone--running {
   color: var(--theme-success);

@@ -96,9 +96,9 @@
   background: color-mix(in srgb, var(--accent-primary) 10%, var(--landing-card));
   box-shadow: inset 3px 0 var(--accent-primary);
 }
-.expedition-card-head {
-  align-items: flex-start;
-  gap: var(--sp-4);
+/* Needs the owner (an approval or an answer): a quiet accent edge; the flag glyph says why. */
+.expedition-card[data-attention] {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--landing-line));
 }
 .expedition-card-goal {
   display: -webkit-box;
@@ -110,27 +110,22 @@
   font-weight: 600;
   line-height: 1.4;
 }
-/* One line: the step summary gives way, so the time never drops onto a line of its own. */
+/* Each part stays whole; on a narrow card the spend and time wrap to a second line instead of
+   running past the edge (phone, 2027-01-03). */
 .expedition-card-meta {
-  gap: var(--sp-5);
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-5);
   white-space: nowrap;
-  padding-left: var(--sp-7);
   font-size: var(--fs-3);
-  font-variant-numeric: tabular-nums;
-}
-.expedition-card-state {
-  font-weight: 600;
 }
 .expedition-card-project {
-  color: var(--text-secondary);
-}
-.expedition-card-steps {
   min-width: 0;
+  color: var(--text-secondary);
 }
 .expedition-card-time {
   margin-left: auto;
 }
-/* The card's dot, its tone colours and the filters' fieldset reset: ExpeditionStarted.css. */
+/* The card's status line, its tone colours and the filters' fieldset reset: ExpeditionStarted.css. */
 
 /* The selected run: one larger card of the same surface. */
 /* Container queries size panes, not devices (G9 governs @media width): a workspace pane is
@@ -201,4 +196,7 @@
 }
 [data-device='mobile'] .expeditions-inspector {
   padding: var(--sp-7);
+}
+[data-device='mobile'] .expedition-card-meta > .expedition-progress {
+  flex-basis: 100%;
 }

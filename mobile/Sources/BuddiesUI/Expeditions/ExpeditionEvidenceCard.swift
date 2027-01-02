@@ -3,7 +3,8 @@ import BuddiesWire
 import SwiftUI
 
 /// Compact evidence card for an expedition referenced inside a post or thread.
-/// Displays goal, state, and spend pill; tapping opens the expedition detail screen.
+/// Displays the status line (glyph, state, step progress), spend pill and goal; tapping opens the
+/// expedition detail screen.
 public struct ExpeditionEvidenceCard: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.openDestination) private var openDestination
@@ -36,6 +37,10 @@ public struct ExpeditionEvidenceCard: View {
         detail?.goal ?? row?.goal ?? "Expedition \(expeditionId)"
     }
 
+    private var steps: [ExpeditionStep] {
+        detail?.steps ?? row?.steps ?? []
+    }
+
     private var spend: Double? {
         detail?.spend ?? row?.spend
     }
@@ -57,20 +62,15 @@ public struct ExpeditionEvidenceCard: View {
 
     public var body: some View {
         let railColor = ExpeditionStyle.railColor(for: state, theme: theme)
-        let statusColor = ExpeditionStyle.textColor(for: state, theme: theme)
 
         Button {
             openDestination(.expedition(id: expeditionId))
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Image(systemName: "flag.2.crossed")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(statusColor)
-
-                    Text(ExpeditionStyle.label(for: state))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(statusColor)
+                    ExpeditionProgressLine(state: state, steps: steps)
+                        .font(.caption)
+                        .layoutPriority(1)
 
                     if let spendLabel {
                         Text(spendLabel)

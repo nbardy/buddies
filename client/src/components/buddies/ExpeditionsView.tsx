@@ -1,4 +1,4 @@
-import { type ExpeditionRow, expeditionState } from '@unleashd/shared';
+import type { ExpeditionRow } from '@unleashd/shared';
 import { useMemo } from 'react';
 import { Link, type To, useSearchParams } from 'react-router-dom';
 import { useBuddyOverview } from '../../hooks/useBuddyData';
@@ -6,18 +6,16 @@ import { usePolledFetch } from '../../hooks/usePolledFetch';
 import { formatTimeAgo } from '../../utils/time';
 import { ChannelLoader } from './ChannelLoader';
 import { RefreshError } from './ChannelRows';
-import { ExpeditionDetail } from './ExpeditionStarted';
+import { ExpeditionDetail, ExpeditionProgress } from './ExpeditionStarted';
 import {
-  EXPEDITION_STATE_SHORT,
   type WorkspaceRef,
   expeditionInWorkspace,
   expeditionProjectLabel,
   expeditionResource,
-  expeditionStepCounts,
-  expeditionTone,
   expeditionsResource,
   formatUsd,
   isSettled,
+  needsOwnerAttention,
   sortExpeditions,
   summarizeExpeditions,
 } from './expedition-data';
@@ -58,19 +56,6 @@ export function useExpeditionsScope(scope: ExpeditionsScope) {
   return { expeditions, workspaces, rows: scopedRows, counts, globalCounts };
 }
 
-function rowStepSummary(row: ExpeditionRow): string {
-  if (row.proposal) {
-    const wave = row.proposal.preview.firstWave.length;
-    return wave > 0 ? `${wave} first-wave ${wave === 1 ? 'step' : 'steps'}` : 'Proposal';
-  }
-  const c = expeditionStepCounts(row);
-  if (c.total === 0) return 'No steps yet';
-  // No "N active": the card's state word already says Running, and the count is what fits.
-  const parts = [`${c.settled}/${c.total} steps`];
-  if (c.failed > 0) parts.push(`${c.failed} failed`);
-  return parts.join(' · ');
-}
-
 /**
  * One expedition as a card on the Home's surface (`.landing-card`): the board's list and the
  * workspace home strip both render it, so the two stop drifting apart.
@@ -88,8 +73,6 @@ function ExpeditionCard({
   selected?: boolean;
   showProject: boolean;
 }) {
-  const state = expeditionState(row);
-  const tone = expeditionTone(state);
   const project = expeditionProjectLabel(row, workspaces);
   const touched = row.updatedAt ?? row.at;
   return (
@@ -97,17 +80,12 @@ function ExpeditionCard({
       className="expedition-card landing-card ui-stack"
       to={to}
       aria-current={selected ? 'true' : undefined}
+      data-attention={needsOwnerAttention(row) || undefined}
     >
-      <span className="expedition-card-head ui-row">
-        <span className={`expeditions-dot expedition-tone--${tone}`} aria-hidden="true" />
-        <span className="expedition-card-goal">{row.goal || row.id}</span>
-      </span>
+      <span className="expedition-card-goal">{row.goal || row.id}</span>
       <span className="expedition-card-meta ui-row ui-muted">
-        <span className={`expedition-card-state expedition-tone--${tone}`}>
-          {EXPEDITION_STATE_SHORT[state]}
-        </span>
-        {showProject && <span className="expedition-card-project">{project.name}</span>}
-        <span className="expedition-card-steps ui-truncate">{rowStepSummary(row)}</span>
+        <ExpeditionProgress row={row} />
+        {showProject && <span className="expedition-card-project ui-truncate">{project.name}</span>}
         {!row.proposal && <span>{formatUsd(row.spend)}</span>}
         <time className="expedition-card-time" dateTime={new Date(touched).toISOString()}>
           {formatTimeAgo(new Date(touched))}
