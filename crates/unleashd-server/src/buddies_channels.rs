@@ -400,7 +400,7 @@ pub async fn thread_seats(state: &AppState, roots: Vec<String>) -> ApiResult<Val
 static HARNESS_RETRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)out_of_tokens|out of tokens|you['’]ve hit your weekly limit|could not decide whether to reply",
-        r"|\bGemini individual quota reached\b|^(?:Couldn['’]t reply: )?the turn ended without a channel post$",
+        r"|\bGemini individual quota reached\b|^(?:Couldn['’]t reply: )?the turn ended without a channel post(?: — last output: .+)?$",
         r"|Model is unavailable for|at capacity|completed the turn with reason:\s*error|not supported when using",
         r"|provider|workspace routing discovery|reconnect|timed? ?out|connection|network|spawn_failed",
     ))
@@ -667,6 +667,7 @@ mod tests {
             "Codex completed the turn with reason: error",
             "Couldn't reply: spawn_failed: agy not found",
             "Couldn’t reply: the turn ended without a channel post",
+            "Couldn’t reply: the turn ended without a channel post — last output: Waiting on the shared mobile build queue.",
             "Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s.",
         ] {
             assert!(HARNESS_RETRY.is_match(yes), "{yes}");

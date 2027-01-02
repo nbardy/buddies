@@ -334,6 +334,12 @@ test('retry with model covers Gemini quota and the exact legacy missing-post not
     /Retry with model…/
   );
   assert.match(
+    failed(
+      'Couldn’t reply: the turn ended without a channel post — last output: Waiting on the shared mobile build queue.'
+    ),
+    /Retry with model…/
+  );
+  assert.match(
     failed("Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s."),
     /Retry with model…/
   );

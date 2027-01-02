@@ -17,7 +17,7 @@ public struct TaskDetailView: View {
     private let injectedVoice: VoiceCoordinator?
     private let injectedStore: TasksStore?
 
-    @State private var ownedVoice = VoiceCoordinator()
+    @State private var ownedVoice: VoiceCoordinator?
     @State private var ownedStore = TasksStore()
 
     @State private var isEditing = false
@@ -51,6 +51,7 @@ public struct TaskDetailView: View {
         self.connection = connection
         self.injectedVoice = voice
         self.injectedStore = tasksStore
+        self._ownedVoice = State(initialValue: voice == nil ? VoiceCoordinator() : nil)
     }
 
     private var store: TasksStore {
@@ -58,7 +59,7 @@ public struct TaskDetailView: View {
     }
 
     private var activeVoice: VoiceCoordinator {
-        injectedVoice ?? ownedVoice
+        injectedVoice ?? ownedVoice ?? VoiceCoordinator()
     }
 
     private var detail: TaskDetailResponse? {

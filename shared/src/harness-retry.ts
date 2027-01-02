@@ -15,7 +15,9 @@ export function isHarnessRetryFailure(text: string): boolean {
     /you['’]ve hit your weekly limit/i.test(text) ||
     // Older Gemini turns hit quota but reported only the missing channel post.
     /\bGemini individual quota reached\b/i.test(text) ||
-    /^(?:Couldn['’]t reply: )?the turn ended without a channel post$/i.test(text) ||
+    /^(?:Couldn['’]t reply: )?the turn ended without a channel post(?: — last output: .+)?$/i.test(
+      text
+    ) ||
     // Gate errors include usage limits, timeouts and config resolution failures. They used to
     // render without recovery. Guard: ReplyRetry renders for failed should-reply checks.
     /could not decide whether to reply/i.test(text) ||

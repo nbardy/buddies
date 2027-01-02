@@ -97,6 +97,7 @@ struct PostPresentationTests {
         #expect(legacy == "The turn ended without a post. No reason was recorded.")
         for body in [
             "Couldn’t reply: the turn ended without a channel post",
+            "Couldn’t reply: the turn ended without a channel post — last output: Waiting on the shared mobile build queue.",
             "Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s.",
         ] {
             let failure = Self.makePost(id: "failed", purpose: "reply_failed", body: body)

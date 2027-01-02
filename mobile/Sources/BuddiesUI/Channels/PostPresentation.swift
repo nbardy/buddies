@@ -106,7 +106,7 @@ public enum PostFailure {
             #"you['’]ve hit your weekly limit"#,
             // Older Gemini turns hit quota but reported only the missing channel post.
             #"\bGemini individual quota reached\b"#,
-            #"^(?:Couldn['’]t reply: )?the turn ended without a channel post$"#,
+            #"^(?:Couldn['’]t reply: )?the turn ended without a channel post(?: — last output: .+)?$"#,
             #"could not decide whether to reply"#,
             #"Model is unavailable for"#,
             #"at capacity"#,

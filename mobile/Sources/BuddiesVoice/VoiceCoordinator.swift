@@ -233,6 +233,8 @@ public final class VoiceCoordinator {
     }
 
     public func unloadParakeet() async {
+        parakeetPreparation?.task.cancel()
+        parakeetPreparation = nil
         await cancelDictation()
         await stt.unload()
         preparedParakeetVersion = nil
@@ -403,6 +405,15 @@ public final class VoiceCoordinator {
                 }
             }
 
+            await audio.setCaptureInterruptionHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.dictationGeneration == generation, self.dictationState == .listening else {
+                        return
+                    }
+                    await self.cancelDictation()
+                }
+            }
+
             let featureExtractor = AudioFeatureExtractor()
             try await audio.startCapture { [weak self] buffer, level in
                 let extracted = featureExtractor.analyze(buffer: buffer)
@@ -449,6 +460,7 @@ public final class VoiceCoordinator {
             audioBufferContinuation = nil
             audioFeedTask?.cancel()
             audioFeedTask = nil
+            await audio.setCaptureInterruptionHandler(nil)
             await audio.stopCapture()
             await stt.cancelSession()
             audioLevel = 0
@@ -473,6 +485,7 @@ public final class VoiceCoordinator {
 
         let generation = dictationGeneration
         dictationState = .finalizing
+        await audio.setCaptureInterruptionHandler(nil)
         await audio.stopCapture()
         guard dictationGeneration == generation else { return "" }
         audioBufferContinuation?.finish()
@@ -514,6 +527,7 @@ public final class VoiceCoordinator {
         audioBufferContinuation = nil
         audioFeedTask?.cancel()
         audioFeedTask = nil
+        await audio.setCaptureInterruptionHandler(nil)
         await audio.stopCapture()
         guard dictationGeneration == generation else { return }
         await stt.cancelSession()

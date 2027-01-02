@@ -112,14 +112,8 @@ public struct VoiceDictationSurface: View {
                 .padding(.bottom, 4)
         }
         .background {
-            VoiceWaveformBackdrop(
-                features: voice.audioFeatures,
-                style: voice.waveformStyle,
-                state: voice.dictationState,
-                commitPulseCount: voice.commitPulseCount,
-                confidence: voice.transcriptConfidence
-            )
-            .allowsHitTesting(false)
+            LiveVoiceWaveformBackdrop(voice: voice)
+                .allowsHitTesting(false)
         }
         .clipShape(shape)
         .onChange(of: voice.dictationState, initial: true) { _, newState in
@@ -258,7 +252,9 @@ public struct VoiceDictationSurface: View {
             }
             Spacer(minLength: 0)
             Button {
-                finish { await voice.cancelDictation() }
+                guard voice.dictationState != .idle else { return }
+                Haptics.impact(.light)
+                Task { await voice.cancelDictation() }
             } label: {
                 Image(systemName: "xmark")
                     .font(.subheadline.weight(.semibold))
@@ -268,6 +264,7 @@ public struct VoiceDictationSurface: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .disabled(voice.dictationState == .idle)
             .accessibilityLabel("Cancel dictation")
 
             if case .error = voice.dictationState {
@@ -283,6 +280,7 @@ public struct VoiceDictationSurface: View {
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
+                .disabled(isFinishingAction)
                 .accessibilityLabel("Retry dictation")
             } else {
                 Button {
@@ -303,7 +301,7 @@ public struct VoiceDictationSurface: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
                 }
-                .disabled(voice.dictationState != .listening)
+                .disabled(voice.dictationState != .listening || isFinishingAction)
                 .accessibilityLabel("Pause dictation and insert text")
 
                 Button {
@@ -330,7 +328,6 @@ public struct VoiceDictationSurface: View {
             }
         }
         .buttonStyle(PressScaleButtonStyle())
-        .disabled(isFinishingAction || voice.dictationState == .finalizing)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
@@ -353,6 +350,22 @@ private enum VoiceWaveformShaderSupport {
     static let hasMetalDevice: Bool = {
         MTLCreateSystemDefaultDevice() != nil
     }()
+}
+
+/// Isolates high-frequency (~47 Hz) `voice.audioFeatures` observation from `VoiceDictationSurface`
+/// so transcript text and controls don't re-evaluate on every CoreAudio buffer.
+private struct LiveVoiceWaveformBackdrop: View {
+    let voice: VoiceCoordinator
+
+    var body: some View {
+        VoiceWaveformBackdrop(
+            features: voice.audioFeatures,
+            style: voice.waveformStyle,
+            state: voice.dictationState,
+            commitPulseCount: voice.commitPulseCount,
+            confidence: voice.transcriptConfidence
+        )
+    }
 }
 
 /// Full-bleed audio-reactive Metal waveform backdrop driven by noise-gated spectral telemetry

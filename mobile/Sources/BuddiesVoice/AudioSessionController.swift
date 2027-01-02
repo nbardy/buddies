@@ -44,6 +44,11 @@ public protocol AudioCaptureControlling: Sendable {
     func requestMicrophonePermission() async -> Bool
     func startCapture(onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) async throws
     func stopCapture() async
+    func setCaptureInterruptionHandler(_ handler: (@Sendable () -> Void)?) async
+}
+
+public extension AudioCaptureControlling {
+    func setCaptureInterruptionHandler(_ handler: (@Sendable () -> Void)?) async {}
 }
 
 /// Cross-platform `AVAudioEngine` controller for Kokoro PCM playback and microphone capture.
@@ -63,6 +68,11 @@ public actor AudioSessionController: AudioPlaybackControlling, AudioCaptureContr
 
     private let captureEngine = AVAudioEngine()
     private var isCapturing = false
+    private var onCaptureInterrupted: (@Sendable () -> Void)?
+
+    public func setCaptureInterruptionHandler(_ handler: (@Sendable () -> Void)?) {
+        onCaptureInterrupted = handler
+    }
 
     #if os(iOS)
     private var interruptionObserver: InterruptionObserverToken?
@@ -369,7 +379,9 @@ public actor AudioSessionController: AudioPlaybackControlling, AudioCaptureContr
                 playerNode.pause()
             }
             if isCapturing {
+                let handler = onCaptureInterrupted
                 await stopCapture()
+                handler?()
             }
         case .ended:
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
