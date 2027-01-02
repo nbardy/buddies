@@ -791,7 +791,11 @@ impl Runner {
                 let (r, c, t) = (run.clone(), conversation_id.to_string(), text.clone());
                 match self.state.buddies_write(move |s| ending(s, &r, &c, &t, requires_reply)).await {
                     Ok(Ending { unreplied: true, .. }) => {
-                        let error = "the turn ended without a channel post".to_string();
+                        // Fix-guard (task_01a2c18f / post_01a2bcd7, 2026-12-28..29): discarding `text`
+                        // hid why turns stopped without posting (e.g. 1a2fbb7d waiting on the mobile
+                        // build queue, e5154c31 replying in the linked thread). Keep the prefix intact
+                        // and append a compact excerpt of the turn's last output.
+                        let error = unreplied_error(&text);
                         self.fail(run, lease_token, Failure { code: "execution_failed".into(), error }).await;
                     }
                     Ok(Ending { posted, announce, unreplied: false }) => {
@@ -957,6 +961,21 @@ fn previous_attempt(s: &Store, run: &Run) -> unleashd_buddies::Result<Option<Run
         .find(|r| r.input_key == run.input_key && r.attempt == run.attempt - 1))
 }
 
+/// Format the error for a delivery turn that completed without posting in the originating thread.
+fn unreplied_error(text: &str) -> String {
+    const BASE: &str = "the turn ended without a channel post";
+    const MAX_EXCERPT_CHARS: usize = 240;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return BASE.to_string();
+    }
+    let excerpt = match collapsed.char_indices().nth(MAX_EXCERPT_CHARS) {
+        Some((cut, _)) => format!("{}…", collapsed[..cut].trim_end()),
+        None => collapsed,
+    };
+    format!("{BASE} — last output: {excerpt}")
+}
+
 /// Indexed check: whether `conversation_id` posted a real reply in `root_id` after `after_ord`.
 fn posted_after(s: &Store, root_id: &str, after_ord: &str, conversation_id: &str) -> unleashd_buddies::Result<bool> {
     s.replied_in_thread(root_id, conversation_id, after_ord)
@@ -1065,6 +1084,20 @@ mod tests {
         let Outcome::Failed { code, error } = outcome else { panic!("{outcome:?}") };
         assert_eq!(code, "execution_failed");
         assert_eq!(error, "spawn_failed: Couldn't start gemini: the `agy` command was not found on this server's PATH.");
+    }
+
+    #[test]
+    fn unreplied_error_preserves_last_output_excerpt() {
+        assert_eq!(unreplied_error(""), "the turn ended without a channel post");
+        assert_eq!(unreplied_error("  \n\t "), "the turn ended without a channel post");
+        assert_eq!(
+            unreplied_error("Waiting on the\nshared   mobile build queue."),
+            "the turn ended without a channel post — last output: Waiting on the shared mobile build queue."
+        );
+        let long = "⚠".repeat(300);
+        let formatted = unreplied_error(&long);
+        let expected_prefix = format!("the turn ended without a channel post — last output: {}…", "⚠".repeat(240));
+        assert_eq!(formatted, expected_prefix);
     }
 
     struct GateFixture {

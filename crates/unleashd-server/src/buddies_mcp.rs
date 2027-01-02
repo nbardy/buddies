@@ -2116,11 +2116,11 @@ async fn expedition_turn_close(State(state): State<AppState>, headers: HeaderMap
     axum::Json(json!({ "ok": true })).into_response()
 }
 
-async fn archive_expedition_board(state: &AppState, workspace_id: &str, expedition_id: &str) -> ApiResult<()> {
+async fn archive_expedition_board(state: &AppState, workspace_id: &str, expedition_id: &str) -> ApiResult<Option<String>> {
     let channel_name = expedition_channel_name(expedition_id);
     let ws = workspace_id.to_string();
     let close_key = format!("expedition-board-close:{expedition_id}:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let archived = state
+    let (channel_id, archived) = state
         .buddies_write(move |s| {
             let found = s
                 .inbox(&Actor::Owner, &ws)?
@@ -2128,19 +2128,20 @@ async fn archive_expedition_board(state: &AppState, workspace_id: &str, expediti
                 .into_iter()
                 .map(|u| u.channel)
                 .find(|c| matches!(&c.kind, ChannelKind::Public { name, .. } if name == &channel_name));
-            if let Some(ch) = found
-                && ch.archived_at.is_none()
-            {
-                s.set_channel_archived(&Actor::Owner, &ch.id, true, &close_key)?;
-                return Ok(true);
+            if let Some(ch) = found {
+                if ch.archived_at.is_none() {
+                    s.set_channel_archived(&Actor::Owner, &ch.id, true, &close_key)?;
+                    return Ok((Some(ch.id), true));
+                }
+                return Ok((Some(ch.id), false));
             }
-            Ok(false)
+            Ok((None, false))
         })
         .await?;
     if archived {
         state.notify_buddies_changed();
     }
-    Ok(())
+    Ok(channel_id)
 }
 
 /// Non-terminal pause: revoke the exiting host process's board secret without archiving the
@@ -2162,14 +2163,15 @@ async fn expedition_board_close(State(state): State<AppState>, headers: HeaderMa
     let Some(board) = state.grants.revoke_board(secret) else {
         return (StatusCode::UNAUTHORIZED, "unknown or revoked board bearer").into_response();
     };
-    if let Some(channel_id) = board.channel_id.clone() {
+    let closed_channel_id = if let Some(channel_id) = board.channel_id {
+        let ch = channel_id.clone();
         let expedition_id = board.expedition_id.clone();
         let close_key = format!("expedition-board-close:{expedition_id}:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let res = state
             .buddies_write(move |s| {
-                let ch = s.read_channel(&Actor::Owner, &channel_id)?;
+                let ch = s.read_channel(&Actor::Owner, &ch)?;
                 if ch.archived_at.is_none() {
-                    s.set_channel_archived(&Actor::Owner, &channel_id, true, &close_key)?;
+                    s.set_channel_archived(&Actor::Owner, &ch.id, true, &close_key)?;
                 }
                 Ok(())
             })
@@ -2178,8 +2180,17 @@ async fn expedition_board_close(State(state): State<AppState>, headers: HeaderMa
             return error.into_response();
         }
         state.notify_buddies_changed();
-    }
-    axum::Json(json!({ "ok": true, "channelId": board.channel_id })).into_response()
+        Some(channel_id)
+    } else {
+        // Fix-guard (a00a46a): after pause -> resume, a new host secret starts with `channel_id: None`.
+        // If it closes before opening another worker turn (e.g. only cmd steps or early abort), look
+        // up and archive `#expedition-<id>` by name instead of leaving the board unarchived.
+        match archive_expedition_board(&state, &board.workspace_id, &board.expedition_id).await {
+            Ok(id) => id,
+            Err(error) => return error.into_response(),
+        }
+    };
+    axum::Json(json!({ "ok": true, "channelId": closed_channel_id })).into_response()
 }
 
 // ---- live delivery at the tool boundary -------------------------------------------------------
@@ -3220,5 +3231,36 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(ch_closed.archived_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn expedition_board_close_after_resume_without_new_turn_archives_channel() {
+        let (_dir, state) = test_state().await;
+        let (workspace_id, _, _) = two_buddies(&state).await;
+
+        let secret1 = state.grants.issue_board("exp_resumenoop1".into(), workspace_id.clone());
+        let (s1, w1) = board_post(&state, "/expedition/turn/open", Some(&secret1), json!({ "stepKey": "step-a" })).await;
+        assert_eq!(s1, StatusCode::OK, "{w1}");
+        let ch_id = w1["channelId"].as_str().unwrap().to_string();
+        let b1_id = w1["buddyId"].as_str().unwrap().to_string();
+        let b1_tok = w1["bearer"].as_str().unwrap().to_string();
+        let (c1, _) = board_post(&state, "/expedition/turn/close", Some(&secret1), json!({ "bearer": b1_tok, "buddyId": b1_id })).await;
+        assert_eq!(c1, StatusCode::OK);
+        let (bp, _) = board_post(&state, "/expedition/board/pause", Some(&secret1), json!({})).await;
+        assert_eq!(bp, StatusCode::OK);
+
+        // Fresh secret for the resumed host has `channel_id: None`, closes with zero new worker turns.
+        let secret2 = state.grants.issue_board("exp_resumenoop1".into(), workspace_id);
+        let (bc, bc_body) = board_post(&state, "/expedition/board/close", Some(&secret2), json!({})).await;
+        assert_eq!(bc, StatusCode::OK, "{bc_body}");
+        assert_eq!(bc_body["channelId"], ch_id.as_str());
+        let ch_closed = state
+            .buddies_read({
+                let id = ch_id.clone();
+                move |s| s.read_channel(&Actor::Owner, &id)
+            })
+            .await
+            .unwrap();
+        assert!(ch_closed.archived_at.is_some(), "resumed board close with no new turn must archive channel");
     }
 }
