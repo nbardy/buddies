@@ -81,4 +81,21 @@ struct AudioFeatureExtractorTests {
         #expect(attack.flux > 0.1)
         #expect(sustain.flux < attack.flux * 0.5)
     }
+
+    @Test("Sub-80 Hz rumble mixed with high-frequency speech does not leak into Band 0")
+    func rumbleDoesNotLeakIntoBand0DuringSpeech() {
+        let extractor = AudioFeatureExtractor()
+        // 31.25 Hz aligns with FFT bin 1 (512-pt Hann at 16 kHz); its main lobe fills bin 2 (62.5 Hz)
+        // while staying near zero at bin 3 (93.75 Hz), directly guarding the floor→ceil lower edge.
+        let rumble = makeSine(frequency: 31.25, amplitude: 0.35)
+        let sibilant = makeSine(frequency: 3500, amplitude: 0.25)
+        let mixed = zip(rumble, sibilant).map { $0 + $1 }
+        let features = mixed.withUnsafeBufferPointer {
+            extractor.analyze(samples: $0, sampleRate: sampleRate)
+        }
+        #expect(features.rms > 0.15)
+        #expect(features.bands[0] == 0)
+        #expect(features.low == 0)
+        #expect(features.high > 0.1)
+    }
 }

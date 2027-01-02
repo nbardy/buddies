@@ -152,11 +152,15 @@ public actor FluidKokoroTTSEngine: TTSSynthesizing {
             version: .v3
         )
         do {
-            try await v3Manager.initialize(preloadVoices: nil, prewarm: .stages)
+            // Skip eager multi-stage prewarm (~35s stall on first load), matching legacy init.
+            try await v3Manager.initialize(preloadVoices: nil, prewarm: [])
             return v3Manager
         } catch is CancellationError {
             await v3Manager.cleanup()
             throw CancellationError()
+        } catch let urlError as URLError {
+            await v3Manager.cleanup()
+            throw urlError
         } catch let kokoroError as KokoroAneError {
             await v3Manager.cleanup()
             switch kokoroError {

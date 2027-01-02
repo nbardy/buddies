@@ -429,6 +429,33 @@ struct VoiceWaveformShaderParameters: Equatable {
     }
 }
 
+private struct VoiceWaveformMetalResources {
+    let device: MTLDevice?
+    let commandQueue: MTLCommandQueue?
+    let pipelineState: MTLRenderPipelineState?
+
+    @MainActor
+    static let shared: VoiceWaveformMetalResources = {
+        let dev = MTLCreateSystemDefaultDevice()
+        let queue = dev?.makeCommandQueue()
+        let pipeline: MTLRenderPipelineState?
+        if let dev,
+           let library = try? dev.makeLibrary(source: VoiceWaveformMetalSource.shaderSource, options: nil),
+           let vertexFn = library.makeFunction(name: VoiceWaveformMetalSource.vertexFunctionName),
+           let fragmentFn = library.makeFunction(name: VoiceWaveformMetalSource.fragmentFunctionName)
+        {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFn
+            desc.fragmentFunction = fragmentFn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try? dev.makeRenderPipelineState(descriptor: desc)
+        } else {
+            pipeline = nil
+        }
+        return VoiceWaveformMetalResources(device: dev, commandQueue: queue, pipelineState: pipeline)
+    }()
+}
+
 @MainActor
 final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice?
@@ -457,23 +484,12 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         self.smoothedFlux = params.features.flux
         self.smoothedBands = params.features.bands
 
-        let dev = MTLCreateSystemDefaultDevice()
-        self.device = dev
-        self.commandQueue = dev?.makeCommandQueue()
-
-        if let dev,
-           let library = try? dev.makeLibrary(source: VoiceWaveformMetalSource.shaderSource, options: nil),
-           let vertexFn = library.makeFunction(name: VoiceWaveformMetalSource.vertexFunctionName),
-           let fragmentFn = library.makeFunction(name: VoiceWaveformMetalSource.fragmentFunctionName)
-        {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vertexFn
-            desc.fragmentFunction = fragmentFn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            self.pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
-        } else {
-            self.pipelineState = nil
-        }
+        // Compile the MSL library and render pipeline once per process instead of hitching
+        // the main thread for 50–150 ms on every mic tap.
+        let shared = VoiceWaveformMetalResources.shared
+        self.device = shared.device
+        self.commandQueue = shared.commandQueue
+        self.pipelineState = shared.pipelineState
 
         super.init()
     }
@@ -495,9 +511,14 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         let changed = self.params != params
         if params.commitPulseCount != lastCommitCount {
             lastCommitCount = params.commitPulseCount
-            commitPulse = 1.0
+            if params.isListening && params.isAnimating {
+                commitPulse = 1.0
+            }
         }
         self.params = params
+        if !params.isAnimating || !params.isListening {
+            commitPulse = 0
+        }
         if !params.isAnimating {
             smoothedRMS = params.features.rms
             smoothedLow = params.features.low
@@ -611,6 +632,7 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
             smoothedHigh = params.features.high
             smoothedFlux = params.features.flux
             smoothedBands = params.features.bands
+            commitPulse = 0
         }
 
         let drawableSize = view.drawableSize

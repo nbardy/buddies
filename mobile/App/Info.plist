@@ -45,7 +45,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Buddies connects to your Unleashd server over your local network or Tailscale.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Buddies uses your microphone for fast on-device Parakeet speech-to-text dictation.</string>
+	<string>Buddies uses your microphone for fast on-device speech-to-text dictation.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

@@ -239,7 +239,12 @@ public enum FluidSpeechProLoader {
         onProgress: (@Sendable (Double) -> Void)? = nil,
         onSnapshot: (@Sendable (DownloadProgressSnapshot) -> Void)? = nil
     ) async throws {
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        var mutableCacheDir = cacheDir
+        try FileManager.default.createDirectory(at: mutableCacheDir, withIntermediateDirectories: true)
+        // Re-downloadable 652 MB CoreML weights must stay out of iCloud device backups.
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? mutableCacheDir.setResourceValues(resourceValues)
 
         let resolvedBase = (baseURL ?? ModelRegistry.baseURL)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -528,24 +533,35 @@ public enum FluidSpeechProLoader {
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
                 request.setValue("bytes=\(probeChunk.start)-\(probeChunk.end)", forHTTPHeaderField: "Range")
-                let result = try await client.downloadToFile(
-                    request: request,
-                    destination: probeTemp,
-                    path: entry.path,
-                    onHeaders: { response in
-                        headerBox.resolve(with: .success(response.statusCode))
-                    },
-                    onBytesWritten: { bytes in
-                        tracker.setInFlight(key: probeKey, bytes: bytes)
-                    }
-                )
-                headerBox.resolve(with: .success(result.statusCode))
-                return result.bytesWritten
+                do {
+                    let result = try await client.downloadToFile(
+                        request: request,
+                        destination: probeTemp,
+                        path: entry.path,
+                        onHeaders: { response in
+                            headerBox.resolve(with: .success(response.statusCode))
+                        },
+                        onBytesWritten: { bytes in
+                            tracker.setInFlight(key: probeKey, bytes: bytes)
+                        }
+                    )
+                    headerBox.resolve(with: .success(result.statusCode))
+                    return result.bytesWritten
+                } catch {
+                    // Unblock headerBox.wait() when transport fails or cancels before headers arrive.
+                    headerBox.resolve(with: .failure(error))
+                    throw error
+                }
             }
 
             let probeStatusCode: Int
             do {
-                probeStatusCode = try await headerBox.wait()
+                probeStatusCode = try await withTaskCancellationHandler {
+                    try await headerBox.wait()
+                } onCancel: {
+                    probeTask.cancel()
+                    headerBox.resolve(with: .failure(CancellationError()))
+                }
             } catch {
                 probeTask.cancel()
                 _ = try? await probeTask.value

@@ -206,9 +206,10 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
     }
 
     private static func bandRMS(magnitudes: [Float], binHz: Float, minHz: Float, maxHz: Float) -> Float {
-        let start = max(1, Int(floor(minHz / binHz)))
-        let end = min(Self.halfN - 1, Int(ceil(maxHz / binHz)))
-        guard end >= start else { return 0 }
+        // Use ceil for the lower edge (matching binStartVocal) so sub-85 Hz rumble never leaks
+        // into Band 0 / low when speech opens the vocal noise gate.
+        let start = max(1, min(Self.halfN - 1, Int(ceil(minHz / binHz))))
+        let end = max(start, min(Self.halfN - 1, Int(floor(maxHz / binHz))))
         var sumSq: Float = 0
         for k in start...end {
             let m = magnitudes[k]

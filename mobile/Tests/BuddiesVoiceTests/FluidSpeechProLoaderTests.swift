@@ -482,4 +482,112 @@ struct FluidSpeechProLoaderTests {
         }
         #expect(!FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(vocabPath).path))
     }
+
+    @Test("Probe transport failure before headers fails cleanly without deadlocking and marks cache excluded from backup")
+    func probeFailureUnblocksHeaderWaitAndExcludesBackup() async throws {
+        let host = "fsp-probe-fail-\(UUID().uuidString.lowercased()).test"
+        let cacheDir = try Self.makeTempDir()
+        defer {
+            StubRangeURLProtocol.unregister(host: host)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let chunkSize = 64 * 1024
+        let encoderSize = chunkSize * 2 + 512
+        let files = Self.buildFixtureFiles(encoderSize: encoderSize)
+        let treeData = try Self.treeJSON(for: files)
+        let encoderPath = "Encoder.mlmodelc/weights/weight.bin"
+        let prefix = "/\(FluidSpeechProLoader.repoPath)/resolve/main/"
+
+        StubRangeURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.contains("/api/models/") {
+                return (200, ["Content-Type": "application/json"], treeData, 0, nil)
+            }
+            let relPath = String(path.dropFirst(prefix.count))
+            guard let payload = files[relPath] else {
+                return (404, [:], Data(), 0, nil)
+            }
+            if relPath == encoderPath {
+                throw URLError(.networkConnectionLost)
+            }
+            return (200, ["Content-Length": "\(payload.count)"], payload, 0, nil)
+        }
+
+        await #expect(throws: URLError.self) {
+            try await FluidSpeechProLoader.downloadMissingFiles(
+                to: cacheDir,
+                baseURL: "https://\(host)",
+                sessionConfiguration: Self.makeStubSessionConfig(),
+                rangeThreshold: Int64(chunkSize),
+                chunkSize: Int64(chunkSize)
+            )
+        }
+
+        let resourceValues = try cacheDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(resourceValues.isExcludedFromBackup == true)
+    }
+
+    @Test("Cancelling download while probe awaits headers unblocks immediately")
+    func probeCancellationUnblocksHeaderWait() async throws {
+        let host = "fsp-probe-cancel-\(UUID().uuidString.lowercased()).test"
+        let cacheDir = try Self.makeTempDir()
+        defer {
+            StubRangeURLProtocol.unregister(host: host)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let chunkSize = 64 * 1024
+        let encoderSize = chunkSize * 2 + 512
+        let files = Self.buildFixtureFiles(encoderSize: encoderSize)
+        let treeData = try Self.treeJSON(for: files)
+        let encoderPath = "Encoder.mlmodelc/weights/weight.bin"
+        let prefix = "/\(FluidSpeechProLoader.repoPath)/resolve/main/"
+        let probeStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        StubRangeURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.contains("/api/models/") {
+                return (200, ["Content-Type": "application/json"], treeData, 0, nil)
+            }
+            let relPath = String(path.dropFirst(prefix.count))
+            guard let payload = files[relPath] else {
+                return (404, [:], Data(), 0, nil)
+            }
+            if relPath == encoderPath {
+                probeStarted.withLock { $0 = true }
+                // Hold headers back longer than cancellation wait (sendHeadersLater = true).
+                return (206, ["Content-Length": "\(chunkSize)"], payload.prefix(chunkSize), 15_000, nil)
+            }
+            return (200, ["Content-Length": "\(payload.count)"], payload, 0, nil)
+        }
+
+        let task = Task {
+            try await FluidSpeechProLoader.downloadMissingFiles(
+                to: cacheDir,
+                baseURL: "https://\(host)",
+                sessionConfiguration: Self.makeStubSessionConfig(),
+                rangeThreshold: Int64(chunkSize),
+                chunkSize: Int64(chunkSize)
+            )
+        }
+
+        let startedClock = ContinuousClock()
+        let waitDeadline = startedClock.now.advanced(by: .seconds(5))
+        while !probeStarted.withLock({ $0 }) && startedClock.now < waitDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(probeStarted.withLock { $0 })
+
+        let cancelStart = startedClock.now
+        task.cancel()
+        do {
+            try await task.value
+            Issue.record("Expected downloadMissingFiles to throw on cancellation")
+        } catch {
+            // Expected cancellation / URLError(.cancelled).
+        }
+        let elapsed = cancelStart.duration(to: startedClock.now)
+        #expect(elapsed < .seconds(5))
+    }
 }
