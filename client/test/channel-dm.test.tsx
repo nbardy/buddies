@@ -329,7 +329,10 @@ test('retry with model covers Gemini quota and the exact legacy missing-post not
     /Retry with model…/
   );
   assert.equal(failed('Couldn’t reply: Buddy is not active'), '');
-  assert.match(failed('Couldn’t reply: the turn ended without a channel post'), /Retry with model…/);
+  assert.match(
+    failed('Couldn’t reply: the turn ended without a channel post'),
+    /Retry with model…/
+  );
   assert.match(
     failed("Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s."),
     /Retry with model…/
