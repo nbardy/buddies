@@ -403,7 +403,7 @@ struct WorkspaceSwitcherMenu: View {
             if connection.workspaces.isEmpty {
                 Text("No workspaces available")
             } else {
-                ForEach(connection.workspaces) { workspace in
+                ForEach(connection.workspacesByRecency) { workspace in
                     Button {
                         guard workspace.id != activeWorkspace?.id else { return }
                         Haptics.selection()

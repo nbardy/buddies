@@ -554,7 +554,7 @@ public struct RootTabView: View {
             guard connection.isAuthenticated else { return }
             channelNavGeneration &+= 1
             selectedTab = .channels
-            if let workspaceId = mostRecentlyActiveWorkspaceId() {
+            if let workspaceId = connection.workspacesByRecency.first?.id {
                 connection.selectWorkspace(workspaceId)
             }
             channelsPath = NavigationPath()
@@ -713,28 +713,6 @@ public struct RootTabView: View {
                 channelsPath = nextPath
             }
         }
-    }
-
-    /// Mirrors `overviewWorkspaces` in `client/src/components/buddies/workspace-order.ts`.
-    private func mostRecentlyActiveWorkspaceId() -> String? {
-        guard !connection.workspaces.isEmpty else { return nil }
-        var lastActiveByWorkspace: [String: Double] = [:]
-        for row in connection.conversationsStore.rows {
-            if case .buddy(_, let workspaceId, _) = row.kind {
-                let previous = lastActiveByWorkspace[workspaceId] ?? 0
-                if row.activityAt > previous {
-                    lastActiveByWorkspace[workspaceId] = row.activityAt
-                }
-            }
-        }
-        return connection.workspaces.min { lhs, rhs in
-            let lhsActivity = lastActiveByWorkspace[lhs.id] ?? 0
-            let rhsActivity = lastActiveByWorkspace[rhs.id] ?? 0
-            if lhsActivity != rhsActivity {
-                return lhsActivity > rhsActivity
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }?.id
     }
 
     // MARK: - Sync & Lifecycle

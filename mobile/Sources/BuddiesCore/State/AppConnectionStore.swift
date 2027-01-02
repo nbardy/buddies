@@ -54,6 +54,24 @@ public final class AppConnectionStore {
         return workspaces.first
     }
 
+    /// The roster, most recently active first (by its Buddies' latest conversation), then by name.
+    /// Drives the workspace switcher and Threads project picker, and the Channels tab's landing
+    /// workspace. Mirrors `overviewWorkspaces` in `client/src/components/buddies/workspace-order.ts`.
+    public var workspacesByRecency: [WorkspaceRoster] {
+        var lastActive: [String: Double] = [:]
+        for row in conversationsStore.rows {
+            if case .buddy(_, let workspaceId, _) = row.kind {
+                lastActive[workspaceId] = max(lastActive[workspaceId] ?? 0, row.activityAt)
+            }
+        }
+        return workspaces.sorted { lhs, rhs in
+            let lhsActivity = lastActive[lhs.id] ?? 0
+            let rhsActivity = lastActive[rhs.id] ?? 0
+            if lhsActivity != rhsActivity { return lhsActivity > rhsActivity }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
     public let channelsStore: ChannelsStore
     public let conversationsStore: ConversationsStore
     public let searchStore: SearchStore

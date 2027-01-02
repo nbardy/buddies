@@ -490,7 +490,7 @@ public struct ThreadsInboxView: View {
                 Menu {
                     Picker("Project", selection: $scope) {
                         Text("All projects").tag(ThreadScope.all)
-                        ForEach(connection.workspaces) { project in
+                        ForEach(connection.workspacesByRecency) { project in
                             Text(project.name).tag(ThreadScope.project(project.id))
                         }
                     }
