@@ -172,6 +172,16 @@ public struct RootTabView: View {
                 authenticatedTabView(theme: theme)
                     .modifier(DeepLinkURLObserver(handler: handleOpenURL))
                     .presentsBuddiesDestinations(connection: connection, voice: voice)
+                    #if os(iOS)
+                    // Applied outside `presentsBuddiesDestinations` so ThreadView opened in a
+                    // destination sheet (Expedition Chat, Home mention, Activity, deep link)
+                    // still switches back to the Threads tab when archived.
+                    .environment(\.showThreads, {
+                        // A thread opened from another tab can have a different thread behind it in Threads.
+                        if !threadsPath.isEmpty { threadsPath = NavigationPath() }
+                        selectedTab = .threads
+                    })
+                    #endif
             } else {
                 NavigationStack {
                     PairingOnboardingView(connection: connection)
@@ -193,7 +203,9 @@ public struct RootTabView: View {
             // The first launch of a new build re-specializes the dictation model (minutes on the
             // Neural Engine); do it now rather than on the first mic tap.
             syncPreferencesToVoice()
-            await voice.warmDictationAfterInstall()
+            if preferences.useOnDeviceSTT {
+                await voice.warmDictationAfterInstall()
+            }
         }
         .onChange(of: activePaletteKey) { _, newKey in
             BuddiesTheme.apply(key: newKey, palette: activePalette)
@@ -280,7 +292,7 @@ public struct RootTabView: View {
                 }
 
             tabNavigationStack(path: $threadsPath, tab: .threads, theme: theme) {
-                ThreadsInboxView(connection: connection)
+                ThreadsInboxView(connection: connection, voice: voice)
                     .toolbar { settingsToolbarItem }
             }
             .tag(AppTab.threads)
@@ -303,11 +315,6 @@ public struct RootTabView: View {
                 }
         }
         #if os(iOS)
-        .environment(\.showThreads, {
-            // A thread opened from another tab can have a different thread behind it in Threads.
-            if !threadsPath.isEmpty { threadsPath = NavigationPath() }
-            selectedTab = .threads
-        })
         .toolbarBackground(theme.paneBase, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .toolbarColorScheme(theme.colorScheme, for: .tabBar)
@@ -443,7 +450,7 @@ public struct RootTabView: View {
             )
             .hidesTabBarImmersively()
         case .threadsInbox(let workspaceId):
-            ThreadsInboxView(connection: connection, workspaceId: workspaceId)
+            ThreadsInboxView(connection: connection, workspaceId: workspaceId, voice: voice)
         case .conversation(let conversationId):
             ConversationDetailView(
                 conversationId: conversationId,

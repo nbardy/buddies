@@ -11,7 +11,6 @@ public struct ThreadsInboxView: View {
 
     private let connection: AppConnectionStore
     private let injectedVoice: VoiceCoordinator?
-    @State private var ownedVoice = VoiceCoordinator()
 
     @State private var scope: ThreadScope
     @State private var unreadOnly = false
@@ -32,10 +31,6 @@ public struct ThreadsInboxView: View {
         self.connection = connection
         self.injectedVoice = voice
         _scope = State(initialValue: workspaceId.map(ThreadScope.project) ?? .all)
-    }
-
-    private var activeVoice: VoiceCoordinator {
-        injectedVoice ?? ownedVoice
     }
 
     private var store: ChannelsStore { connection.channelsStore }
@@ -253,7 +248,7 @@ public struct ThreadsInboxView: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .buddiesPane(.center)
-        .presentsBuddiesDestinations(connection: connection, voice: activeVoice)
+        .modifier(OptionalDestinationPresenter(connection: connection, voice: injectedVoice))
         .navigationTitle("Threads")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -582,6 +577,20 @@ public struct ThreadsInboxView: View {
                 guard !Task.isCancelled else { break }
                 group.addTask { await self.store.loadResponding(channelId: channelId) }
             }
+        }
+    }
+}
+
+private struct OptionalDestinationPresenter: ViewModifier {
+    let connection: AppConnectionStore
+    let voice: VoiceCoordinator?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let voice {
+            content.presentsBuddiesDestinations(connection: connection, voice: voice)
+        } else {
+            content
         }
     }
 }
