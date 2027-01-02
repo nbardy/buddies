@@ -351,7 +351,7 @@ public struct BuddyDetailView: View {
         case .work:
             BuddyWorkTabView(store: store)
         case .messages:
-            BuddyMessagesTabView(store: store, connection: connection)
+            BuddyMessagesTabView(store: store, connection: connection, voice: voice)
         case .workers:
             BuddyWorkersView(buddyId: buddyId, connection: connection, voice: voice)
         case .runs:

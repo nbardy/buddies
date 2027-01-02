@@ -15,7 +15,7 @@ public final class VoiceCoordinator {
     public var selectedVoiceId: String = "af_heart"
     public var playbackSpeed: Float = 1.0
     public var parakeetVersion: ParakeetModelChoice = .fluidSpeechPro
-    public var waveformStyle: VoiceWaveformStyle = .chromaticSilk
+    public var waveformStyle: VoiceWaveformStyle = .oceanicCaustics
 
     public private(set) var queue: [SpeechQueueItem] = []
     public private(set) var currentItem: SpeechQueueItem?

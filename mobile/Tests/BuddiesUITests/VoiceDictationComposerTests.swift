@@ -110,7 +110,11 @@ struct VoiceDictationComposerTests {
     }
 
     @Test("Embedded Metal waveform shader compiles cleanly on the system GPU with both entry points")
+    @MainActor
     func metalWaveformShaderCompiles() throws {
+        #expect(PreferencesStore.defaultVoiceWaveformStyle == VoiceWaveformStyle.oceanicCaustics.rawValue)
+        #expect(VoiceWaveformStyle.allCases.contains(.oceanicCaustics))
+        #expect(VoiceWaveformStyle.oceanicCaustics.shaderIndex == 4)
         guard let device = MTLCreateSystemDefaultDevice() else {
             return
         }

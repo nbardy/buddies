@@ -263,6 +263,7 @@ public enum DictationState: Sendable, Equatable {
 
 /// Visual shader preset for the unified dictation composer waveform.
 public enum VoiceWaveformStyle: String, CaseIterable, Sendable, Codable, Identifiable {
+    case oceanicCaustics = "oceanic-caustics"
     case chromaticSilk = "chromatic-silk"
     case resonantPrism = "resonant-prism"
     case liquidVelvet = "liquid-velvet"
@@ -272,6 +273,7 @@ public enum VoiceWaveformStyle: String, CaseIterable, Sendable, Codable, Identif
 
     public var displayName: String {
         switch self {
+        case .oceanicCaustics: "Oceanic Caustics"
         case .chromaticSilk: "Chromatic Silk"
         case .resonantPrism: "Resonant Prism"
         case .liquidVelvet: "Liquid Velvet"
@@ -281,6 +283,7 @@ public enum VoiceWaveformStyle: String, CaseIterable, Sendable, Codable, Identif
 
     public var subtitle: String {
         switch self {
+        case .oceanicCaustics: "Asymmetric rainbow wave fronts · motion & color flow"
         case .chromaticSilk: "Interwoven multi-band prismatic ribbons"
         case .resonantPrism: "8-band spectral borealis curtain"
         case .liquidVelvet: "Domain-warped iridescent liquid folds"
@@ -295,6 +298,7 @@ public enum VoiceWaveformStyle: String, CaseIterable, Sendable, Codable, Identif
         case .resonantPrism: 1
         case .liquidVelvet: 2
         case .harmonicEmbers: 3
+        case .oceanicCaustics: 4
         }
     }
 }

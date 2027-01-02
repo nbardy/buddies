@@ -11,6 +11,7 @@ public struct ThreadsInboxView: View {
 
     private let connection: AppConnectionStore
     private let injectedVoice: VoiceCoordinator?
+    @State private var ownedVoice: VoiceCoordinator?
 
     @State private var scope: ThreadScope
     @State private var unreadOnly = false
@@ -30,7 +31,12 @@ public struct ThreadsInboxView: View {
     ) {
         self.connection = connection
         self.injectedVoice = voice
+        self._ownedVoice = State(initialValue: voice == nil ? VoiceCoordinator() : nil)
         _scope = State(initialValue: workspaceId.map(ThreadScope.project) ?? .all)
+    }
+
+    private var resolvedVoice: VoiceCoordinator {
+        injectedVoice ?? ownedVoice ?? VoiceCoordinator()
     }
 
     private var store: ChannelsStore { connection.channelsStore }
@@ -130,6 +136,7 @@ public struct ThreadsInboxView: View {
                         FollowedThreadCard(
                             card: card,
                             connection: connection,
+                            voice: resolvedVoice,
                             buddyNames: buddyNames,
                             projectName: scope == .all ? connection.workspace(for: card.thread.channel.workspaceId)?.name : nil,
                             isExpandedReplies: expandedReplyRoots.contains(card.id),
@@ -138,6 +145,9 @@ public struct ThreadsInboxView: View {
                                 toggleExpandReplies(for: card.id)
                             },
                             onToggleComposer: {
+                                if resolvedVoice.dictationState != .idle {
+                                    Task { await resolvedVoice.cancelDictation() }
+                                }
                                 withAnimation(.easeInOut(duration: 0.18)) {
                                     if replyingToRootId == card.id {
                                         replyingToRootId = nil
@@ -563,6 +573,14 @@ public struct ThreadsInboxView: View {
         } else {
             cards = snapshotOrder.update(with: latest)
         }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--debug-open-reply"),
+           replyingToRootId == nil,
+           let firstOpen = cards.first(where: { $0.thread.channel.archivedAt == nil })
+        {
+            replyingToRootId = firstOpen.id
+        }
+        #endif
 
         // Load full per-channel responding state so cards show exact waiting/reach verbs
         // and clickable silence notices (`no output for Nm — waiting on <cmd>`).
@@ -614,6 +632,7 @@ private struct FollowedThreadCard: View {
 
     let card: ThreadCardSnapshot
     let connection: AppConnectionStore
+    let voice: VoiceCoordinator
     let buddyNames: [String: String]
     let projectName: String?
     let isExpandedReplies: Bool
@@ -622,10 +641,8 @@ private struct FollowedThreadCard: View {
     let onToggleComposer: () -> Void
     let onReplySent: (Post) -> Void
 
-    @State private var replyDraft = ""
-    @State private var isSending = false
+    @State private var draft = PostSubmission()
     @State private var composerError: String?
-    @FocusState private var isComposerFocused: Bool
 
     private var store: ChannelsStore { connection.channelsStore }
     private var thread: FollowedThread { card.thread }
@@ -883,7 +900,6 @@ private struct FollowedThreadCard: View {
                     HStack(spacing: 12) {
                         Button {
                             onToggleComposer()
-                            isComposerFocused = true
                         } label: {
                             Label("Reply", systemImage: "arrowshape.turn.up.left")
                                 .font(.footnote.weight(.medium))
@@ -937,10 +953,7 @@ private struct FollowedThreadCard: View {
         }
         .clipShape(shape)
         .onChange(of: isComposingReply) { _, composing in
-            if composing {
-                isComposerFocused = true
-            } else {
-                isComposerFocused = false
+            if !composing {
                 composerError = nil
             }
         }
@@ -994,107 +1007,74 @@ private struct FollowedThreadCard: View {
     }
 
     private var inlineComposer: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("Reply…", text: $replyDraft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .textFieldStyle(.plain)
-                    .font(.subheadline)
-                    .foregroundStyle(theme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        theme.elevSurface2,
-                        in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                            .strokeBorder(theme.borderDefault, lineWidth: 0.75)
-                            .allowsHitTesting(false)
-                    }
-                    .focused($isComposerFocused)
-                    .submitLabel(.send)
-                    .onSubmit { sendQuickReply() }
-                    .disabled(isSending)
-
-                Button {
-                    sendQuickReply()
-                } label: {
-                    if isSending {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(width: 34, height: 34)
-                    } else {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(canSendReply ? theme.primary : theme.textMuted)
-                            .frame(width: 34, height: 34)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSendReply || isSending)
-                .accessibilityLabel("Send reply")
-            }
-
+        let draftKey = ComposerDraftStore.channelDraftId(
+            channelId: thread.channel.id,
+            rootId: thread.root.id
+        )
+        return VStack(alignment: .leading, spacing: 6) {
             if let composerError {
                 Text(composerError)
                     .font(.caption)
                     .foregroundStyle(theme.dangerBright)
             }
 
+            // Unified NativeComposerBar: shares voice-to-text dictation, Liquid Glass shader,
+            // attachments, @mention autocomplete, reply-model chips, and draft persistence with ThreadView.
+            NativeComposerBar(
+                text: $draft.text,
+                mode: .thread,
+                buddies: workspaceBuddies,
+                voice: voice,
+                attachments: $draft.attachments,
+                isSending: draft.isSending,
+                onSend: sendQuickReply,
+                onAttachmentError: { composerError = $0 },
+                mentionPicks: $draft.mentionPicks,
+                catalog: connection.providerCatalog,
+                seats: store.seats(for: thread.root.id),
+                loadSeats: { Task { await store.loadSeats(rootId: thread.root.id) } },
+                draftKey: draftKey,
+                readOnly: ComposerReadOnlyReason.forChannel(thread.channel),
+                isEmbedded: true,
+                autoFocus: true
+            )
+
             HStack {
-                Button("Cancel") {
-                    replyDraft = ""
+                Button("Close reply") {
+                    if voice.dictationState != .idle {
+                        Task { await voice.cancelDictation() }
+                    }
                     composerError = nil
                     onToggleComposer()
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(theme.textSecondary)
                 .buttonStyle(.plain)
-                .disabled(isSending)
+                .disabled(draft.isSending)
                 Spacer(minLength: 0)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(theme.elevSurface1.opacity(theme.isLight ? 0.5 : 0.35))
     }
 
-    private var canSendReply: Bool {
-        !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     private func sendQuickReply() {
-        let rawBody = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawBody.isEmpty, !isSending else { return }
-
-        let resolution = MentionParser.resolveReferences(in: rawBody, buddies: workspaceBuddies)
-        guard resolution.foreign.isEmpty else {
-            composerError = "\(resolution.foreign[0]) is not a Buddy in this workspace; edit it to mention someone else"
-            return
-        }
-        let body = resolution.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return }
-
-        isSending = true
-        composerError = nil
-
-        Task {
-            do {
-                let created = try await store.sendPost(
-                    channelId: thread.channel.id,
-                    body: body,
-                    replyToId: thread.root.id,
-                    kind: .inform
-                )
-                replyDraft = ""
-                isSending = false
-                Haptics.impact(.light)
-                onReplySent(created)
-            } catch {
-                isSending = false
-                composerError = error.localizedDescription
-            }
+        let draftKey = ComposerDraftStore.channelDraftId(
+            channelId: thread.channel.id,
+            rootId: thread.root.id
+        )
+        PostSubmission.send(
+            $draft,
+            using: store,
+            channelId: thread.channel.id,
+            replyToId: thread.root.id,
+            buddies: workspaceBuddies,
+            draftKey: draftKey,
+            errorMessage: $composerError,
+            haptics: true
+        ) { created in
+            onReplySent(created)
         }
     }
 }

@@ -81,6 +81,13 @@ public struct NativeComposerBar: View {
     public let targetChannels: [Channel]
     public let selectedTargetChannelId: String?
     public let onSelectTargetChannel: ((String) -> Void)?
+    /// Suppresses the docked bar background, top hairline, and outer horizontal margin so the
+    /// unified composer can sit inline inside a card (e.g. Threads inbox reply card, Buddy DM card).
+    public let isEmbedded: Bool
+    /// Controls whether the photo/file attachment picker is shown (default `true`).
+    public let allowsAttachments: Bool
+    /// Focuses the text editor when the composer mounts (e.g. tapping Reply on a thread card).
+    public let autoFocus: Bool
 
     @State private var loadingAttachments = false
 
@@ -112,6 +119,9 @@ public struct NativeComposerBar: View {
         targetChannels: [Channel] = [],
         selectedTargetChannelId: String? = nil,
         onSelectTargetChannel: ((String) -> Void)? = nil,
+        isEmbedded: Bool = false,
+        allowsAttachments: Bool = true,
+        autoFocus: Bool = false,
         onEditingChange: ((Bool) -> Void)? = nil
     ) {
         self._text = text
@@ -133,6 +143,9 @@ public struct NativeComposerBar: View {
         self.targetChannels = targetChannels
         self.selectedTargetChannelId = selectedTargetChannelId
         self.onSelectTargetChannel = onSelectTargetChannel
+        self.isEmbedded = isEmbedded
+        self.allowsAttachments = allowsAttachments
+        self.autoFocus = autoFocus
         self.onEditingChange = onEditingChange
     }
 
@@ -179,6 +192,10 @@ public struct NativeComposerBar: View {
     private var isEmbeddedHero: Bool {
         if case .workspaceHome = mode { return true }
         return false
+    }
+
+    private var usesEmbeddedChrome: Bool {
+        isEmbeddedHero || isEmbedded
     }
 
     private var hasDraftContent: Bool {
@@ -234,7 +251,8 @@ public struct NativeComposerBar: View {
     }
 
     private var containerBackground: Color {
-        switch mode {
+        if isEmbedded { return .clear }
+        return switch mode {
         case .thread: theme.paneRaised
         case .channel, .conversation: theme.paneCenter
         case .workspaceHome: .clear
@@ -314,19 +332,24 @@ public struct NativeComposerBar: View {
 
             // 3. Desktop-unified elevated composer surface (level 2 -> level 3 on focus)
             composerCard
-                .padding(.horizontal, isEmbeddedHero ? 0 : 12)
-                .padding(.top, isEmbeddedHero ? 0 : 8)
-                .padding(.bottom, isEmbeddedHero ? 0 : 10)
+                .padding(.horizontal, usesEmbeddedChrome ? 0 : 12)
+                .padding(.top, usesEmbeddedChrome ? 0 : 8)
+                .padding(.bottom, usesEmbeddedChrome ? 0 : 10)
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .background(containerBackground)
         .overlay(alignment: .top) {
-            if !isEmbeddedHero {
+            if !usesEmbeddedChrome {
                 Rectangle()
                     .fill(theme.borderSubtle.opacity(0.75))
                     .frame(height: 1 / max(displayScale, 1))
                     .allowsHitTesting(false)
+            }
+        }
+        .onAppear {
+            if autoFocus && voice.dictationState == .idle {
+                isFocused = true
             }
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: activeMention?.query)
@@ -499,11 +522,13 @@ public struct NativeComposerBar: View {
                     .padding(.top, isEmbeddedHero ? 10 : 6)
 
                     HStack(spacing: 4) {
-                        AttachmentPicker(
-                            attachments: $attachments, loading: $loadingAttachments,
-                            compact: compactEditing, onError: onAttachmentError
-                        )
+                        if allowsAttachments {
+                            AttachmentPicker(
+                                attachments: $attachments, loading: $loadingAttachments,
+                                compact: compactEditing, onError: onAttachmentError
+                            )
                             .disabled(loadingAttachments || isSending)
+                        }
 
                         if allowsMentions && !buddies.isEmpty {
                             Button {

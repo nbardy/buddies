@@ -426,9 +426,12 @@ struct BuddyMessagesTabView: View {
 
     let store: BuddyDetailStore
     let connection: AppConnectionStore
+    let voice: VoiceCoordinator
 
     @State private var dmDraft = ""
     @State private var dmAsRequest = false
+    @State private var dmAttachments: [MediaAttachmentUpload] = []
+    @State private var dmMentionPicks: [String: ConversationConfig] = [:]
     @State private var answeringRequest: Post?
     @State private var answerDraft = ""
     @State private var postAsChannelId = ""
@@ -456,24 +459,26 @@ struct BuddyMessagesTabView: View {
                     .padding(.vertical, BuddiesTheme.Spacing.lg)
             }
 
-            // Send DM / Ask for an answer
+            // Send DM / Ask for an answer (uses the unified NativeComposerBar with voice-to-text)
             VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.sm) {
-                Text("Direct message")
-                    .font(BuddiesTheme.headlineFont)
-                    .foregroundStyle(theme.textBright)
-
-                TextEditor(text: $dmDraft)
-                    .font(.subheadline)
-                    .frame(minHeight: 80)
-                    .padding(4)
-                    .background(theme.elevSurface2, in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous))
-
                 HStack {
+                    Text("Direct message")
+                        .font(BuddiesTheme.headlineFont)
+                        .foregroundStyle(theme.textBright)
+                    Spacer()
                     Toggle("Ask for an answer", isOn: $dmAsRequest)
                         .font(.caption)
                         .toggleStyle(.switch)
-                    Spacer()
-                    Button("Send") {
+                        .fixedSize()
+                }
+
+                NativeComposerBar(
+                    text: $dmDraft,
+                    mode: .conversation(isRunning: false),
+                    voice: voice,
+                    attachments: $dmAttachments,
+                    isSending: store.isPerformingAction,
+                    onSend: {
                         let text = dmDraft
                         let isReq = dmAsRequest
                         Task {
@@ -483,11 +488,12 @@ struct BuddyMessagesTabView: View {
                                 dmAsRequest = false
                             }
                         }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(store.isPerformingAction || dmDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+                    },
+                    onAttachmentError: { _ in },
+                    mentionPicks: $dmMentionPicks,
+                    isEmbedded: true,
+                    allowsAttachments: false
+                )
             }
             .padding(BuddiesTheme.Spacing.md)
             .background(theme.elevSurface1, in: RoundedRectangle(cornerRadius: BuddiesTheme.Radius.md, style: .continuous))
