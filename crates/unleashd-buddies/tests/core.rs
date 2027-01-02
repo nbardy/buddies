@@ -2991,3 +2991,41 @@ fn responding_and_responding_all_report_worker_return_messages_on_the_launch_rec
     assert_eq!(wave2_receipt.channel_id, channel.id);
     assert_eq!(wave2_receipt.root_id.as_deref(), Some(root.id.as_str()));
 }
+
+// Guard (2027-01-02): daily scheduled runs (`input_kind = 'chat'`, `input_id LIKE 'schedule:%'`)
+// never trigger a memory review, so they must not trip the 24 h memory liveness alarm.
+#[test]
+fn memory_liveness_ignores_scheduled_runs() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let since = "2020-01-01T00:00:00.000Z";
+    s.put_schedule(
+        &buddy("ic"),
+        ScheduleInput {
+            id: None,
+            buddy_id: "ic".into(),
+            task_id: None,
+            name: "nightly".into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            prompt: "report".into(),
+            enabled: true,
+            key: "sched-liveness".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(s.due_schedules("2099-01-01T00:30:00.000Z").unwrap().len(), 1);
+    let sched = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.bind_run(&sched.run.id, &sched.lease_token, "sched-conv").unwrap();
+    s.settle_run(&sched.run.id, &sched.lease_token, Outcome::Complete { text: "nightly".into() }).unwrap();
+    assert_eq!(s.memory_liveness(since).unwrap().completed_turns, 0);
+
+    s.enqueue_chat(
+        &Actor::Owner,
+        ChatEnqueue { buddy_id: "ic".into(), turn_id: "owner-turn-1".into(), conversation_id: "owner-conv".into(), body: "hello".into() },
+    )
+    .unwrap();
+    let chat = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.settle_run(&chat.run.id, &chat.lease_token, Outcome::Complete { text: "replied".into() }).unwrap();
+    assert_eq!(s.memory_liveness(since).unwrap().completed_turns, 1);
+}

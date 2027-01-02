@@ -805,8 +805,12 @@ pub enum TurnOrigin {
     Background,
 }
 
+// Fix-guard (2027-01-02): `drive_adopted` loads the run row after `mark_executing` sets
+// `conversation_id`, so checking only `conversation_id.is_none()` misclassified an adopted
+// scheduled run as `TurnOrigin::Owner`. Guard: `memory_review_follows_owner_turns_and_posting_turns_once`.
 pub fn turn_origin(run: &Run, owner: bool) -> TurnOrigin {
     match (&run.input, &run.conversation_id, owner) {
+        (RunInput::Chat { turn_id }, _, _) if turn_id.starts_with("schedule:") => TurnOrigin::Schedule,
         (RunInput::Chat { .. }, None, _) => TurnOrigin::Schedule,
         (RunInput::Chat { .. }, Some(_), _) | (_, _, true) => TurnOrigin::Owner,
         (RunInput::Post { .. } | RunInput::Deliver { .. } | RunInput::Message { .. }, _, false) => TurnOrigin::Background,
@@ -1237,6 +1241,8 @@ mod tests {
         assert!(t.review("c", "r4", TurnOrigin::Background, true).is_some());
         let schedule = run(RunInput::Chat { turn_id: "schedule:s".into() }, None);
         assert_eq!(turn_origin(&schedule, false), TurnOrigin::Schedule);
+        let adopted_schedule = run(RunInput::Chat { turn_id: "schedule:s:2027-01-01T13:00:00.000Z".into() }, Some("buddy-run-adopted"));
+        assert_eq!(turn_origin(&adopted_schedule, false), TurnOrigin::Schedule);
         let deliver = run(RunInput::Deliver { post_id: "p".into() }, None);
         assert_eq!(turn_origin(&deliver, true), TurnOrigin::Owner);
         assert_eq!(turn_origin(&deliver, false), TurnOrigin::Background);

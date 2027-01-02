@@ -395,10 +395,15 @@ impl Store {
 
     /// Settled-complete runs, complete memory reviews and doc writes since `since` (RFC 3339, the
     /// stores' own `now_iso` format), across every workspace: the memory liveness alarm's read.
+    // Fix-guard (2027-01-02): scheduled runs intentionally never trigger a memory review
+    // (`TurnOrigin::Schedule`), so counting them spammed 18 hourly false-positive `[memory]`
+    // alarms in errors.jsonl on 2027-01-01/02. Guard: `memory_liveness_ignores_scheduled_runs`.
     pub fn memory_liveness(&self, since: &str) -> Result<MemoryLiveness> {
         let mut completed_turns = 0;
         let mut runs = self.conn.prepare_cached(
-            "SELECT count(*) FROM run WHERE workspace_id = ?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND status = 'complete'",
+            "SELECT count(*) FROM run
+             WHERE workspace_id = ?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND status = 'complete'
+               AND NOT (input_kind = 'chat' AND input_id LIKE 'schedule:%')",
         )?;
         for workspace in self.list_workspaces()? {
             completed_turns += runs.query_row(params![workspace.id, since], |r| r.get::<_, i64>(0))?;
