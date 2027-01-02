@@ -587,9 +587,9 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
         },
         Subject::Refine { .. } => (Vec::new(), recent_notes(&root).await, recent_commits(&root).await, MEMORY_REFINE_TIMEOUT_MS),
     };
-    // A refine's input, and the open owner questions its long_term must keep.
-    let (refine_batch, owner_lines) = match &job.subject {
-        Subject::Turn { .. } => (None, Vec::new()),
+    // A refine's input, and the open owner questions its long_term must keep (plus expired ones).
+    let (refine_batch, owner_lines, stale_owner_lines) = match &job.subject {
+        Subject::Turn { .. } => (None, Vec::new(), Vec::new()),
         Subject::Refine { .. } => {
             let buddy_id = job.buddy_id.clone();
             let lt_doc_id = before.long_term.as_ref().map(|d| d.id.clone());
@@ -615,13 +615,11 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
                 (true, Some(doc)) => vec![(doc.content.as_str(), doc.updated_at.as_str())],
                 _ => lt_revisions.iter().map(|r| (r.content.as_str(), r.created_at.as_str())).collect(),
             };
-            let owner_lines = policy::fresh_owner_lines(
-                &rev_refs,
-                evicted_text.as_str(),
-                &[long_term, evicted_text.as_str(), working],
-                chrono::Utc::now(),
-            );
-            (Some(batch), owner_lines)
+            let answers = [long_term, evicted_text.as_str(), working];
+            let owner_lines = policy::fresh_owner_lines(&rev_refs, evicted_text.as_str(), &answers, chrono::Utc::now());
+            let stale_owner_lines: Vec<String> =
+                policy::open_owner_lines(&[long_term], &answers).into_iter().filter(|line| !owner_lines.contains(line)).collect();
+            (Some(batch), owner_lines, stale_owner_lines)
         }
     };
     let Some(addr) = *state.mcp_addr.read().await else {
@@ -640,6 +638,7 @@ async fn review(state: &AppState, job: &Job) -> Receipt {
                 commits: &commits,
                 evicted: &batch.entries,
                 aim: (*why != RefineWhy::Evicted || chars(before.long_term.as_ref()) > LONG_TERM_TRIGGER).then_some(REFINE_AIM),
+                stale_owner_lines: &stale_owner_lines,
             },
             (Subject::Refine { .. }, None) => return None,
         };

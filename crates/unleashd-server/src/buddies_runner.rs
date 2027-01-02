@@ -944,13 +944,41 @@ const GATE_THREAD_TAIL: i64 = 12;
 fn reply_gate(s: &mut Store, run: &Run, trigger: &Post, channel: &Channel) -> unleashd_buddies::Result<ReplyGateDecision> {
     let owner = Actor::Owner;
     let root = s.get_post(&owner, trigger.root())?;
-    let thread = s.list_posts(&owner, PostQuery::Thread { root_id: trigger.root().to_string() }, None, GATE_THREAD_TAIL)?.posts;
+    let page = s.list_posts(&owner, PostQuery::Thread { root_id: trigger.root().to_string() }, None, GATE_THREAD_TAIL)?;
+    let thread = page.posts;
+    // If the thread exceeds `GATE_THREAD_TAIL`, scan older pages for Buddy participants so an
+    // earlier participant cannot drop off the window and falsely trigger the sole-Buddy fast path.
+    let mut extra_participants = Vec::new();
+    let mut cursor = page.next;
+    while let Some(before) = cursor {
+        let older = s.list_posts(&owner, PostQuery::Thread { root_id: trigger.root().to_string() }, Some(before), 200)?;
+        for post in &older.posts {
+            if matches!(post.purpose.as_deref(), Some("reply_failed" | "host_command")) {
+                continue;
+            }
+            if let Some(id) = post.author.buddy_id()
+                && !extra_participants.iter().any(|seen| seen == id)
+            {
+                extra_participants.push(id.to_string());
+            }
+        }
+        cursor = older.next;
+    }
     let roster = s.list_buddies(&channel.workspace_id)?;
     let owns_task = match &channel.kind {
         ChannelKind::Task { task_id } => s.get_task(task_id)?.owner_id == run.buddy_id,
         ChannelKind::Public { .. } | ChannelKind::Direct { .. } => false,
     };
-    Ok(policy::should_reply_in_channel(&GateInput { run, trigger, channel, root: &root, thread: &thread, roster: &roster, owns_task }))
+    Ok(policy::should_reply_in_channel(&GateInput {
+        run,
+        trigger,
+        channel,
+        root: &root,
+        thread: &thread,
+        extra_participants: &extra_participants,
+        roster: &roster,
+        owns_task,
+    }))
 }
 
 /// The attempt before a retry, in the same conversation (crate runs.rs `next_attempt`).
@@ -1602,5 +1630,44 @@ mod tests {
         assert_eq!(settled.status, RunStatus::Cancelled);
         assert_eq!(gate_calls.load(Ordering::Relaxed), 0);
         assert_eq!(runner.gate_stats(), GateStats::default());
+    }
+
+    // Regression: in a thread longer than `GATE_THREAD_TAIL` (12 replies), an earlier participant
+    // (Beta) stays visible to `reply_gate` so Alpha does not falsely take the sole-Buddy fast path.
+    #[tokio::test]
+    async fn long_thread_past_gate_tail_still_gates_earlier_participant() {
+        let fx = GateFixture::new().await;
+        // Push Beta's earlier post past the 12-reply tail with 13 Alpha/Owner replies.
+        for i in 0..13 {
+            let author = if i % 2 == 0 { Actor::Owner } else { Actor::Buddy { id: fx.alpha.id.clone() } };
+            fx.post_reply(author, &format!("turn {i}"), vec![], &format!("long-{i}")).await;
+        }
+        // Drain all serialized queued runs from the seeded replies before posting the trigger.
+        loop {
+            let batch = fx.claim_all().await;
+            if batch.is_empty() {
+                break;
+            }
+            for c in batch {
+                fx.state
+                    .buddies_write(move |s| s.settle_run(&c.run.id, &c.lease_token, Outcome::Cancelled { reason: "seed".into() }))
+                    .await
+                    .unwrap();
+            }
+        }
+        let gate_calls = Arc::new(AtomicU64::new(0));
+        let calls_cb = Arc::clone(&gate_calls);
+        let runner = fx.runner(move |_, prompt| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            assert!(prompt.contains("Beta"), "earlier participant Beta must still be listed: {prompt}");
+            Ok("<no>".into())
+        });
+        fx.post_reply(Actor::Owner, "Quick untagged follow-up", vec![], "long-trigger").await;
+        let claims = fx.claim_all().await;
+        let alpha_claim = claims.iter().find(|c| c.run.buddy_id == fx.alpha.id).unwrap().clone();
+        assert!(!runner.execute_claimed_run(alpha_claim).await);
+        assert_eq!(gate_calls.load(Ordering::Relaxed), 1, "Alpha must be gated rather than taking sole-Buddy fast path");
+        assert_eq!(runner.gate_stats().fast_path, 0);
+        assert_eq!(runner.gate_stats().no, 1);
     }
 }

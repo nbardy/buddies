@@ -547,6 +547,8 @@ pub struct GateInput<'a> {
     pub channel: &'a Channel,
     pub root: &'a Post,
     pub thread: &'a [Post],
+    /// Active Buddy IDs who posted earlier in the thread (outside `thread`'s tail window).
+    pub extra_participants: &'a [String],
     pub roster: &'a [Buddy],
     /// The channel is a Task channel whose task this Buddy owns.
     pub owns_task: bool,
@@ -556,7 +558,7 @@ pub struct GateInput<'a> {
 // Owner decision 2026-12-29: a participant wakes on a thread reply only when it is relevant. Everything
 // decidable without a model is decided here; only the rest asks `GATE_MODELS`.
 pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
-    let GateInput { run, trigger, channel, root, thread, roster, owns_task } = *g;
+    let GateInput { run, trigger, channel, root, thread, extra_participants, roster, owns_task } = *g;
     let respond = |why| ReplyGateDecision::Respond { why };
     if trigger.root_id.is_none() {
         return respond("a new top-level post");
@@ -564,13 +566,17 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
     if run.config.is_some() || run.attempt > 1 {
         return respond("an explicit pick or a retry");
     }
-    if mentioned_ids(&trigger.body).iter().any(|id| *id == run.buddy_id) {
+    let mentioned = mentioned_ids(&trigger.body);
+    if mentioned.iter().any(|id| *id == run.buddy_id) {
         return respond("mentioned");
     }
+    let mentions_other = !mentioned.is_empty();
     let from_owner = trigger.author == Actor::Owner;
     let place = match &channel.kind {
         ChannelKind::Direct { .. } => return respond("a direct message"),
-        ChannelKind::Task { .. } if owns_task && from_owner => return respond("the owner wrote in the Buddy's task"),
+        ChannelKind::Task { .. } if owns_task && from_owner && !mentions_other => {
+            return respond("the owner wrote in the Buddy's task");
+        }
         ChannelKind::Public { name, .. } => format!("#{name}"),
         ChannelKind::Task { .. } => channel.id.clone(),
     };
@@ -583,12 +589,15 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
         Actor::Owner => "Owner".to_string(),
         Actor::Buddy { id } => by_id(id).map_or(id.clone(), |b| b.name.clone()),
     };
-    // The other active Buddies who have posted in the thread (root included), in first-seen order.
+    // The other active Buddies participating in the thread (root, recent replies, earlier thread
+    // participants beyond the tail window, and any newly @mentioned Buddies), in first-seen order.
     let mut others: Vec<String> = Vec::new();
     let mut other_ids: Vec<&str> = Vec::new();
     for b in std::iter::once(root)
         .chain(talk.iter().rev().copied())
         .filter_map(|p| p.author.buddy_id())
+        .chain(extra_participants.iter().map(String::as_str))
+        .chain(mentioned.iter().map(String::as_str))
         .filter(|id| *id != run.buddy_id)
         .filter_map(by_id)
         .filter(|b| b.status == BuddyStatus::Active)
@@ -598,7 +607,10 @@ pub fn should_reply_in_channel(g: &GateInput) -> ReplyGateDecision {
             others.push(format!("{} ({})", b.name, b.role));
         }
     }
-    if from_owner && other_ids.is_empty() {
+    // Fix-guard (2027-01-02): a 1-Buddy thread where the owner explicitly @mentions a new Buddy
+    // (who has not posted yet) used to hit this fast path and wake the existing Buddy without
+    // gating. Guard: `mentioning_another_buddy_in_sole_or_task_thread_still_gates`.
+    if from_owner && other_ids.is_empty() && !mentions_other {
         return respond("the only Buddy in the thread");
     }
     let line =
@@ -705,7 +717,7 @@ pub const MEMORY_REFINE_INSTRUCTIONS: &str = "You are refining one Buddy's long-
 - Promote only what is durable: decisions (who decided, when), owner preferences and directions, lessons, and facts with a pointer. Discard finished, merged, stopped, superseded and transient entries: receipts, check-in logs, per-turn state.
 - Merge duplicates. Correct a stale fact with its source: check it against the workspace (EVIDENCE_JSON.recentCommits and recentNotes list what changed lately; read a note or run read-only git). The newest evidence wins.
 - Replace evidence, tables, derivations and prose with one line pointing at a file that exists. Drop model names and model policies: the soul and the catalog own them.
-- Keep every recent unanswered `OWNER:` line (under 7 days old) exactly as written, unless answered, superseded or dismissed. Drop stale unanswered `OWNER:` lines (over 7 days old) or ones superseded by newer work (list them under `DISCARDED:`). An answered question becomes one line `OWNER (answered ...)` folded into the fact it settles; a recent superseded or dismissed one may be replaced by `OWNER (superseded ...)` or `OWNER (dismissed ...)` (repeating the question) and dropped on the next pass.
+- Keep every recent unanswered `OWNER:` line (under 7 days old) exactly as written, unless answered, superseded or dismissed. Drop stale unanswered `OWNER:` lines (over 7 days old, listed in `EVIDENCE_JSON.memory.longTerm.staleOwnerLines` when present) or ones superseded by newer work (list them under `DISCARDED:`). An answered question becomes one line `OWNER (answered ...)` folded into the fact it settles; a recent superseded or dismissed one may be replaced by `OWNER (superseded ...)` or `OWNER (dismissed ...)` (repeating the question) and dropped on the next pass.
 - EVIDENCE_JSON.memory.longTerm.aim, when present, is the length to end at or under, so the doc has room before the next refine. Every earlier revision stays in the doc's history, so cut boldly.
 3. Finish with a short report: one line `PROMOTED: <the evicted entry's first words> -> <what long_term now says>` per promoted entry, one line `DISCARDED: <first words> (<why>)` per discarded entry, then long_term's characters before and after, or NONE if nothing needed to change.";
 
@@ -852,9 +864,10 @@ pub struct ReviewSources<'a> {
 pub enum ReviewSubject<'a> {
     /// One completed turn: its conversation and wire messages (`MessageSchema`), oldest first.
     Turn { conversation_id: &'a str, messages: &'a [Value] },
-    /// An owner-asked refine pass: the workspace's newest agent_notes files (path, modified) and
-    /// its recent `git log --oneline`.
-    Refine { notes: &'a [(String, String)], commits: &'a str, evicted: &'a [String], aim: Option<usize> },
+    /// An owner-asked refine pass: the workspace's newest agent_notes files (path, modified),
+    /// its recent `git log --oneline`, evicted working entries, and stale `OWNER:` lines (>7d)
+    /// that have aged out of server pinning so the reviewer can safely drop them.
+    Refine { notes: &'a [(String, String)], commits: &'a str, evicted: &'a [String], aim: Option<usize>, stale_owner_lines: &'a [String] },
 }
 
 /// The reviewer's whole prompt: the instructions of its subject, the shared rules, then the
@@ -877,10 +890,13 @@ pub fn memory_review_prompt(src: &ReviewSources) -> String {
             evidence["transcript"] = json!(review_transcript(messages));
             MEMORY_REVIEW_INSTRUCTIONS
         }
-        ReviewSubject::Refine { notes, commits, evicted, aim } => {
+        ReviewSubject::Refine { notes, commits, evicted, aim, stale_owner_lines } => {
             evidence["evicted"] = json!(evicted);
             evidence["memory"]["longTerm"]["aim"] = json!(aim);
             evidence["memory"]["longTerm"]["cap"] = json!(LONG_TERM_MAX_CHARS);
+            if !stale_owner_lines.is_empty() {
+                evidence["memory"]["longTerm"]["staleOwnerLines"] = json!(stale_owner_lines);
+            }
             evidence["recentNotes"] =
                 json!(notes.iter().map(|(path, modified)| json!({ "path": path, "modified": modified })).collect::<Vec<_>>());
             evidence["recentCommits"] = json!(commits);
@@ -1060,7 +1076,16 @@ mod tests {
             roster.push(Buddy { id: (*id).into(), name: format!("Other {id}"), ..buddy() });
             thread.push(post(&format!("p{}", i + 1), Actor::Buddy { id: (*id).into() }, Some("p0"), "hi"));
         }
-        should_reply_in_channel(&GateInput { run: &r, trigger, channel, root: &root, thread: &thread, roster: &roster, owns_task })
+        should_reply_in_channel(&GateInput {
+            run: &r,
+            trigger,
+            channel,
+            root: &root,
+            thread: &thread,
+            extra_participants: &[],
+            roster: &roster,
+            owns_task,
+        })
     }
 
     // Owner decision 2026-12-29: everything decidable without a model never spawns a gate CLI.
@@ -1099,6 +1124,7 @@ mod tests {
                 channel: &public(),
                 root: &root,
                 thread,
+                extra_participants: &[],
                 roster: &roster,
                 owns_task: false,
             })
@@ -1111,6 +1137,58 @@ mod tests {
         let ReplyGateDecision::Ask { prompt } = input(&[trigger.clone(), b2_reply]) else { panic!("asks") };
         assert!(prompt.contains("@mentions another team member and does not ask for your input, answer no"), "{prompt}");
         assert!(prompt.contains("Do not reply just to acknowledge or agree"));
+    }
+
+    #[test]
+    fn mentioning_another_buddy_in_sole_or_task_thread_still_gates() {
+        let r = run(RunInput::Deliver { post_id: "p9".into() }, None);
+        let root = post("p0", Actor::Owner, None, "root");
+        let roster = vec![buddy(), Buddy { id: "b2".into(), name: "Other b2".into(), ..buddy() }];
+        let trigger = post("p9", Actor::Owner, Some("p0"), "[@Other b2](buddy:b2) can you take over?");
+        let thread = [trigger.clone()];
+        // Sole Buddy in public thread: owner @mentioning a brand-new Buddy must ask the gate, not fast-path.
+        let ReplyGateDecision::Ask { prompt } = should_reply_in_channel(&GateInput {
+            run: &r,
+            trigger: &trigger,
+            channel: &public(),
+            root: &root,
+            thread: &thread,
+            extra_participants: &[],
+            roster: &roster,
+            owns_task: false,
+        }) else {
+            panic!("expected gate Ask when another Buddy is explicitly @mentioned");
+        };
+        assert!(prompt.contains("Other b2"), "mentioned Buddy appears in thread participants: {prompt}");
+        // Owned Task thread: owner @mentioning a different Buddy also asks the gate.
+        assert!(matches!(
+            should_reply_in_channel(&GateInput {
+                run: &r,
+                trigger: &trigger,
+                channel: &channel(ChannelKind::Task { task_id: "t".into() }),
+                root: &root,
+                thread: &thread,
+                extra_participants: &[],
+                roster: &roster,
+                owns_task: true,
+            }),
+            ReplyGateDecision::Ask { .. }
+        ));
+        // Long thread: an earlier participant outside the 12-reply tail still prevents sole-Buddy fast-path.
+        let untagged = post("p9", Actor::Owner, Some("p0"), "any update?");
+        assert!(matches!(
+            should_reply_in_channel(&GateInput {
+                run: &r,
+                trigger: &untagged,
+                channel: &public(),
+                root: &root,
+                thread: std::slice::from_ref(&untagged),
+                extra_participants: &["b2".to_string()],
+                roster: &roster,
+                owns_task: false,
+            }),
+            ReplyGateDecision::Ask { .. }
+        ));
     }
 
     // Fix-guard (2026-12-29): the gate ran on the Buddy's seat model and failed 100% for Gemini
@@ -1332,6 +1410,27 @@ mod tests {
             fresh_owner_lines(&rev_refs, &format!("- {evicted_q}"), &[closed_doc], t_now).is_empty(),
             "closed lines are not required on subsequent passes"
         );
+        // Refine prompt surfaces stale OWNER lines in EVIDENCE_JSON only when present.
+        let b = buddy();
+        let prompt_with_stale = memory_review_prompt(&ReviewSources {
+            buddy: &b,
+            soul: None,
+            working: None,
+            long_term: None,
+            tasks: &[],
+            subject: ReviewSubject::Refine { notes: &[], commits: "", evicted: &[], aim: None, stale_owner_lines: &[stale_q.to_string()] },
+        });
+        assert!(prompt_with_stale.contains("\"staleOwnerLines\""), "{prompt_with_stale}");
+        assert!(prompt_with_stale.contains(stale_q), "{prompt_with_stale}");
+        let prompt_without_stale = memory_review_prompt(&ReviewSources {
+            buddy: &b,
+            soul: None,
+            working: None,
+            long_term: None,
+            tasks: &[],
+            subject: ReviewSubject::Refine { notes: &[], commits: "", evicted: &[], aim: None, stale_owner_lines: &[] },
+        });
+        assert!(!prompt_without_stale.contains("\"staleOwnerLines\""), "{prompt_without_stale}");
     }
 
     #[test]

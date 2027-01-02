@@ -682,9 +682,7 @@ pub(crate) async fn propose(state: &AppState, who: Proposer, file: String, at: O
         Some(usd) => format!("${usd} over {} h", budget["hours"]),
         None => format!("time cap {} h (uncapped LLM)", budget["hours"]),
     };
-    let note = format!(
-        "Proposed expedition: {goal}\nBudget {budget_summary}. Nothing runs until you approve it from this card."
-    );
+    let note = format!("Proposed expedition: {goal}\nBudget {budget_summary}. Nothing runs until you approve it from this card.");
     let evidence = vec![format!("expedition:{id}")];
     let (actor, run_id) = (who.actor.clone(), who.run_id.clone());
     let (from, proposal_id) = (who.conversation_id.clone(), id.clone());
