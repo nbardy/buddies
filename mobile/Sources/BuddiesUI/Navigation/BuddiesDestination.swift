@@ -14,6 +14,7 @@ public enum BuddiesDestination: Sendable, Hashable {
     case conversation(id: String)
     case directMessages(buddyId: String)
     case chats(done: Bool)
+    case expeditions
     case expedition(id: String)
     case thread(channelId: String, rootId: String, linkedPostId: String?)
     /// A server-side absolute path from a post's markdown (`/api/files?path=` serves it).

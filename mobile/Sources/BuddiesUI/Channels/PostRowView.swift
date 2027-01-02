@@ -260,7 +260,8 @@ public struct PostRowView: View {
                     title: "Retry with model",
                     initial: retrySeedConfig,
                     providers: host.catalog?.providers ?? [],
-                    status: retryStatusHint
+                    status: retryStatusHint,
+                    requiresMcpSupport: true
                 ) { config in
                     try await host.retryReply(post: post, config: config)
                 }

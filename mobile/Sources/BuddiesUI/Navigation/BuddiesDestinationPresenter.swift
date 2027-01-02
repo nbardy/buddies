@@ -85,6 +85,11 @@ private struct BuddiesDestinationPresenter: ViewModifier {
                 ConversationsListView(showDone: done, connection: connection, voice: voice)
                     .toolbar { SheetDoneButton() }
             }
+        case .expeditions:
+            NavigationStack {
+                ExpeditionsListView(connection: connection, initialScope: .running)
+                    .toolbar { SheetDoneButton() }
+            }
         case .expedition(let id):
             NavigationStack {
                 ExpeditionDetailView(expeditionId: id, connection: connection)

@@ -486,7 +486,7 @@ public struct WorkspaceActivityView: View {
                     if let first = workspaceExpeditions.first {
                         openDestination(.expedition(id: first.id))
                     } else {
-                        openDestination(.chats(done: false))
+                        openDestination(.expeditions)
                     }
                 }
 
