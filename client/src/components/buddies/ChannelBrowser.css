@@ -850,6 +850,8 @@ a.channel-browser-buddy-done {
 }
 .channel-browser-replying {
   gap: var(--sp-4);
+  max-width: 100%;
+  min-width: 0;
   font-size: var(--fs-4);
   font-style: italic;
 }

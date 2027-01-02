@@ -80,7 +80,7 @@ const FRAMES = {
     heading: 'mobile-channel-header__heading',
     scroll: 'mobile-channel__scroll',
     error: 'mobile-channel__error',
-    note: 'mobile-channel__replying channel-browser-replying ui-inline-row ui-muted',
+    note: 'mobile-channel__replying channel-browser-replying ui-row ui-muted',
   },
 } as const;
 

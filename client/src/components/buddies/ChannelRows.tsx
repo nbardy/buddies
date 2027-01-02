@@ -235,10 +235,7 @@ function PostMeta({ post, context }: { post: Post; context: RowContext }) {
 
 export function Replying({ note, className = '' }: { note: ReplyingNote; className?: string }) {
   return (
-    <span
-      className={`channel-browser-replying ui-inline-row ui-muted ${className}`}
-      aria-live="polite"
-    >
+    <span className={`channel-browser-replying ui-row ui-muted ${className}`} aria-live="polite">
       <TypingDots />
       {/* One truncating item: a long silence notice once crushed the Buddy's name into a
           one-word column (post_01a2c265). `ui-truncate`'s overflow lets the item shrink. */}

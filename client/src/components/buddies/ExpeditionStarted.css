@@ -1,4 +1,10 @@
+.expedition-overlay {
+  gap: var(--sp-5);
+  width: min(760px, 100%);
+  height: min(82dvh, 780px);
+}
 .expedition-header {
+  flex: none;
   justify-content: space-between;
 }
 /* The 40ch label pushed cards 23px past the phone post. Guard: check-message-fold.mjs. */
@@ -9,13 +15,8 @@
   max-width: 40ch;
 }
 /* One small header, then the chat filling the pane with its composer always in view; stats and
-   steps sit behind Details (owner, 2026-12-30). A desktop board gives the pane its height; the
-   chip's modal and phones grow with the page, so their chat is bounded (60vh) instead. */
-.expedition-detail,
-.expedition-detail-info {
-  display: flex;
-  flex-direction: column;
-}
+   steps sit behind Details (owner, 2026-12-30). Desktop boards and the chip's modal fix height;
+   inline phone boards scroll with the page, so their chat is bounded (45dvh) instead. */
 .expedition-detail,
 .expedition-detail-info,
 .expedition-proposal {
@@ -24,16 +25,16 @@
 .expedition-detail-info[hidden] {
   display: none;
 }
-[data-frame='desktop'] .expedition-detail {
+:is([data-frame='desktop'], .expedition-overlay) .expedition-detail {
   flex: 1;
   min-height: 0;
 }
-[data-frame='desktop'] .expedition-detail-info {
+:is([data-frame='desktop'], .expedition-overlay) .expedition-detail-info {
   flex: none;
   max-height: 45%;
   overflow-y: auto;
 }
-[data-frame='desktop'] :is(.expedition-chat, .expedition-chat-scroll) {
+:is([data-frame='desktop'], .expedition-overlay) :is(.expedition-chat, .expedition-chat-scroll, .expedition-chat > .expedition-note) {
   flex: 1;
   max-height: none;
 }
@@ -48,6 +49,7 @@
   color: var(--text-bright);
 }
 .expedition-detail-top {
+  flex: none;
   flex-wrap: wrap;
   gap: var(--sp-4);
 }
@@ -78,10 +80,13 @@
   color: var(--text-on-accent);
   font-weight: 600;
 }
-.expedition-control-error {
-  margin: 0;
-  color: var(--danger);
+.expedition-control-error,
+.expedition-reason {
   font-size: var(--fs-3);
+}
+.expedition-control-error {
+  flex: none;
+  color: var(--danger);
 }
 .expedition-pill {
   gap: var(--sp-3);
@@ -136,7 +141,6 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: var(--sp-4);
-  margin: 0;
 }
 .expedition-stat {
   gap: var(--sp-2);
@@ -146,34 +150,35 @@
   border-radius: var(--sp-5);
 }
 .expedition-stat dd {
-  margin: 0;
   color: var(--text-bright);
   font-size: var(--fs-4);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 .expedition-reason {
-  margin: 0;
-  font-size: var(--fs-3);
   line-height: 1.45;
 }
 .expedition-note,
 .expedition-question,
 .expedition-proposal {
-  margin: 0;
   padding: var(--sp-6);
+}
+.expedition-stats, .expedition-facts, .expedition-note, .expedition-question, .expedition-proposal,
+.expedition-stat dd, .expedition-proposal :is(p, dd), .expedition-control-error, .expedition-reason {
+  margin: 0;
 }
 .expedition-note {
   font-size: var(--fs-4);
   line-height: 1.5;
 }
-/* The chat, the questions and the steps share the Home's card edge. */
-.expedition-chat,
-.expedition-question,
-.expedition-steps {
+/* The chat, the questions and the steps share the Home's card edge; keep overflow open on chat
+   so composer @mention and model-picker popups are never clipped. */
+.expedition-chat, .expedition-question, .expedition-steps {
   min-height: 0;
   border-color: var(--landing-line);
   border-radius: var(--sp-5);
+}
+.expedition-question, .expedition-steps {
   overflow: hidden;
 }
 .expedition-question,
@@ -255,17 +260,13 @@
 [data-device='mobile'] .expedition-step-who {
   display: none;
 }
-[data-device='mobile'] .expedition-chat-scroll {
+[data-device='mobile'] .expeditions-board .expedition-chat-scroll {
   max-height: 45dvh; /* the composer above the tab bar under the page title */
-}
-.expedition-proposal :is(p, dd) {
-  margin: 0;
 }
 .expedition-facts {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: var(--sp-2) var(--sp-6);
-  margin: 0;
   font-size: var(--fs-2);
 }
 /* The owner's chat about the expedition (ExpeditionChat.tsx); bounded while it shares a column. */

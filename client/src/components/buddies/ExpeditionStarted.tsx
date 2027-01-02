@@ -369,8 +369,8 @@ export function ExpeditionDetail({
 
   if (row.proposal) {
     return (
-      <div className="expedition-detail">
-        <div className="expedition-detail-info">
+      <div className="expedition-detail ui-stack">
+        <div className="expedition-detail-info ui-stack">
           <Proposal
             row={row}
             proposal={row.proposal}
@@ -399,7 +399,7 @@ export function ExpeditionDetail({
   // filling the rest with its composer always in view. Owner, 2026-12-30: "make the chat the
   // vertical full space, small header always, hide all that info" (the composer had scrolled away).
   return (
-    <div className="expedition-detail">
+    <div className="expedition-detail ui-stack">
       <div className="expedition-detail-top ui-row">
         <ExpeditionStateBadge row={row} />
         <button
@@ -444,7 +444,7 @@ export function ExpeditionDetail({
       {row.questions.map((q) => (
         <AnswerForm key={q.key} id={row.id} question={q} refetch={refetch} />
       ))}
-      <div id={detailsId} className="expedition-detail-info" hidden={!showDetails}>
+      <div id={detailsId} className="expedition-detail-info ui-stack" hidden={!showDetails}>
         <span className="expedition-detail-id ui-muted">{row.id}</span>
         <dl className="expedition-stats">
           <div className="expedition-stat ui-stack">
@@ -573,12 +573,14 @@ export function ExpeditionStarted({ id }: { id: string }) {
       </button>
       {open && (
         <ModalDialog
-          className="channel-task-overlay ui-card ui-stack expedition-overlay"
+          className="ui-card ui-stack expedition-overlay"
           label={label}
           onClose={() => setOpen(false)}
         >
           <header className="ui-row expedition-header">
-            <strong>{label}</strong>
+            <strong className="ui-truncate" title={label}>
+              {label}
+            </strong>
             <button type="button" onClick={() => setOpen(false)}>
               Close
             </button>
