@@ -27,6 +27,7 @@ public final class VoiceCoordinator {
     public private(set) var volatileTranscript: String = ""
     public private(set) var audioLevel: Float = 0
     public private(set) var audioFeatures: VoiceAudioFeatures = .silent
+    public private(set) var neuralTelemetry: VoiceNeuralTelemetry = .inactive
     public private(set) var transcriptConfidence: Float = 1.0
     public private(set) var commitPulseCount: UInt64 = 0
 
@@ -41,6 +42,7 @@ public final class VoiceCoordinator {
         _ state: DictationState,
         audioLevel level: Float = 0,
         audioFeatures features: VoiceAudioFeatures? = nil,
+        neuralTelemetry telemetry: VoiceNeuralTelemetry? = nil,
         waveformStyle style: VoiceWaveformStyle? = nil,
         confirmedTranscript confirmed: String = "",
         volatileTranscript volatile: String = "",
@@ -51,6 +53,18 @@ public final class VoiceCoordinator {
         audioLevel = level
         if let style {
             waveformStyle = style
+        }
+        if let telemetry {
+            neuralTelemetry = telemetry
+        } else if level > 0 {
+            neuralTelemetry = VoiceNeuralTelemetry(
+                speechProbability: 0.92,
+                latentWarmth: 0.28,
+                latentFlow: 0.34,
+                isActive: true
+            )
+        } else {
+            neuralTelemetry = .inactive
         }
         if let features {
             audioFeatures = features
@@ -88,6 +102,7 @@ public final class VoiceCoordinator {
     private let tts: any TTSSynthesizing
     private let stt: any STTTranscribing
     private let audio: any AudioPlaybackControlling & AudioCaptureControlling
+    private let vad: (any SpeechVADDetecting)?
 
     // MARK: - Internal Coordination State
 
@@ -96,6 +111,9 @@ public final class VoiceCoordinator {
     private var transcriptTask: Task<Void, Never>?
     private var audioFeedTask: Task<Void, Never>?
     private var audioBufferContinuation: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var vadTask: Task<Void, Never>?
+    private var vadBufferContinuation: AsyncStream<([Float], Double)>.Continuation?
+    private var lastSpeechConfirmedAt: Date?
     private var dictationGeneration: UInt64 = 0
     private var activeVoiceOverride: String?
     private var preparedParakeetVersion: ParakeetModelChoice?
@@ -103,14 +121,25 @@ public final class VoiceCoordinator {
     // 622 MB encoder: the engine actor is reentrant, so the second prepare started a full reload.
     private var parakeetPreparation: (version: ParakeetModelChoice, task: Task<Void, Never>)?
 
+    public convenience init() {
+        self.init(
+            tts: FluidKokoroTTSEngine(),
+            stt: FluidParakeetSTTEngine(),
+            audio: AudioSessionController(),
+            vad: FluidSileroVADEngine()
+        )
+    }
+
     public init(
-        tts: any TTSSynthesizing = FluidKokoroTTSEngine(),
-        stt: any STTTranscribing = FluidParakeetSTTEngine(),
-        audio: any AudioPlaybackControlling & AudioCaptureControlling = AudioSessionController()
+        tts: any TTSSynthesizing,
+        stt: any STTTranscribing,
+        audio: any AudioPlaybackControlling & AudioCaptureControlling,
+        vad: (any SpeechVADDetecting)? = nil
     ) {
         self.tts = tts
         self.stt = stt
         self.audio = audio
+        self.vad = vad
     }
 
     // MARK: - Model Lifecycle
@@ -405,6 +434,43 @@ public final class VoiceCoordinator {
                 }
             }
 
+            // Optional background neural VAD + 128-dim LSTM latent pipeline.
+            // Never blocks CoreAudio capture or Parakeet STT if offline or loading.
+            vadBufferContinuation?.finish()
+            vadTask?.cancel()
+            vadBufferContinuation = nil
+            vadTask = nil
+            neuralTelemetry = .inactive
+            lastSpeechConfirmedAt = nil
+
+            let vadContinuation: AsyncStream<([Float], Double)>.Continuation?
+            if let vadEngine = self.vad {
+                let (vadStream, continuation) = AsyncStream<([Float], Double)>.makeStream(
+                    bufferingPolicy: .bufferingNewest(32)
+                )
+                vadBufferContinuation = continuation
+                vadContinuation = continuation
+                vadTask = Task { [weak self] in
+                    guard await vadEngine.prepareIfNeeded(), !Task.isCancelled else { return }
+                    await vadEngine.startSession()
+                    for await (samples, sampleRate) in vadStream {
+                        guard !Task.isCancelled else { break }
+                        if let telemetry = await vadEngine.processSamples(samples, sampleRate: sampleRate) {
+                            await MainActor.run { [weak self] in
+                                guard let self, self.dictationGeneration == generation else { return }
+                                self.neuralTelemetry = telemetry
+                                if telemetry.speechProbability >= 0.40 {
+                                    self.lastSpeechConfirmedAt = Date()
+                                }
+                            }
+                        }
+                    }
+                    await vadEngine.finishSession()
+                }
+            } else {
+                vadContinuation = nil
+            }
+
             await audio.setCaptureInterruptionHandler { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.dictationGeneration == generation, self.dictationState == .listening else {
@@ -418,10 +484,10 @@ public final class VoiceCoordinator {
             try await audio.startCapture { [weak self] buffer, level in
                 let extracted = featureExtractor.analyze(buffer: buffer)
                 // Synthetic test mocks pass an all-zero PCM buffer alongside an explicit scalar level.
-                let features: VoiceAudioFeatures
+                let rawFeatures: VoiceAudioFeatures
                 if extracted == .silent, level > 0, Self.isAllZeroPCM(buffer) {
                     let clamped = min(max(level, 0), 1)
-                    features = VoiceAudioFeatures(
+                    rawFeatures = VoiceAudioFeatures(
                         rms: clamped,
                         low: clamped * 0.85,
                         mid: clamped,
@@ -430,13 +496,21 @@ public final class VoiceCoordinator {
                         bands: Array(repeating: clamped, count: 8)
                     )
                 } else {
-                    features = extracted
+                    rawFeatures = extracted
                 }
                 audioContinuation.yield(buffer)
+                if let vadContinuation {
+                    let count = Int(buffer.frameLength)
+                    if count > 0, let channelData = buffer.floatChannelData?[0] {
+                        let copy = Array(UnsafeBufferPointer(start: channelData, count: count))
+                        vadContinuation.yield((copy, buffer.format.sampleRate))
+                    }
+                }
                 Task { @MainActor [weak self] in
                     guard let self, self.dictationGeneration == generation else { return }
-                    self.audioFeatures = features
-                    self.audioLevel = features.rms
+                    let gated = self.applyNeuralSpeechGate(to: rawFeatures)
+                    self.audioFeatures = gated
+                    self.audioLevel = gated.rms
                 }
             }
 
@@ -446,6 +520,10 @@ public final class VoiceCoordinator {
                 audioBufferContinuation = nil
                 audioFeedTask?.cancel()
                 audioFeedTask = nil
+                vadBufferContinuation?.finish()
+                vadBufferContinuation = nil
+                vadTask?.cancel()
+                vadTask = nil
                 await stt.cancelSession()
                 transcriptTask?.cancel()
                 transcriptTask = nil
@@ -460,11 +538,17 @@ public final class VoiceCoordinator {
             audioBufferContinuation = nil
             audioFeedTask?.cancel()
             audioFeedTask = nil
+            vadBufferContinuation?.finish()
+            vadBufferContinuation = nil
+            vadTask?.cancel()
+            vadTask = nil
             await audio.setCaptureInterruptionHandler(nil)
             await audio.stopCapture()
             await stt.cancelSession()
             audioLevel = 0
             audioFeatures = .silent
+            neuralTelemetry = .inactive
+            lastSpeechConfirmedAt = nil
             if dictationGeneration == generation {
                 dictationState = .error(error.localizedDescription)
             }
@@ -490,6 +574,10 @@ public final class VoiceCoordinator {
         guard dictationGeneration == generation else { return "" }
         audioBufferContinuation?.finish()
         audioBufferContinuation = nil
+        vadBufferContinuation?.finish()
+        vadBufferContinuation = nil
+        vadTask?.cancel()
+        vadTask = nil
         await audioFeedTask?.value
         guard dictationGeneration == generation else { return "" }
         audioFeedTask = nil
@@ -510,6 +598,8 @@ public final class VoiceCoordinator {
         transcriptTask = nil
         audioLevel = 0
         audioFeatures = .silent
+        neuralTelemetry = .inactive
+        lastSpeechConfirmedAt = nil
         transcriptConfidence = 1.0
         confirmedTranscript = finalResult
         volatileTranscript = ""
@@ -527,6 +617,10 @@ public final class VoiceCoordinator {
         audioBufferContinuation = nil
         audioFeedTask?.cancel()
         audioFeedTask = nil
+        vadBufferContinuation?.finish()
+        vadBufferContinuation = nil
+        vadTask?.cancel()
+        vadTask = nil
         await audio.setCaptureInterruptionHandler(nil)
         await audio.stopCapture()
         guard dictationGeneration == generation else { return }
@@ -536,8 +630,25 @@ public final class VoiceCoordinator {
         volatileTranscript = ""
         audioLevel = 0
         audioFeatures = .silent
+        neuralTelemetry = .inactive
+        lastSpeechConfirmedAt = nil
         transcriptConfidence = 1.0
         dictationState = .idle
+    }
+
+    /// Applies Silero VAD's soft speech gate with a 420ms hang window so pauses between words
+    /// coast smoothly while sustained non-speech noise stays calm.
+    private func applyNeuralSpeechGate(to features: VoiceAudioFeatures) -> VoiceAudioFeatures {
+        guard neuralTelemetry.isActive else { return features }
+        var gain = neuralTelemetry.speechGateGain
+        if let lastSpeech = lastSpeechConfirmedAt {
+            let elapsed = Date().timeIntervalSince(lastSpeech)
+            if elapsed < 0.42 {
+                let hang = Float(max(0, 1.0 - elapsed / 0.42))
+                gain = max(gain, 0.35 + 0.65 * hang)
+            }
+        }
+        return features.applyingSpeechGate(gain)
     }
 
     // MARK: - Private Helpers

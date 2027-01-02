@@ -98,4 +98,59 @@ struct AudioFeatureExtractorTests {
         #expect(features.low == 0)
         #expect(features.high > 0.1)
     }
+
+    @Test("Neural VAD latent projection is orthogonal, bounded, and NaN-safe")
+    func neuralLatentProjectionAndSpeechGate() {
+        let zeroProj = VoiceNeuralTelemetry.projectHiddenState(Array(repeating: 0, count: 128))
+        #expect(zeroProj.warmth == 0)
+        #expect(zeroProj.flow == 0)
+
+        let cosPattern: [Float] = (0..<128).map { i in
+            0.4 * cos(Float(i) * (2.0 * .pi / 128.0) * 3.0)
+        }
+        let sinPattern: [Float] = (0..<128).map { i in
+            0.4 * sin(Float(i) * (2.0 * .pi / 128.0) * 5.0)
+        }
+        let pCos = VoiceNeuralTelemetry.projectHiddenState(cosPattern)
+        let pSin = VoiceNeuralTelemetry.projectHiddenState(sinPattern)
+        #expect(pCos.warmth > 0.5)
+        #expect(abs(pCos.flow) < 0.05)
+        #expect(pSin.flow > 0.5)
+        #expect(abs(pSin.warmth) < 0.05)
+
+        let dirty = [Float.nan, Float.infinity, -Float.infinity] + Array(repeating: Float(0.2), count: 125)
+        let pDirty = VoiceNeuralTelemetry.projectHiddenState(dirty)
+        #expect(pDirty.warmth.isFinite && abs(pDirty.warmth) <= 1.0)
+        #expect(pDirty.flow.isFinite && abs(pDirty.flow) <= 1.0)
+
+        let nonSpeech = VoiceNeuralTelemetry(speechProbability: 0.04, latentWarmth: 0, latentFlow: 0, isActive: true)
+        let speech = VoiceNeuralTelemetry(speechProbability: 0.92, latentWarmth: 0.3, latentFlow: -0.2, isActive: true)
+        #expect(VoiceNeuralTelemetry.inactive.speechGateGain == 1.0)
+        #expect(nonSpeech.speechGateGain < 0.25)
+        #expect(speech.speechGateGain > 0.99)
+
+        let raw = VoiceAudioFeatures(rms: 0.8, low: 0.6, mid: 0.8, high: 0.5, flux: 0.7, bands: Array(repeating: 0.6, count: 8))
+        let gated = raw.applyingSpeechGate(nonSpeech.speechGateGain)
+        #expect(gated.rms < 0.22)
+        #expect(gated.bands[0] < 0.16)
+    }
+
+    @Test("Silero VAD resampler preserves 16 kHz passthrough and downsamples 48 kHz cleanly")
+    func sileroResamplerTo16k() {
+        var passthrough: [Float] = []
+        let src16k: [Float] = [0.1, 0.2, 0.3, 0.4]
+        src16k.withUnsafeBufferPointer {
+            FluidSileroVADEngine.appendResampled16k(from: $0, sourceRate: 16_000, into: &passthrough)
+        }
+        #expect(passthrough == src16k)
+
+        var downsampled: [Float] = []
+        let src48k: [Float] = (0..<480).map { i in sin(Float(i) * 0.05) }
+        src48k.withUnsafeBufferPointer {
+            FluidSileroVADEngine.appendResampled16k(from: $0, sourceRate: 48_000, into: &downsampled)
+        }
+        #expect(downsampled.count == 160)
+        let allFinite = downsampled.allSatisfy { $0.isFinite }
+        #expect(allFinite)
+    }
 }

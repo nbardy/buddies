@@ -472,7 +472,7 @@ public struct NativeComposerBar: View {
                 VoiceDictationSurface(
                     voice: voice,
                     existingText: text,
-                    minHeight: isEmbeddedHero ? 104 : 96,
+                    minHeight: isEmbeddedHero ? 160 : 148,
                     cornerRadius: cardCornerRadius,
                     canSendImmediately: hasTargetChannel && !isSending && !loadingAttachments && foreignMentions.isEmpty,
                     isSending: isSending,
@@ -555,15 +555,15 @@ public struct NativeComposerBar: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, isEmbeddedHero ? 8 : 4)
                 }
+                .buddiesElevation(
+                    isElevated ? .level3 : .level2,
+                    cornerRadius: cardCornerRadius,
+                    showBorder: true,
+                    borderColor: composerBorderColor,
+                    specularTop: true
+                )
             }
         }
-        .buddiesElevation(
-            isElevated ? .level3 : .level2,
-            cornerRadius: cardCornerRadius,
-            showBorder: true,
-            borderColor: composerBorderColor,
-            specularTop: true
-        )
     }
 
     @ViewBuilder

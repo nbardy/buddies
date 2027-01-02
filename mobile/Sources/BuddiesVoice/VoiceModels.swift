@@ -342,9 +342,89 @@ public struct VoiceAudioFeatures: Sendable, Equatable {
         }
     }
 
+    /// Scales all spectral bands and energy by a soft speech gate (`0...1`).
+    public func applyingSpeechGate(_ gain: Float) -> VoiceAudioFeatures {
+        let g = Self.clamp01(gain)
+        guard g < 0.999 else { return self }
+        if g <= 0.001 { return .silent }
+        return VoiceAudioFeatures(
+            rms: rms * g,
+            low: low * g,
+            mid: mid * g,
+            high: high * g,
+            flux: flux * g,
+            bands: bands.map { $0 * g }
+        )
+    }
+
     private static func clamp01(_ value: Float) -> Float {
         guard value.isFinite else { return 0 }
         return max(0, min(1, value))
+    }
+}
+
+/// Real-time neural voice telemetry extracted from Silero VAD (speech probability + projected
+/// 128-dim LSTM hidden state latents) so the waveform reflects learned human speech prosody
+/// while ignoring non-speech noise, clicks, and typing.
+public struct VoiceNeuralTelemetry: Sendable, Equatable {
+    /// Learned human-speech probability in `0...1` (`1.0` when neural VAD is unavailable/inactive).
+    public let speechProbability: Float
+    /// Deterministic orthonormal projection of Silero's 128-dim LSTM hidden state (`-1...1`),
+    /// steering subtle chromatic warmth/hue balance from vocal timbre.
+    public let latentWarmth: Float
+    /// Second orthogonal projection of the 128-dim LSTM hidden state (`-1...1`),
+    /// steering harmonic ribbon cadence and fluid curl from speech prosody.
+    public let latentFlow: Float
+    /// True once neural VAD has produced live telemetry for the active session.
+    public let isActive: Bool
+
+    public static let inactive = VoiceNeuralTelemetry(
+        speechProbability: 1.0,
+        latentWarmth: 0,
+        latentFlow: 0,
+        isActive: false
+    )
+
+    public init(
+        speechProbability: Float,
+        latentWarmth: Float,
+        latentFlow: Float,
+        isActive: Bool
+    ) {
+        self.speechProbability = speechProbability.isFinite ? max(0, min(1, speechProbability)) : 0
+        self.latentWarmth = latentWarmth.isFinite ? max(-1, min(1, latentWarmth)) : 0
+        self.latentFlow = latentFlow.isFinite ? max(-1, min(1, latentFlow)) : 0
+        self.isActive = isActive
+    }
+
+    /// Projects a 128-dim Silero LSTM hidden state vector onto two deterministic orthogonal
+    /// harmonic directions and compresses via `tanh` into `-1...1`.
+    public static func projectHiddenState(_ hiddenState: [Float]) -> (warmth: Float, flow: Float) {
+        guard !hiddenState.isEmpty else { return (0, 0) }
+        var dotA: Float = 0
+        var dotB: Float = 0
+        let count = hiddenState.count
+        let normScale = 1.0 / sqrt(Float(count))
+        for i in 0..<count {
+            let v = hiddenState[i]
+            guard v.isFinite else { continue }
+            let theta = Float(i) * (2.0 * .pi / Float(count))
+            dotA += v * cos(theta * 3.0)
+            dotB += v * sin(theta * 5.0)
+        }
+        let warmth = tanh(dotA * normScale * 2.4)
+        let flow = tanh(dotB * normScale * 2.4)
+        return (warmth, flow)
+    }
+
+    /// Soft speech-gate gain applied to raw vDSP spectral energy when neural VAD is active.
+    /// Attenuates sustained non-speech noise (typing, clicks, hum) without adding a hard 256ms
+    /// silence cutout on speech onset.
+    public var speechGateGain: Float {
+        guard isActive else { return 1.0 }
+        let t = max(0, min(1, (speechProbability - 0.12) / 0.36))
+        let smooth = t * t * (3.0 - 2.0 * t)
+        return 0.18 + 0.82 * smooth
     }
 }
 

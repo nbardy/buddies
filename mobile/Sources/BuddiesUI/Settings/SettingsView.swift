@@ -953,16 +953,17 @@ private struct DictationTestSheet: View {
                 VStack(spacing: 10) {
                     VoiceWaveformBackdrop(
                         features: voice.audioFeatures,
+                        neuralTelemetry: voice.neuralTelemetry,
                         style: waveformStyle,
                         state: voice.dictationState == .idle ? .listening : voice.dictationState,
                         commitPulseCount: voice.commitPulseCount,
                         confidence: voice.transcriptConfidence
                     )
-                    .frame(height: 88)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(height: 112)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(theme.borderDefault, lineWidth: 1)
+                        VoiceGlassBezelOverlay(cornerRadius: 14, accentRim: voice.dictationState == .listening)
+                            .allowsHitTesting(false)
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {

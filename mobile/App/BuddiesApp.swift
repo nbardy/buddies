@@ -117,7 +117,8 @@ private struct DebugGalleryRootView: View {
                     if config.screen == .dictationHome {
                         voice.debugPreviewDictation(
                             .listening,
-                            audioLevel: 0.64,
+                            audioLevel: 0.68,
+                            waveformStyle: debugWaveformStyleOverride(),
                             confirmedTranscript: "Unify the voice composer with a full-bleed shader waveform",
                             volatileTranscript: "and send straight from dictation"
                         )
@@ -151,12 +152,18 @@ private struct DebugGalleryRootView: View {
                 case .dictationListening:
                     voice.debugPreviewDictation(
                         .listening,
-                        audioLevel: 0.62,
+                        audioLevel: 0.66,
+                        waveformStyle: debugWaveformStyleOverride(),
                         confirmedTranscript: "Let's ship the unified voice composer so one tap sends",
                         volatileTranscript: "without needing insert first"
                     )
                 case .dictationDownloading:
-                    voice.debugPreviewDictation(.preparing, downloadFraction: 0.14, totalBytes: 622_000_000)
+                    voice.debugPreviewDictation(
+                        .preparing,
+                        waveformStyle: debugWaveformStyleOverride(),
+                        downloadFraction: 0.14,
+                        totalBytes: 622_000_000
+                    )
                 default:
                     break
                 }
@@ -192,6 +199,13 @@ private struct DebugGalleryRootView: View {
                 }
             }
         }
+    }
+    private func debugWaveformStyleOverride() -> VoiceWaveformStyle? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let idx = args.firstIndex(of: "--debug-shader"), idx + 1 < args.count else {
+            return nil
+        }
+        return VoiceWaveformStyle(rawValue: args[idx + 1])
     }
 }
 #endif

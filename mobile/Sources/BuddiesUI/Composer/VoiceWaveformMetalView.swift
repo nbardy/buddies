@@ -8,8 +8,9 @@ import SwiftUI
 /// requiring no offline Xcode Metal Toolchain component while running 4 colorful audio-reactive MSL
 /// shader presets at 60fps across iOS Simulator, iPhone, and macOS.
 ///
-/// Phase velocity is voice-locked (`speechDrive`) so silence settles into a calm, virtually still
-/// luminous contour instead of drifting or jittering randomly.
+/// Renders with premultiplied alpha transparency directly over the translucent glass dictation
+/// vessel, with voice-locked phase velocity (`speechDrive`) and live Silero neural LSTM latent
+/// modulation (`neuralLatent`) so silence settles serenely while speech illuminates the glass.
 public enum VoiceWaveformMetalSource {
     public static let vertexFunctionName = "voiceWaveformVertex"
     public static let fragmentFunctionName = "voiceWaveformFragment"
@@ -25,16 +26,17 @@ public enum VoiceWaveformMetalSource {
         float energy;
         float active;
         float isLight;
-        float4 bandsA;      // (low, mid, high, flux)
-        float4 bandsB;      // (band0, band1, band2, band3)
-        float4 bandsC;      // (band4, band5, band6, band7)
-        float4 neural;      // (commitPulse, confidence, styleIndex, 0)
-        float4 primary;     // violet / primary accent
-        float4 secondary;   // cyan / ai accent
-        float4 metaColor;   // magenta / meta accent
-        float4 successColor;// emerald / success accent
-        float4 warmColor;   // amber / warm accent
-        float4 ground;      // elevated composer surface
+        float4 bandsA;       // (low, mid, high, flux)
+        float4 bandsB;       // (band0, band1, band2, band3)
+        float4 bandsC;       // (band4, band5, band6, band7)
+        float4 neural;       // (commitPulse, confidence, styleIndex, 0)
+        float4 neuralLatent; // (speechProb, latentWarmth, latentFlow, hasNeuralVAD)
+        float4 primary;      // violet / primary accent
+        float4 secondary;    // cyan / ai accent
+        float4 metaColor;    // magenta / meta accent
+        float4 successColor; // emerald / success accent
+        float4 warmColor;    // amber / warm accent
+        float4 ground;       // elevated composer surface (reference tint)
     };
 
     struct VertexOut {
@@ -48,24 +50,36 @@ public enum VoiceWaveformMetalSource {
         return fract((p3.x + p3.y) * p3.z);
     }
 
-    /// Hue-preserving filmic highlight shoulder so vivid chromatic layers stay saturated
-    /// instead of clipping to flat white.
-    inline float3 filmicComposite(float3 base, float3 light, float isLight) {
+    /// Hue-preserving filmic premultiplied-alpha composite so vivid chromatic light floats
+    /// luminously inside the translucent glass vessel without clipping to flat white or muddying
+    /// the quiet glass zones behind the transcript.
+    inline float4 filmicGlassComposite(float3 light, float isLight, float dither) {
         if (isLight > 0.5) {
             float lum = dot(light, float3(0.2126, 0.7152, 0.0722));
-            float mapped = lum / (1.0 + 1.15 * lum);
-            float scale = lum > 1e-5 ? mapped / lum : 1.0;
-            float3 pigment = light * scale;
-            float alpha = clamp(mapped * 0.88, 0.0, 0.82);
-            return clamp(mix(base, pigment, alpha), 0.0, 1.0);
+            if (lum <= 1e-4) {
+                return float4(0.0);
+            }
+            float mapped = lum / (1.0 + 1.05 * lum);
+            float scale = mapped / lum;
+            float3 pigment = clamp(light * scale * 0.90, 0.0, 1.0);
+            float alpha = clamp(mapped * 1.08 + dither * 0.35, 0.0, 0.88);
+            return float4(pigment * alpha, alpha);
         }
+
         float lum = dot(light, float3(0.2126, 0.7152, 0.0722));
-        float mapped = lum / (1.0 + 0.85 * lum);
-        float scale = lum > 1e-5 ? mapped / lum : 1.0;
+        if (lum <= 1e-4) {
+            return float4(0.0);
+        }
+        float mapped = lum / (1.0 + 0.76 * lum);
+        float scale = mapped / lum;
         float3 compressed = light * scale;
-        float hot = clamp((lum - 1.35) * 0.28, 0.0, 0.40);
-        float3 colored = mix(compressed, float3(1.0), hot);
-        return clamp(base + colored * (1.0 - base * 0.55), 0.0, 1.0);
+        float hot = clamp((lum - 1.45) * 0.26, 0.0, 0.36);
+        float3 colored = clamp(mix(compressed, float3(1.0), hot) + dither * 0.5, 0.0, 1.0);
+        float maxC = max(colored.r, max(colored.g, colored.b));
+        // Premultiplied alpha invariant (rgb <= a): quiet regions stay crystal-clear glass (a = 0),
+        // soft glow bleeds gently over the glass, and bright crests shine at full jewel saturation.
+        float alpha = clamp(maxC * 1.04, 0.0, 0.98);
+        return float4(min(colored, float3(alpha)), alpha);
     }
 
     inline float3 sampleSpectrum5(float s, float3 c0, float3 c1, float3 c2, float3 c3, float3 c4) {
@@ -97,9 +111,17 @@ public enum VoiceWaveformMetalSource {
         float2 pts = max(u.pointsSize, float2(1.0, 1.0));
         float2 fragCoord = uv * max(u.resolution, float2(1.0, 1.0));
 
-        // Anchored in points from the bottom edge so AX3 tall cards keep the upper text completely clear.
+        // Vertical showcase stage anchored cleanly above the bottom HUD and safely below the
+        // upper transcript reading zone (even at AX3 tall card heights).
         float yFromBottom = (1.0 - uv.y) * pts.y;
-        float hEnv = smoothstep(0.0, 0.15, uv.x) * smoothstep(1.0, 0.85, uv.x);
+        float stageCenter = clamp(pts.y * 0.43, 36.0, 68.0);
+        float stageScale = clamp(pts.y / 148.0, 0.72, 1.18);
+        float upperQuiet = pts.y > 118.0
+            ? (1.0 - smoothstep(pts.y - 52.0, pts.y - 16.0, yFromBottom))
+            : 1.0;
+
+        // Generous horizontal span across the glass card with soft margin taper.
+        float hEnv = smoothstep(0.0, 0.075, uv.x) * smoothstep(1.0, 0.925, uv.x);
         float xRad = uv.x * 6.2831853;
 
         float t = u.time;
@@ -113,76 +135,81 @@ public enum VoiceWaveformMetalSource {
         float conf = clamp(u.neural.y, 0.35, 1.0);
         int style = int(u.neural.z + 0.5);
 
-        float3 ground = u.ground.rgb;
+        // Live Silero neural LSTM latent coordinates (subtle timbre warmth & prosody curl).
+        float speechProb = clamp(u.neuralLatent.x, 0.0, 1.0);
+        float nWarmth = clamp(u.neuralLatent.y, -1.0, 1.0) * u.neuralLatent.w;
+        float nFlow = clamp(u.neuralLatent.z, -1.0, 1.0) * u.neuralLatent.w;
+        float neuralPresence = mix(1.0, 0.72 + 0.28 * speechProb, u.neuralLatent.w);
+
         float3 cViolet = u.primary.rgb;
         float3 cCyan = u.secondary.rgb;
         float3 cMagenta = u.metaColor.rgb;
         float3 cEmerald = u.successColor.rgb;
         float3 cAmber = u.warmColor.rgb;
 
-        // Calm quiet shade in upper transcript reading zone (dark mode).
-        float quietShade = u.isLight > 0.5 ? 1.0 : mix(1.0, 0.92, smoothstep(34.0, 74.0, yFromBottom));
-        float3 base = ground * quietShade;
         float3 light = float3(0.0);
 
         if (style == 0) {
             // =================================================================
             // 0 · CHROMATIC SILK (Interwoven Multi-Band Prismatic Ribbons)
             // =================================================================
-            float yBase = 26.5;
-            float ampMid = (0.9 + 15.5 * mi + 4.0 * fl) * hEnv * active;
-            float ampLow = (0.7 + 13.0 * lo) * hEnv * active;
-            float ampHi  = (0.6 + 11.5 * hi + 4.5 * fl) * hEnv * active;
+            float yBase = stageCenter;
+            float ampMid = (1.6 + 24.5 * mi + 6.5 * fl) * stageScale * hEnv * active;
+            float ampLow = (1.2 + 20.0 * lo) * stageScale * hEnv * active;
+            float ampHi  = (1.0 + 18.0 * hi + 6.5 * fl) * stageScale * hEnv * active;
 
-            float wMid = 0.55 * sin(xRad * 1.15 - t * 2.1)
-                + 0.30 * sin(xRad * 2.25 + t * 2.8 + 0.6)
+            float flowShift = nFlow * 0.55;
+            float wMid = 0.55 * sin(xRad * 1.15 - t * 2.1 + flowShift)
+                + 0.30 * sin(xRad * 2.25 + t * 2.8 + 0.6 - flowShift * 0.6)
                 + 0.15 * sin(xRad * 3.70 - t * 4.1);
             float yMid = yBase + wMid * ampMid;
 
-            float wLow = 0.62 * sin(xRad * 0.85 - t * 1.45 + 1.5)
+            float wLow = 0.62 * sin(xRad * 0.85 - t * 1.45 + 1.5 - flowShift * 0.5)
                 + 0.38 * sin(xRad * 1.70 + t * 1.90 + 2.3);
-            float yLow = (yBase - 6.0 * (0.25 + 0.75 * lo)) + wLow * ampLow;
+            float yLow = (yBase - 9.5 * stageScale * (0.28 + 0.72 * lo)) + wLow * ampLow;
 
-            float wHi = 0.50 * sin(xRad * 1.55 + t * 2.9 - 0.9)
+            float wHi = 0.50 * sin(xRad * 1.55 + t * 2.9 - 0.9 + flowShift * 0.8)
                 + 0.35 * sin(xRad * 2.95 - t * 4.1 + 1.2)
                 + 0.15 * sin(xRad * 4.40 + t * 5.2);
-            float yHi = (yBase + 5.0 * (0.20 + 0.80 * hi)) + wHi * ampHi;
+            float yHi = (yBase + 8.5 * stageScale * (0.24 + 0.76 * hi)) + wHi * ampHi;
 
             float dMid = yMid - yFromBottom;
             float dLow = yLow - yFromBottom;
             float dHi  = yHi - yFromBottom;
 
-            float qMid = dMid / (1.25 + 0.65 * mi);
-            float qLow = dLow / (1.60 + 0.70 * lo);
-            float qHi  = dHi  / (1.05 + 0.55 * hi);
+            float qMid = dMid / (1.45 + 0.75 * mi);
+            float qLow = dLow / (1.95 + 0.85 * lo);
+            float qHi  = dHi  / (1.20 + 0.65 * hi);
 
-            float fMid = (1.0 / (1.0 + qMid * qMid)) * (0.05 + 0.95 * hEnv);
-            float fLow = (1.0 / (1.0 + qLow * qLow)) * (0.05 + 0.95 * hEnv) * (0.24 + 0.76 * lo);
-            float fHi  = (1.0 / (1.0 + qHi * qHi)) * (0.04 + 0.96 * hEnv) * (0.16 + 0.84 * hi);
+            float fMid = (1.0 / (1.0 + qMid * qMid)) * (0.06 + 0.94 * hEnv);
+            float fLow = (1.0 / (1.0 + qLow * qLow)) * (0.06 + 0.94 * hEnv) * (0.28 + 0.72 * lo);
+            float fHi  = (1.0 / (1.0 + qHi * qHi)) * (0.05 + 0.95 * hEnv) * (0.20 + 0.80 * hi);
 
-            float downMid = (dMid >= 0.0 ? exp(-dMid / 20.0) : exp(dMid / 5.8)) * hEnv;
-            float downLow = (dLow >= 0.0 ? exp(-dLow / 24.0) : exp(dLow / 6.5)) * hEnv;
+            float downMid = (dMid >= 0.0 ? exp(-dMid / (28.0 * stageScale)) : exp(dMid / (10.5 * stageScale))) * hEnv;
+            float downLow = (dLow >= 0.0 ? exp(-dLow / (32.0 * stageScale)) : exp(dLow / (11.5 * stageScale))) * hEnv;
 
-            float rTop = max(yMid, yLow);
-            float rBot = min(yMid, yLow);
-            float veil = smoothstep(rBot - 2.0, rBot + 1.2, yFromBottom)
-                * (1.0 - smoothstep(rTop - 1.2, rTop + 2.0, yFromBottom)) * hEnv;
+            float rTop = max(yMid, max(yLow, yHi));
+            float rBot = min(yMid, min(yLow, yHi));
+            float veil = smoothstep(rBot - 3.0, rBot + 1.8, yFromBottom)
+                * (1.0 - smoothstep(rTop - 1.8, rTop + 3.0, yFromBottom)) * hEnv;
 
-            float3 colLow = mix(cEmerald, cCyan, uv.x);
-            float3 colMid = mix(cViolet, cMagenta, uv.x);
-            float3 colHi  = mix(cMagenta, cAmber, uv.x);
+            float hueShift = clamp(uv.x + 0.14 * nWarmth, 0.0, 1.0);
+            float3 colLow = mix(cEmerald, cCyan, hueShift);
+            float3 colMid = mix(cViolet, cMagenta, hueShift);
+            float3 colHi  = mix(cMagenta, cAmber, hueShift);
 
             float pulseX = (1.0 - cm) * 1.15;
-            float dp = (uv.x - pulseX) / 0.14;
-            float pulseBand = exp(-(dp * dp)) * cm * fMid;
+            float dp = (uv.x - pulseX) / 0.15;
+            float pulseBand = exp(-(dp * dp)) * cm * (fMid + 0.45 * fHi);
 
-            float vis = mix(0.28, 1.0, active);
-            light += colLow * (downLow * (0.12 + 0.30 * lo) + veil * (0.08 + 0.24 * e)) * vis;
-            light += colMid * (downMid * (0.16 + 0.36 * mi)) * vis;
-            light += colLow * (fLow * (0.34 + 0.56 * lo)) * vis;
-            light += colMid * (fMid * (0.48 + 0.95 * max(mi, e * 0.6))) * vis;
-            light += colHi  * (fHi  * (0.28 + 0.85 * hi)) * vis;
-            light += mix(cAmber, cCyan, 0.4) * (pulseBand * 0.95);
+            float vis = mix(0.32, 1.0, active) * neuralPresence;
+            light += colLow * (downLow * (0.14 + 0.34 * lo) + veil * (0.10 + 0.28 * e)) * vis;
+            light += colMid * (downMid * (0.18 + 0.42 * mi)) * vis;
+            light += colLow * (fLow * (0.40 + 0.68 * lo)) * vis;
+            light += colMid * (fMid * (0.56 + 1.08 * max(mi, e * 0.62))) * vis;
+            light += colHi  * (fHi  * (0.34 + 0.96 * hi)) * vis;
+            light += mix(cAmber, cCyan, 0.42) * (pulseBand * 1.05);
+            light *= upperQuiet;
         } else if (style == 1) {
             // =================================================================
             // 1 · RESONANT PRISM (8-Band Continuous Spectral Borealis Curtain)
@@ -203,40 +230,41 @@ public enum VoiceWaveformMetalSource {
             bField /= wSum;
             float specLift = (0.24 * e + 0.76 * bField) * active;
 
-            float slant = xRad + (yFromBottom / 90.0) * 1.4;
+            float slant = xRad + (yFromBottom / (86.0 * stageScale)) * (1.45 + 0.35 * nFlow);
             float d1 = 0.5 + 0.5 * sin(slant * 2.1 - t * 1.7 + 0.85 * sin(xRad * 1.1 + t * 0.9) * (0.4 + 0.9 * fl));
             float d2 = 0.5 + 0.5 * sin(slant * 3.7 + t * 2.3 - 0.65 * cos(xRad * 1.7 - t * 1.3));
-            float fold = 0.44 + 0.34 * (d1 * d1) + 0.28 * (d2 * d2);
+            float fold = 0.46 + 0.34 * (d1 * d1) + 0.28 * (d2 * d2);
 
-            float baseWave = 11.0 + 9.0 * specLift + 4.5 * sin(xRad * 1.3 - t * 1.5 + bField * 2.0) * hEnv * active;
+            float hemAnchor = pts.y > 118.0 ? 22.0 : 12.0;
+            float baseWave = hemAnchor + 14.0 * specLift * stageScale
+                + 6.5 * sin(xRad * 1.3 - t * 1.5 + bField * 2.0 + nFlow * 0.5) * stageScale * hEnv * active;
             float dyUp = max(yFromBottom - baseWave, 0.0);
             float dyDn = max(baseWave - yFromBottom, 0.0);
 
-            float reachH = (9.0 + 34.0 * specLift + 9.0 * fl) * (0.35 + 0.65 * hEnv);
-            float curtainBody = exp(-dyUp / max(reachH, 7.0)) * exp(-dyDn / 12.0);
-            float qHem = (yFromBottom - baseWave) / (2.6 / max(conf, 0.5));
-            float hem = (1.0 / (1.0 + qHem * qHem)) * (0.24 + 0.82 * specLift) * hEnv;
-            float upperGuard = 1.0 - smoothstep(42.0, 72.0, yFromBottom);
+            float reachH = (16.0 + 50.0 * specLift + 13.0 * fl) * stageScale * (0.40 + 0.60 * hEnv);
+            float curtainBody = exp(-dyUp / max(reachH, 9.0)) * exp(-dyDn / (16.0 * stageScale));
+            float qHem = (yFromBottom - baseWave) / (2.9 / max(conf, 0.5));
+            float hem = (1.0 / (1.0 + qHem * qHem)) * (0.28 + 0.90 * specLift) * hEnv;
 
-            float sx = clamp(uv.x + 0.05 * sin(t * 0.65 + yFromBottom * 0.04) + 0.05 * cm, 0.0, 1.0);
+            float sx = clamp(uv.x + 0.06 * sin(t * 0.65 + yFromBottom * 0.035) + 0.06 * cm + 0.10 * nWarmth, 0.0, 1.0);
             float3 specCol = sampleSpectrum5(sx, cAmber, cMagenta, cViolet, cCyan, cEmerald);
-            float topTint = smoothstep(18.0, 56.0, yFromBottom);
-            float3 curtainCol = mix(specCol, cViolet, 0.26 * topTint);
+            float topTint = smoothstep(24.0, 82.0 * stageScale, yFromBottom);
+            float3 curtainCol = mix(specCol, cViolet, 0.24 * topTint);
 
-            float vis = mix(0.28, 1.0, active);
-            light += curtainCol * (curtainBody * upperGuard * fold * hEnv * (0.30 + 0.90 * specLift)) * vis;
-            light += mix(specCol, float3(1.0), 0.14) * (hem * (0.42 + 0.72 * e + 0.35 * cm)) * vis;
+            float vis = mix(0.32, 1.0, active) * neuralPresence;
+            light += curtainCol * (curtainBody * upperQuiet * fold * hEnv * (0.36 + 0.98 * specLift)) * vis;
+            light += mix(specCol, float3(1.0), 0.14) * (hem * upperQuiet * (0.48 + 0.80 * e + 0.35 * cm)) * vis;
         } else if (style == 2) {
             // =================================================================
             // 2 · LIQUID VELVET (Domain-Warped Iridescent Fluid Aurora)
             // =================================================================
-            float uu = uv.x * 3.2;
-            float vv = yFromBottom / 36.0;
+            float uu = uv.x * 3.1;
+            float vv = yFromBottom / (46.0 * stageScale);
 
-            float wx = 0.34 * sin(vv * 2.1 - t * 1.35 + uu * 0.8)
-                + 0.22 * cos(uu * 1.9 + t * 1.95) * (0.25 + 0.95 * mi);
-            float wy = 0.24 * cos(uu * 1.5 - t * 1.60) * (0.25 + 0.95 * lo)
-                + 0.15 * sin(uu * 3.1 + t * 2.65) * (0.20 + 0.95 * hi);
+            float wx = 0.36 * sin(vv * 2.1 - t * 1.35 + uu * 0.8 + nFlow * 0.6)
+                + 0.24 * cos(uu * 1.9 + t * 1.95) * (0.28 + 0.95 * mi);
+            float wy = 0.26 * cos(uu * 1.5 - t * 1.60 - nFlow * 0.4) * (0.28 + 0.95 * lo)
+                + 0.16 * sin(uu * 3.1 + t * 2.65) * (0.22 + 0.95 * hi);
 
             float wu = uu + wx * active;
             float wv = vv + wy * active;
@@ -245,36 +273,38 @@ public enum VoiceWaveformMetalSource {
             float fb = cos(wu * 1.85 + t * 1.25 - wv * 1.45 + 0.6 * sin(wu * 0.9 - t * 0.75));
             float field = 0.58 * fa + 0.42 * fb;
 
-            float dr = (field - 0.15) / (0.28 + 0.10 * e);
+            float dr = (field - 0.14) / (0.30 + 0.10 * e);
             float ridge = exp(-(dr * dr));
-            float dc = (field - 0.68) / 0.22;
-            float crest = exp(-(dc * dc)) * (0.28 + 0.82 * (0.5 * mi + 0.5 * fl));
+            float dc = (field - 0.66) / 0.23;
+            float crest = exp(-(dc * dc)) * (0.32 + 0.86 * (0.5 * mi + 0.5 * fl));
 
-            float surfTop = 30.0 + 22.0 * e + 7.5 * sin(xRad * 1.1 - t * 1.3 + wx) * hEnv * active;
-            float fluidMask = (1.0 - smoothstep(surfTop - 16.0, surfTop + 14.0, yFromBottom)) * (0.08 + 0.92 * hEnv);
-            float dm = (yFromBottom - (surfTop - 8.0)) / 4.6;
-            float meniscus = exp(-(dm * dm)) * (0.22 + 0.78 * e) * hEnv;
+            float surfTop = stageCenter + (16.0 + 30.0 * e) * stageScale
+                + 10.0 * sin(xRad * 1.1 - t * 1.3 + wx) * stageScale * hEnv * active;
+            float fluidMask = (1.0 - smoothstep(surfTop - 22.0 * stageScale, surfTop + 16.0 * stageScale, yFromBottom))
+                * (0.10 + 0.90 * hEnv) * upperQuiet;
+            float dm = (yFromBottom - (surfTop - 10.0 * stageScale)) / (5.4 * stageScale);
+            float meniscus = exp(-(dm * dm)) * (0.26 + 0.86 * e) * hEnv * upperQuiet;
 
-            float hueT = clamp(0.5 + 0.5 * sin(field * 1.6 + uv.x * 2.2 - t * 0.4 + cm * 1.2), 0.0, 1.0);
+            float hueT = clamp(0.5 + 0.5 * sin(field * 1.6 + uv.x * 2.2 - t * 0.4 + cm * 1.2 + nWarmth * 0.8), 0.0, 1.0);
             float3 liquidCol = sampleSpectrum5(hueT, cViolet, cMagenta, cCyan, cEmerald, cAmber);
-            float3 crestCol = mix(cMagenta, cAmber, uv.x);
+            float3 crestCol = mix(cMagenta, cAmber, clamp(uv.x + 0.12 * nWarmth, 0.0, 1.0));
 
-            float vis = mix(0.28, 1.0, active);
-            light += liquidCol * (fluidMask * (0.18 + 0.56 * ridge) * (0.30 + 0.82 * e)) * vis;
-            light += crestCol * (fluidMask * crest * 0.72) * vis;
-            light += mix(liquidCol, cCyan, 0.35) * (meniscus * (0.38 + 0.55 * fl + 0.35 * cm)) * vis;
+            float vis = mix(0.32, 1.0, active) * neuralPresence;
+            light += liquidCol * (fluidMask * (0.22 + 0.62 * ridge) * (0.34 + 0.86 * e)) * vis;
+            light += crestCol * (fluidMask * crest * 0.82) * vis;
+            light += mix(liquidCol, cCyan, 0.35) * (meniscus * (0.44 + 0.62 * fl + 0.38 * cm)) * vis;
         } else {
             // =================================================================
             // 3 · HARMONIC EMBERS (Twin Chromatic Filaments + Bokeh Sparks)
             // =================================================================
-            float yBase = 26.0;
-            float ampW = (0.8 + 15.0 * (0.55 * lo + 0.45 * mi)) * hEnv * active;
-            float ampC = (0.8 + 14.0 * (0.45 * mi + 0.55 * hi)) * hEnv * active;
+            float yBase = stageCenter;
+            float ampW = (1.4 + 23.0 * (0.55 * lo + 0.45 * mi)) * stageScale * hEnv * active;
+            float ampC = (1.4 + 21.5 * (0.45 * mi + 0.55 * hi)) * stageScale * hEnv * active;
 
-            float wWarm = 0.60 * sin(xRad * 1.25 - t * 2.4)
+            float wWarm = 0.60 * sin(xRad * 1.25 - t * 2.4 + nFlow * 0.5)
                 + 0.28 * sin(xRad * 2.50 + t * 3.4 + 0.5)
                 + 0.12 * sin(xRad * 3.90 - t * 4.6);
-            float wCool = 0.60 * sin(xRad * 1.25 + t * 2.1 + 2.4)
+            float wCool = 0.60 * sin(xRad * 1.25 + t * 2.1 + 2.4 - nFlow * 0.5)
                 + 0.28 * sin(xRad * 2.60 - t * 3.1 + 1.4)
                 + 0.12 * sin(xRad * 4.10 + t * 4.4);
 
@@ -284,56 +314,59 @@ public enum VoiceWaveformMetalSource {
             float dWarm = yWarm - yFromBottom;
             float dCool = yCool - yFromBottom;
 
-            float qW = dWarm / (1.15 + 0.50 * mi);
-            float qC = dCool / (1.10 + 0.50 * hi);
-            float fWarm = (1.0 / (1.0 + qW * qW)) * (0.05 + 0.95 * hEnv);
-            float fCool = (1.0 / (1.0 + qC * qC)) * (0.05 + 0.95 * hEnv);
-            float crossing = fWarm * fCool * 1.85;
+            float qW = dWarm / (1.35 + 0.58 * mi);
+            float qC = dCool / (1.30 + 0.58 * hi);
+            float fWarm = (1.0 / (1.0 + qW * qW)) * (0.06 + 0.94 * hEnv);
+            float fCool = (1.0 / (1.0 + qC * qC)) * (0.06 + 0.94 * hEnv);
+            float crossing = fWarm * fCool * 2.05;
 
-            float poolW = (dWarm >= 0.0 ? exp(-dWarm / 18.0) : exp(dWarm / 5.5)) * hEnv;
-            float poolC = (dCool >= 0.0 ? exp(-dCool / 18.0) : exp(dCool / 5.5)) * hEnv;
+            float poolW = (dWarm >= 0.0 ? exp(-dWarm / (24.0 * stageScale)) : exp(dWarm / (9.0 * stageScale))) * hEnv;
+            float poolC = (dCool >= 0.0 ? exp(-dCool / (24.0 * stageScale)) : exp(dCool / (9.0 * stageScale))) * hEnv;
 
-            float3 warmGrad = mix(cAmber, cMagenta, uv.x);
-            float3 coolGrad = mix(cCyan, cEmerald, uv.x);
+            float hueU = clamp(uv.x + 0.12 * nWarmth, 0.0, 1.0);
+            float3 warmGrad = mix(cAmber, cMagenta, hueU);
+            float3 coolGrad = mix(cCyan, cEmerald, hueU);
 
-            float vis = mix(0.28, 1.0, active);
-            light += warmGrad * (poolW * (0.10 + 0.30 * lo)) * vis;
-            light += coolGrad * (poolC * (0.10 + 0.28 * hi)) * vis;
-            light += warmGrad * (fWarm * (0.42 + 0.95 * max(mi, e * 0.5))) * vis;
-            light += coolGrad * (fCool * (0.40 + 0.92 * max(hi, e * 0.5))) * vis;
-            light += mix(cMagenta, cViolet, 0.45) * (crossing * (0.35 + 0.65 * e)) * vis;
+            float vis = mix(0.32, 1.0, active) * neuralPresence;
+            light += warmGrad * (poolW * (0.13 + 0.34 * lo)) * vis;
+            light += coolGrad * (poolC * (0.13 + 0.32 * hi)) * vis;
+            light += warmGrad * (fWarm * (0.48 + 1.04 * max(mi, e * 0.52))) * vis;
+            light += coolGrad * (fCool * (0.46 + 1.00 * max(hi, e * 0.52))) * vis;
+            light += mix(cMagenta, cViolet, 0.45) * (crossing * (0.42 + 0.72 * e)) * vis;
 
-            // Sparse bioluminescent bokeh embers — only emerge when voice energy/flux is active!
+            // Sparse bioluminescent bokeh embers rising cleanly through the glass stage.
             float emberDrive = max(e, max(fl, cm));
             if (emberDrive > 0.05 && active > 0.35) {
-                for (int k = 0; k < 16; ++k) {
+                for (int k = 0; k < 18; ++k) {
                     float fk = float(k);
                     float seed = fk * 1.6180339;
-                    float period = 1.5 + 0.85 * fract(fk * 0.37);
+                    float period = 1.55 + 0.85 * fract(fk * 0.37);
                     float cycle = floor((t + seed * 2.3) / period);
                     float phase = fract((t + seed * 2.3) / period);
-                    float ex = 0.12 + 0.76 * fract(fk * 0.293 + cycle * 0.417);
-                    float exDrift = ex + 0.02 * sin(t * 1.4 + seed * 6.0);
-                    float ey = 21.0 + phase * (22.0 + 16.0 * e) + 2.8 * sin(t * 2.0 + seed * 5.0);
+                    float ex = 0.09 + 0.82 * fract(fk * 0.293 + cycle * 0.417);
+                    float exDrift = ex + 0.025 * sin(t * 1.4 + seed * 6.0 + nFlow);
+                    float ey = (stageCenter - 16.0 * stageScale)
+                        + phase * (38.0 + 24.0 * e) * stageScale
+                        + 3.2 * sin(t * 2.0 + seed * 5.0);
 
                     float env = sin(phase * 3.14159265);
-                    float alpha = env * emberDrive * 0.78;
+                    float alpha = env * emberDrive * 0.86;
                     float dxPt = (uv.x - exDrift) * pts.x;
                     float dyPt = yFromBottom - ey;
-                    float rad = 1.9 + 2.1 * (1.0 - phase) + ((k % 4 == 0) ? 1.1 : 0.0);
+                    float rad = (2.1 + 2.4 * (1.0 - phase) + ((k % 4 == 0) ? 1.2 : 0.0)) * stageScale;
                     float dist2 = (dxPt * dxPt + dyPt * dyPt) / (rad * rad);
-                    float bokeh = exp(-dist2 * 1.75) * alpha;
+                    float bokeh = exp(-dist2 * 1.70) * alpha;
 
                     float3 ec = (k % 4 == 0) ? cAmber : ((k % 4 == 1) ? cCyan : ((k % 4 == 2) ? cMagenta : cEmerald));
                     light += ec * bokeh;
                 }
             }
+            light *= upperQuiet;
         }
 
         // Subtle gradient-locked dither eliminates 8-bit banding in soft light pools.
-        float dither = (hash12(fragCoord + fract(t) * 17.0) - 0.5) * 0.009;
-        float3 col = filmicComposite(base, light, u.isLight) + dither;
-        return float4(clamp(col, 0.0, 1.0), 1.0);
+        float dither = (hash12(fragCoord + fract(t) * 17.0) - 0.5) * 0.010;
+        return filmicGlassComposite(light, u.isLight, dither);
     }
     """
 }
@@ -349,6 +382,7 @@ private struct VoiceWaveformUniforms {
     var bandsB: SIMD4<Float>
     var bandsC: SIMD4<Float>
     var neural: SIMD4<Float>
+    var neuralLatent: SIMD4<Float>
     var primary: SIMD4<Float>
     var secondary: SIMD4<Float>
     var metaColor: SIMD4<Float>
@@ -359,6 +393,7 @@ private struct VoiceWaveformUniforms {
 
 struct VoiceWaveformShaderParameters: Equatable {
     let features: VoiceAudioFeatures
+    let neuralTelemetry: VoiceNeuralTelemetry
     let style: VoiceWaveformStyle
     let commitPulseCount: UInt64
     let confidence: Float
@@ -376,6 +411,7 @@ struct VoiceWaveformShaderParameters: Equatable {
     static func make(
         theme: ResolvedTheme,
         features: VoiceAudioFeatures,
+        neuralTelemetry: VoiceNeuralTelemetry = .inactive,
         style: VoiceWaveformStyle,
         state: DictationState,
         commitPulseCount: UInt64,
@@ -408,6 +444,7 @@ struct VoiceWaveformShaderParameters: Equatable {
 
         return Self(
             features: isListening ? features : .silent,
+            neuralTelemetry: isListening ? neuralTelemetry : .inactive,
             style: style,
             commitPulseCount: commitPulseCount,
             confidence: max(0.35, min(1.0, confidence)),
@@ -469,6 +506,9 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
     private var smoothedHigh: Float = 0
     private var smoothedFlux: Float = 0
     private var smoothedBands: [Float] = [0, 0, 0, 0, 0, 0, 0, 0]
+    private var smoothedSpeechProb: Float = 1.0
+    private var smoothedWarmth: Float = 0
+    private var smoothedFlow: Float = 0
     private var commitPulse: Float = 0
     private var lastCommitCount: UInt64
     private var phaseTime: Float = 1.35
@@ -483,6 +523,9 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         self.smoothedHigh = params.features.high
         self.smoothedFlux = params.features.flux
         self.smoothedBands = params.features.bands
+        self.smoothedSpeechProb = params.neuralTelemetry.speechProbability
+        self.smoothedWarmth = params.neuralTelemetry.latentWarmth
+        self.smoothedFlow = params.neuralTelemetry.latentFlow
 
         // Compile the MSL library and render pipeline once per process instead of hitching
         // the main thread for 50–150 ms on every mic tap.
@@ -502,7 +545,7 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         view.framebufferOnly = false
         view.preferredFramesPerSecond = 60
         view.delegate = self
-        applyClearColor(to: view)
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         syncAnimationState(on: view)
     }
 
@@ -526,8 +569,10 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
             smoothedHigh = params.features.high
             smoothedFlux = params.features.flux
             smoothedBands = params.features.bands
+            smoothedSpeechProb = params.neuralTelemetry.speechProbability
+            smoothedWarmth = params.neuralTelemetry.latentWarmth
+            smoothedFlow = params.neuralTelemetry.latentFlow
         }
-        applyClearColor(to: view)
         if wasAnimating != params.isAnimating {
             lastFrameTimestamp = nil
             syncAnimationState(on: view)
@@ -535,15 +580,6 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         if changed && !params.isAnimating {
             requestSingleFrame(on: view)
         }
-    }
-
-    private func applyClearColor(to view: MTKView) {
-        view.clearColor = MTLClearColor(
-            red: Double(params.ground.x),
-            green: Double(params.ground.y),
-            blue: Double(params.ground.z),
-            alpha: 1.0
-        )
     }
 
     private func syncAnimationState(on view: MTKView) {
@@ -572,7 +608,7 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
         let rate = target > current ? attack : release
         let blend = 1.0 - exp(-rate * dt)
         let next = current + (target - current) * blend
-        return next < 0.002 && target == 0 ? 0 : next
+        return abs(next - target) < 0.002 && target == 0 ? 0 : next
     }
 
     func draw(in view: MTKView) {
@@ -612,6 +648,29 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
                 )
             }
 
+            let n = params.neuralTelemetry
+            smoothedSpeechProb = Self.smoothStep(
+                current: smoothedSpeechProb,
+                target: n.speechProbability,
+                dt: dt,
+                attack: 12.0,
+                release: 4.0
+            )
+            smoothedWarmth = Self.smoothStep(
+                current: smoothedWarmth,
+                target: n.latentWarmth,
+                dt: dt,
+                attack: 6.5,
+                release: 4.5
+            )
+            smoothedFlow = Self.smoothStep(
+                current: smoothedFlow,
+                target: n.latentFlow,
+                dt: dt,
+                attack: 6.5,
+                release: 4.5
+            )
+
             if commitPulse > 0.001 {
                 commitPulse *= exp(-3.4 * dt)
             } else {
@@ -632,6 +691,9 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
             smoothedHigh = params.features.high
             smoothedFlux = params.features.flux
             smoothedBands = params.features.bands
+            smoothedSpeechProb = params.neuralTelemetry.speechProbability
+            smoothedWarmth = params.neuralTelemetry.latentWarmth
+            smoothedFlow = params.neuralTelemetry.latentFlow
             commitPulse = 0
         }
 
@@ -648,6 +710,12 @@ final class VoiceWaveformMetalRenderer: NSObject, MTKViewDelegate {
             bandsB: SIMD4<Float>(smoothedBands[0], smoothedBands[1], smoothedBands[2], smoothedBands[3]),
             bandsC: SIMD4<Float>(smoothedBands[4], smoothedBands[5], smoothedBands[6], smoothedBands[7]),
             neural: SIMD4<Float>(commitPulse, params.confidence, Float(params.style.shaderIndex), 0),
+            neuralLatent: SIMD4<Float>(
+                smoothedSpeechProb,
+                smoothedWarmth,
+                smoothedFlow,
+                params.neuralTelemetry.isActive ? 1.0 : 0.0
+            ),
             primary: params.primary,
             secondary: params.secondary,
             metaColor: params.metaColor,
@@ -676,7 +744,9 @@ struct VoiceWaveformMetalView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
-        view.isOpaque = true
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.layer.isOpaque = false
         view.isUserInteractionEnabled = false
         context.coordinator.configure(view: view)
         return view
@@ -696,6 +766,8 @@ struct VoiceWaveformMetalView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MTKView {
         let view = MTKView()
+        view.wantsLayer = true
+        view.layer?.isOpaque = false
         context.coordinator.configure(view: view)
         return view
     }

@@ -565,7 +565,65 @@ struct VoiceCoordinatorTests {
         #expect(coordinator.volatileTranscript == "")
         #expect(coordinator.fullTranscript == "")
         #expect(coordinator.audioLevel == 0)
+        #expect(coordinator.neuralTelemetry == .inactive)
         #expect(await audio.stopCaptureCount == 1)
         #expect(await stt.cancelSessionCount == 1)
     }
+
+    @Test("Neural VAD telemetry attenuates non-speech noise, opens on speech, and resets on stop")
+    func neuralVADGatesNoiseAndPropagatesLatents() async {
+        let tts = MockTTSEngine()
+        let stt = MockSTTEngine()
+        let audio = MockAudioController()
+        let vad = MockSpeechVAD()
+
+        let coordinator = VoiceCoordinator(tts: tts, stt: stt, audio: audio, vad: vad)
+        await coordinator.startDictation()
+        #expect(coordinator.dictationState == .listening)
+
+        // Non-speech noise (typing / clap): low speech probability attenuates energy.
+        await vad.setNextTelemetry(
+            VoiceNeuralTelemetry(speechProbability: 0.03, latentWarmth: -0.25, latentFlow: 0.15, isActive: true)
+        )
+        await audio.simulateCapturedLevel(0.80)
+        let noiseSettled = await waitUntil {
+            coordinator.neuralTelemetry.isActive && coordinator.neuralTelemetry.speechProbability < 0.1
+        }
+        #expect(noiseSettled)
+        await audio.simulateCapturedLevel(0.80)
+        let attenuated = await waitUntil { coordinator.audioLevel > 0.05 && coordinator.audioLevel < 0.30 }
+        #expect(attenuated)
+        #expect(coordinator.neuralTelemetry.latentWarmth < -0.2)
+
+        // Human speech: gate opens back to full energy with live latent coordinates.
+        await vad.setNextTelemetry(
+            VoiceNeuralTelemetry(speechProbability: 0.94, latentWarmth: 0.42, latentFlow: -0.31, isActive: true)
+        )
+        await audio.simulateCapturedLevel(0.80)
+        let speechSettled = await waitUntil {
+            coordinator.neuralTelemetry.speechProbability > 0.9
+        }
+        #expect(speechSettled)
+        await audio.simulateCapturedLevel(0.80)
+        let opened = await waitUntil { coordinator.audioLevel > 0.72 }
+        #expect(opened)
+
+        _ = await coordinator.stopDictation()
+        #expect(coordinator.neuralTelemetry == .inactive)
+        #expect(await vad.finishCount >= 1)
+    }
+}
+
+private actor MockSpeechVAD: SpeechVADDetecting {
+    private var nextTelemetry: VoiceNeuralTelemetry?
+    private(set) var finishCount = 0
+
+    func setNextTelemetry(_ telemetry: VoiceNeuralTelemetry?) {
+        nextTelemetry = telemetry
+    }
+
+    func prepareIfNeeded() async -> Bool { true }
+    func startSession() async {}
+    func processSamples(_ samples: [Float], sampleRate: Double) async -> VoiceNeuralTelemetry? { nextTelemetry }
+    func finishSession() async { finishCount += 1 }
 }
