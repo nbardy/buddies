@@ -23,7 +23,7 @@ import {
   sockPath,
 } from '../src/expedition/cli';
 import { createExpeditions, readState } from '../src/expedition/engine';
-import { defaultLockDir, flockLocks, hash } from '../src/expedition/exec';
+import { command, defaultLockDir, flockLocks, hash } from '../src/expedition/exec';
 import { assertUnchanged, checkPlan } from '../src/expedition/propose';
 
 function tempGitRepo() {
@@ -1523,6 +1523,194 @@ export default workflow({
     assert.equal(timed.view('u2').steps[0]?.state, 'refused');
     assert.equal(timed.view('u2').steps[0]?.why, 'deadline');
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('command supports local-gpu-share lock and clamps --max-minutes with reason to host agent-build policy', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-ab-policy-'));
+  const binDir = path.join(dir, 'bin');
+  const fakeHome = path.join(dir, 'home');
+  const policyDir = path.join(fakeHome, '.config', 'agent-build');
+  const policyFile = path.join(policyDir, 'policy.json');
+  const prevPath = process.env.PATH;
+  const prevHome = process.env.HOME;
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(policyDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(binDir, 'agent-build'),
+    `#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`,
+    { mode: 0o755 }
+  );
+  fs.writeFileSync(
+    policyFile,
+    JSON.stringify({
+      profile: 'shared',
+      max_cpu: 50,
+      max_gpu: 50,
+      max_minutes: 10,
+      training: false,
+      exclusive: false,
+    })
+  );
+  process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ''}`;
+  process.env.HOME = fakeHome;
+  try {
+    const run = (minutes: number, locks: string[]) =>
+      command('node -e "console.log(1)"', dir, minutes, new AbortController().signal, locks);
+
+    // Shared GPU lock passes --gpu-share and clamps 20m to policy max_minutes=10 with reason before `env`.
+    const shareOnly = await run(20, ['local-gpu-share']);
+    assert.equal(shareOnly.code, 0);
+    assert.equal(shareOnly.wrapped, true);
+    const shareArgs = JSON.parse(shareOnly.stdout.trim()) as string[];
+    assert.deepEqual(shareArgs.slice(0, 5), [
+      '--gpu-share',
+      '--max-minutes',
+      '10',
+      'expedition command',
+      'env',
+    ]);
+    assert.ok(!shareArgs.includes('--gpu'), JSON.stringify(shareArgs));
+    assert.ok(!shareArgs.includes('--heavy'), JSON.stringify(shareArgs));
+
+    // Combining build + local-gpu-share passes --gpu-share --heavy.
+    const buildShare = await run(25, ['build', 'local-gpu-share']);
+    assert.equal(buildShare.code, 0);
+    assert.equal(buildShare.wrapped, true);
+    const buildShareArgs = JSON.parse(buildShare.stdout.trim()) as string[];
+    assert.deepEqual(buildShareArgs.slice(0, 6), [
+      '--gpu-share',
+      '--heavy',
+      '--max-minutes',
+      '10',
+      'expedition command',
+      'env',
+    ]);
+
+    // Step duration below host policy cap is preserved verbatim; exclusive local-gpu wins if both are set.
+    const shortExcl = await run(4, ['local-gpu', 'local-gpu-share']);
+    assert.equal(shortExcl.code, 0);
+    const shortExclArgs = JSON.parse(shortExcl.stdout.trim()) as string[];
+    assert.deepEqual(shortExclArgs.slice(0, 5), [
+      '--gpu',
+      '--max-minutes',
+      '4',
+      'expedition command',
+      'env',
+    ]);
+    assert.ok(!shortExclArgs.includes('--gpu-share'), JSON.stringify(shortExclArgs));
+
+    // Without policy.json, requested minutes are passed unclamped with reason arg.
+    fs.rmSync(policyFile);
+    const unclamped = await run(20, ['build']);
+    assert.equal(unclamped.code, 0);
+    const unclampedArgs = JSON.parse(unclamped.stdout.trim()) as string[];
+    assert.deepEqual(unclampedArgs.slice(0, 4), [
+      '--max-minutes',
+      '20',
+      'expedition command',
+      'env',
+    ]);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('command isolates ephemeral HOME per invocation while keeping TMPDIR persistent for daemons', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-tmpdir-'));
+  const customTmpRoot = path.join(dir, 'tmp-root');
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(customTmpRoot, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const prevTmp = process.env.TMPDIR;
+  const prevPath = process.env.PATH;
+  process.env.TMPDIR = customTmpRoot;
+  try {
+    const expectedTmpDir = path.join(customTmpRoot, 'expedition-tmp');
+    const probeScript = path.join(dir, 'probe.cjs');
+    fs.writeFileSync(
+      probeScript,
+      `const fs = require('node:fs');
+const path = require('node:path');
+const marker = path.join(process.env.TMPDIR, 'daemon.sock');
+const existedBefore = fs.existsSync(marker);
+fs.writeFileSync(marker, 'alive');
+fs.writeFileSync(path.join(process.env.HOME, 'scratch.txt'), 'ephemeral');
+console.log(JSON.stringify({ home: process.env.HOME, tmpdir: process.env.TMPDIR, existedBefore }));
+`
+    );
+
+    const r1 = await command(
+      `node ${JSON.stringify(probeScript)}`,
+      dir,
+      1,
+      new AbortController().signal
+    );
+    assert.equal(r1.code, 0, r1.tail);
+    const out1 = JSON.parse(r1.stdout.trim()) as {
+      home: string;
+      tmpdir: string;
+      existedBefore: boolean;
+    };
+    assert.equal(out1.tmpdir, expectedTmpDir);
+    assert.equal(out1.existedBefore, false);
+    assert.notEqual(out1.home, out1.tmpdir);
+    assert.equal(fs.existsSync(out1.home), false, 'per-command HOME scratch must be cleaned up');
+    assert.equal(fs.existsSync(out1.tmpdir), true, 'persistent TMPDIR must survive command exit');
+    assert.equal(fs.existsSync(path.join(out1.tmpdir, 'daemon.sock')), true);
+
+    const r2 = await command(
+      `node ${JSON.stringify(probeScript)}`,
+      dir,
+      1,
+      new AbortController().signal
+    );
+    assert.equal(r2.code, 0, r2.tail);
+    const out2 = JSON.parse(r2.stdout.trim()) as {
+      home: string;
+      tmpdir: string;
+      existedBefore: boolean;
+    };
+    assert.equal(out2.tmpdir, expectedTmpDir);
+    assert.equal(out2.existedBefore, true, 'subsequent command sees persistent TMPDIR intact');
+    assert.notEqual(out2.home, out1.home);
+    assert.equal(fs.existsSync(out2.home), false);
+
+    // Wrapped agent-build invocation also passes isolated HOME and persistent TMPDIR.
+    fs.writeFileSync(
+      path.join(binDir, 'agent-build'),
+      `#!/usr/bin/env node\nconsole.log(JSON.stringify({ args: process.argv.slice(2), envTmp: process.env.TMPDIR }));\n`,
+      { mode: 0o755 }
+    );
+    process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ''}`;
+    const wrapped = await command(
+      'node -e "console.log(1)"',
+      dir,
+      1,
+      new AbortController().signal,
+      ['build']
+    );
+    assert.equal(wrapped.code, 0, wrapped.tail);
+    const parsed = JSON.parse(wrapped.stdout.trim()) as { args: string[]; envTmp: string };
+    assert.equal(parsed.envTmp, expectedTmpDir);
+    const homeArg = parsed.args.find((a) => a.startsWith('HOME='))!;
+    const tmpArg = parsed.args.find((a) => a.startsWith('TMPDIR='))!;
+    assert.ok(homeArg && tmpArg, JSON.stringify(parsed.args));
+    assert.equal(tmpArg, `TMPDIR=${expectedTmpDir}`);
+    assert.equal(
+      fs.existsSync(homeArg.slice('HOME='.length)),
+      false,
+      'wrapped per-command HOME must be cleaned up'
+    );
+    assert.equal(fs.existsSync(expectedTmpDir), true);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

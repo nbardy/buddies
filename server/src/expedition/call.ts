@@ -677,14 +677,35 @@ export async function execute(
       if (r.result.t !== 'passed') {
         return await attachSalvage({ ...r, provider: writer.provider, commit: ref.commit });
       }
-      if (typeof r.result.out === 'object' && r.result.out && 'files' in r.result.out) {
-        for (const f of (r.result.out as { files: string[] }).files) {
-          const rel = path.relative(fs.realpathSync(cwd), fs.realpathSync(path.resolve(cwd, f)));
+      // Only checkout/write turns own files in `cwd`: read-only turns (`c.checkout === false`)
+      // run in an empty wrapper dir and often report directories or proposed paths in `out.files`.
+      // Fix-guard: `out.files containment applies only to checkout turns` in expedition-call.test.ts.
+      if (
+        c.checkout &&
+        typeof r.result.out === 'object' &&
+        r.result.out &&
+        'files' in r.result.out &&
+        Array.isArray(r.result.out.files)
+      ) {
+        const realCwd = fs.realpathSync(cwd);
+        for (const f of r.result.out.files) {
+          if (typeof f !== 'string') continue;
+          if (path.isAbsolute(f)) throw new Error(`Answer file outside turn: ${f}`);
+          const resolved = path.resolve(cwd, f);
+          let realFile: string;
+          let stat: fs.Stats;
+          try {
+            realFile = fs.realpathSync(resolved);
+            stat = fs.statSync(realFile);
+          } catch {
+            throw new Error(`Answer file outside turn: ${f}`);
+          }
+          const rel = path.relative(realCwd, realFile);
           if (
-            path.isAbsolute(f) ||
             rel === '..' ||
             rel.startsWith(`..${path.sep}`) ||
-            !fs.statSync(path.join(cwd, f)).isFile()
+            path.isAbsolute(rel) ||
+            !stat.isFile()
           )
             throw new Error(`Answer file outside turn: ${f}`);
         }

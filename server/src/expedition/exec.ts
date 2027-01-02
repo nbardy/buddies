@@ -178,6 +178,21 @@ const findBin = (name: string) =>
     }
   );
 
+function agentBuildPolicyMaxMinutes(homeDir: string): number | undefined {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(homeDir, '.config', 'agent-build', 'policy.json'), 'utf8')
+    ) as { max_minutes?: unknown };
+    return typeof raw.max_minutes === 'number' &&
+      Number.isFinite(raw.max_minutes) &&
+      raw.max_minutes > 0
+      ? raw.max_minutes
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function command(
   text: string,
   cwd: string,
@@ -187,6 +202,10 @@ export async function command(
 ) {
   const [bin, ...args] = argv(text);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'expedition-check-'));
+  // Fix-guard: keep TMPDIR persistent across commands so background daemons (e.g. sccache)
+  // spawned during one step do not inherit a deleted per-command dir and fail with ENOENT.
+  const tmpDir = path.join(os.tmpdir(), 'expedition-tmp');
+  fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
   const baseEnv = Object.fromEntries(
     ['PATH', 'USER', 'LANG', 'LC_ALL', 'TZ'].flatMap((k) =>
       process.env[k] ? [[k, process.env[k]]] : []
@@ -194,25 +213,35 @@ export async function command(
   );
   // Only explicit local Mac resource locks wrap in agent-build; 'gpu', 'cloud-gpu', and 'rtx' stay pure flock locks.
   const hasBuild = locks.includes('build') || locks.includes('local-build'),
-    hasLocalGpu = locks.includes('local-gpu');
-  const abDir = hasBuild || hasLocalGpu ? findBin('agent-build') : undefined;
+    hasLocalGpu = locks.includes('local-gpu'),
+    hasLocalGpuShare = !hasLocalGpu && locks.includes('local-gpu-share'),
+    hasAnyGpu = hasLocalGpu || hasLocalGpuShare;
+  const abDir = hasBuild || hasAnyGpu ? findBin('agent-build') : undefined;
   const ab = abDir ? path.join(abDir, 'agent-build') : undefined;
+  // Fix-guard: clamp --max-minutes to host agent-build policy.json max_minutes and include its
+  // mandatory reason argument so 15-30m steps are not rejected on capped hosts and `env` is not eaten.
+  const requestedMinutes = Math.max(1, Math.ceil(minutes));
+  const policyMax = ab ? agentBuildPolicyMaxMinutes(process.env.HOME || os.homedir()) : undefined;
+  const abMinutes =
+    policyMax !== undefined ? Math.min(requestedMinutes, policyMax) : requestedMinutes;
+  const gpuFlag = hasLocalGpu ? ['--gpu'] : hasLocalGpuShare ? ['--gpu-share'] : [];
   const spawnArgs = ab
     ? [
-        ...(hasLocalGpu ? ['--gpu'] : []),
-        ...(hasLocalGpu && hasBuild ? ['--heavy'] : []),
+        ...gpuFlag,
+        ...(hasAnyGpu && hasBuild ? ['--heavy'] : []),
         '--max-minutes',
-        String(Math.max(1, Math.ceil(minutes))),
+        String(abMinutes),
+        'expedition command',
         'env',
         `HOME=${scratch}`,
-        `TMPDIR=${scratch}`,
+        `TMPDIR=${tmpDir}`,
         bin!,
         ...args,
       ]
     : args;
   const spawnEnv = ab
-    ? { ...baseEnv, ...(process.env.HOME ? { HOME: process.env.HOME } : {}), TMPDIR: scratch }
-    : { ...baseEnv, HOME: scratch, TMPDIR: scratch };
+    ? { ...baseEnv, ...(process.env.HOME ? { HOME: process.env.HOME } : {}), TMPDIR: tmpDir }
+    : { ...baseEnv, HOME: scratch, TMPDIR: tmpDir };
   try {
     return await new Promise<{ code: number; stdout: string; tail: string; wrapped: boolean }>(
       (resolve, reject) => {

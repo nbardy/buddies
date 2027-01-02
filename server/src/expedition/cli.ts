@@ -293,24 +293,59 @@ export function sockPath(folder: string): string {
   return path.join('/tmp', `exp-${tag}.sock`);
 }
 
+// Fix-guard: ctlRequest used to call `s.end()` right after writing the request while `bindCtl`
+// used default `allowHalfOpen: false`. Any async ctl handler (like `rewrite` calling
+// `await load(nextFile)` or `pause` awaiting in-flight steps) yielded past the client FIN, so
+// Node auto-ended the server socket with 0 bytes and `ctlRequest` returned `Invalid ctl reply`
+// even though the command succeeded (2027-01-02). Keep the socket open until the newline-framed
+// reply arrives, allow half-open sockets on the server for legacy clients, and buffer raw bytes
+// so chunked / multi-byte UTF-8 replies never split mid-character.
 export function ctlRequest(
   folder: string,
   cmd: CtlCommand
 ): Promise<{ ok: boolean; view?: unknown; error?: string } | null> {
   return new Promise((resolve) => {
     const s = net.createConnection(sockPath(folder));
-    let buf = '';
-    s.on('error', () => resolve(null));
-    s.on('connect', () => s.end(`${JSON.stringify(cmd)}\n`));
-    s.on('data', (b) => {
-      buf += b;
+    const chunks: Buffer[] = [];
+    let connected = false;
+    let settled = false;
+    const finish = (res: { ok: boolean; view?: unknown; error?: string } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    const parseReply = (buf: Buffer): { ok: boolean; view?: unknown; error?: string } => {
+      const text = buf.toString('utf8').trim();
+      if (!text) return { ok: false, error: 'Invalid ctl reply' };
+      try {
+        const parsed = JSON.parse(text) as { ok?: unknown; view?: unknown; error?: string } | null;
+        if (parsed && typeof parsed === 'object' && typeof parsed.ok === 'boolean') {
+          return parsed as { ok: boolean; view?: unknown; error?: string };
+        }
+        return { ok: false, error: 'Invalid ctl reply' };
+      } catch {
+        return { ok: false, error: 'Invalid ctl reply' };
+      }
+    };
+    s.on('error', () => finish(connected ? { ok: false, error: 'Invalid ctl reply' } : null));
+    s.on('connect', () => {
+      connected = true;
+      s.write(`${JSON.stringify(cmd)}\n`);
+    });
+    s.on('data', (b: Buffer) => {
+      chunks.push(b);
+      if (!b.includes(0x0a)) return;
+      const all = Buffer.concat(chunks);
+      const nl = all.indexOf(0x0a);
+      if (nl < 0) return;
+      finish(parseReply(all.subarray(0, nl)));
+      s.end();
     });
     s.on('end', () => {
-      try {
-        resolve(JSON.parse(buf.trim()));
-      } catch {
-        resolve({ ok: false, error: 'Invalid ctl reply' });
-      }
+      finish(parseReply(Buffer.concat(chunks)));
+    });
+    s.on('close', () => {
+      finish(connected ? { ok: false, error: 'Invalid ctl reply' } : null);
     });
   });
 }
@@ -333,16 +368,37 @@ export async function bindCtl(
     if (alive) throw new Error(`Expedition already has an active runner (${sp})`);
     fs.rmSync(sp, { force: true });
   }
-  const srv = net.createServer((conn) => {
-    let buf = '';
-    conn.on('data', (b) => {
-      buf += b;
-      const nl = buf.indexOf('\n');
-      if (nl < 0) return;
+  const srv = net.createServer({ allowHalfOpen: true }, (conn) => {
+    conn.on('error', () => {});
+    const chunks: Buffer[] = [];
+    let handled = false;
+    const reply = (payload: unknown) => {
+      if (!conn.destroyed && !conn.writableEnded) conn.end(`${JSON.stringify(payload)}\n`);
+    };
+    const dispatch = (raw: string) => {
+      if (handled) return;
+      handled = true;
       void Promise.resolve()
-        .then(() => onCmd(JSON.parse(buf.slice(0, nl)) as CtlCommand))
-        .then((res) => conn.end(`${JSON.stringify(res)}\n`))
-        .catch((e) => conn.end(`${JSON.stringify({ ok: false, error: String(e) })}\n`));
+        .then(() => onCmd(JSON.parse(raw) as CtlCommand))
+        .then(reply)
+        .catch((e) => reply({ ok: false, error: String(e) }));
+    };
+    conn.on('data', (b: Buffer) => {
+      if (handled) return;
+      chunks.push(b);
+      if (!b.includes(0x0a)) return;
+      const all = Buffer.concat(chunks);
+      const nl = all.indexOf(0x0a);
+      if (nl >= 0) dispatch(all.subarray(0, nl).toString('utf8'));
+    });
+    conn.on('end', () => {
+      if (handled) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        if (!conn.destroyed && !conn.writableEnded) conn.end();
+        return;
+      }
+      dispatch(raw);
     });
   });
   await new Promise<void>((res, rej) => {
@@ -350,10 +406,25 @@ export async function bindCtl(
     srv.listen(sp, () => res());
   });
   fs.chmodSync(sp, 0o600);
+  let closed = false;
   return () => {
+    if (closed) return;
+    closed = true;
     srv.close();
     fs.rmSync(sp, { force: true });
   };
+}
+
+// Fix-guard: bin/expedition.mjs launches cli.ts via `node --import <tsx> cli.ts`. Dropping
+// `process.execArgv` on `--detach` made detached `run` and `resume` children execute raw `.ts`
+// without the tsx loader and die silently under `stdio: 'ignore'` before creating `state.json`
+// (2027-01-02). Always forward `execArgv` before the CLI entry path.
+export function detachedSpawnArgs(
+  cliArgs: readonly string[],
+  execArgv: readonly string[] = process.execArgv,
+  entry: string = __filename
+): string[] {
+  return [...execArgv, entry, ...cliArgs];
 }
 
 /**
@@ -462,14 +533,15 @@ export async function main(argv: string[]): Promise<number> {
     if (flags.detach) {
       const child = spawn(
         process.execPath,
-        [
-          process.argv[1]!,
+        detachedSpawnArgs([
           'run',
           ...(planArg ? [planArg] : []),
           '--id',
           id,
+          ...(flags.proposal ? ['--proposal', flags.proposal] : []),
           ...(cleanupWorktrees ? ['--cleanup-worktrees'] : []),
-        ],
+          ...(flags.json ? ['--json'] : []),
+        ]),
         { detached: true, stdio: 'ignore', env: process.env }
       );
       child.unref();
@@ -541,14 +613,13 @@ export async function main(argv: string[]): Promise<number> {
   if (sub === 'resume' && flags.detach) {
     const child = spawn(
       process.execPath,
-      [
-        process.argv[1]!,
+      detachedSpawnArgs([
         'resume',
         id,
         ...(flags.why ? ['--why', flags.why] : []),
         ...(cleanupWorktrees ? ['--cleanup-worktrees'] : []),
         ...(flags.json ? ['--json'] : []),
-      ],
+      ]),
       { detached: true, stdio: 'ignore', env: process.env }
     );
     child.unref();
@@ -572,7 +643,9 @@ export async function main(argv: string[]): Promise<number> {
           : sub === 'rewrite'
             ? (() => {
                 if (!pos[1]) throw new Error('expedition rewrite <id> <plan.ts>');
-                fs.copyFileSync(path.resolve(pos[1]), path.join(folder, 'plan.expedition.ts'));
+                const src = path.resolve(pos[1]);
+                const dst = path.resolve(path.join(folder, 'plan.expedition.ts'));
+                if (src !== dst) fs.copyFileSync(src, dst);
                 return { do: 'rewrite', why: flags.why ?? 'rewritten via CLI' };
               })()
             : sub === 'answer'

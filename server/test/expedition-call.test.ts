@@ -234,7 +234,7 @@ test('execute books $0 on unresolvable seat, preserves real cost on post-turn th
     assert.equal(rDirty.cost, 0);
     assert.equal(rDirty.result.t, 'errored');
 
-    // Materialized reads commit + diff is present on disk and in prompt; post-turn file escape preserves real cost
+    // Materialized reads commit + diff is present on disk and in prompt
     let seenPrompt = '';
     const r3 = await execute(
       {
@@ -252,7 +252,7 @@ test('execute books $0 on unresolvable seat, preserves real cost on post-turn th
           assert.match(fs.readFileSync(m[2]!, 'utf8'), /from-commit/);
           return {
             t: 'complete',
-            text: JSON.stringify({ summary: 'done', files: ['../escape.txt'] }),
+            text: JSON.stringify({ summary: 'done', files: ['feature.txt'] }),
             conversationId: 'c1',
             usage: {
               t: 'reported',
@@ -265,8 +265,29 @@ test('execute books $0 on unresolvable seat, preserves real cost on post-turn th
       { token: 't3', folder, repo, base, contract: c, signal: new AbortController().signal }
     );
     assert.ok(seenPrompt.includes('READS: commit'));
-    assert.equal(r3.result.t, 'errored');
-    assert.ok(r3.cost > 0 && r3.cost < 0.01, `expected real price, got ${r3.cost}`);
+    assert.equal(r3.result.t, 'passed', JSON.stringify(r3));
+
+    // Post-turn file escape on a checkout turn errors and preserves real cost
+    const r4 = await execute(
+      {
+        resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+        cancelTurn: async () => {},
+        runTurn: async () => ({
+          t: 'complete',
+          text: JSON.stringify({ summary: 'done', files: ['../escape.txt'] }),
+          conversationId: 'c2',
+          usage: {
+            t: 'reported',
+            tokens: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+          },
+        }),
+      },
+      { ...agentCall, checkout: true },
+      { token: 't4', folder, repo, base, contract: c, signal: new AbortController().signal }
+    );
+    assert.equal(r4.result.t, 'errored');
+    assert.match(r4.result.why, /Answer file outside turn: \.\.\/escape\.txt/);
+    assert.ok(r4.cost > 0 && r4.cost < 0.01, `expected real price, got ${r4.cost}`);
 
     await releaseRun(folder, repo);
     assert.equal(fs.existsSync(path.join(folder, 'base')), false);
@@ -902,6 +923,167 @@ test('execute returns salvageCommit on timeout/error and fails fast at $0 on thr
     assert.equal(mismatch.cost, 0);
     assert.equal(mismatch.result.t, 'errored');
     assert.match(mismatch.result.why, /provider mismatch/i);
+
+    await releaseRun(folder, repo);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('out.files containment applies only to checkout turns and guards non-array/non-string files', async () => {
+  const { dir, repo, folder, base } = makeRepo();
+  try {
+    const c = contractOf(repo);
+    const filesSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['summary', 'files'],
+    };
+    const mkCall = (
+      checkout: boolean,
+      output: object = filesSchema
+    ): Extract<Call, { t: 'agent' }> => ({
+      t: 'agent',
+      key: checkout ? 'write-step' : 'read-step',
+      by: 'claude:claude-haiku-5-5:low',
+      brief: 'report files',
+      reads: [],
+      web: false,
+      agents: false,
+      checkout,
+      usd: 1,
+      minutes: 5,
+      needs: [],
+      inputs: {},
+      output,
+    });
+    const runWith = (
+      token: string,
+      call: Extract<Call, { t: 'agent' }>,
+      out: unknown,
+      setup?: (cwd: string) => void
+    ) =>
+      execute(
+        {
+          resolve: async () => ({ provider: 'claude', model: 'claude-haiku-5-5', effort: 'low' }),
+          cancelTurn: async () => {},
+          runTurn: async (req) => {
+            setup?.(req.cwd);
+            return {
+              t: 'complete',
+              text: JSON.stringify(out),
+              conversationId: `sess-${token}`,
+              usage: {
+                t: 'reported',
+                tokens: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0, cacheWrite1H: 0 },
+              },
+            };
+          },
+        },
+        call,
+        { token, folder, repo, base, contract: c, signal: new AbortController().signal }
+      );
+
+    // 1. mode: 'read' (checkout: false) allows directory paths and proposed nonexistent files.
+    const readRes = await runWith('read-ok', mkCall(false), {
+      summary: 'research findings',
+      files: ['some/dir/', 'nonexistent/proposed.ts'],
+    });
+    assert.equal(readRes.result.t, 'passed', JSON.stringify(readRes));
+    assert.deepEqual(readRes.result.out, {
+      summary: 'research findings',
+      files: ['some/dir/', 'nonexistent/proposed.ts'],
+    });
+
+    // 2. Write/checkout turn rejects paths outside its worktree, symlinks escaping it, absolute paths,
+    // directories (non-files), and nonexistent files with `Answer file outside turn`.
+    const outsideFile = path.join(dir, 'outside-secret.txt');
+    fs.writeFileSync(outsideFile, 'secret\n');
+
+    const escapeExisting = await runWith(
+      'write-escape-existing',
+      mkCall(true),
+      { summary: 'escape', files: ['../outside.txt'] },
+      (cwd) => {
+        fs.writeFileSync(path.join(path.dirname(cwd), 'outside.txt'), 'parent\n');
+      }
+    );
+    assert.equal(escapeExisting.result.t, 'errored');
+    assert.match(escapeExisting.result.why, /Answer file outside turn: \.\.\/outside\.txt/);
+
+    const escapeSymlink = await runWith(
+      'write-escape-symlink',
+      mkCall(true),
+      { summary: 'symlink escape', files: ['leak.txt'] },
+      (cwd) => {
+        fs.symlinkSync(outsideFile, path.join(cwd, 'leak.txt'));
+      }
+    );
+    assert.equal(escapeSymlink.result.t, 'errored');
+    assert.match(escapeSymlink.result.why, /Answer file outside turn: leak\.txt/);
+
+    const absPath = await runWith('write-abs', mkCall(true), {
+      summary: 'abs',
+      files: [outsideFile],
+    });
+    assert.equal(absPath.result.t, 'errored');
+    assert.match(absPath.result.why, /Answer file outside turn:/);
+
+    const dirPath = await runWith(
+      'write-dir',
+      mkCall(true),
+      { summary: 'dir', files: ['subdir/'] },
+      (cwd) => {
+        fs.mkdirSync(path.join(cwd, 'subdir'), { recursive: true });
+      }
+    );
+    assert.equal(dirPath.result.t, 'errored');
+    assert.match(dirPath.result.why, /Answer file outside turn: subdir\//);
+
+    const missingPath = await runWith('write-missing', mkCall(true), {
+      summary: 'missing',
+      files: ['nonexistent/proposed.ts'],
+    });
+    assert.equal(missingPath.result.t, 'errored');
+    assert.match(missingPath.result.why, /Answer file outside turn: nonexistent\/proposed\.ts/);
+
+    // 3. Valid relative file in worktree passes, and custom non-array / non-string `files` fields don't crash.
+    const validWrite = await runWith('write-valid', mkCall(true), {
+      summary: 'valid',
+      files: ['a.txt'],
+    });
+    assert.equal(validWrite.result.t, 'passed', JSON.stringify(validWrite));
+
+    const nonArraySchema = {
+      type: 'object',
+      properties: { summary: { type: 'string' }, files: { type: 'number' } },
+      required: ['summary', 'files'],
+    };
+    const nonArrayWrite = await runWith('write-non-array', mkCall(true, nonArraySchema), {
+      summary: 'count',
+      files: 3,
+    });
+    assert.equal(nonArrayWrite.result.t, 'passed', JSON.stringify(nonArrayWrite));
+
+    const objArraySchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        files: {
+          type: 'array',
+          items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+        },
+      },
+      required: ['summary', 'files'],
+    };
+    const objArrayWrite = await runWith('write-obj-array', mkCall(true, objArraySchema), {
+      summary: 'structured',
+      files: [{ path: 'a.txt' }],
+    });
+    assert.equal(objArrayWrite.result.t, 'passed', JSON.stringify(objArrayWrite));
 
     await releaseRun(folder, repo);
   } finally {

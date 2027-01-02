@@ -107,7 +107,7 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
   thread?: string;
   agents?: boolean;
   reads?: readonly Readable[];
-  /** Concurrency flock locks. Only `'build'`, `'local-build'`, and `'local-gpu'` wrap host commands in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks. */
+  /** Concurrency flock locks. Only `'build'`, `'local-build'`, `'local-gpu'` (exclusive `--gpu`), and `'local-gpu-share'` (shared `--gpu-share`) wrap host commands in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks. */
   locks?: readonly string[];
   contextFiles?: readonly string[];
   unkeyedContext?: readonly string[];
@@ -120,7 +120,7 @@ export type AgentSpec<O extends z.ZodTypeAny = typeof defaultReport> = {
 };
 export type CmdOpts<O extends z.ZodTypeAny = typeof defaultReport> = {
   on?: Held<unknown>;
-  /** Concurrency flock locks. Only `'build'`, `'local-build'`, and `'local-gpu'` wrap in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks (safe for remote/cloud GPUs). */
+  /** Concurrency flock locks. Only `'build'`, `'local-build'`, `'local-gpu'` (exclusive `--gpu`), and `'local-gpu-share'` (shared `--gpu-share`) wrap in local Mac `agent-build`; `'gpu'`, `'cloud-gpu'`, `'rtx'`, etc. are pure flock locks (safe for remote/cloud GPUs). */
   locks?: readonly string[];
   minutes?: number;
   retries?: number;
