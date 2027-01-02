@@ -359,9 +359,14 @@ public final class ConversationsStore {
     @ObservationIgnored private let defaults: UserDefaults
     private var httpClient: BuddiesHTTPClient?
     private var wsClient: BuddiesWebSocketClient?
-    private var epochs: [String: Int] = [:]
     private var messageTotals: [String: Int] = [:]
-    private var refreshTasks: [String: Task<Void, Never>] = [:]
+    private final class HistoryRead {
+        var patches: [RowPatch] = []
+        var liveTailChanged = false
+        var invalidated = false
+    }
+    @ObservationIgnored private var historyReads: [String: HistoryRead] = [:]
+    @ObservationIgnored private var refreshTasks: [String: Task<Void, Never>] = [:]
     private var storeGeneration: UInt64 = 0
 
     // Observable list state
@@ -374,6 +379,7 @@ public final class ConversationsStore {
     public private(set) var isHydratingServer: Bool = false
 
     // Observable per-conversation state
+    public private(set) var historyErrors: [String: String] = [:]
     public private(set) var details: [String: ConversationDetail] = [:]
     public private(set) var messagesByConversation: [String: [ConversationMessage]] = [:]
     /// Live streaming delta text per conversation; never mutates `messagesByConversation` mid-stream.
@@ -778,8 +784,15 @@ public final class ConversationsStore {
     }
 
     public func attach(httpClient: BuddiesHTTPClient?, wsClient: BuddiesWebSocketClient?) {
+        if self.httpClient !== httpClient { invalidateHistoryReads() }
         self.httpClient = httpClient
         self.wsClient = wsClient
+    }
+
+    private func invalidateHistoryReads() {
+        historyReads.removeAll()
+        for task in refreshTasks.values { task.cancel() }
+        refreshTasks.removeAll()
     }
 
     // MARK: - Inbound WebSocket Frame Handling
@@ -797,10 +810,13 @@ public final class ConversationsStore {
         case let .patch(id, patch):
             await handlePatch(id: id, patch: patch)
         case let .message(conversationId, role, body):
+            historyReads[conversationId]?.liveTailChanged = true
             handleMessage(conversationId: conversationId, role: role, body: body)
         case let .chunk(conversationId, text):
+            if messagesByConversation[conversationId] != nil { historyReads[conversationId]?.liveTailChanged = true }
             handleChunk(conversationId: conversationId, text: text)
         case let .messageComplete(conversationId, reason):
+            historyReads[conversationId]?.liveTailChanged = true
             handleMessageComplete(conversationId: conversationId, reason: reason)
         case let .error(message):
             lastError = message
@@ -843,49 +859,63 @@ public final class ConversationsStore {
         }
     }
 
-    /// Hydrates `ConversationDetail` (including `detail.row`) and `MessagePage` in parallel.
     public func openConversation(id: String) async {
-        guard let httpClient else { return }
-        let generation = storeGeneration
-
-        async let detailTask = httpClient.fetchConversationDetail(id: id)
-        async let messagesTask = httpClient.fetchMessages(
-            conversationId: id,
-            tail: Self.defaultMessagesPageLimit
-        )
-
-        do {
-            let (detail, page) = try await (detailTask, messagesTask)
-            guard generation == storeGeneration else { return }
-
-            details[id] = detail
-            if let row = detail.row {
-                upsertRows([row])
-            }
-            applyFetchedMessages(page, for: id)
-        } catch is CancellationError {
-            return
-        } catch {
-            guard generation == storeGeneration else { return }
-            lastError = error.localizedDescription
-        }
+        await loadHistory(id: id, includeDetail: true)
     }
 
     public func refreshMessages(conversationId: String) async {
-        guard let httpClient else { return }
-        let generation = storeGeneration
+        // A messages-only refresh cannot replace an open and discard its detail.
+        if let read = historyReads[conversationId] {
+            read.invalidated = true
+            return
+        }
+        // A successful messages-only read cannot repair a failed detail load.
+        await loadHistory(id: conversationId, includeDetail: historyErrors[conversationId] != nil)
+    }
+
+    // Pattern: one-write-path (docs/patterns.md#one-write-path)
+    // A failed open looked like an empty chat. A late GET could also erase a terminal
+    // attempt received while history loaded. Guard: conversationHistoryRecovery.
+    private func loadHistory(id: String, includeDetail: Bool) async {
+        guard let httpClient else {
+            historyErrors[id] = ConversationCommandError.notConnected.localizedDescription
+            return
+        }
+        let read = HistoryRead()
+        historyReads[id] = read
+        defer {
+            if historyReads[id] === read { historyReads[id] = nil }
+        }
         do {
-            let page = try await httpClient.fetchMessages(
-                conversationId: conversationId,
-                tail: Self.defaultMessagesPageLimit
-            )
-            guard generation == storeGeneration else { return }
-            applyFetchedMessages(page, for: conversationId)
+            async let messages = httpClient.fetchMessages(conversationId: id, tail: Self.defaultMessagesPageLimit)
+            let detail: ConversationDetail? = includeDetail ? try await httpClient.fetchConversationDetail(id: id) : nil
+            let page = try await messages
+            guard historyReads[id] === read, !Task.isCancelled else { return }
+
+            if var current = detail {
+                for patch in read.patches {
+                    current = patch.apply(to: current)
+                    if let row = current.row { current.row = patch.apply(to: row) }
+                }
+                details[id] = current
+                if let row = current.row { upsertRows([row]) }
+            }
+            // A burst of tools must not hold the initial screen in a loading loop.
+            // Keep a live tail over a stale page and coalesce a single follow-up read.
+            let initial = messagesByConversation[id] == nil
+            if initial || (!read.invalidated && !read.liveTailChanged) {
+                applyFetchedMessages(page, for: id)
+            }
+            historyErrors[id] = nil
+            if read.invalidated || (initial && read.liveTailChanged) {
+                historyReads[id] = nil
+                scheduleMessageRefresh(conversationId: id)
+            }
         } catch is CancellationError {
             return
         } catch {
-            guard generation == storeGeneration else { return }
-            lastError = error.localizedDescription
+            guard historyReads[id] === read, !Task.isCancelled else { return }
+            historyErrors[id] = error.localizedDescription
         }
     }
 
@@ -1086,10 +1116,11 @@ public final class ConversationsStore {
         nextCursor = nil
         isLoadingMore = false
         isHydratingServer = false
+        invalidateHistoryReads()
+        historyErrors = [:]
         details = [:]
         messagesByConversation = [:]
         streamingText = [:]
-        epochs = [:]
         messageTotals = [:]
         uploading = []
         inFlightCommands = []
@@ -1134,10 +1165,12 @@ public final class ConversationsStore {
             if rowById.removeValue(forKey: id) != nil {
                 removedAny = true
             }
+            historyReads[id] = nil
+            refreshTasks.removeValue(forKey: id)?.cancel()
+            historyErrors[id] = nil
             details.removeValue(forKey: id)
             messagesByConversation.removeValue(forKey: id)
             streamingText.removeValue(forKey: id)
-            epochs.removeValue(forKey: id)
             messageTotals.removeValue(forKey: id)
             if seenMessageIndexByConversation.removeValue(forKey: id) != nil {
                 removedSeen = true
@@ -1173,6 +1206,7 @@ public final class ConversationsStore {
     }
 
     private func handlePatch(id: String, patch: RowPatch) async {
+        historyReads[id]?.patches.append(patch)
         if let existingRow = rowById[id] {
             let updatedRow = patch.apply(to: existingRow)
             if updatedRow != existingRow {
@@ -1195,11 +1229,9 @@ public final class ConversationsStore {
                 streamingText.removeValue(forKey: id)
             }
         case .rewritten:
-            if messagesByConversation[id] != nil {
-                scheduleMessageRefresh(conversationId: id)
-            }
+            scheduleMessageRefresh(conversationId: id)
         case let .activity(_, messageCount):
-            if messagesByConversation[id] != nil, (messageTotals[id] ?? -1) != messageCount {
+            if messageTotals[id] != messageCount {
                 scheduleMessageRefresh(conversationId: id)
             }
         case .done, .label, .config, .queue, .session, .subAgent, .turn, .attempt, .unknown:
@@ -1208,9 +1240,12 @@ public final class ConversationsStore {
     }
 
     private func handleMessage(conversationId: String, role: MessageRole, body: MessageBody) {
-        if role == .assistant, case .parts = body {
-            // Commit buffered prose before appending typed parts so tool frames don't hide prose.
+        // A live interrupt and a tool call both end the current stretch of assistant prose.
+        switch (role, body) {
+        case (.user, _), (.assistant, .parts):
             commitStream(conversationId: conversationId, reason: nil)
+        default:
+            break
         }
 
         guard var loaded = messagesByConversation[conversationId] else {
@@ -1253,7 +1288,6 @@ public final class ConversationsStore {
 
     private func applyFetchedMessages(_ page: MessagePage, for conversationId: String) {
         reconcileStream(conversationId: conversationId, serverTail: page.messages.last)
-        epochs[conversationId] = page.epoch
         messageTotals[conversationId] = page.total
         messagesByConversation[conversationId] = page.messages
     }
@@ -1269,42 +1303,27 @@ public final class ConversationsStore {
             shown = ""
         }
 
-        let serverText: String?
-        if let serverTail, serverTail.role == .assistant, case let .text(t) = serverTail.body {
-            serverText = t
-        } else {
-            serverText = nil
-        }
-
-        let alreadyFolded: String?
-        if let serverText, serverText.hasPrefix(shown) {
-            alreadyFolded = String(serverText.dropFirst(shown.count))
-        } else {
-            alreadyFolded = nil
-        }
-
-        if let alreadyFolded, streamed.hasPrefix(alreadyFolded) {
-            let remaining = String(streamed.dropFirst(alreadyFolded.count))
-            if remaining.isEmpty {
-                streamingText.removeValue(forKey: conversationId)
-            } else {
-                streamingText[conversationId] = remaining
-            }
-        } else {
-            streamingText.removeValue(forKey: conversationId)
-        }
+        // A delayed first page ending with the owner is older than the first streamed
+        // token. Only remove a prefix the page actually includes. Guard: conversationHistoryRecovery.
+        guard let serverTail, serverTail.role == .assistant, case let .text(serverText) = serverTail.body,
+              serverText.hasPrefix(shown) else { return }
+        let folded = serverText.dropFirst(shown.count)
+        guard !folded.isEmpty, streamed.hasPrefix(folded) else { return }
+        let remaining = streamed.dropFirst(folded.count)
+        streamingText[conversationId] = remaining.isEmpty ? nil : String(remaining)
     }
 
     private func commitStream(conversationId: String, reason: CompletionReason?) {
         let streamed = streamingText.removeValue(forKey: conversationId) ?? ""
-        guard var loaded = messagesByConversation[conversationId], !loaded.isEmpty else { return }
-        var last = loaded[loaded.count - 1]
-
-        if reason == nil {
-            guard !streamed.isEmpty, case .text = last.body else { return }
-        } else {
-            guard last.role == .assistant else { return }
+        guard var loaded = messagesByConversation[conversationId] else { return }
+        // The server streams chunks without a placeholder. At the first tool boundary we
+        // appended prose to the owner, and at completion we lost it. Guard: conversationsStreamingIsolationAndCommit.
+        if loaded.last?.role != .assistant {
+            guard !streamed.isEmpty else { return }
+            loaded.append(ConversationMessage(role: .assistant, body: .text(""), timestamp: FlexibleTimestamp(Date())))
+            messageTotals[conversationId]? += 1
         }
+        guard var last = loaded.last else { return }
 
         if case let .text(existing) = last.body, !streamed.isEmpty {
             last.body = .text(existing + streamed)
@@ -1323,14 +1342,15 @@ public final class ConversationsStore {
     }
 
     private func scheduleMessageRefresh(conversationId: String) {
-        refreshTasks[conversationId]?.cancel()
-        let generation = storeGeneration
+        if let read = historyReads[conversationId] {
+            read.invalidated = true
+            return
+        }
+        guard messagesByConversation[conversationId] != nil, refreshTasks[conversationId] == nil else { return }
         refreshTasks[conversationId] = Task { @MainActor [weak self] in
-            guard let self, self.storeGeneration == generation else { return }
+            guard let self, !Task.isCancelled else { return }
+            self.refreshTasks[conversationId] = nil
             await self.refreshMessages(conversationId: conversationId)
-            if self.storeGeneration == generation {
-                self.refreshTasks.removeValue(forKey: conversationId)
-            }
         }
     }
 

@@ -198,6 +198,7 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         textView.configure(placeholder: placeholder, minHeight: minHeight, maxHeight: maxHeight)
         textView.applyThemeColors(text: textColor, placeholder: placeholderColor, tint: tintColor)
         textView.text = text
+        textView.selectedRange = NSRange(location: text.utf16.count, length: 0)
         textView.updatePlaceholderVisibility()
         textView.onSubmitCommand = { [weak coordinator = context.coordinator] in
             coordinator?.handleSubmitCommand()
@@ -211,7 +212,10 @@ private struct iOSExpandingTextView: UIViewRepresentable {
     func updateUIView(_ uiView: AutoSizingUITextView, context: Context) {
         context.coordinator.parent = self
         uiView.minHeight = minHeight
-        uiView.maxHeight = maxHeight
+        if uiView.maxHeight != maxHeight {
+            uiView.maxHeight = maxHeight
+            uiView.invalidateIntrinsicContentSize()
+        }
         uiView.setPlaceholder(placeholder)
         uiView.applyThemeColors(text: textColor, placeholder: placeholderColor, tint: tintColor)
 
@@ -241,12 +245,12 @@ private struct iOSExpandingTextView: UIViewRepresentable {
         // Sync focus state asynchronously to avoid re-entrant SwiftUI layout mutations.
         if isFocused && !uiView.isFirstResponder && uiView.window != nil {
             Task { @MainActor [weak uiView] in
-                guard let uiView, uiView.window != nil, !uiView.isFirstResponder else { return }
+                guard isFocused, let uiView, uiView.window != nil, !uiView.isFirstResponder else { return }
                 uiView.becomeFirstResponder()
             }
         } else if !isFocused && uiView.isFirstResponder {
             Task { @MainActor [weak uiView] in
-                guard let uiView, uiView.isFirstResponder else { return }
+                guard !isFocused, let uiView, uiView.isFirstResponder else { return }
                 uiView.resignFirstResponder()
             }
         }

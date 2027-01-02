@@ -115,6 +115,76 @@ struct StoresStateTests {
         #expect(store.details["dm"]?.sessionId == "started")
     }
 
+    @Test("DM history errors stay local, retry keeps the latest attempt and deletion wins over a late read")
+    @MainActor
+    func conversationHistoryRecovery() async throws {
+        let store = ConversationsStore()
+        await store.openConversation(id: "other")
+        #expect(store.historyErrors["other"] == ConversationCommandError.notConnected.localizedDescription)
+
+        let host = "history-\(UUID().uuidString.lowercased()).buddies.local"
+        let url = try #require(URL(string: "https://\(host)"))
+        let attempt = TurnAttemptSnapshot(
+            attemptId: "failed", conversationId: "dm", originServerBootId: "boot", state: .failed,
+            terminalCause: .providerError, createdAt: "2026-12-29T00:00:00Z", updatedAt: "2026-12-29T00:00:01Z"
+        )
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let session = CoreMockURLProtocol.makeSession(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url!.path.hasSuffix("/messages") {
+                let call = requests.withLock { n in n += 1; return n }
+                if call == 1 || call == 3 { throw URLError(.timedOut) }
+                // Deliver the frame before the page returns, independent of task scheduling.
+                let delivered = DispatchSemaphore(value: 0)
+                Task { @MainActor in
+                    if call == 2 {
+                        await store.handleServerFrame(.chunk(conversationId: "dm", text: "Fresh reply"))
+                    }
+                    await store.handleServerFrame(call == 2
+                        ? .patch(id: "dm", patch: .attempt(latestAttempt: attempt))
+                        : .removed(ids: ["dm"]))
+                    delivered.signal()
+                }
+                guard delivered.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
+                let json = """
+                {"epoch":1,"total":1,"afterSeq":-1,"messages":[
+                    {"role":"user","body":{"t":"text","text":"Hi"},"timestamp":1000}]}
+                """
+                return (response, Data(json.utf8))
+            }
+            let json = """
+            {"id":"dm","sessionId":"s","queue":[],"subAgents":[],"latestTurn":{},
+             "config":{"config":{"provider":"gemini","model":{"mode":"default"},"reasoning":{"mode":"default"}},
+             "revision":1,"resolution":{"status":"resolved","catalogRevision":"v",
+             "value":{"provider":"gemini","modelId":"gemini"}}}}
+            """
+            return (response, Data(json.utf8))
+        }
+        defer {
+            session.finishTasksAndInvalidate()
+            CoreMockURLProtocol.unregister(host: host)
+        }
+
+        store.attach(httpClient: BuddiesHTTPClient(baseURL: url, session: session), wsClient: nil)
+        await store.openConversation(id: "dm")
+        #expect(store.historyErrors["dm"] != nil)
+        #expect(store.lastError == nil)
+        await store.openConversation(id: "dm")
+        #expect(store.historyErrors["dm"] == nil)
+        #expect(store.historyErrors["other"] != nil)
+        #expect(store.details["dm"]?.latestAttempt == attempt)
+        #expect(store.streamingText["dm"] == "Fresh reply")
+        await store.refreshMessages(conversationId: "dm")
+        #expect(store.historyErrors["dm"] != nil)
+        #expect(store.messagesByConversation["dm"]?.last?.body.plainText == "Hi")
+        await store.openConversation(id: "dm")
+        #expect(store.historyErrors["dm"] == nil)
+        #expect(store.details["dm"] == nil)
+        #expect(store.messagesByConversation["dm"] == nil)
+        store.clearAll()
+        #expect(store.historyErrors.isEmpty)
+    }
+
     @Test("ConversationsStore hello orders newest-first by activityAt and id")
     @MainActor
     func conversationsHelloOrdering() async {
@@ -229,6 +299,21 @@ struct StoresStateTests {
         #expect(store.streamingText["conv_1"] == nil)
         #expect(store.messagesByConversation["conv_1"]?.last?.body.plainText == "Hello world!")
         #expect(store.messagesByConversation["conv_1"]?.last?.completionReason == .success)
+
+        // A fresh owner send has no trailing assistant placeholder. Tool boundaries and a
+        // live correction must commit the prose on the assistant side of each boundary.
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .user, body: .text("Check this")))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Looking."))
+        let tool = ContentPart.tool(name: "read", input: nil, displayText: nil, status: nil)
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .assistant, body: .parts([tool])))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Found it."))
+        await store.handleServerFrame(.message(conversationId: "conv_1", role: .user, body: .text("Wait")))
+        await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "Paused."))
+        await store.handleServerFrame(.messageComplete(conversationId: "conv_1", reason: .success))
+        let tail = try #require(store.messagesByConversation["conv_1"]).suffix(5)
+        #expect(tail.map(\.role) == [.user, .assistant, .assistant, .user, .assistant])
+        #expect(tail.map(\.body.plainText) == ["Check this", "Looking.", "Found it.", "Wait", "Paused."])
+        #expect(tail.last?.completionReason == .success)
 
         // Patch updates row & detail; leaving streaming clears buffered stream text
         await store.handleServerFrame(.chunk(conversationId: "conv_1", text: "temp"))

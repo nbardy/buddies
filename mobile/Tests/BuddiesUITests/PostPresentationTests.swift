@@ -1,5 +1,5 @@
 import BuddiesCore
-import BuddiesUI
+@testable import BuddiesUI
 import BuddiesWire
 import Foundation
 import Testing
@@ -44,7 +44,7 @@ struct PostPresentationTests {
         #expect(PostPurposeLabel.classify("expedition_custom") == .hidden("expedition_custom"))
         #expect(PostPurposeLabel.classify("status_update") == .labelled("status update"))
         #expect(PostPurposeLabel.classify("status_update").text == "status update")
-        #expect(PostPurposeLabel.classify("reply_failed").text == "reply failed")
+        #expect(PostPurposeLabel.classify("reply_failed").text == nil)
         #expect(PostPurposeLabel.classify("reply").text == nil)
     }
 
@@ -89,6 +89,29 @@ struct PostPresentationTests {
         #expect(PostFailure.kind(for: reqFailed) == .requestFailed)
     }
 
+    @Test("retry covers Gemini quota and the exact legacy missing-post notice only on failed replies")
+    func quotaRetry() {
+        let quota = "Gemini individual quota reached. Resets in 19m12s."
+        #expect(PostFailure.detailMessage(from: "Couldn't reply: error: " + quota) == quota)
+        let legacy = PostFailure.detailMessage(from: "Couldn’t reply: the turn ended without a channel post")
+        #expect(legacy == "The turn ended without a post. No reason was recorded.")
+        for body in [
+            "Couldn’t reply: the turn ended without a channel post",
+            "Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s.",
+        ] {
+            let failure = Self.makePost(id: "failed", purpose: "reply_failed", body: body)
+            #expect(PostFailure.kind(for: failure) == .replyFailed(retryable: true))
+            #expect(PostFailure.kind(for: Self.makePost(id: "ordinary", body: body)) == .none)
+        }
+        for body in [
+            "Couldn’t reply: the turn ended without a channel post because the Buddy was archived",
+            "Couldn’t reply: workspace quota reached",
+        ] {
+            let failure = Self.makePost(id: "failed", purpose: "reply_failed", body: body)
+            #expect(PostFailure.kind(for: failure) == .replyFailed(retryable: false))
+        }
+    }
+
     @Test("request badge wording matches web REQUEST_LABEL")
     func requestBadgeWording() {
         #expect(PostRequestBadge.from(.none) == nil)
@@ -118,6 +141,33 @@ struct PostPresentationTests {
         let ranked = EmojiCatalog.rank(query: "", usage: ["🚀": 5, "🔥": 2], limit: 3)
         #expect(ranked.first?.emoji == "🚀")
         #expect(ranked.dropFirst().first?.emoji == "🔥")
+    }
+
+    @MainActor
+    @Test("A completed post clears only submitted attachments and the matching text and model choices")
+    func draftEditedDuringUpload() {
+        let image = MediaAttachmentUpload(filename: "photo.png", mimeType: "image/png", data: Data([1]))
+        let pasted = MediaAttachmentUpload(filename: "photo.png", mimeType: "image/png", data: Data([1]))
+        let submitted = PostSubmission(text: "Hi @Iris", attachments: [image], mentionPicks: [
+            "iris": ConversationConfig(provider: "gemini")
+        ])
+        var edited = submitted
+        edited.text += " please call"
+        edited.attachments.append(pasted)
+        edited.acknowledge(submitted)
+        #expect(edited.text == "Hi @Iris please call")
+        #expect(edited.mentionPicks == submitted.mentionPicks)
+        #expect(edited.attachments.map(\.id) == [pasted.id])
+
+        var switched = submitted
+        switched.mentionPicks["iris"] = ConversationConfig(provider: "codex")
+        switched.acknowledge(submitted)
+        #expect(switched.text == submitted.text)
+        #expect(switched.mentionPicks["iris"]?.provider == "codex")
+
+        var sent = submitted
+        sent.acknowledge(submitted)
+        #expect(sent.text.isEmpty && sent.mentionPicks.isEmpty && sent.attachments.isEmpty)
     }
 
     @Test("PostSubmission resolves typed mentions, preserves mentionConfigs, and rejects foreign mentions")

@@ -388,10 +388,11 @@ struct VoiceCoordinatorTests {
         coordinator.enqueue(text: "First utterance", sourceId: "1")
         coordinator.enqueue(text: "Second utterance", sourceId: "2")
 
-        let firstStarted = await waitUntil {
-            coordinator.currentItem?.sourceId == "1"
-        }
+        // currentItem is set before synthesis starts. Skipping there could cancel the first
+        // request entirely. Wait until its audio reaches the held drain in enqueueAndSkipCurrent.
+        let firstStarted = await waitUntilAsync { await audio.waitUntilDrainedCount == 1 }
         #expect(firstStarted)
+        #expect(coordinator.currentItem?.sourceId == "1")
         #expect(coordinator.isSpeaking)
         #expect(coordinator.queue.count == 1)
 

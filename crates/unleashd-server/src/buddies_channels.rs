@@ -394,11 +394,13 @@ pub async fn thread_seats(state: &AppState, roots: Vec<String>) -> ApiResult<Val
 
 // ---- reply retry ------------------------------------------------------------------------------
 
-/// `isHarnessRetryFailure` (shared/src/harness-retry.ts): out of tokens, a provider error, or a
-/// harness that could not start (`spawn_failed`: a retry may pick another harness).
+// Match shared/src/harness-retry.ts and PostFailure in the native app.
+// Two quota failures in #bugfixes left the old missing-post notice with no retry.
+// Fix-guard: retry_matches_harness_errors_and_missing_replies.
 static HARNESS_RETRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)out_of_tokens|out of tokens|you['’]ve hit your weekly limit|could not decide whether to reply",
+        r"|\bGemini individual quota reached\b|^(?:Couldn['’]t reply: )?the turn ended without a channel post$",
         r"|Model is unavailable for|at capacity|completed the turn with reason:\s*error|not supported when using",
         r"|provider|workspace routing discovery|reconnect|timed? ?out|connection|network|spawn_failed",
     ))
@@ -657,17 +659,24 @@ mod tests {
     }
 
     #[test]
-    fn only_harness_failures_are_retryable() {
+    fn retry_matches_harness_errors_and_missing_replies() {
         for yes in [
             "Out of tokens: limit",
             "You’ve hit your weekly limit",
             "request timed out",
             "Codex completed the turn with reason: error",
             "Couldn't reply: spawn_failed: agy not found",
+            "Couldn’t reply: the turn ended without a channel post",
+            "Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s.",
         ] {
             assert!(HARNESS_RETRY.is_match(yes), "{yes}");
         }
-        for no in ["Buddy is not active", "post not found"] {
+        for no in [
+            "Buddy is not active",
+            "post not found",
+            "Couldn’t reply: the turn ended without a channel post because the Buddy was archived",
+            "Couldn’t reply: workspace quota reached",
+        ] {
             assert!(!HARNESS_RETRY.is_match(no), "{no}");
         }
     }

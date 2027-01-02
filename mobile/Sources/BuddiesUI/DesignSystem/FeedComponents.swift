@@ -218,6 +218,106 @@ struct LoadOlderButton: View {
     }
 }
 
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// Every streamed token used to drag DMs away from older messages. Only scrolling
+// changes follow mode. Growing Markdown, images and the composer resize around it.
+enum FeedAnchor: Hashable { case bottom }
+
+struct FeedScroll<Last: Equatable>: ViewModifier {
+    @Environment(\.buddiesTheme) private var theme
+    let proxy: ScrollViewProxy
+    let latest: Last?
+    let isOwner: Bool
+    var countArrivals = false
+    var linkedPostId: String? = nil
+
+    @State private var following = true
+    @State private var dragging = false
+    @State private var unread = 0
+
+    func body(content: Content) -> some View {
+        content
+            .defaultScrollAnchor(latest == nil || linkedPostId != nil ? nil : .bottom, for: .initialOffset)
+            // A size-change anchor and a second scrollTo can overshoot by the height
+            // of a restored draft. Follow one bottom position, including keyboard
+            // insets, only when its height changes (chat upload failure gallery).
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+            } action: { _, bottom in
+                guard following, !dragging, latest != nil, bottom > 0 else { return }
+                proxy.scrollTo(FeedAnchor.bottom, anchor: .bottom)
+            }
+            .onScrollPhaseChange { old, phase, context in
+                switch phase {
+                case .interacting, .decelerating:
+                    dragging = true
+                case .idle:
+                    guard dragging || old == .animating else { return }
+                    dragging = false
+                    let geo = context.geometry
+                    let distance = geo.contentSize.height + geo.contentInsets.bottom - geo.contentOffset.y - geo.containerSize.height
+                    following = distance < 120
+                    if following { unread = 0 }
+                case .tracking, .animating:
+                    break
+                }
+            }
+            // The linked post and newest row can arrive in the same refresh.
+            // Only one scroll should win, or the feed reads past the link.
+            .onChange(of: linkedPostId) { _, target in
+                guard let target else { return }
+                following = false
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
+            .onChange(of: latest) { previous, current in
+                guard current != nil, previous != nil || linkedPostId == nil else { return }
+                if !dragging && (following || isOwner) {
+                    jump(animated: previous != nil)
+                } else if countArrivals {
+                    unread += 1
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !following && !dragging {
+                    Button {
+                        Haptics.impact(.light)
+                        jump(animated: true)
+                    } label: {
+                        Label(jumpLabel, systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.textOnAccent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(theme.primary, in: Capsule())
+                            .shadow(color: Color.black.opacity(theme.keyShadowOpacity), radius: 8, x: 0, y: 3)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, BuddiesTheme.Spacing.xs)
+                }
+            }
+    }
+
+    private var jumpLabel: String {
+        switch unread {
+        case 0: "Jump to latest"
+        case 1: "1 new message"
+        default: "\(unread) new messages"
+        }
+    }
+
+    private func jump(animated: Bool) {
+        following = true
+        unread = 0
+        withAnimation(animated ? .easeOut(duration: 0.22) : nil) {
+            proxy.scrollTo(FeedAnchor.bottom, anchor: .bottom)
+        }
+    }
+}
+
 /// Shared skeleton placeholder stack while feeds or transcripts hydrate.
 struct FeedSkeletonView: View {
     let count: Int
@@ -234,19 +334,49 @@ struct FeedSkeletonView: View {
     }
 }
 
-/// Dismissible error card shown directly above a composer bar.
+/// Keep the failure visible alongside a restored draft. At accessibility sizes a full
+/// server error exceeded the remaining viewport and left the chat gallery blank.
 struct ComposerErrorBanner: View {
     @Environment(\.buddiesTheme) private var theme
-
+    @State private var showingDetails = false
     @Binding var message: String?
     var paneTier: BuddiesPaneTier = .center
 
     var body: some View {
         if let message {
-            InlineErrorCard(message: message, retryTitle: "Dismiss") {
-                self.message = nil
+            HStack(spacing: 4) {
+                Button {
+                    showingDetails = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                        Text(message)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "info.circle")
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityHint("Show full error")
+                .alert("Message error", isPresented: $showingDetails) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(message)
+                }
+
+                Button { self.message = nil } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Dismiss error")
             }
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
+            .buttonStyle(.plain)
+            .font(.footnote)
+            .foregroundStyle(theme.dangerBright)
+            .padding(.leading, BuddiesTheme.Spacing.lg)
+            .padding(.trailing, BuddiesTheme.Spacing.xs)
             .padding(.vertical, BuddiesTheme.Spacing.xs)
             .background(theme.paneColor(for: paneTier))
         }
@@ -462,11 +592,113 @@ struct PressScaleButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Shared Post Submission Preparation
+// MARK: - Shared Post Submission
 
-/// Canonical mention-resolution + foreign-mention guard + `mentionConfigs` assembly shared by
-/// Channel, Thread, Task, and Workspace Home composers.
-public enum PostSubmission {
+// Pattern: one-write-path (docs/patterns.md#one-write-path)
+/// All post composers take the same snapshot. The outbox owns retries for channels and threads.
+public struct PostSubmission {
+    var text = ""
+    var attachments: [MediaAttachmentUpload] = []
+    var mentionPicks: [String: ConversationConfig] = [:]
+    var isSending = false
+
+    enum Delivery {
+        case direct
+        case outbox(kind: Binding<PostKind>, answering: Binding<Post?>)
+    }
+
+    @MainActor
+    static func send(
+        _ draft: Binding<Self>,
+        using store: ChannelsStore,
+        channelId: String,
+        replyToId: String? = nil,
+        buddies: [Buddy],
+        draftKey: String? = nil,
+        errorMessage: Binding<String?>,
+        haptics: Bool = false,
+        delivery: Delivery = .direct,
+        onSent: @escaping @MainActor (Post) async -> Void
+    ) {
+        let submitted = draft.wrappedValue
+        guard !submitted.isSending else { return }
+        let prepared: Prepared
+        switch prepare(
+            rawText: submitted.text, hasAttachments: !submitted.attachments.isEmpty,
+            buddies: buddies, mentionPicks: submitted.mentionPicks
+        ) {
+        case .empty: return
+        case let .foreignMention(message):
+            errorMessage.wrappedValue = message
+            return
+        case let .ready(ready): prepared = ready
+        }
+
+        errorMessage.wrappedValue = nil
+        if haptics { Haptics.impact(.light) }
+        switch delivery {
+        case let .outbox(kind, answering):
+            // Clear only the captured draft when it transfers to the outbox. A later
+            // network acknowledgement must leave the next message alone.
+            let postKind = kind.wrappedValue
+            let answerId = answering.wrappedValue?.id
+            draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
+            kind.wrappedValue = .inform
+            answering.wrappedValue = nil
+            Task {
+                let post: Post?
+                if let replyToId {
+                    post = await store.sendThreadReply(
+                        channelId: channelId, rootId: replyToId, body: prepared.body, kind: postKind,
+                        answers: answerId, attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                } else {
+                    post = await store.sendChannelMessage(
+                        channelId: channelId, body: prepared.body, kind: postKind,
+                        answers: answerId, attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                }
+                if let post { await onSent(post) }
+            }
+        case .direct:
+            draft.wrappedValue.isSending = true
+            Task {
+                defer { draft.wrappedValue.isSending = false }
+                do {
+                    let post = try await store.sendPost(
+                        channelId: channelId, body: prepared.body, replyToId: replyToId,
+                        attachments: submitted.attachments, mentionConfigs: prepared.mentionConfigs
+                    )
+                    draft.wrappedValue.acknowledge(submitted, draftKey: draftKey)
+                    if haptics { Haptics.notification(.success) }
+                    await onSent(post)
+                } catch {
+                    errorMessage.wrappedValue = error.localizedDescription
+                    if haptics { Haptics.notification(.error) }
+                }
+            }
+        }
+    }
+
+    // Four composers erased edits made during uploads. Text and its mention choices
+    // form a single draft. A new attachment always has a fresh ID. Guard: draftEditedDuringUpload.
+    @MainActor
+    mutating func acknowledge(_ submitted: Self, draftKey: String? = nil) {
+        let sent = Set(submitted.attachments.map(\.id))
+        attachments.removeAll { sent.contains($0.id) }
+        guard text == submitted.text, mentionPicks == submitted.mentionPicks else { return }
+        text = ""
+        mentionPicks = [:]
+
+        // The owner may already have reopened this feed and edited its saved draft.
+        guard let draftKey else { return }
+        let saved = ComposerDraftStore.shared.load(for: draftKey)
+        if saved.text == submitted.text, saved.mentionConfigs.count == submitted.mentionPicks.count,
+           saved.mentionConfigs.allSatisfy({ submitted.mentionPicks[$0.buddyId] == $0.config }) {
+            ComposerDraftStore.shared.clear(for: draftKey)
+        }
+    }
+
     public struct Prepared: Equatable, Sendable {
         public let body: String
         public let mentionConfigs: [OwnerPostMentionConfig]

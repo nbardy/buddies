@@ -334,12 +334,6 @@ public final class VoiceCoordinator {
             return
         }
 
-        // Arbitrate audio: pause active Kokoro playback before opening the microphone.
-        if isSpeaking, !isPaused {
-            isPaused = true
-            await audio.pausePlayback()
-        }
-
         confirmedTranscript = ""
         volatileTranscript = ""
         audioLevel = 0
@@ -349,6 +343,13 @@ public final class VoiceCoordinator {
 
         dictationGeneration &+= 1
         let generation = dictationGeneration
+
+        // Arbitrate audio: pause active Kokoro playback before opening the microphone.
+        if isSpeaking, !isPaused {
+            isPaused = true
+            await audio.pausePlayback()
+            guard dictationGeneration == generation else { return }
+        }
 
         let permitted = await audio.requestMicrophonePermission()
         guard dictationGeneration == generation else { return }
@@ -458,20 +459,26 @@ public final class VoiceCoordinator {
         }
     }
 
+    /// Consume the active recording once. Cancelled or repeated stops have no text to insert.
     public func stopDictation() async -> String {
         switch dictationState {
-        case .listening, .preparing:
+        case .listening:
             break
+        case .preparing:
+            await cancelDictation()
+            return ""
         case .idle, .finalizing, .error:
-            return fullTranscript
+            return ""
         }
 
         let generation = dictationGeneration
         dictationState = .finalizing
         await audio.stopCapture()
+        guard dictationGeneration == generation else { return "" }
         audioBufferContinuation?.finish()
         audioBufferContinuation = nil
         await audioFeedTask?.value
+        guard dictationGeneration == generation else { return "" }
         audioFeedTask = nil
 
         let finalResult: String
@@ -483,23 +490,24 @@ public final class VoiceCoordinator {
             finalResult = fullTranscript
         }
 
+        // A cancelled finalizer used to return its words to Send and tear down the
+        // next recording's transcript task. Guard: cancelledDictationDoesNotSend.
+        guard dictationGeneration == generation else { return "" }
         transcriptTask?.cancel()
         transcriptTask = nil
         audioLevel = 0
         audioFeatures = .silent
         transcriptConfidence = 1.0
-
-        if dictationGeneration == generation {
-            confirmedTranscript = finalResult
-            volatileTranscript = ""
-            dictationState = .idle
-        }
-
+        confirmedTranscript = finalResult
+        volatileTranscript = ""
+        dictationState = .idle
         return finalResult
     }
 
     public func cancelDictation() async {
         dictationGeneration &+= 1
+        let generation = dictationGeneration
+        dictationState = .finalizing
         transcriptTask?.cancel()
         transcriptTask = nil
         audioBufferContinuation?.finish()
@@ -507,7 +515,9 @@ public final class VoiceCoordinator {
         audioFeedTask?.cancel()
         audioFeedTask = nil
         await audio.stopCapture()
+        guard dictationGeneration == generation else { return }
         await stt.cancelSession()
+        guard dictationGeneration == generation else { return }
         confirmedTranscript = ""
         volatileTranscript = ""
         audioLevel = 0

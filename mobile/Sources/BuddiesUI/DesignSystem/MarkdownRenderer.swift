@@ -1105,9 +1105,9 @@ public struct MarkdownContentView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text(isExpanded ? "Show less" : "Show more")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.bold())
                     }
                     .foregroundStyle(theme.primary)
                     .padding(.horizontal, 12)
@@ -1258,9 +1258,9 @@ public struct MarkdownContentView: View {
                 } else if let checkbox = Self.parseTaskListItem(item.text) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: checkbox.isChecked ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(checkbox.isChecked ? theme.success : theme.textMuted)
-                            .frame(width: 16, alignment: .center)
+                            .frame(minWidth: 16, alignment: .center)
                             .padding(.top, 2.5)
                             .accessibilityLabel(checkbox.isChecked ? "Completed" : "Incomplete")
 
@@ -1404,10 +1404,10 @@ public struct MarkdownContentView: View {
 
     private func headingFont(for level: Int) -> Font {
         switch level {
-        case 1: return .system(size: 19, weight: .bold)
-        case 2: return .system(size: 17, weight: .bold)
-        case 3: return .system(size: 15.5, weight: .bold)
-        default: return .system(size: 15, weight: .semibold)
+        case 1: return .title3.bold()
+        case 2: return .headline
+        case 3: return .callout.bold()
+        default: return BuddiesTheme.postBodyFont.weight(.semibold)
         }
     }
 
@@ -1461,7 +1461,7 @@ private struct MarkdownCodeBlockView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(headerTitle)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.caption2.monospaced().weight(.semibold))
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
                     .padding(.horizontal, 7)
@@ -1477,10 +1477,10 @@ private struct MarkdownCodeBlockView: View {
                 Button(action: copyCode) {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .contentTransition(.symbolEffect(.replace))
                         Text(copied ? "Copied" : "Copy")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(BuddiesTheme.captionFont)
                     }
                     .foregroundStyle(copied ? theme.success : theme.textSecondary)
                     .padding(.vertical, 3.5)
@@ -1508,7 +1508,7 @@ private struct MarkdownCodeBlockView: View {
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code.isEmpty ? " " : code)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(BuddiesTheme.monoFont)
                     .foregroundStyle(theme.textEmphasis)
                     .lineSpacing(2.5)
                     .textSelection(.enabled)

@@ -6,7 +6,7 @@ import SwiftUI
 /// Unified flat conversation / DM transcript view sharing `MessageRowView`, `DaySeparatorView`,
 /// `TypingDotsView`, `ImageLightboxSheet`, and `ModelConfigSheet` with Channels and Threads,
 /// plus turn diagnostics, out-of-tokens retry, restart recovery, DM chain notice,
-/// token usage pill, and queue controls.
+/// token counts, and queue controls.
 public struct ConversationDetailView: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.dismiss) private var dismiss
@@ -17,8 +17,8 @@ public struct ConversationDetailView: View {
     private let voice: VoiceCoordinator
     private let onOpenConversation: (String) -> Void
 
-    @State private var composerText = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
+    @State private var drafts: [String: ConversationDraft] = [:]
+    @State private var editing = false
     @State private var lightboxItem: ImageLightboxItem?
     @State private var nextChat: String?
     @State private var isPresentingConfig = false
@@ -29,7 +29,6 @@ public struct ConversationDetailView: View {
     @State private var copiedThreadToast = false
     @State private var isResumingRestart = false
     @State private var dismissedRestartAttemptId: String?
-    @State private var optimisticSendingByConversation: [String: String] = [:]
     @State private var dmChainGenerations: [String] = []
     @State private var isRefreshingDmContext = false
     @State private var actionError: String?
@@ -53,21 +52,7 @@ public struct ConversationDetailView: View {
     private var messages: [ConversationMessage] { store.messagesByConversation[conversationId] ?? [] }
     private var streamingText: String { store.streamingText[conversationId] ?? "" }
 
-    private var serverSendingMessage: QueuedMessage? {
-        store.currentSendingMessage(for: conversationId)
-    }
-
-    private var pendingQueuedMessages: [QueuedMessage] {
-        (detail?.queue ?? []).filter { $0.status == .pending }
-    }
-
-    private var optimisticSendingText: String? {
-        optimisticSendingByConversation[conversationId]
-    }
-
-    private var currentSendingBannerText: String? {
-        serverSendingMessage?.content ?? optimisticSendingText
-    }
+    private var optimisticSendingText: String? { drafts[conversationId]?.sending }
 
     private var isRunning: Bool {
         store.hasActiveTurn(conversationId: conversationId) || optimisticSendingText != nil
@@ -110,16 +95,16 @@ public struct ConversationDetailView: View {
         connection.providerCatalog?.providers ?? []
     }
 
-    private var headerModel: HeaderModelLabel {
-        store.headerModelLabel(for: conversationId, providers: providers, trimVendorPrefix: true)
-    }
-
     private var outOfTokensRetryText: String? {
         guard !isRunning, detail?.latestAttempt?.terminalCause == .outOfTokens else { return nil }
+        if case .buddy(_, _, .foreground) = row?.kind, let row {
+            guard detail?.queue.isEmpty == true, store.historyErrors[conversationId] == nil else { return nil }
+            return ConversationTranscriptPresentation.retryMessage(row: row, attempt: detail?.latestAttempt, messages: messages)
+        }
         return ConversationsStore.lastUserMessageText(in: messages)
     }
 
-    private var restartRecoveryPrompt: (attemptId: String, message: String, queuedCount: Int)? {
+    private var restartRecoveryPrompt: (attemptId: String, message: String)? {
         guard !isRunning,
               let attempt = detail?.latestAttempt,
               attempt.state == .interrupted,
@@ -128,7 +113,7 @@ public struct ConversationDetailView: View {
               let lastMessage = ConversationsStore.lastUserMessageText(in: messages) else {
             return nil
         }
-        return (attempt.attemptId, lastMessage, pendingQueuedMessages.count)
+        return (attempt.attemptId, lastMessage)
     }
 
     private var resolvedBuddy: Buddy? { resolvedBuddyId.flatMap { connection.buddy(for: $0) } }
@@ -183,14 +168,26 @@ public struct ConversationDetailView: View {
     @ViewBuilder
     private var screen: some View {
         VStack(spacing: 0) {
-            statusHeaderStrip
+            if !editing { statusHeaderStrip }
+            if let error = store.historyErrors[conversationId] {
+                HStack(spacing: 12) {
+                    Label("Couldn’t load messages. \(error)", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(theme.danger)
+                    Spacer(minLength: 0)
+                    Button("Retry") { Task { await loadHistory() } }
+                        .disabled(isLoadingInitial)
+                        .frame(minHeight: 44)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, MessageRowMetrics.horizontalPadding)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if isLoadingInitial && messages.isEmpty && streamingText.isEmpty {
                             FeedSkeletonView(count: 3, showsAvatar: true)
-                        } else if messages.isEmpty && streamingText.isEmpty && !isRunning {
+                        } else if messages.isEmpty && streamingText.isEmpty && !isRunning && store.historyErrors[conversationId] == nil {
                             EmptyStateView(
                                 icon: "text.bubble",
                                 title: "Start the Conversation",
@@ -212,6 +209,7 @@ public struct ConversationDetailView: View {
 
                             if !streamingText.isEmpty || isRunning {
                                 LiveResponseRow(
+                                    isContinuation: messages.last?.role == .assistant,
                                     streamingText: streamingText,
                                     runState: row?.run ?? .running,
                                     author: assistantAuthor,
@@ -221,10 +219,13 @@ public struct ConversationDetailView: View {
                                     onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
                                 .id(streamingText.isEmpty ? "live-thinking" : "live-stream")
+                            } else if outOfTokensRetryText == nil && restartRecoveryPrompt == nil {
+                                UnansweredReply(id: conversationId, store: store, error: $actionError) { isPresentingConfig = true }
                             }
                         }
 
-                        Color.clear.frame(height: 1).id("bottom-anchor")
+                        conversationFooter
+                        Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                     }
                     .frame(maxWidth: 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
@@ -232,25 +233,17 @@ public struct ConversationDetailView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(theme.paneCenter)
-                .onChange(of: messages.count) { _, newCount in
-                    if newCount > 0 {
-                        store.markMessagesSeen(conversationId: conversationId, count: newCount)
-                    }
-                    scrollToBottom(proxy: proxy, animated: true)
-                }
-                .onChange(of: streamingText) { _, newValue in
-                    if !newValue.isEmpty { scrollToBottom(proxy: proxy, animated: false) }
-                }
-                .onChange(of: isLoadingInitial) { _, loading in
-                    if !loading { scrollToBottom(proxy: proxy, animated: false) }
-                }
-                .onChange(of: detail?.queue) { _, queue in
-                    // Once the server publishes the queue item or clears the queue, clear our local placeholder.
-                    if let queue, queue.contains(where: { $0.status == .sending }) {
-                        optimisticSendingByConversation.removeValue(forKey: conversationId)
-                    }
+                .modifier(FeedScroll(proxy: proxy, latest: messages.last?.timestamp, isOwner: messages.last?.role == .user))
+                .id(conversationId)
+                .onChange(of: messages.count) { _, count in
+                    if count > 0 { store.markMessagesSeen(conversationId: conversationId) }
                 }
             }
+
+            ConversationComposer(
+                id: conversationId, store: store, voice: voice, drafts: $drafts, error: $actionError, editing: $editing
+            )
+            .id(conversationId)
         }
         .buddiesPane(.center)
         .navigationTitle(displayTitle)
@@ -258,61 +251,11 @@ public struct ConversationDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
-                    modelToolbarChip
-                    actionsMenu
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                ComposerErrorBanner(message: $actionError, paneTier: .center)
-
-                if let recovery = restartRecoveryPrompt {
-                    RestartRecoveryBanner(
-                        message: recovery.message,
-                        queuedCount: recovery.queuedCount,
-                        isResuming: isResumingRestart,
-                        onContinue: { resumeFromRestart(recovery.message) },
-                        onDismiss: { dismissedRestartAttemptId = recovery.attemptId }
-                    )
-                }
-
-                if outOfTokensRetryText != nil {
-                    OutOfTokensRetryBanner {
-                        Haptics.impact(.light)
-                        isPresentingOutOfTokensRetry = true
-                    }
-                }
-
-                if let sendingText = currentSendingBannerText {
-                    CurrentSendingMessageBanner(text: sendingText)
-                }
-
-                if !pendingQueuedMessages.isEmpty {
-                    QueuedMessagesStrip(
-                        messages: pendingQueuedMessages,
-                        onPromote: promoteQueuedMessage,
-                        onCancel: cancelQueuedMessage,
-                        onClearAll: clearAllQueued
-                    )
-                }
-
-                NativeComposerBar(
-                    text: $composerText,
-                    mode: .conversation(isRunning: isRunning, queueCount: pendingQueuedMessages.count),
-                    buddies: [],
-                    voice: voice,
-                    attachments: $attachments,
-                    isSending: store.uploading.contains(conversationId),
-                    onSend: { sendDraft(interrupt: false) },
-                    onInterruptAndSend: { sendDraft(interrupt: true) },
-                    onStop: stopRunningTurn,
-                    onAttachmentError: { actionError = $0 },
-                    draftKey: ConversationsStore.draftKey(for: conversationId)
-                )
-            }
+            ConversationToolbar(
+                title: displayTitle,
+                model: detail.map { store.headerModelLabel(for: $0.id, providers: providers) },
+                showModel: $isPresentingConfig
+            ) { conversationActions }
         }
         .sheet(item: $lightboxItem) { ImageLightboxSheet(item: $0) }
         .sheet(isPresented: $isPresentingConfig, onDismiss: {
@@ -413,113 +356,95 @@ public struct ConversationDetailView: View {
             Text("This removes the conversation and its transcript from the server.")
         }
         .task(id: conversationId) {
-            isLoadingInitial = messages.isEmpty
-            await store.openConversation(id: conversationId)
-            if !messages.isEmpty {
-                store.markMessagesSeen(conversationId: conversationId, count: messages.count)
-            }
-            isLoadingInitial = false
-            await loadDmChainIfNeeded()
+            await loadHistory()
+            if !Task.isCancelled { await loadDmChainIfNeeded() }
         }
+    }
+
+    private func loadHistory() async {
+        isLoadingInitial = messages.isEmpty
+        await store.openConversation(id: conversationId)
+        guard !Task.isCancelled else { return }
+        if !messages.isEmpty { store.markMessagesSeen(conversationId: conversationId) }
+        isLoadingInitial = false
+    }
+
+    @ViewBuilder
+    private var conversationFooter: some View {
+        if let recovery = restartRecoveryPrompt {
+            RestartRecoveryBanner(
+                message: recovery.message,
+                isResuming: isResumingRestart,
+                onContinue: { resumeFromRestart(recovery.message) },
+                onDismiss: { dismissedRestartAttemptId = recovery.attemptId }
+            )
+        }
+        if outOfTokensRetryText != nil {
+            OutOfTokensRetryBanner {
+                Haptics.impact(.light)
+                isPresentingOutOfTokensRetry = true
+            }
+        }
+        ConversationQueue(id: conversationId, connection: connection, sending: optimisticSendingText)
     }
 
     // MARK: - Toolbar Controls
 
-    private var modelToolbarChip: some View {
-        let providerTint = theme.providerColor(for: row?.provider ?? detail?.config.config.provider ?? "")
-        return Button {
-            Haptics.impact(.light)
-            isPresentingConfig = true
-        } label: {
-            HStack(spacing: 5) {
-                Circle().fill(providerTint).frame(width: 6, height: 6)
-                Text(headerModel.compactLabel)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.primary.opacity(0.85))
-            }
-            .foregroundStyle(theme.textEmphasis)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(theme.elevSurface2, in: Capsule())
-            .overlay { Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1) }
+    @ViewBuilder
+    private var conversationActions: some View {
+        Button { forkCurrentThread() } label: {
+            Label(isForking ? "Forking…" : "Fork thread", systemImage: "arrow.branch")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Configure model: \(headerModel.fullLabel)")
-        .disabled(detail == nil)
-    }
+        .disabled(detail == nil || isForking)
 
-    private var actionsMenu: some View {
-        Menu {
-            Button { forkCurrentThread() } label: {
-                Label(isForking ? "Forking…" : "Fork thread", systemImage: "arrow.branch")
-            }
-            .disabled(detail == nil || isForking)
+        Button { copyFullThread() } label: {
+            Label(
+                copiedThreadToast ? "Copied thread" : "Copy full thread",
+                systemImage: copiedThreadToast ? "checkmark" : "doc.on.clipboard"
+            )
+        }
+        .disabled(detail == nil || isCopyingThread)
 
-            Button { copyFullThread() } label: {
-                Label(
-                    copiedThreadToast ? "Copied thread" : "Copy full thread",
-                    systemImage: copiedThreadToast ? "checkmark" : "doc.on.clipboard"
-                )
-            }
-            .disabled(detail == nil || isCopyingThread)
+        Divider()
 
-            if !pendingQueuedMessages.isEmpty {
-                Button(role: .destructive) { clearAllQueued() } label: {
-                    Label("Clear queue (\(pendingQueuedMessages.count))", systemImage: "trash.slash")
-                }
-            }
-
-            Divider()
-
-            Button {
-                Task {
-                    await store.openConversation(id: conversationId)
-                    await loadDmChainIfNeeded()
-                }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
-
-            if let row {
-                Button { toggleDone(row) } label: {
-                    Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
-                }
-            }
-
-            Button {
-                ClipboardHelper.copy(conversationId)
-                Haptics.notification(.success)
-            } label: {
-                Label("Copy ID", systemImage: "doc.on.doc")
-            }
-
-            Divider()
-
-            Button(role: .destructive) { isConfirmingDelete = true } label: {
-                Label("Delete", systemImage: "trash")
+        Button {
+            Task {
+                await store.openConversation(id: conversationId)
+                await loadDmChainIfNeeded()
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.body.weight(.medium))
-                .foregroundStyle(theme.textSecondary)
+            Label("Refresh", systemImage: "arrow.clockwise")
         }
-        .accessibilityLabel("Conversation actions")
+
+        if let row {
+            Button { toggleDone(row) } label: {
+                Label(row.done ? "Reopen" : "Mark Done", systemImage: row.done ? "arrow.uturn.backward" : "checkmark.circle")
+            }
+        }
+
+        Button {
+            ClipboardHelper.copy(conversationId)
+            Haptics.notification(.success)
+        } label: {
+            Label("Copy ID", systemImage: "doc.on.doc")
+        }
+
+        Divider()
+
+        Button(role: .destructive) { isConfirmingDelete = true } label: {
+            Label("Delete", systemImage: "trash")
+        }
     }
 
-    // MARK: - Top Status Strip (DM Notice, Diagnostics, Queue, Sub-agents, Usage)
+    // MARK: - Top Status Strip (DM Notice, Diagnostics, Sub-agents, Usage)
 
     @ViewBuilder
     private var statusHeaderStrip: some View {
         let subAgents = detail?.subAgents ?? []
-        let latestTurn = detail?.latestTurn
+        let usage = detail?.latestTurn.usage
         let latestAttempt = detail?.latestAttempt
-        let hasUsage = latestTurn?.usage != nil || (latestTurn?.observedModel?.isEmpty == false)
-        let shouldTick = isRunning || (latestAttempt.map { TurnDiagnosticsSnapshot.isNonterminal($0.state) } ?? false)
-        let showStrip = isForegroundBuddyDM || !subAgents.isEmpty || hasUsage || latestAttempt != nil || !pendingQueuedMessages.isEmpty || isRunning
+        let shouldTick = latestAttempt.map { TurnDiagnosticsSnapshot.isNonterminal($0.state) } ?? false
+        let showStrip = isForegroundBuddyDM || !subAgents.isEmpty || usage != nil || latestAttempt != nil
 
         if showStrip {
             VStack(alignment: .leading, spacing: BuddiesTheme.Spacing.xs) {
@@ -537,14 +462,14 @@ public struct ConversationDetailView: View {
 
                 if shouldTick {
                     TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        diagnosticsAndQueueRow(now: context.date)
+                        diagnosticsRow(now: context.date)
                     }
-                } else if latestAttempt != nil || !pendingQueuedMessages.isEmpty {
-                    diagnosticsAndQueueRow(now: Date())
+                } else if latestAttempt != nil {
+                    diagnosticsRow(now: Date())
                 }
 
-                if hasUsage, let latestTurn {
-                    TurnUsageBar(turn: latestTurn, provider: row?.provider ?? detail?.config.config.provider)
+                if let usage {
+                    TurnUsageBar(usage: usage, provider: row?.provider ?? detail?.config.config.provider)
                 }
 
                 if !subAgents.isEmpty {
@@ -561,75 +486,15 @@ public struct ConversationDetailView: View {
     }
 
     @ViewBuilder
-    private func diagnosticsAndQueueRow(now: Date) -> some View {
+    private func diagnosticsRow(now: Date) -> some View {
         let diagnostics = TurnDiagnosticsSnapshot.build(
             attempt: detail?.latestAttempt,
             isTurnActive: isRunning,
             now: now
         )
-        if diagnostics != nil || !pendingQueuedMessages.isEmpty || isRunning {
-            HStack(spacing: BuddiesTheme.Spacing.xs) {
-                if let diagnostics {
-                    TurnDiagnosticsPill(snapshot: diagnostics)
-                } else if isRunning {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(theme.aiBright)
-                        Text(optimisticSendingText != nil ? "Sending…" : "Running")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(theme.aiBright)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(theme.aiSoft, in: Capsule())
-                }
-
-                Spacer(minLength: 4)
-
-                if !pendingQueuedMessages.isEmpty {
-                    HStack(spacing: 5) {
-                        Text("\(pendingQueuedMessages.count) queued")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundStyle(theme.queueBright)
-                            .monospacedDigit()
-                        Button("Clear") {
-                            clearAllQueued()
-                        }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(theme.danger)
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(theme.queueSoft, in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(theme.queue.opacity(0.3), lineWidth: 1)
-                    }
-                }
-
-                if isRunning && serverSendingMessage != nil {
-                    Button {
-                        stopRunningTurn()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 8.5, weight: .bold))
-                            Text("Stop")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundStyle(theme.danger)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(theme.dangerSoft, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(theme.danger.opacity(0.32), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop running turn")
-                }
-            }
+        if let diagnostics {
+            TurnDiagnosticsPill(snapshot: diagnostics)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -711,69 +576,12 @@ public struct ConversationDetailView: View {
         }
     }
 
-    private func sendDraft(interrupt: Bool) {
-        let targetId = conversationId
-        let targetDraftKey = ConversationsStore.draftKey(for: targetId)
-        let draft = composerText
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staged = attachments
-        guard !trimmed.isEmpty || !staged.isEmpty else { return }
-        composerText = ""
-        attachments = []
-        actionError = nil
-        ComposerDraftStore.shared.clear(for: targetDraftKey)
-        optimisticSendingByConversation[targetId] = trimmed.isEmpty ? "Sending attachments…" : trimmed
-        Task {
-            do {
-                try await store.sendMessage(
-                    conversationId: targetId, content: trimmed, attachments: staged, interrupt: interrupt
-                )
-                optimisticSendingByConversation.removeValue(forKey: targetId)
-                Haptics.notification(.success)
-            } catch {
-                optimisticSendingByConversation.removeValue(forKey: targetId)
-                if conversationId == targetId {
-                    composerText = [draft, composerText].filter { !$0.isEmpty }.joined(separator: "\n")
-                    attachments.insert(contentsOf: staged, at: 0)
-                } else {
-                    let existing = ComposerDraftStore.shared.load(for: targetDraftKey).text
-                    let merged = [draft, existing].filter { !$0.isEmpty }.joined(separator: "\n")
-                    ComposerDraftStore.shared.save(ComposerDraft(text: merged), for: targetDraftKey)
-                }
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
     private func toggleDone(_ row: ConversationRow) {
         Haptics.impact(.medium)
         runAction {
             try await store.setDone(conversationId: conversationId, done: !row.done)
             Haptics.notification(.success)
         }
-    }
-
-    private func stopRunningTurn() {
-        runAction {
-            try await store.stopConversation(id: conversationId)
-            Haptics.impact(.medium)
-        }
-    }
-
-    private func promoteQueuedMessage(_ id: String) {
-        Haptics.impact(.light)
-        runAction { try await store.promoteQueuedMessage(conversationId: conversationId, messageId: id) }
-    }
-
-    private func cancelQueuedMessage(_ id: String) {
-        Haptics.impact(.light)
-        runAction { try await store.cancelQueuedMessage(conversationId: conversationId, messageId: id) }
-    }
-
-    private func clearAllQueued() {
-        Haptics.impact(.medium)
-        runAction { try await store.clearQueue(conversationId: conversationId) }
     }
 
     private func runAction(_ work: @escaping () async throws -> Void) {
@@ -786,12 +594,67 @@ public struct ConversationDetailView: View {
             }
         }
     }
+}
 
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) { proxy.scrollTo("bottom-anchor", anchor: .bottom) }
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// The model used to get a capsule inside the system oval and another in the usage
+// strip. The chat and DM galleries both use this single, tappable title.
+struct ConversationToolbar<Actions: View>: ToolbarContent {
+    @Environment(\.buddiesTheme) private var theme
+    let title: String
+    let model: HeaderModelLabel?
+    @Binding var showModel: Bool
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some ToolbarContent {
+        if #available(iOS 26, macOS 26, *) {
+            items.sharedBackgroundVisibility(.hidden)
         } else {
-            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            items
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var items: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Button {
+                Haptics.impact(.light)
+                showModel = true
+            } label: {
+                VStack(spacing: 1) {
+                    #if os(iOS)
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(theme.textBright)
+                    #endif
+                    if let model {
+                        HStack(spacing: 4) {
+                            Text(model.compactLabel)
+                            Image(systemName: "chevron.down").imageScale(.small)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.textSecondary)
+                    }
+                }
+                .lineLimit(1)
+                .dynamicTypeSize(...DynamicTypeSize.large)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model == nil)
+            .accessibilityLabel(title)
+            .accessibilityValue(model?.fullLabel ?? "")
+            .accessibilityHint("Model settings")
+        }
+        ToolbarItem(placement: .buddiesTrailing) {
+            Menu(content: actions) {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(theme.textEmphasis)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Conversation actions")
         }
     }
 }
@@ -824,195 +687,95 @@ struct ConversationTranscriptRows: View {
             case let .single(msgIndex, message):
                 switch message.role {
                 case .user:
-                    UserMessageRow(
-                        message: message,
-                        messageKey: "\(conversationId):\(msgIndex)",
-                        isContinuation: isContinuation,
-                        buddyNames: buddyNames,
-                        voice: voice,
-                        resolveMediaURL: resolveMediaURL,
-                        onOpenImage: onOpenImage
-                    )
-                    .id(group.id)
+                    let key = group.key(conversationId: conversationId, firstTimestamp: messages[msgIndex].timestamp)
+                    let text = message.body.plainText
+                    TranscriptEntry(
+                        key: key, avatar: MessageAvatarView(isOwner: true, fallbackId: "owner", fallbackName: "You"),
+                        continuation: isContinuation, date: group.date, reason: nil, prose: text, voice: voice
+                    ) {
+                        MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
+                    }
+                    .id(key)
                 case .system:
-                    Label(message.body.plainText, systemImage: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(theme.textSecondary)
+                    let quota = ConversationTranscriptPresentation.isQuotaNotice(message)
+                    Label(message.body.plainText, systemImage: quota ? "exclamationmark.circle" : "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(quota ? theme.danger : theme.textSecondary)
                         .textSelection(.enabled)
                         .padding(.leading, MessageRowMetrics.contentLeadingInset)
                         .padding(.trailing, MessageRowMetrics.horizontalPadding)
                         .padding(.vertical, 6)
-                        .id(group.id)
                 case .assistant:
                     EmptyView()
                 }
             case let .assistant(reply):
-                AssistantMessageRow(
-                    group: reply,
-                    messageKey: "\(conversationId):\(reply.firstIndex)",
-                    author: author,
-                    authorBuddy: authorBuddy,
-                    tappableBuddyId: tappableBuddyId,
-                    buddyNames: buddyNames,
-                    voice: voice,
-                    resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage
-                )
-                .id(group.id)
+                let key = group.key(conversationId: conversationId, firstTimestamp: messages[reply.firstIndex].timestamp)
+                TranscriptEntry(
+                    key: key, avatar: MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name, tappableBuddyId: tappableBuddyId),
+                    continuation: false, date: group.date, reason: reply.completionReason, prose: reply.proseForSpeech, voice: voice
+                ) {
+                    ReplyContent(group: reply, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+                }
+                .id(key)
             }
         }
     }
 }
 
-private struct UserMessageRow: View {
-    let message: ConversationMessage
-    let messageKey: String
-    let isContinuation: Bool
-    let buddyNames: [String: String]
-    let voice: VoiceCoordinator
-    let resolveMediaURL: (String) -> URL?
-    let onOpenImage: (URL, String) -> Void
-
-    @State private var didCopy = false
-
-    private var text: String { message.body.plainText }
-    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
-
-    var body: some View {
-        MessageRowView(isContinuation: isContinuation) {
-            MessageAvatarView(isOwner: true, fallbackId: "owner", fallbackName: "You")
-        } header: {
-            if !isContinuation {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    MessageAuthorLabel("You")
-                    RelativeTimestampText(date: message.timestamp.date, style: .compact)
-                    Spacer(minLength: 0)
-                }
-            }
-        } body: {
-            MarkdownContentView(text, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage, buddyNames: buddyNames)
-        } footer: {
-            if didCopy || isSpeaking {
-                HStack(spacing: 14) {
-                    if isSpeaking { MessageSpeakButton(isSpeaking: true) { voice.stopSpeaking() } }
-                    if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 1)
-            }
-        }
-        .contextMenu {
-            MessageTextContextMenuItems(
-                text: text,
-                isSpeaking: isSpeaking,
-                onCopy: {
-                    ClipboardHelper.copy(text)
-                    Haptics.notification(.success)
-                    didCopy = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        didCopy = false
-                    }
-                },
-                onToggleSpeak: {
-                    if isSpeaking { voice.stopSpeaking() }
-                    else { voice.speak(text: text, sourceId: messageKey, authorName: "You") }
-                }
-            )
-        }
-    }
-}
-
-private struct AssistantMessageRow: View {
+// Pattern: one-definition (docs/patterns.md#one-definition)
+// One copy, read-aloud and header implementation for either side of a conversation.
+private struct TranscriptEntry<Content: View>: View {
     @Environment(\.buddiesTheme) private var theme
-
-    let group: ConversationTranscriptPresentation.AssistantGroup
-    let messageKey: String
-    let author: ConversationTranscriptPresentation.AuthorIdentity
-    let authorBuddy: Buddy?
-    let tappableBuddyId: String?
-    let buddyNames: [String: String]
+    let key: String
+    let avatar: MessageAvatarView
+    let continuation: Bool
+    let date: Date
+    let reason: CompletionReason?
+    let prose: String
     let voice: VoiceCoordinator
-    let resolveMediaURL: (String) -> URL?
-    let onOpenImage: (URL, String) -> Void
-
-    @State private var showsActivity = false
+    @ViewBuilder let content: Content
     @State private var didCopy = false
 
-    private var prose: String { group.proseForSpeech }
-    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == messageKey }
+    private var isSpeaking: Bool { voice.isSpeaking && voice.currentItem?.sourceId == key }
 
     var body: some View {
-        MessageRowView {
-            MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name, tappableBuddyId: tappableBuddyId)
+        MessageRowView(isContinuation: continuation) {
+            avatar
         } header: {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                MessageAuthorLabel(author.name, tappableBuddyId: tappableBuddyId)
-                RelativeTimestampText(date: group.timestamp.date, style: .compact)
-                if let reason = group.completionReason, reason != .success { completionPill(reason) }
-                Spacer(minLength: 0)
+            if !continuation {
+                MessageHeader(name: avatar.fallbackName, buddyId: avatar.tappableBuddyId, time: RelativeTimestampText(date: date)) {
+                    if let reason, reason != .success { completionPill(reason) }
+                }
             }
         } body: {
-            if let summary = group.activitySummary {
-                Button {
-                    Haptics.impact(.light)
-                    withAnimation(.easeInOut(duration: 0.18)) { showsActivity.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showsActivity ? "chevron.down" : "chevron.right")
-                            .font(.caption2.bold())
-                            .frame(width: 12)
-                        Text(summary).font(.footnote)
-                    }
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(showsActivity ? "Hide tool activity" : "Show tool activity")
-            }
-
-            ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
-                switch segment {
-                case let .content(part):
-                    ContentPartView(part: part, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
-                case let .toolCalls(tools):
-                    if showsActivity {
-                        ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in ToolCallRow(tool: tool) }
-                    }
-                }
-            }
+            content
         } footer: {
-            if !prose.isEmpty || didCopy {
+            if didCopy || isSpeaking || (!avatar.isOwner && !prose.isEmpty) {
                 HStack(spacing: 14) {
-                    if !prose.isEmpty { MessageSpeakButton(isSpeaking: isSpeaking, action: toggleSpeak) }
+                    if isSpeaking || (!avatar.isOwner && !prose.isEmpty) {
+                        MessageSpeakButton(isSpeaking: isSpeaking, action: toggleSpeak)
+                    }
                     if didCopy { MessageCopyFeedbackLabel(text: "Copied") }
-                    Spacer(minLength: 0)
                 }
-                .padding(.top, 1)
             }
         }
         .contextMenu {
-            MessageTextContextMenuItems(
-                text: prose,
-                isSpeaking: isSpeaking,
-                onCopy: {
-                    ClipboardHelper.copy(prose)
-                    Haptics.notification(.success)
-                    didCopy = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        didCopy = false
-                    }
-                },
-                onToggleSpeak: toggleSpeak
-            )
+            MessageTextContextMenuItems(text: prose, isSpeaking: isSpeaking, onCopy: {
+                ClipboardHelper.copy(prose)
+                Haptics.notification(.success)
+                didCopy = true
+            }, onToggleSpeak: toggleSpeak)
+        }
+        .task(id: didCopy) {
+            guard didCopy else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { didCopy = false }
         }
     }
 
     private func toggleSpeak() {
         if isSpeaking { voice.stopSpeaking() }
-        else { voice.speak(text: prose, sourceId: messageKey, authorName: author.name) }
+        else { voice.speak(text: prose, sourceId: key, authorName: avatar.fallbackName) }
     }
 
     private func completionPill(_ reason: CompletionReason) -> some View {
@@ -1023,6 +786,31 @@ private struct AssistantMessageRow: View {
         case .killed: ("Stopped", theme.warning)
         }
         return StatusPill(text: label, tint: tint, borderOpacity: 0.30)
+    }
+}
+
+private struct ReplyContent: View {
+    let group: ConversationTranscriptPresentation.AssistantGroup
+    let buddyNames: [String: String]
+    let resolveMediaURL: (String) -> URL?
+    let onOpenImage: (URL, String) -> Void
+    @State private var showsActivity = false
+
+    var body: some View {
+        if let summary = group.activitySummary {
+            MessageActivity(title: summary, expanded: showsActivity) { showsActivity.toggle() }
+                .accessibilityHint(showsActivity ? "Hide tool activity" : "Show tool activity")
+        }
+        ForEach(Array(group.segments.enumerated()), id: \.offset) { _, segment in
+            switch segment {
+            case let .content(part):
+                ContentPartView(part: part, buddyNames: buddyNames, resolveMediaURL: resolveMediaURL, onOpenImage: onOpenImage)
+            case let .toolCalls(tools):
+                if showsActivity {
+                    ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in ToolCallRow(tool: tool) }
+                }
+            }
+        }
     }
 }
 
@@ -1046,15 +834,15 @@ private struct ContentPartView: View {
         case let .question(question):
             AskUserQuestionView(question: question)
         case let .expedition(id):
-            ExpeditionReceiptChip(id: id)
+            ExpeditionReceiptLine(id: id)
         case let .buddyBuilderResult(event):
             BuddyBuilderReceiptRow(event: event)
         case let .buddyWorkerThread(thread):
-            ReceiptChip(icon: "arrow.branch", tint: theme.primary, text: thread.label)
+            ReceiptLine(icon: "arrow.branch", tint: theme.primary, text: thread.label)
         case let .swarmLaunch(command):
-            ReceiptChip(icon: "square.grid.2x2.fill", tint: theme.meta, text: command, monospaced: true)
+            ReceiptLine(icon: "square.grid.2x2.fill", tint: theme.meta, text: command, monospaced: true)
         case let .unknown(kind):
-            ReceiptChip(icon: "questionmark.square.dashed", tint: theme.textMuted, text: "Part: \(kind)", monospaced: true)
+            ReceiptLine(icon: "questionmark.square.dashed", tint: theme.textMuted, text: "Part: \(kind)", monospaced: true)
         }
     }
 }
@@ -1150,14 +938,12 @@ private struct AskUserQuestionView: View {
     }
 }
 
-private struct ReceiptChip: View {
+private struct ReceiptLine: View {
     @Environment(\.buddiesTheme) private var theme
     let icon: String
     let tint: Color
     let text: String
     var detail: String? = nil
-    var background: Color? = nil
-    var borderColor: Color? = nil
     var monospaced = false
 
     var body: some View {
@@ -1171,14 +957,11 @@ private struct ReceiptChip: View {
                 Text(detail).font(.caption2.monospaced()).foregroundStyle(theme.textSecondary).lineLimit(1)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(background ?? theme.elevSurface1, in: Capsule())
-        .overlay { Capsule().strokeBorder(borderColor ?? theme.borderSubtle, lineWidth: 1) }
+        .padding(.vertical, 4)
     }
 }
 
-private struct ExpeditionReceiptChip: View {
+private struct ExpeditionReceiptLine: View {
     @Environment(\.buddiesTheme) private var theme
     @Environment(\.openDestination) private var openDestination
     let id: String
@@ -1189,13 +972,11 @@ private struct ExpeditionReceiptChip: View {
             Haptics.impact(.light)
             openDestination(.expedition(id: id))
         } label: {
-            ReceiptChip(
+            ReceiptLine(
                 icon: "map.fill",
                 tint: tint,
                 text: "Expedition",
-                detail: id,
-                background: theme.primarySoft,
-                borderColor: tint.opacity(0.32)
+                detail: id
             )
         }
         .buttonStyle(.plain)
@@ -1247,6 +1028,7 @@ private struct BuddyBuilderReceiptRow: View {
 
 struct LiveResponseRow: View {
     @Environment(\.buddiesTheme) private var theme
+    let isContinuation: Bool
     let streamingText: String
     let runState: RunState
     let author: ConversationTranscriptPresentation.AuthorIdentity
@@ -1256,11 +1038,11 @@ struct LiveResponseRow: View {
     let onOpenImage: (URL, String) -> Void
 
     var body: some View {
-        MessageRowView {
+        MessageRowView(isContinuation: isContinuation) {
             MessageAvatarView(buddy: authorBuddy, fallbackId: author.id, fallbackName: author.name)
         } header: {
             HStack(spacing: 7) {
-                MessageAuthorLabel(author.name)
+                if !isContinuation { MessageAuthorLabel(author.name) }
                 if !streamingText.isEmpty {
                     TypingDotsView(size: .sm, tint: theme.aiBright)
                     Text("Writing…").font(BuddiesTheme.captionFont.italic()).foregroundStyle(theme.aiBright)
@@ -1283,38 +1065,24 @@ struct LiveResponseRow: View {
     }
 }
 
-// MARK: - Usage, Sub-agents & Queued Strips
+// MARK: - Usage and subagents
 
 private struct TurnUsageBar: View {
     @Environment(\.buddiesTheme) private var theme
-    let turn: TurnObservation
+    // The observed model already feeds the title. A model without token counts
+    // previously created a second header row in the Astra gallery.
+    let usage: ProviderTurnUsage
     let provider: String?
 
     var body: some View {
-        HStack(spacing: BuddiesTheme.Spacing.sm) {
-            if let model = turn.observedModel, !model.isEmpty {
-                HStack(spacing: 4.5) {
-                    Image(systemName: "cpu").font(.system(size: 10, weight: .semibold)).foregroundStyle(theme.primary)
-                    Text(model).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(theme.textEmphasis).lineLimit(1)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(theme.elevSurface2, in: Capsule())
-                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
-            }
-            Spacer(minLength: 4)
-            if let usage = turn.usage {
-                HStack(spacing: 5) {
-                    Text(contextLabel(usage)).foregroundStyle(contextTint(usage)).monospacedDigit().lineLimit(1)
-                    Text("·").foregroundStyle(theme.textMuted)
-                    Text("out \(formatTokens(usage.outputTokens))").foregroundStyle(theme.textSecondary).monospacedDigit().lineLimit(1)
-                }
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(theme.codeBackground, in: Capsule())
-                .overlay { Capsule().strokeBorder(theme.borderSubtle, lineWidth: 1) }
-            }
+        HStack(spacing: 5) {
+            Text(contextLabel(usage)).foregroundStyle(contextTint(usage))
+            Text("·").foregroundStyle(theme.textMuted)
+            Text("out \(formatTokens(usage.outputTokens))").foregroundStyle(theme.textSecondary)
         }
+        .font(.caption2.monospacedDigit())
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func contextTint(_ usage: ProviderTurnUsage) -> Color {
@@ -1378,58 +1146,6 @@ private struct SubAgentsStrip: View {
         }
     }
 }
-
-private struct QueuedMessagesStrip: View {
-    @Environment(\.buddiesTheme) private var theme
-    let messages: [QueuedMessage]
-    let onPromote: (String) -> Void
-    let onCancel: (String) -> Void
-    let onClearAll: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "clock.arrow.circlepath").font(.caption2.weight(.semibold)).foregroundStyle(theme.queueBright)
-                    Text("QUEUED (\(messages.count))").font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(theme.queueBright)
-                }
-                Spacer()
-                if !messages.isEmpty {
-                    Button("Clear all", action: onClearAll).font(.caption2.weight(.semibold)).foregroundStyle(theme.danger).buttonStyle(.plain)
-                }
-            }
-            ForEach(messages) { item in
-                let shape = RoundedRectangle(cornerRadius: BuddiesTheme.Radius.sm, style: .continuous)
-                HStack(spacing: BuddiesTheme.Spacing.sm) {
-                    Text(item.content).font(.caption).foregroundStyle(theme.textPrimary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    if item.status == .sending {
-                        ProgressView().controlSize(.mini).tint(theme.queueBright)
-                    } else {
-                        Button { onPromote(item.id) } label: {
-                            Image(systemName: "arrow.up.circle.fill").font(.body).foregroundStyle(theme.primary)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Promote queued message")
-                        Button { onCancel(item.id) } label: {
-                            Image(systemName: "xmark.circle.fill").font(.body).foregroundStyle(theme.textMuted)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Cancel queued message")
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6.5)
-                .background(theme.elevSurface1, in: shape)
-                .overlay { shape.strokeBorder(theme.borderSubtle, lineWidth: 1) }
-            }
-        }
-        .frame(maxWidth: 820)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
-        .background { ZStack { theme.paneBase; theme.queueSoft.opacity(theme.isLight ? 0.55 : 0.45) } }
-        .overlay(alignment: .top) { HairlineDivider(color: theme.queue.opacity(0.32), thickness: 1) }
-    }
-}
-
-// MARK: - DM Notice, Turn Diagnostics, Sending, Out-of-Tokens & Restart Recovery
 
 private struct DmChannelsNoticeBar: View {
     @Environment(\.buddiesTheme) private var theme
@@ -1554,41 +1270,6 @@ private struct TurnDiagnosticsPill: View {
     }
 }
 
-private struct CurrentSendingMessageBanner: View {
-    @Environment(\.buddiesTheme) private var theme
-    let text: String
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: BuddiesTheme.Spacing.sm) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(theme.aiBright)
-
-                Text("CURRENT")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.aiBright)
-
-                Text(text)
-                    .font(.caption)
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxWidth: 820)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, BuddiesTheme.Spacing.md)
-            .padding(.vertical, 7)
-        }
-        .background(theme.aiSoft.opacity(theme.isLight ? 0.55 : 0.42))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(theme.ai.opacity(0.32))
-                .frame(height: 1)
-        }
-    }
-}
-
 private struct OutOfTokensRetryBanner: View {
     @Environment(\.buddiesTheme) private var theme
     let onRetry: () -> Void
@@ -1634,7 +1315,6 @@ private struct OutOfTokensRetryBanner: View {
 private struct RestartRecoveryBanner: View {
     @Environment(\.buddiesTheme) private var theme
     let message: String
-    let queuedCount: Int
     let isResuming: Bool
     let onContinue: () -> Void
     let onDismiss: () -> Void
@@ -1654,11 +1334,6 @@ private struct RestartRecoveryBanner: View {
                         .font(.caption2)
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
-                    if queuedCount > 0 {
-                        Text("Resubmit last message (\(queuedCount) queued)")
-                            .font(.caption2)
-                            .foregroundStyle(theme.textMuted)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1668,7 +1343,7 @@ private struct RestartRecoveryBanner: View {
                             .controlSize(.mini)
                             .tint(theme.primary)
                     } else {
-                        Text("Continue")
+                        Text("Resubmit")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(theme.primary)
                     }

@@ -47,6 +47,41 @@ Instead of wrapping the React web client in a `WKWebView` or building a custom c
 
 ---
 
+## Shared message views
+
+Use `MessageRowView` and `MessageHeader` for a post or transcript entry. Both use the same
+avatar column, author and timestamp. Keep domain actions in the row's body and footer.
+`ConversationTranscriptPresentation` groups adjacent assistant messages before rendering.
+Put tools in the reply's `MessageActivity` disclosure. Leave questions and failure explanations
+visible when it is closed. Scope disclosure and read-aloud state to the conversation and reply.
+
+`FeedScroll` follows the bottom of a DM, channel or thread until the reader moves up.
+`PostSubmission` owns sending from channels, threads, task comments and Home. A successful
+send clears only the submitted draft. Direct chats use the conversation queue and its interrupt
+command. Reloading history fetches messages without resending anything. Retrying a reply sends
+the eligible unanswered owner text and leaves any new draft alone.
+
+Chats and Buddy DMs share `ConversationToolbar` and `ConversationComposer`. The title opens
+model settings and is the only place for the current model. In the chat gallery, a turn
+with an observed model and no token counts must leave no extra model strip.
+
+Keep the queue in the scrolling transcript. Four long waiting messages should still take
+one line, even with a message already sending. Tap the count to manage the queue, then tap
+a preview to read the full message. Promote, cancel and clear belong inside the sheet.
+The preview uses `ChannelFeedHelpers.plainSnippet` so an image path cannot take over a row.
+
+The input and a two-line error, when present, stay together. Typing and dictation share
+the same space. Starting dictation resigns keyboard focus. Insert leaves it closed until
+the owner taps the draft.
+
+In the iPhone `chat` gallery, stage a photo and a multiline draft while a turn runs. Check the
+keyboard, then record, insert and edit again. The action row must stay visible and the draft
+must scroll. See `queueSummary` and `failedVoiceUpload` for the queue and recovery cases.
+
+For regression coverage see `conversationHistoryRecovery`, `unansweredDirectMessage`,
+`receiptsOncePerReply` and `draftEditedDuringUpload`. The debug gallery's `chat`, `channel`,
+`thread` and `home` screens use the production views with sample content.
+
 ## Mobile Threads
 
 The native tabs are Home, Channels, Threads and Search. Threads opens across all projects. Home and Channels open the current project's threads. Switching the inbox filter leaves the project picked in Channels alone. Each row links to its own project, channel and root. Buddy DMs and existing chat links still open their transcripts. Search looks up channels and posts in the selected project.

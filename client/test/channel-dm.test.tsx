@@ -309,7 +309,7 @@ test('a phone DM stays in Channels with Back to where it was opened', async () =
   assert.match(html, /Fresh answer/);
 });
 
-test('only a harness failure offers a retry on another harness', () => {
+test('retry with model covers Gemini quota and the exact legacy missing-post notice', () => {
   const failed = (body: string) =>
     renderToStaticMarkup(
       <Provider store={jotaiStore}>
@@ -329,7 +329,16 @@ test('only a harness failure offers a retry on another harness', () => {
     /Retry with model…/
   );
   assert.equal(failed('Couldn’t reply: Buddy is not active'), '');
-  assert.equal(failed('Couldn’t reply: the turn ended without a channel post'), '');
+  assert.match(failed('Couldn’t reply: the turn ended without a channel post'), /Retry with model…/);
+  assert.match(
+    failed("Couldn't reply: error: Gemini individual quota reached. Resets in 19m12s."),
+    /Retry with model…/
+  );
+  assert.equal(
+    failed('Couldn’t reply: the turn ended without a channel post because the Buddy was archived'),
+    ''
+  );
+  assert.equal(failed('Couldn’t reply: workspace quota reached'), '');
 });
 
 // PORT-3 "needs owner" (493c1c7 Chat.tsx): the /chat page stitched a DM's generations and sent an

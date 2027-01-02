@@ -24,16 +24,21 @@ pub struct Stamp {
     pub ino: u64,
     pub size: u64,
     pub mtime_ms: f64,
+    /// Whole documents have no fold checkpoint. A parser upgrade must also
+    /// refresh old, never-resumed sessions once (agy_recovers_quota_history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<u8>,
 }
 
 impl Stamp {
     pub fn of(format: Format, path: &Path) -> io::Result<Stamp> {
         let meta = std::fs::metadata(path)?;
         let file_mtime = meta.mtime() as f64 * 1000.0 + (meta.mtime_nsec() / 1_000_000) as f64;
+        let file = Stamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ms: file_mtime, content_version: None };
         Ok(match format {
-            Format::Agy => Stamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ms: parsers::agy::mtime(path, file_mtime) },
-            Format::Opencode => Stamp { dev: meta.dev(), ino: meta.ino(), size: 0, mtime_ms: parsers::opencode::composite_mtime(path) },
-            _ => Stamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ms: file_mtime },
+            Format::Agy => Stamp { mtime_ms: parsers::agy::mtime(path, file_mtime), content_version: Some(1), ..file },
+            Format::Opencode => Stamp { size: 0, mtime_ms: parsers::opencode::composite_mtime(path), ..file },
+            _ => file,
         })
     }
 }

@@ -6,6 +6,12 @@ import Testing
 
 @Suite("MarkdownBlockParser")
 struct MarkdownBlockParserTests {
+    @Test("Message prose and metadata use Dynamic Type even when the default sizes match fixed fonts")
+    func messageTextStyles() {
+        #expect(BuddiesTheme.postBodyFont == Font.subheadline)
+        #expect(BuddiesTheme.captionFont == Font.caption.weight(.medium))
+    }
+
     @Test("Thread topics skip leading links only when a readable title follows")
     @MainActor
     func threadTopicPrefersTextAfterLinks() {

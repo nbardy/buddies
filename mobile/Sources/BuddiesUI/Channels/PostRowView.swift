@@ -208,9 +208,13 @@ public struct PostRowView: View {
             )
         } header: {
             if !isContinuation {
-                headerRow
+                MessageHeader(name: authorName, buddyId: isOwner ? nil : post.author.buddyId,
+                              time: RelativeTimestampText(isoString: post.createdAt)) {
+                    if let id = post.conversationId { instanceTag(conversationId: id) }
+                    postMetadata
+                }
             } else if isEdited || showBroadcastMeta || purposeLabel != nil {
-                continuationMetaRow
+                HStack(spacing: 7) { postMetadata }
             }
         } body: {
             postBodyContent
@@ -299,7 +303,7 @@ public struct PostRowView: View {
     @ViewBuilder
     private var postBodyContent: some View {
         if let workerParentRunId = post.workerParentRunId {
-            WorkersStartedCard(
+            WorkerActivity(
                 parentRunId: workerParentRunId,
                 label: post.body,
                 statuses: post.workerStatuses
@@ -307,58 +311,45 @@ public struct PostRowView: View {
         } else {
             switch failureKind {
             case .replyFailed(let retryable):
-                ReplyStatusCard(
-                    heading: "Couldn’t reply",
-                    message: PostFailure.detailMessage(from: post.body),
-                    isPending: host?.isRetryPending(for: post) ?? false,
-                    isRetryable: retryable,
-                    canRetryDirectly: directRetryAction != nil,
-                    canPickModel: host != nil,
-                    onRetry: directRetryAction,
-                    onPickModel: openRetryModelPicker
-                )
+                replyStatus(PostFailure.detailMessage(from: post.body), retryable: retryable)
             case .requestFailed:
-                MessageBodyPartsView(
-                    body: MessageBodyParser.parse(post: post),
-                    collapsible: !isInThread && post.clippedFrom == nil,
-                    resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage,
-                    buddyNames: host?.buddyNames ?? [:],
-                    taskStatusLookup: effectiveTaskStatusLookup
-                )
-                clippedExpansionButton
-                ReplyStatusCard(
-                    heading: "Couldn’t reply",
-                    message: "This request failed to complete.",
-                    isPending: host?.isRetryPending(for: post) ?? false,
-                    isRetryable: directRetryAction != nil || host != nil,
-                    canRetryDirectly: directRetryAction != nil,
-                    canPickModel: host != nil,
-                    onRetry: directRetryAction,
-                    onPickModel: openRetryModelPicker
-                )
+                postMessage
+                replyStatus("This request failed to complete.", retryable: true)
             case .none:
-                MessageBodyPartsView(
-                    body: MessageBodyParser.parse(post: post),
-                    collapsible: !isInThread && post.clippedFrom == nil,
-                    resolveMediaURL: resolveMediaURL,
-                    onOpenImage: onOpenImage,
-                    buddyNames: host?.buddyNames ?? [:],
-                    taskStatusLookup: effectiveTaskStatusLookup
-                )
-                clippedExpansionButton
+                postMessage
             }
         }
     }
 
     @ViewBuilder
-    private var clippedExpansionButton: some View {
+    private var postMessage: some View {
+        MessageBodyPartsView(
+            body: MessageBodyParser.parse(post: post),
+            collapsible: !isInThread && post.clippedFrom == nil,
+            resolveMediaURL: resolveMediaURL,
+            onOpenImage: onOpenImage,
+            buddyNames: host?.buddyNames ?? [:],
+            taskStatusLookup: effectiveTaskStatusLookup
+        )
         if let clippedFrom = post.clippedFrom {
             ClippedPostExpansionButton(
                 characterCount: clippedFrom,
                 action: onExpandFullMessage ?? onOpenThread
             )
         }
+    }
+
+    private func replyStatus(_ message: String, retryable: Bool) -> ReplyStatusCard {
+        var pickModel: (() -> Void)?
+        if retryable, host != nil {
+            pickModel = { openRetryModelPicker() }
+        }
+        return ReplyStatusCard(
+            message: message,
+            isPending: host?.isRetryPending(for: post) ?? false,
+            onRetry: retryable ? directRetryAction : nil,
+            onPickModel: pickModel
+        )
     }
 
     private var directRetryAction: (() async throws -> Void)? {
@@ -380,49 +371,16 @@ public struct PostRowView: View {
 
     // MARK: - Header
 
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            MessageAuthorLabel(authorName, tappableBuddyId: isOwner ? nil : post.author.buddyId)
-
-            if let conversationId = post.conversationId {
-                instanceTag(conversationId: conversationId)
-            }
-
-            RelativeTimestampText(isoString: post.createdAt)
-
-            if isEdited {
-                editedMark
-            }
-
-            if showBroadcastMeta {
-                broadcastMetaButton
-            }
-
-            if let purposeLabel {
-                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
-            }
-
-            if showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
-                let tint = requestTint(for: badge)
-                StatusPill(text: badge.label, tint: tint, background: tint.opacity(0.15), monospaced: true, shape: .rounded(4))
-            }
-
-            Spacer(minLength: 0)
+    @ViewBuilder
+    private var postMetadata: some View {
+        if isEdited { editedMark }
+        if showBroadcastMeta { broadcastMetaButton }
+        if let purposeLabel {
+            StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
         }
-    }
-
-    private var continuationMetaRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            if isEdited {
-                editedMark
-            }
-            if showBroadcastMeta {
-                broadcastMetaButton
-            }
-            if let purposeLabel {
-                StatusPill(text: purposeLabel, tint: theme.aiBright, background: theme.ai.opacity(0.14), shape: .rounded(4))
-            }
-            Spacer(minLength: 0)
+        if !isContinuation, showsRequestBadge, let badge = PostRequestBadge.from(post.request) {
+            let tint = requestTint(for: badge)
+            StatusPill(text: badge.label, tint: tint, background: tint.opacity(0.15), monospaced: true, shape: .rounded(4))
         }
     }
 
@@ -534,7 +492,7 @@ public struct PostRowView: View {
                     openDestination(.conversation(id: conversationId))
                 } label: {
                     Image(systemName: "eye")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(BuddiesTheme.captionFont)
                         .foregroundStyle(theme.textMuted.opacity(0.85))
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
@@ -549,7 +507,7 @@ public struct PostRowView: View {
                     onReply()
                 } label: {
                     Text("Reply")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(BuddiesTheme.captionFont)
                         .foregroundStyle(theme.textMuted.opacity(0.85))
                         .padding(.vertical, 2)
                 }
@@ -581,25 +539,23 @@ public struct PostRowView: View {
                 }
 
                 Text(stat.replies == 1 ? "1 reply" : "\(stat.replies) replies")
-                    .font(.system(size: 12.5, weight: hasUnreadReplies ? .bold : .semibold))
+                    .font(.caption.weight(hasUnreadReplies ? .bold : .semibold))
                     .foregroundStyle(hasUnreadReplies ? theme.primaryBright : theme.user)
                     .monospacedDigit()
 
                 Text("·")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.caption.bold())
                     .foregroundStyle(theme.textMuted.opacity(0.75))
 
                 RelativeTimestampText(isoString: stat.lastReplyAt)
                     .foregroundStyle(theme.textMuted)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(theme.textMuted)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .buddiesElevation(.level1, cornerRadius: 8, showBorder: true, borderColor: theme.borderSubtle)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(onOpenThread == nil)
@@ -610,11 +566,11 @@ public struct PostRowView: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        Button {
-            copyText(post.body, feedback: "Copied")
-        } label: {
-            Label("Copy Text", systemImage: "doc.on.doc")
-        }
+        MessageTextContextMenuItems(
+            text: post.body, isSpeaking: isSpeaking,
+            onCopy: { copyText(post.body, feedback: "Copied") },
+            onToggleSpeak: onSpeak
+        )
 
         if let host {
             Button {
@@ -629,17 +585,6 @@ public struct PostRowView: View {
                 openDestination(.conversation(id: conversationId))
             } label: {
                 Label("Open Conversation", systemImage: "eye")
-            }
-        }
-
-        if let onSpeak {
-            Button {
-                onSpeak()
-            } label: {
-                Label(
-                    isSpeaking ? "Stop Reading" : "Read Aloud",
-                    systemImage: isSpeaking ? "speaker.slash" : "speaker.wave.2"
-                )
             }
         }
 

@@ -22,16 +22,12 @@ public struct ChannelFeedView: View {
     public let arrivalLastReadOrd: String?
 
     private static let topAnchorID = "channel-feed-top"
-    private static let bottomAnchorID = "channel-feed-bottom"
 
     @AppStorage("buddies.preferences.autoReadReplies") private var autoReadReplies = false
 
-    @State private var draftText = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
-    @State private var mentionPicks: [String: ConversationConfig] = [:]
+    @State private var draft = PostSubmission()
     @State private var composerKind: PostKind = .inform
     @State private var answeringRequest: Post?
-    @State private var isSending = false
     @State private var composerError: String?
 
     @State private var selectedTaskId: String?
@@ -42,16 +38,12 @@ public struct ChannelFeedView: View {
     @State private var editingPost: Post?
     @State private var lightboxItem: ImageLightboxItem?
 
-    @State private var isNearBottom = true
-    @State private var hasPerformedInitialScroll = false
-    @State private var hasScrolledToLinkedPost = false
+    @State private var didLoad = false
     @State private var highlightedPostId: String?
-    @State private var highlightResetTask: Task<Void, Never>?
     @State private var lastObservedPostId: String?
     @State private var lastMarkedReadPostId: String?
     @State private var visibleEnd: String?
     @State private var markingPostId: String?
-    @State private var unreadBelowCount = 0
 
     public init(
         channel: Channel,
@@ -169,31 +161,7 @@ public struct ChannelFeedView: View {
     @ViewBuilder
     private var screen: some View {
         ScrollViewReader { proxy in
-            ZStack(alignment: .bottom) {
-                feedScrollView(proxy: proxy)
-
-                if !isNearBottom && unreadBelowCount > 0 {
-                    Button {
-                        Haptics.impact(.light)
-                        scrollToBottom(proxy: proxy, animated: true)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.down")
-                                .font(.caption.weight(.bold))
-                            Text(unreadBelowCount == 1 ? "1 new message" : "\(unreadBelowCount) new messages")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(theme.textOnAccent)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(theme.primary, in: Capsule())
-                        .shadow(color: Color.black.opacity(theme.keyShadowOpacity), radius: 8, x: 0, y: 3)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, BuddiesTheme.Spacing.md)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
+            feedScrollView(proxy: proxy)
             .buddiesPane(.center)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomChrome
@@ -305,11 +273,15 @@ public struct ChannelFeedView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .task(id: channel.id) {
-                await loadInitial(proxy: proxy)
+            .task(id: "\(channel.id):\(linkedPostId ?? "")") {
+                await loadInitial()
             }
-            .onChange(of: allPosts.last?.id) { oldId, newId in
-                handleLatestPostChange(oldId: oldId, newId: newId, proxy: proxy)
+            .onChange(of: allPosts.last?.id) { _, id in
+                guard didLoad, id != lastObservedPostId else { return }
+                lastObservedPostId = id
+                if autoReadReplies && scenePhase == .active {
+                    ChannelFeedHelpers.readIncoming(allPosts.last, connection: connection, voice: voice)
+                }
             }
             .refreshable {
                 await refreshChannel()
@@ -328,7 +300,6 @@ public struct ChannelFeedView: View {
             .onDisappear {
                 visibleEnd = nil
                 copyPermalinkResetTask?.cancel()
-                highlightResetTask?.cancel()
             }
             .sheet(item: $editingPost) { post in
                 ChannelFeedEditPostSheet(post: post) { updatedBody in
@@ -343,7 +314,6 @@ public struct ChannelFeedView: View {
             .sheet(item: $lightboxItem) { item in
                 ImageLightboxSheet(item: item)
             }
-            .animation(.easeInOut(duration: 0.2), value: unreadBelowCount)
         }
     }
 
@@ -479,7 +449,8 @@ public struct ChannelFeedView: View {
 
                 // Tie read-mark visibility to the newest post so scrolled-up history or background
                 // loads never advance the channel's read cursor (matching ThreadView.markVisibleReply).
-                if let last = allPosts.last {
+                // A task filter can leave the real channel tail outside the visible list.
+                if let last = posts.last, last.id == allPosts.last?.id {
                     Color.clear
                         .frame(height: 12)
                         .onScrollVisibilityChange(threshold: 0.1) { visible in
@@ -494,21 +465,20 @@ public struct ChannelFeedView: View {
                 }
                 Color.clear
                     .frame(height: 1)
-                    .id(Self.bottomAnchorID)
+                    .id(FeedAnchor.bottom)
             }
             .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: Bool.self) { geo in
-            let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
-            return distanceFromBottom < 120
-        } action: { _, nearBottom in
-            isNearBottom = nearBottom
-            if nearBottom {
-                unreadBelowCount = 0
-            }
-        }
+        .modifier(FeedScroll(
+            proxy: proxy,
+            latest: linkedPostId == nil || didLoad ? posts.last?.id : nil,
+            isOwner: posts.last?.author.isOwner == true,
+            countArrivals: true,
+            linkedPostId: highlightedPostId
+        ))
+        .id(channel.id)
     }
 
     private var bottomChrome: some View {
@@ -536,15 +506,15 @@ public struct ChannelFeedView: View {
                 }
 
                 NativeComposerBar(
-                    text: $draftText,
+                    text: $draft.text,
                     mode: .channel(channelName: channelComposerName),
                     buddies: workspaceBuddies,
                     voice: voice,
-                    attachments: $attachments,
-                    isSending: isSending,
+                    attachments: $draft.attachments,
+                    isSending: draft.isSending,
                     onSend: sendMessage,
                     onAttachmentError: { composerError = $0 },
-                    mentionPicks: $mentionPicks,
+                    mentionPicks: $draft.mentionPicks,
                     catalog: connection.providerCatalog,
                     draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
                     readOnly: ComposerReadOnlyReason.forChannel(channel)
@@ -555,35 +525,30 @@ public struct ChannelFeedView: View {
 
     // MARK: - Actions & Lifecycle
 
-    private func loadInitial(proxy: ScrollViewProxy) async {
-        hasPerformedInitialScroll = false
-        hasScrolledToLinkedPost = false
+    private func loadInitial() async {
+        didLoad = false
         highlightedPostId = nil
-        lastObservedPostId = nil
         lastMarkedReadPostId = nil
         visibleEnd = nil
         markingPostId = nil
-        unreadBelowCount = 0
-        isNearBottom = true
         composerError = nil
 
         if let arrivalLastReadOrd {
             channelsStore.setArrivalLastReadOrd(arrivalLastReadOrd, for: channel.id)
         }
 
-        async let postsTask: Void = channelsStore.loadChannelPosts(channelId: channel.id, refresh: true)
-        async let respondingTask: Void = channelsStore.loadResponding(channelId: channel.id)
-        _ = await (postsTask, respondingTask)
-
+        await refreshChannel()
         guard !Task.isCancelled else { return }
-
-        if let targetId = linkedPostId, allPosts.contains(where: { $0.id == targetId }) {
-            scrollToLinkedPost(targetId, proxy: proxy)
-        } else if !posts.isEmpty {
-            scrollToBottom(proxy: proxy, animated: false)
-        }
         lastObservedPostId = allPosts.last?.id
-        hasPerformedInitialScroll = true
+        didLoad = true
+        guard let targetId = linkedPostId, posts.contains(where: { $0.id == targetId }) else {
+            markVisibleLatest()
+            return
+        }
+        highlightedPostId = targetId
+        try? await Task.sleep(for: .seconds(3.5))
+        guard !Task.isCancelled else { return }
+        highlightedPostId = nil
         markVisibleLatest()
     }
 
@@ -591,74 +556,14 @@ public struct ChannelFeedView: View {
         async let postsTask: Void = channelsStore.loadChannelPosts(channelId: channel.id, refresh: true)
         async let respondingTask: Void = channelsStore.loadResponding(channelId: channel.id)
         _ = await (postsTask, respondingTask)
+        guard !Task.isCancelled else { return }
         markVisibleLatest()
     }
 
-    private func handleLatestPostChange(oldId: String?, newId: String?, proxy: ScrollViewProxy) {
-        guard let newId, newId != oldId else { return }
-
-        if !hasPerformedInitialScroll {
-            if let targetId = linkedPostId, !hasScrolledToLinkedPost, allPosts.contains(where: { $0.id == targetId }) {
-                scrollToLinkedPost(targetId, proxy: proxy)
-            } else {
-                scrollToBottom(proxy: proxy, animated: false)
-            }
-            hasPerformedInitialScroll = true
-            lastObservedPostId = newId
-            return
-        }
-
-        let previousObserved = lastObservedPostId
-        lastObservedPostId = newId
-        guard newId != previousObserved else { return }
-
-        if let newest = allPosts.last {
-            if autoReadReplies, scenePhase == .active, !newest.author.isOwner {
-                let body = newest.body.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !body.isEmpty {
-                    let authorName = ChannelFeedHelpers.authorName(for: newest.author, connection: connection)
-                    voice.enqueue(text: newest.body, sourceId: newest.id, authorName: authorName)
-                }
-            }
-
-            if isNearBottom || newest.author.isOwner {
-                scrollToBottom(proxy: proxy, animated: true)
-            } else {
-                unreadBelowCount += 1
-            }
-        }
-    }
-
-    private func scrollToLinkedPost(_ postId: String, proxy: ScrollViewProxy) {
-        hasScrolledToLinkedPost = true
-        highlightedPostId = postId
-        withAnimation(.easeOut(duration: 0.22)) {
-            proxy.scrollTo(postId, anchor: .center)
-        }
-        highlightResetTask?.cancel()
-        highlightResetTask = Task {
-            try? await Task.sleep(for: .seconds(3.5))
-            guard !Task.isCancelled else { return }
-            highlightedPostId = nil
-        }
-    }
-
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        unreadBelowCount = 0
-        isNearBottom = true
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-            }
-        } else {
-            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-        }
-    }
-
     private func markVisibleLatest() {
-        guard scenePhase == .active,
+        guard (linkedPostId == nil || didLoad), scenePhase == .active,
               let targetId = visibleEnd,
-              targetId == allPosts.last?.id,
+              targetId == allPosts.last?.id, targetId == posts.last?.id,
               targetId != lastMarkedReadPostId,
               markingPostId == nil else { return }
         markingPostId = targetId
@@ -674,55 +579,18 @@ public struct ChannelFeedView: View {
     }
 
     private func sendMessage() {
-        let staged = attachments
-        guard !isSending else { return }
-        let prepared: PostSubmission.Prepared
-        switch PostSubmission.prepare(
-            rawText: draftText,
-            hasAttachments: !staged.isEmpty,
-            buddies: workspaceBuddies,
-            mentionPicks: mentionPicks
-        ) {
-        case .empty:
-            return
-        case .foreignMention(let message):
-            composerError = message
-            return
-        case .ready(let ready):
-            prepared = ready
-        }
-        let draftKey = ComposerDraftStore.channelDraftId(channelId: channel.id)
-        let kind = composerKind
-        let answerId = answeringRequest?.id
-
-        // Clear draft immediately; optimistic outbox displays .sending / .failed + Retry/Dismiss.
-        draftText = ""
-        let sent = Set(staged.map(\.id))
-        attachments.removeAll { sent.contains($0.id) }
-        mentionPicks = [:]
-        composerKind = .inform
-        answeringRequest = nil
-        ComposerDraftStore.shared.clear(for: draftKey)
-        composerError = nil
-
-        Task {
-            if let created = await channelsStore.sendChannelMessage(
-                channelId: channel.id,
-                body: prepared.body,
-                kind: kind,
-                answers: answerId,
-                attachments: staged,
-                mentionConfigs: prepared.mentionConfigs
-            ) {
-                lastMarkedReadPostId = created.id
-                let saved = await channelsStore.markChannelRead(channelId: channel.id, postId: created.id)
-                if saved {
-                    await connection.refreshUnread()
-                }
-                // Mentioning a Buddy opens the thread its reply (or why not) will land in.
-                if !MentionParser.mentionedIds(in: created.body).isEmpty {
-                    onOpenThread(created)
-                }
+        PostSubmission.send(
+            $draft, using: channelsStore, channelId: channel.id, buddies: workspaceBuddies,
+            draftKey: ComposerDraftStore.channelDraftId(channelId: channel.id),
+            errorMessage: $composerError, delivery: .outbox(kind: $composerKind, answering: $answeringRequest)
+        ) { created in
+            lastMarkedReadPostId = created.id
+            if await channelsStore.markChannelRead(channelId: channel.id, postId: created.id) {
+                await connection.refreshUnread()
+            }
+            // Mentioning a Buddy opens the thread its reply (or why not) will land in.
+            if !MentionParser.mentionedIds(in: created.body).isEmpty {
+                onOpenThread(created)
             }
         }
     }
@@ -760,6 +628,11 @@ public struct ChannelFeedView: View {
 
 @MainActor
 enum ChannelFeedHelpers {
+    static func readIncoming(_ post: Post?, connection: AppConnectionStore, voice: VoiceCoordinator) {
+        guard let post, !post.author.isOwner, !post.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        voice.enqueue(text: post.body, sourceId: post.id, authorName: authorName(for: post.author, connection: connection))
+    }
+
     static func activeBuddies(in workspaceId: String, connection: AppConnectionStore) -> [Buddy] {
         guard let roster = connection.workspace(for: workspaceId) else { return [] }
         return roster.buddies.filter { buddy in

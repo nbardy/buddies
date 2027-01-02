@@ -27,6 +27,86 @@ struct ConversationTranscriptGroupingTests {
         )
     }
 
+    @Test("A tool disclosure cannot move to the same row in a different conversation or history page")
+    func distinctReplyKeys() throws {
+        let reply = ConversationMessage(role: .assistant, body: .text("Hello"), timestamp: ts(100))
+        let group = try #require(ConversationTranscriptPresentation.groupMessages([reply]).first)
+        let key = group.key(conversationId: "A", firstTimestamp: ts(100))
+        #expect(key != group.key(conversationId: "B", firstTimestamp: ts(100)))
+        #expect(key != group.key(conversationId: "A", firstTimestamp: ts(80)))
+    }
+
+    @Test("Only a structured workspace runs query gets a workspace label")
+    func toolScope() {
+        let name = "mcp__unleashd_buddy__runs"
+        let workspace = ConversationTranscriptPresentation.ToolCallItem(
+            name: name, input: .object(["action": .object([
+                "kind": .string("list"), "scope": .object(["workspace": .string("w")])
+            ])]), displayText: nil, status: nil
+        )
+        #expect(workspace.title == "List workspace runs")
+        let other = ConversationTranscriptPresentation.ToolCallItem(
+            name: name, input: nil, displayText: "workspace", status: nil
+        )
+        #expect(other.title == "Runs")
+    }
+
+    @Test("Retry the last owner DM only for an idle failed attempt or an unanswered legacy Gemini turn")
+    func unansweredDirectMessage() {
+        var row = makeRow(kind: .buddy(buddyId: "b", workspaceId: "w", visibility: .foreground), provider: "gemini")
+        row.run = .idle
+        var attempt = TurnAttemptSnapshot(
+            attemptId: "a", conversationId: row.id, queueMessageId: "q", originServerBootId: "boot",
+            state: .succeeded, terminalCause: .providerComplete, createdAt: "1970-01-01T00:01:40Z",
+            updatedAt: "1970-01-01T00:01:45Z", terminalAt: "1970-01-01T00:01:45Z"
+        )
+        let text = "Fix this ![screenshot](/uploads/image.png)"
+        var messages = [
+            ConversationMessage(role: .user, body: .text("Earlier message"), timestamp: ts(80)),
+            ConversationMessage(role: .user, body: .text(text), timestamp: ts(102)),
+        ]
+        func retry() -> String? {
+            ConversationTranscriptPresentation.retryMessage(row: row, attempt: attempt, messages: messages)
+        }
+        #expect(retry() == text)
+        messages.append(ConversationMessage(role: .assistant, body: .text("Done"), timestamp: ts(104)))
+        #expect(retry() == nil)
+        messages[2] = ConversationMessage(role: .system, body: .text("Gemini individual quota reached."), timestamp: ts(105))
+        #expect(retry() == text)
+        messages[2].body = .text("A system message unrelated to a failure")
+        #expect(retry() == nil)
+        messages[2].body = .text("Gemini individual quota reached. Reset time: 2026-12-29 10:39:09 UTC.")
+        #expect(retry() == text)
+        attempt.state = .failed
+        attempt.terminalCause = .providerError
+        #expect(retry() == text)
+        let owner = messages[1]
+        for generated in ["Wake-up check: catch up", "[Buddy context recovery failed; hidden briefing removed]"] {
+            messages[1].body = .text(generated)
+            #expect(retry() == nil)
+        }
+        messages[1] = owner
+        let tool = ContentPart.tool(name: "post", input: nil, displayText: nil, status: nil)
+        messages.insert(ConversationMessage(role: .assistant, body: .parts([tool]), timestamp: ts(103)), at: 2)
+        #expect(retry() == nil)
+        messages[2].body = .text("Already published.")
+        #expect(retry() == nil)
+        messages.remove(at: 2)
+        for run in [RunState.queued, .running, .streaming] {
+            row.run = run
+            #expect(retry() == nil)
+        }
+        row.run = .idle
+        attempt.terminalCause = .userStop
+        #expect(retry() == nil)
+        attempt.terminalCause = .providerError
+        messages.remove(at: 1)
+        #expect(retry() == nil)
+        row.kind = .buddy(buddyId: "b", workspaceId: "w", visibility: .background)
+        messages.append(ConversationMessage(role: .user, body: .text("Thread prompt"), timestamp: ts(102)))
+        #expect(retry() == nil)
+    }
+
     @Test("Assistant author never uses conversation label or delivery envelope")
     func assistantAuthorNeverUsesConversationLabel() {
         let buddyRow = makeRow(kind: .buddy(buddyId: "buddy_1", workspaceId: "ws_1", visibility: .background))
@@ -154,6 +234,33 @@ struct ConversationTranscriptGroupingTests {
         #expect(first.segments[1] == .content(.text("Checking")))
         #expect(first.segments[3] == .content(.expedition(id: "e1")))
         #expect(first.proseForSpeech == "Checking")
+    }
+
+    @Test("One receipt per worker parent or expedition in each reply, without losing intervening calls")
+    func receiptsOncePerReply() throws {
+        let first = ContentPart.buddyWorkerThread(.init(parentRunId: "r", requestId: "one", label: "Engineering"))
+        let second = ContentPart.buddyWorkerThread(.init(parentRunId: "r", requestId: "two", label: "Design"))
+        let other = ContentPart.buddyWorkerThread(.init(parentRunId: "other", requestId: "three", label: "Design"))
+        let expedition = ContentPart.expedition(id: "e")
+        let tool = ContentPart.tool(name: "mcp__unleashd_buddy__post", input: nil, displayText: nil, status: nil)
+        let groups = ConversationTranscriptPresentation.groupMessages([
+            ConversationMessage(role: .assistant, body: .parts([first, expedition, .text("Started")]), timestamp: ts(1)),
+            ConversationMessage(role: .assistant, body: .parts([tool, second, expedition, tool, other]), timestamp: ts(2)),
+            ConversationMessage(role: .user, body: .text("Update?"), timestamp: ts(3)),
+            ConversationMessage(role: .assistant, body: .parts([second, expedition]), timestamp: ts(4)),
+        ])
+        try #require(groups.count == 3)
+        guard case let .assistant(start) = groups[0], case let .assistant(update) = groups[2] else {
+            Issue.record("Expected two separate assistant replies")
+            return
+        }
+        let call = ConversationTranscriptPresentation.ToolCallItem(
+            name: "mcp__unleashd_buddy__post", input: nil, displayText: nil, status: nil
+        )
+        #expect(start.segments == [
+            .content(first), .content(expedition), .content(.text("Started")), .toolCalls([call, call]), .content(other)
+        ])
+        #expect(update.segments == [.content(second), .content(expedition)])
     }
 
     @Test("User and system rows split assistant groups and whitespace-only assistant text is omitted")

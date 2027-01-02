@@ -675,9 +675,11 @@ public enum BuddiesTheme {
     public static let heroFont = Font.system(size: 30, weight: .heavy, design: .default)
     public static let titleFont = Font.system(.title2, design: .default, weight: .bold)
     public static let headlineFont = Font.system(size: 16, weight: .bold, design: .default)
-    public static let postBodyFont = Font.system(size: 15, weight: .regular, design: .default)
+    // At AX1 only the sender and error grew. Keep prose and metadata on Dynamic Type
+    // alongside MessageAuthorLabel. Guard: messageTextStyles.
+    public static let postBodyFont = Font.subheadline
     public static let bodyFont = Font.system(.body, design: .default, weight: .regular)
-    public static let captionFont = Font.system(size: 12, weight: .medium, design: .default)
+    public static let captionFont = Font.caption.weight(.medium)
     public static let sectionLabelFont = Font.system(size: 11, weight: .semibold, design: .monospaced)
     public static let monoFont = Font.system(.footnote, design: .monospaced, weight: .regular)
 

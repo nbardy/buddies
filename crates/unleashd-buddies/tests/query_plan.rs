@@ -270,7 +270,13 @@ fn workload(s: &mut unleashd_buddies::Store) {
         }
         s.mark_executing(&claim.run.id, &claim.lease_token).unwrap();
         if let RunInput::Deliver { .. } = claim.run.input {
-            s.take_steering(&buddy(&claim.run.buddy_id), &claim.run.id, &top.id, SteeringBoundary::LivePrompt).unwrap();
+            s.take_steering(
+                &buddy(&claim.run.buddy_id),
+                &claim.run.id,
+                &top.id,
+                SteeringBoundary::LivePrompt { mentioned_ids: |_| Vec::new() },
+            )
+            .unwrap();
             s.finish_steering(&claim.run.id, &top.id, &woke.ord, PromptDelivery::Accepted).unwrap();
             let _ = s.take_steering(&buddy(&claim.run.buddy_id), &claim.run.id, &top.id, SteeringBoundary::BuddyTool);
         }

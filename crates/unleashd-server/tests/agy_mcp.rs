@@ -31,6 +31,17 @@ while IFS= read -r line; do
       auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
       ;;
     *'"method":"session/prompt"'*)
+      if [ -f "$FAKE_DIR/no-answer" ]; then
+        case "$line" in
+          *hit-limit*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 16m45s.\n"}}}}' ;;
+          *split-limit*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota rea"}}}}'
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ched. Please upgrade your subscription to increase your limits. Resets in 16m45s.\n"}}}}' ;;
+        esac
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       if [ -f "$FAKE_DIR/chat" ]; then
         case "$line" in
           *original*)
@@ -201,6 +212,44 @@ fn gemini_steers_without_a_tool() {
     assert_eq!(settled.len(), 3);
     assert_eq!(stores.read_marker("prompts").lines().count(), 3);
     assert!(!stores.read_marker("mcp.reply").contains("new messages arrived"));
+}
+
+#[tokio::test]
+async fn gemini_dm_failures_survive_reload() {
+    let stores = Stores::new();
+    stores.touch_marker("no-answer");
+    let (backend, buddy, _) = hire_gemini(&stores);
+    let (_, chat) = backend.api("POST", &format!("/api/buddies/{buddy}/direct"), Some(json!({})));
+    let id = chat["conversationId"].as_str().unwrap();
+    let mut ws = Ws::open(&backend).await;
+    ws.hello().await;
+    for (input, cause) in [
+        ("hit-limit", "Gemini individual quota reached. Reset time: "),
+        ("split-limit", "Gemini individual quota reached. Reset time: "),
+        ("empty", "Gemini ended the turn without a reply."),
+    ] {
+        ws.send(json!({"type":"queue_message","commandId":input,"conversationId":id,"content":input})).await;
+        let note = ws
+            .until("the DM to explain the failure", |f| {
+                assert!(f["type"] != "chunk" || f["conversationId"] != id, "duplicate quota warning: {f}");
+                f["type"] == "message" && f["role"] == "system" && f["conversationId"] == id
+            })
+            .await;
+        assert!(note["body"]["text"].as_str().unwrap().starts_with(cause));
+        let detail = eventually(
+            "the DM to settle",
+            Duration::from_secs(20),
+            || backend.api("GET", &format!("/api/conversations/{id}"), None).1,
+            |d| d["row"]["run"] == "idle",
+        );
+        assert_eq!(detail["latestAttempt"]["state"], "failed");
+        assert_eq!(detail["latestAttempt"]["terminalCause"], "provider_error");
+        let (_, page) = backend.api("GET", &format!("/api/conversations/{id}/messages?limit=50"), None);
+        let last = page["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "system");
+        assert_eq!(last["body"]["text"], note["body"]["text"]);
+    }
+    ws.close().await;
 }
 
 #[tokio::test]

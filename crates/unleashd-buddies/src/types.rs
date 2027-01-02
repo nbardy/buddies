@@ -1220,10 +1220,13 @@ pub struct AddressedMessage {
 }
 
 /// An inline tool result is delivered immediately. An independent prompt needs acknowledgement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum SteeringBoundary {
     BuddyTool,
-    LivePrompt,
+    /// Use the host's canonical mention parser, including its treatment of code blocks.
+    LivePrompt {
+        mentioned_ids: fn(&str) -> Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2270,6 +2270,40 @@ fn a_thread_reply_enqueues_every_other_participant() {
     assert_eq!((queued(s, "peer"), queued(s, "mid")), (4, 2));
 }
 
+#[test]
+fn a_follow_up_candidate_is_not_an_interrupt_target() {
+    let mut f = fixture();
+    let s = &mut f.store;
+    let (root, reply) = follow_fixture(s);
+    let channel = ChannelRef::Id { id: root.channel_id.clone() };
+    let tag = |who: &str| vec![Mention { buddy_id: who.into(), config: None }];
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: tag("peer"), ..reply("start", "start") }).unwrap();
+    let live = s.claim_run(lease(60_000), &[]).unwrap().unwrap();
+    s.bind_run(&live.run.id, &live.lease_token, "seat-peer").unwrap();
+    s.deliver_posts(&live.run.id).unwrap();
+    s.mark_executing(&live.run.id, &live.lease_token).unwrap();
+    s.post(&buddy("peer"), channel.clone(), PostInput { from_conversation_id: Some("seat-peer".into()), ..reply("checking", "p") })
+        .unwrap();
+    s.post(&buddy("mid"), channel.clone(), reply("me too", "m")).unwrap();
+    let boundary =
+        SteeringBoundary::LivePrompt { mentioned_ids: |body| body.strip_prefix('@').map(|id| vec![id.to_owned()]).unwrap_or_default() };
+    let push = |s: &mut Store| s.take_steering(&buddy("peer"), &live.run.id, &root.id, boundary).unwrap();
+    s.post(&Actor::Owner, channel.clone(), reply("question", "q")).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+    s.post(&Actor::Owner, channel.clone(), PostInput { mentions: tag("mid"), ..reply("@mid", "mid") }).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+
+    // Both Buddies have a queued follow-up for every post, even those addressed to the other.
+    let mine = s.post(&Actor::Owner, channel.clone(), PostInput { mentions: tag("peer"), ..reply("@peer", "peer") }).unwrap();
+    s.post(&Actor::Owner, channel, PostInput { mentions: tag("mid"), ..reply("@mid", "mid-again") }).unwrap();
+    assert!(matches!(push(s), Steering::Taken { posts, unshown: 0 } if bodies(&posts) == ["@peer"]));
+    s.finish_steering(&live.run.id, &root.id, &mine.ord, PromptDelivery::Accepted).unwrap();
+    assert!(matches!(push(s), Steering::Quiet));
+    // The later post stays beyond the live cursor and is available as ordinary thread context.
+    let mcp = s.take_steering(&buddy("peer"), &live.run.id, &root.id, SteeringBoundary::BuddyTool).unwrap();
+    assert!(matches!(mcp, Steering::Taken { posts, unshown: 0 } if bodies(&posts) == ["@mid"]));
+}
+
 // Incident 2026-10-07 (task_01a119c3) & 2026-11-03: `reply_failed` notices and expedition
 // `host_command` posts wake nobody; normal owner replies in the same 1-Buddy thread still wake.
 #[test]
@@ -2783,7 +2817,9 @@ fn a_live_prompt_needs_acknowledgement_before_a_reply_counts() {
     s.deliver_posts(run).unwrap();
     s.mark_executing(run, &live.lease_token).unwrap();
 
-    let push = |s: &mut Store| s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt).unwrap();
+    let push = |s: &mut Store| {
+        s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt { mentioned_ids: |_| Vec::new() }).unwrap()
+    };
     let correction = s.post(&Actor::Owner, channel.clone(), reply("use nine", "n")).unwrap();
     assert_eq!(queued(s, "peer"), 1, "untagged reply before the first Buddy post");
     assert!(matches!(push(s), Steering::Taken { posts, .. } if bodies(&posts) == ["use nine"]));
@@ -2804,7 +2840,9 @@ fn a_live_prompt_needs_acknowledgement_before_a_reply_counts() {
     s.bind_run(run, &live.lease_token, "seat-peer").unwrap();
     s.deliver_posts(run).unwrap();
     s.mark_executing(run, &live.lease_token).unwrap();
-    let push = |s: &mut Store| s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt).unwrap();
+    let push = |s: &mut Store| {
+        s.take_steering(&buddy("peer"), run, &root.id, SteeringBoundary::LivePrompt { mentioned_ids: |_| Vec::new() }).unwrap()
+    };
     let later = s.post(&Actor::Owner, channel.clone(), reply("also check costs", "cost")).unwrap();
     assert!(matches!(push(s), Steering::Taken { .. }));
     s.finish_steering(run, &root.id, &later.ord, PromptDelivery::Disconnected).unwrap();

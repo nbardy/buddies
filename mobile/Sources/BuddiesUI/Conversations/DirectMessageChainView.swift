@@ -9,7 +9,6 @@ import SwiftUI
 /// and sends directly into the active generation with draft persistence and optimistic send feedback.
 public struct DirectMessageChainView: View {
     @Environment(\.buddiesTheme) private var theme
-    @Environment(\.dismiss) private var dismiss
 
     public let buddyId: String
     private let connection: AppConnectionStore
@@ -23,9 +22,8 @@ public struct DirectMessageChainView: View {
     @State private var isPresentingModelSheet: Bool = false
     @State private var isPresentingRetrySheet: Bool = false
     @State private var chainError: String?
-    @State private var composerText: String = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
-    @State private var optimisticSendingText: String?
+    @State private var drafts: [String: ConversationDraft] = [:]
+    @State private var editing = false
     @State private var lightboxItem: ImageLightboxItem?
 
     public init(buddyId: String, connection: AppConnectionStore, voice: VoiceCoordinator) {
@@ -97,36 +95,16 @@ public struct DirectMessageChainView: View {
         return store.streamingText[id] ?? ""
     }
 
-    private var pendingQueue: [QueuedMessage] {
-        (activeDetail?.queue ?? []).filter { $0.status == .pending }
-    }
-
-    private var serverSendingMessage: QueuedMessage? {
-        guard let id = viewedConversationId else { return nil }
-        return store.currentSendingMessage(for: id)
-    }
-
     private var isRunning: Bool {
         guard let id = viewedConversationId else { return false }
-        return store.hasActiveTurn(conversationId: id) || optimisticSendingText != nil
-    }
-
-    private var headerModel: HeaderModelLabel {
-        guard let id = viewedConversationId else {
-            return HeaderModelLabel(
-                model: "Model",
-                effort: nil,
-                isAutoLatest: false,
-                fullModelName: "Model",
-                providerName: "Model"
-            )
-        }
-        return store.headerModelLabel(for: id, providers: providers, trimVendorPrefix: true)
+        return store.hasActiveTurn(conversationId: id) || drafts[id]?.sending != nil
     }
 
     private var outOfTokensRetryText: String? {
-        guard !isRunning, activeDetail?.latestAttempt?.terminalCause == .outOfTokens else { return nil }
-        return ConversationsStore.lastUserMessageText(in: activeMessages)
+        guard !isRunning, activeStreamingText.isEmpty, let row = activeRow,
+              store.historyErrors[row.id] == nil,
+              let attempt = activeDetail?.latestAttempt, attempt.terminalCause == .outOfTokens else { return nil }
+        return ConversationTranscriptPresentation.retryMessage(row: row, attempt: attempt, messages: activeMessages)
     }
 
     private var canRefreshContext: Bool {
@@ -202,10 +180,17 @@ public struct DirectMessageChainView: View {
                                     resolveMediaURL: { connection.mediaURL(for: $0) },
                                     onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
+                                if let error = store.historyErrors[genId] {
+                                    InlineErrorCard(message: "Couldn’t load messages. \(error)", retryTitle: "Retry") {
+                                        Task { await store.openConversation(id: genId) }
+                                    }
+                                    .padding(.horizontal, MessageRowMetrics.horizontalPadding)
+                                }
                             }
 
                             if !activeStreamingText.isEmpty || isRunning {
                                 LiveResponseRow(
+                                    isContinuation: activeMessages.last?.role == .assistant,
                                     streamingText: activeStreamingText,
                                     runState: activeRow?.run ?? .running,
                                     author: .init(id: buddyId, name: buddyName),
@@ -215,38 +200,64 @@ public struct DirectMessageChainView: View {
                                     onOpenImage: { lightboxItem = ImageLightboxItem(url: $0, alt: $1) }
                                 )
                                 .id(activeStreamingText.isEmpty ? "dm-thinking" : "dm-stream")
-                            } else if activeMessages.isEmpty && visibleGenerations.count == 1 {
-                                EmptyStateView(
-                                    icon: "bubble.left.and.bubble.right",
-                                    title: "Message \(buddyName)",
-                                    message: "Send a message to start this direct conversation."
-                                )
-                                .padding(.top, BuddiesTheme.Spacing.xl)
+                            } else if let id = viewedConversationId, store.historyErrors[id] == nil {
+                                if activeMessages.isEmpty && visibleGenerations.count == 1 {
+                                    if isLoadingChain {
+                                        FeedSkeletonView(count: 3, showsAvatar: true)
+                                    } else {
+                                        EmptyStateView(
+                                            icon: "bubble.left.and.bubble.right",
+                                            title: "Message \(buddyName)",
+                                            message: "Send a message to start this direct conversation."
+                                        )
+                                        .padding(.top, BuddiesTheme.Spacing.xl)
+                                    }
+                                } else if outOfTokensRetryText != nil {
+                                    MessageRetryActions {
+                                        Label("Out of tokens", systemImage: "exclamationmark.triangle")
+                                            .foregroundStyle(theme.warning)
+                                        Button("Retry with model…") { isPresentingRetrySheet = true }
+                                            .frame(minHeight: 44)
+                                    }
+                                    .font(.subheadline)
+                                    .padding(.leading, MessageRowMetrics.contentLeadingInset)
+                                    .padding(.trailing, MessageRowMetrics.horizontalPadding)
+                                } else {
+                                    UnansweredReply(id: id, store: store, error: $chainError, onChangeModel: { isPresentingModelSheet = true })
+                                }
+                            }
+
+                            // Expanded queue rows used to push Send under the keyboard. Only the
+                            // composer stays pinned. The rest of the conversation can scroll.
+                            if let id = viewedConversationId {
+                                ConversationQueue(id: id, connection: connection, sending: drafts[id]?.sending)
+                            } else {
+                                ComposerErrorBanner(message: $chainError)
                             }
                         }
 
-                        Color.clear
-                            .frame(height: 1)
-                            .id("dm-bottom")
+                        Color.clear.frame(height: 1).id(FeedAnchor.bottom)
                     }
                     .frame(maxWidth: 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, BuddiesTheme.Spacing.sm)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .background(theme.paneCenter)
+                .modifier(FeedScroll(proxy: proxy, latest: activeMessages.last?.timestamp, isOwner: activeMessages.last?.role == .user))
                 .onChange(of: activeMessages.count) { _, newCount in
                     if let id = viewedConversationId, newCount > 0 {
-                        store.markMessagesSeen(conversationId: id, count: newCount)
+                        store.markMessagesSeen(conversationId: id)
                     }
-                    proxy.scrollTo("dm-bottom", anchor: .bottom)
                 }
-                .onChange(of: activeStreamingText) { _, newValue in
-                    guard !newValue.isEmpty else { return }
-                    proxy.scrollTo("dm-bottom", anchor: .bottom)
-                }
-                .onChange(of: viewedConversationId) { _, _ in
-                    proxy.scrollTo("dm-bottom", anchor: .bottom)
-                }
+                .id(viewedConversationId)
+            }
+
+            if let id = viewedConversationId {
+                ConversationComposer(
+                    id: id, store: store, voice: voice, drafts: $drafts, error: $chainError, editing: $editing
+                )
+                .id(id)
             }
         }
         .buddiesPane(.center)
@@ -255,150 +266,43 @@ public struct DirectMessageChainView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
-                    Button {
-                        Haptics.impact(.light)
-                        isPresentingModelSheet = true
-                    } label: {
-                        let providerTint = theme.providerColor(for: activeRow?.provider ?? activeDetail?.config.config.provider ?? "")
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(providerTint)
-                                .frame(width: 6, height: 6)
-                            Text(headerModel.compactLabel)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(theme.primary.opacity(0.85))
-                        }
-                        .foregroundStyle(theme.textEmphasis)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(theme.elevSurface2, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(providerTint.opacity(0.32), lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(activeDetail == nil)
-                    .accessibilityLabel("Default model for \(buddyName): \(headerModel.fullLabel)")
-
-                    Menu {
-                        Button {
-                            startNewChat(config: activeDetail?.config.config, message: nil)
-                        } label: {
-                            Label(
-                                canRefreshContext ? "Refresh context" : "New chat",
-                                systemImage: "square.and.pencil"
-                            )
-                        }
-                        .disabled(isStartingNewChat)
-
-                        if !isViewingLatest, let latest = latestConversationId {
-                            Button {
-                                activeConversationId = latest
-                                Task { await store.openConversation(id: latest) }
-                            } label: {
-                                Label("Latest chat", systemImage: "arrow.down.to.line")
-                            }
-                        }
-
-                        Button {
-                            Task { await loadChain() }
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-
-                        if let viewed = viewedConversationId {
-                            Button {
-                                ClipboardHelper.copy(viewed)
-                                Haptics.notification(.success)
-                            } label: {
-                                Label("Copy ID", systemImage: "doc.on.doc")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    .accessibilityLabel("Direct message actions")
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if let chainError, !visibleGenerations.isEmpty {
-                    InlineErrorCard(message: chainError, retryTitle: "Dismiss") {
-                        self.chainError = nil
-                    }
-                    .padding(.horizontal, BuddiesTheme.Spacing.md)
-                }
-
-                if outOfTokensRetryText != nil {
-                    HStack(spacing: BuddiesTheme.Spacing.sm) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.warning)
-                        Text("This harness is out of tokens.")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(theme.textEmphasis)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Retry with model…") {
-                            isPresentingRetrySheet = true
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(theme.elevSurface2, in: Capsule())
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, BuddiesTheme.Spacing.md)
-                    .padding(.vertical, 8)
-                    .background(theme.warningSoft.opacity(theme.isLight ? 0.72 : 0.5))
-                }
-
-                if let sending = serverSendingMessage?.content ?? optimisticSendingText {
-                    HStack(spacing: BuddiesTheme.Spacing.sm) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(theme.aiBright)
-                        Text("CURRENT")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.aiBright)
-                        Text(sending)
-                            .font(.caption)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.horizontal, BuddiesTheme.Spacing.md)
-                    .padding(.vertical, 7)
-                    .background(theme.aiSoft.opacity(theme.isLight ? 0.55 : 0.42))
-                }
-
-                if !pendingQueue.isEmpty, let id = viewedConversationId {
-                    dmQueueStrip(conversationId: id)
-                }
-
-                if let id = viewedConversationId {
-                    NativeComposerBar(
-                        text: $composerText,
-                        mode: .conversation(isRunning: isRunning, queueCount: pendingQueue.count),
-                        buddies: [],
-                        voice: voice,
-                        attachments: $attachments,
-                        isSending: store.uploading.contains(id),
-                        onSend: { sendDraft(to: id, interrupt: false) },
-                        onInterruptAndSend: { sendDraft(to: id, interrupt: true) },
-                        onStop: { stopTurn(conversationId: id) },
-                        onAttachmentError: { chainError = $0 },
-                        draftKey: ConversationsStore.draftKey(for: id)
+            ConversationToolbar(
+                title: buddyName,
+                model: activeDetail.map { store.headerModelLabel(for: $0.id, providers: providers) },
+                showModel: $isPresentingModelSheet
+            ) {
+                Button {
+                    startNewChat(config: activeDetail?.config.config, message: nil)
+                } label: {
+                    Label(
+                        canRefreshContext ? "Refresh context" : "New chat",
+                        systemImage: "square.and.pencil"
                     )
+                }
+                .disabled(isStartingNewChat)
+
+                if !isViewingLatest, let latest = latestConversationId {
+                    Button {
+                        activeConversationId = latest
+                        Task { await store.openConversation(id: latest) }
+                    } label: {
+                        Label("Latest chat", systemImage: "arrow.down.to.line")
+                    }
+                }
+
+                Button {
+                    Task { await loadChain() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+
+                if let viewed = viewedConversationId {
+                    Button {
+                        ClipboardHelper.copy(viewed)
+                        Haptics.notification(.success)
+                    } label: {
+                        Label("Copy ID", systemImage: "doc.on.doc")
+                    }
                 }
             }
         }
@@ -463,8 +367,7 @@ public struct DirectMessageChainView: View {
 
     @ViewBuilder
     private var dmNoticeStrip: some View {
-        let showBar = !isViewingLatest || canRefreshContext
-        if showBar {
+        if !isViewingLatest || (!editing && canRefreshContext) {
             HStack(spacing: BuddiesTheme.Spacing.sm) {
                 if !isViewingLatest, let latest = latestConversationId {
                     Image(systemName: "clock")
@@ -562,51 +465,6 @@ public struct DirectMessageChainView: View {
         }
     }
 
-    private func dmQueueStrip(conversationId: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("QUEUED (\(pendingQueue.count))")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.queueBright)
-                Spacer()
-                Button("Clear all") {
-                    Task {
-                        try? await store.clearQueue(conversationId: conversationId)
-                    }
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(theme.danger)
-                .buttonStyle(.plain)
-            }
-            ForEach(pendingQueue) { item in
-                HStack(spacing: BuddiesTheme.Spacing.sm) {
-                    Text(item.content)
-                        .font(.caption)
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        Task { try? await store.promoteQueuedMessage(conversationId: conversationId, messageId: item.id) }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .foregroundStyle(theme.primary)
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        Task { try? await store.cancelQueuedMessage(conversationId: conversationId, messageId: item.id) }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(theme.textMuted)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(.horizontal, BuddiesTheme.Spacing.md)
-        .padding(.vertical, BuddiesTheme.Spacing.sm)
-        .background(theme.queueSoft.opacity(theme.isLight ? 0.5 : 0.35))
-    }
-
     // MARK: - Actions
 
     private func loadChain(selecting targetId: String? = nil) async {
@@ -623,11 +481,8 @@ public struct DirectMessageChainView: View {
             generations = ids
             activeConversationId = targetId ?? ids.last
             await loadVisibleGenerations()
-            if let viewed = viewedConversationId {
-                let count = store.messagesByConversation[viewed]?.count ?? 0
-                if count > 0 {
-                    store.markMessagesSeen(conversationId: viewed, count: count)
-                }
+            if let viewed = viewedConversationId, !activeMessages.isEmpty {
+                store.markMessagesSeen(conversationId: viewed)
             }
         } catch {
             chainError = error.localizedDescription
@@ -671,55 +526,6 @@ public struct DirectMessageChainView: View {
             await loadChain(selecting: targetId)
         } else {
             await store.openConversation(id: viewedId)
-        }
-    }
-
-    private func sendDraft(to targetId: String, interrupt: Bool) {
-        let draft = composerText
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staged = attachments
-        guard !trimmed.isEmpty || !staged.isEmpty else { return }
-        let key = ConversationsStore.draftKey(for: targetId)
-        composerText = ""
-        attachments = []
-        chainError = nil
-        ComposerDraftStore.shared.clear(for: key)
-        optimisticSendingText = trimmed.isEmpty ? "Sending attachments…" : trimmed
-        Task {
-            do {
-                try await store.sendMessage(
-                    conversationId: targetId,
-                    content: trimmed,
-                    attachments: staged,
-                    interrupt: interrupt
-                )
-                optimisticSendingText = nil
-                Haptics.notification(.success)
-            } catch {
-                optimisticSendingText = nil
-                if viewedConversationId == targetId {
-                    composerText = [draft, composerText].filter { !$0.isEmpty }.joined(separator: "\n")
-                    attachments.insert(contentsOf: staged, at: 0)
-                } else {
-                    let existing = ComposerDraftStore.shared.load(for: key).text
-                    let merged = [draft, existing].filter { !$0.isEmpty }.joined(separator: "\n")
-                    ComposerDraftStore.shared.save(ComposerDraft(text: merged), for: key)
-                }
-                chainError = error.localizedDescription
-                Haptics.notification(.error)
-            }
-        }
-    }
-
-    private func stopTurn(conversationId: String) {
-        Task {
-            do {
-                try await store.stopConversation(id: conversationId)
-                Haptics.impact(.medium)
-            } catch {
-                chainError = error.localizedDescription
-                Haptics.notification(.error)
-            }
         }
     }
 }

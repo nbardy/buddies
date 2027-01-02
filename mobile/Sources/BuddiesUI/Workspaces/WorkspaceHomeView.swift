@@ -37,11 +37,8 @@ public struct WorkspaceHomeView: View {
     private let onOpenConversation: (String) -> Void
     private let onOpenSettings: () -> Void
 
-    @State private var heroDraftText = ""
-    @State private var heroAttachments: [MediaAttachmentUpload] = []
-    @State private var heroMentionPicks: [String: ConversationConfig] = [:]
+    @State private var draft = PostSubmission()
     @State private var selectedHeroChannelId: String?
-    @State private var isSendingHero = false
     @State private var isInitialLoading = false
     @State private var openingBuddyId: String?
     @State private var actionError: String?
@@ -418,15 +415,15 @@ public struct WorkspaceHomeView: View {
             .padding(.top, isCompactLayout ? 14 : 32)
 
             NativeComposerBar(
-                text: $heroDraftText,
+                text: $draft.text,
                 mode: .workspaceHome(channelName: targetName),
                 buddies: activeBuddies,
                 voice: voice,
-                attachments: $heroAttachments,
-                isSending: isSendingHero,
+                attachments: $draft.attachments,
+                isSending: draft.isSending,
                 onSend: sendFromHero,
                 onAttachmentError: { actionError = $0 },
-                mentionPicks: $heroMentionPicks,
+                mentionPicks: $draft.mentionPicks,
                 catalog: connection.providerCatalog,
                 draftKey: defaultPostChannel.map { ComposerDraftStore.channelDraftId(channelId: $0.id) },
                 targetChannels: publicChannels,
@@ -1195,61 +1192,21 @@ public struct WorkspaceHomeView: View {
     // MARK: - Actions
 
     private func sendFromHero() {
-        let staged = heroAttachments
-        guard !isSendingHero, let targetChannel = defaultPostChannel else { return }
-        let prepared: PostSubmission.Prepared
-        switch PostSubmission.prepare(
-            rawText: heroDraftText,
-            hasAttachments: !staged.isEmpty,
-            buddies: activeBuddies,
-            mentionPicks: heroMentionPicks
-        ) {
-        case .empty:
-            return
-        case .foreignMention(let message):
-            actionError = message
-            return
-        case .ready(let ready):
-            prepared = ready
-        }
-        let draftKey = ComposerDraftStore.channelDraftId(channelId: targetChannel.id)
+        guard let targetChannel = defaultPostChannel else { return }
+        PostSubmission.send(
+            $draft, using: connection.channelsStore, channelId: targetChannel.id,
+            buddies: activeBuddies, draftKey: ComposerDraftStore.channelDraftId(channelId: targetChannel.id),
+            errorMessage: $actionError, haptics: true
+        ) { created in
+            if await connection.channelsStore.markChannelRead(channelId: targetChannel.id, postId: created.id) {
+                await connection.refreshUnread()
+            }
 
-        isSendingHero = true
-        actionError = nil
-        Haptics.impact(.light)
-
-        Task {
-            defer { isSendingHero = false }
-            do {
-                let created = try await connection.channelsStore.sendPost(
-                    channelId: targetChannel.id,
-                    body: prepared.body,
-                    replyToId: nil,
-                    kind: .inform,
-                    attachments: staged,
-                    mentionConfigs: prepared.mentionConfigs
-                )
-                heroDraftText = ""
-                let sent = Set(staged.map(\.id))
-                heroAttachments.removeAll { sent.contains($0.id) }
-                heroMentionPicks = [:]
-                ComposerDraftStore.shared.clear(for: draftKey)
-                Haptics.notification(.success)
-
-                let marked = await connection.channelsStore.markChannelRead(channelId: targetChannel.id, postId: created.id)
-                if marked {
-                    await connection.refreshUnread()
-                }
-
-                // Mentioning a Buddy auto-opens the thread where its reply lands.
-                if !MentionParser.mentionedIds(in: created.body).isEmpty {
-                    openDestination(.thread(channelId: created.channelId, rootId: created.id, linkedPostId: nil))
-                } else {
-                    onOpenChannel(targetChannel)
-                }
-            } catch {
-                actionError = error.localizedDescription
-                Haptics.notification(.error)
+            // Mentioning a Buddy auto-opens the thread where its reply lands.
+            if !MentionParser.mentionedIds(in: created.body).isEmpty {
+                openDestination(.thread(channelId: created.channelId, rootId: created.id, linkedPostId: nil))
+            } else {
+                onOpenChannel(targetChannel)
             }
         }
     }

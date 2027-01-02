@@ -26,10 +26,7 @@ public struct TaskDetailView: View {
     @State private var showExecutionHistory = false
 
     @State private var replyTo: ReplyTarget?
-    @State private var draftText = ""
-    @State private var attachments: [MediaAttachmentUpload] = []
-    @State private var mentionPicks: [String: ConversationConfig] = [:]
-    @State private var isSending = false
+    @State private var draft = PostSubmission()
     @State private var composerError: String?
     @State private var editingPost: Post?
     @State private var lightboxItem: ImageLightboxItem?
@@ -700,15 +697,15 @@ public struct TaskDetailView: View {
             }
 
             NativeComposerBar(
-                text: $draftText,
+                text: $draft.text,
                 mode: .thread,
                 buddies: workspaceBuddies,
                 voice: activeVoice,
-                attachments: $attachments,
-                isSending: isSending,
+                attachments: $draft.attachments,
+                isSending: draft.isSending,
                 onSend: { sendComment(taskChannelId: detail.channel.id) },
                 onAttachmentError: { composerError = $0 },
-                mentionPicks: $mentionPicks,
+                mentionPicks: $draft.mentionPicks,
                 catalog: connection.providerCatalog
             )
         }
@@ -736,50 +733,12 @@ public struct TaskDetailView: View {
     }
 
     private func sendComment(taskChannelId: String) {
-        let staged = attachments
-        guard !isSending else { return }
-
-        let prepared: PostSubmission.Prepared
-        switch PostSubmission.prepare(
-            rawText: draftText,
-            hasAttachments: !staged.isEmpty,
-            buddies: workspaceBuddies,
-            mentionPicks: mentionPicks
-        ) {
-        case .empty:
-            return
-        case .foreignMention(let message):
-            composerError = message
-            return
-        case .ready(let ready):
-            prepared = ready
-        }
-
-        let targetChannelId = replyTo?.channelId ?? taskChannelId
-        let targetRootId = replyTo?.rootId
-
-        isSending = true
-        composerError = nil
-
-        Task {
-            defer { isSending = false }
-            do {
-                let post = try await connection.channelsStore.sendPost(
-                    channelId: targetChannelId,
-                    body: prepared.body,
-                    replyToId: targetRootId,
-                    attachments: staged,
-                    mentionConfigs: prepared.mentionConfigs
-                )
-                draftText = ""
-                let sent = Set(staged.map(\.id))
-                attachments.removeAll { sent.contains($0.id) }
-                mentionPicks = [:]
-                store.recordCreatedPost(post, forTaskId: taskId)
-                await store.loadTaskPosts(taskId: taskId, refresh: true)
-            } catch {
-                composerError = error.localizedDescription
-            }
+        PostSubmission.send(
+            $draft, using: connection.channelsStore, channelId: replyTo?.channelId ?? taskChannelId,
+            replyToId: replyTo?.rootId, buddies: workspaceBuddies, errorMessage: $composerError
+        ) { post in
+            store.recordCreatedPost(post, forTaskId: taskId)
+            await store.loadTaskPosts(taskId: taskId, refresh: true)
         }
     }
 
